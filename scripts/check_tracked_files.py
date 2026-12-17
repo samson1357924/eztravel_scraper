@@ -6,7 +6,7 @@ import sys
 
 
 def private_path(name: str) -> bool:
-    path = PurePosixPath(name.casefold())
+    path = PurePosixPath(name.casefold().rstrip("~"))
     if path.as_posix() in {
         "config.py.template",
         "config.json.template",
@@ -41,6 +41,11 @@ def private_path(name: str) -> bool:
                 ".key",
                 ".p12",
                 ".pfx",
+                ".pkcs12",
+                ".har",
+                ".xlsx",
+                ".xlsm",
+                ".xls",
                 ".jks",
                 ".keystore",
                 ".ppk",
@@ -57,8 +62,17 @@ def private_path(name: str) -> bool:
 
 def main():
     paths = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+    # Include forced additions of ignored backups. Ignore the maintainer's
+    # personal global exclusions and .git/info/exclude for reproducible CI.
+    ignored = set(
+        subprocess.check_output(
+            ["git", "ls-files", "-ci", "--exclude-per-directory=.gitignore", "-z"]
+        ).split(b"\0")
+    )
     count = sum(
-        private_path(path.decode("utf-8", "surrogateescape")) for path in paths if path
+        path in ignored or private_path(path.decode("utf-8", "surrogateescape"))
+        for path in paths
+        if path
     )
     if count:
         print(f"Found {count} private or generated tracked file(s).", file=sys.stderr)

@@ -184,3 +184,17 @@ node_modules/
 playwright-report/
 test-results/
 *.tsbuildinfo
+
+# GUI reports, browser recordings and private database copies
+*.xlsx
+*.xls
+*.xlsm
+*.har
+*.har.*
+*.sqlite.*
+*.sqlite3.*
+*.db.*
+*.db~
+*.sqlite~
+*.sqlite3~
+*.pyo

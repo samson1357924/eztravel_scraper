@@ -21,7 +21,7 @@
 
 ## 📌 簡介
 
-監控指定航線（預設：札幌 SPK → 台北 TPE 單程（cabinType=Any，未限制艙等））在一段日期範圍內的票價，當當日最低可比較價不高於（≤）你設定的門檻時，透過 LINE / Email / Telegram 發出通知，幫助你抓住最優惠的機票價格。
+監控設定檔指定的單程航線（cabinType=Any，未限制艙等）在一段日期範圍內的票價，當當日最低可比較價不高於（≤）你設定的門檻時，透過 LINE / Email / Telegram 發出通知，幫助你抓住最優惠的機票價格。
 
 > Python 版本：最低需求 3.10+，已測試於 3.15；建議使用仍在維護期內的 Python 版本。
 
@@ -31,7 +31,7 @@
 
 ### 本機 Python 安裝
 
-既有單次及排程 CLI 沿用下方安裝方式。V3 採獨立的 Linux、Python 3.12 環境，使用本機磁碟上的 SQLite 與 WAL。請勿放在 NFS 或多主機共用目錄。安裝與升級前先閱讀[資料庫維護與安全遷移](docs/maintenance.md)，並在停止服務、完成備份後只執行一次 migration。
+既有單次及排程 CLI 沿用下方安裝方式。V3 採獨立的 Linux、Python 3.12 環境，使用本機磁碟上的 SQLite 與 WAL。請勿放在 NFS 或多主機共用目錄。以下命令僅適用首次安裝及建立空資料庫。既有部署請依[安全遷移步驟](docs/maintenance.md)先停 Web 與 Worker、備份、演練還原並在副本測試升級。請同步升級兩者，先核對[收件設定變更](docs/alerts.md#收件設定變更)，舊版未綁定的排隊通知不會補送。
 
 ```sh
 python3.12 -m venv .venv
@@ -42,7 +42,7 @@ python -m backend.maintenance migrate monitor-data/monitor.sqlite3
 
 要從瀏覽器操作，請依[繁中 WebUI](docs/web.md)建置介面、設定管理密碼，再啟動 [API](docs/api.md) 和獨立 Worker。
 
-完成初始化後，使用 [Worker 與 CLI](docs/worker.md) 管理任務，並參閱[價格規則與通知](docs/alerts.md)。V3 預設只讀離線日曆。啟用明細前，請先確認取得服務方許可並依[共用請求上限](docs/detail.md)讓所有程序使用同一份帳本與鎖檔。
+V3 通知管道須在 WebUI 設定，管理命令的 `test-channel` 會排入實際投遞。完成初始化後，使用 [Worker 與 CLI](docs/worker.md) 管理任務，並參閱[價格規則與通知](docs/alerts.md)。V3 預設只讀離線日曆。啟用明細前，請先確認取得服務方許可並依[共用請求上限](docs/detail.md)讓所有程序使用同一份帳本與鎖檔。
 
 [任務、佇列與觀測資料](docs/store.md)按來源保存所有有效觀測，包括高於門檻的票價。資料庫中的 TWD 金額為新台幣百分之一元整數。查詢日曆會依任務目前航線和來源分開列出最近一次查詢狀態及完整資料的歷史低價。失敗與缺漏不填零，也不以舊價格冒充現價。日曆模式只讀取[獲准匯出的雙月資料](docs/calendar.md)，不連線推測未公開的日曆端點。
 

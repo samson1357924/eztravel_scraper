@@ -69,3 +69,59 @@ def test_smoke_pins_local_engine(monkeypatch):
     assert (
         smoke_compose.local_docker({})["DOCKER_HOST"] == "unix:///var/run/docker.sock"
     )
+
+
+def test_force_added_private_files_are_rejected(tmp_path, monkeypatch, capsys):
+    from pathlib import Path
+    import shutil
+    import subprocess
+
+    from scripts.check_tracked_files import main
+
+    shutil.copy(Path(__file__).resolve().parents[1] / ".gitignore", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], check=True)
+    names = [
+        "trip.xlsx",
+        "record.har.gz",
+        "prices.db~",
+        "monitor.sqlite.bak",
+        "service-account-key.json",
+        "credentials.yml.old",
+        "config_backup.tmp",
+    ]
+    for name in names:
+        Path(name).touch()
+    subprocess.run(["git", "add", "."], check=True)
+    assert main() == 0
+    subprocess.run(["git", "add", "-f", "--", *names], check=True)
+    assert main() == 1
+    assert (
+        capsys.readouterr().err
+        == f"Found {len(names)} private or generated tracked file(s).\n"
+    )
+
+
+def test_offline_migration_check(tmp_path, capsys):
+    import json
+    from pathlib import Path
+    import pytest
+    from scripts.check_cli_config import check
+
+    (tmp_path / "config.py").write_text("raise RuntimeError('legacy executed')")
+    path = tmp_path / "config.json"
+    with pytest.raises(SystemExit):
+        check(tmp_path)
+    example = Path(__file__).resolve().parents[1] / "config.json.example"
+    path.write_bytes(example.read_bytes())
+    path.chmod(0o600)
+    with pytest.raises(SystemExit):
+        check(tmp_path)
+    data = json.loads(path.read_bytes())
+    data.update(START_DATE="2030-01-10", END_DATE="2030-01-12")
+    path.write_text(json.dumps(data))
+    check(tmp_path)
+    assert "TPE" not in capsys.readouterr().out
+    path.chmod(0o644)
+    with pytest.raises(SystemExit):
+        check(tmp_path)
