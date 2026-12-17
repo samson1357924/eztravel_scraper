@@ -85,8 +85,11 @@ def test_required_checks_match_workflow():
     workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
     jobs = workflow.read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
     names = set(re.findall(r"^  ([a-z0-9-]+):$", jobs, re.M))
-    names.remove("test")
-    matrix = re.search(r"^        python-version: (\[.*\])$", jobs, re.M)
-    assert matrix
-    versions = literal_eval(matrix[1])
-    assert REQUIRED == names | {f"test ({v})" for v in versions}
+    for job in ("test", "monitor-tests"):
+        names.remove(job)
+        section = jobs.split(f"  {job}:\n", 1)[1]
+        section = re.split(r"^  [a-z0-9-]+:$", section, maxsplit=1, flags=re.M)[0]
+        matrix = re.search(r"^        python-version: (\[.*\])$", section, re.M)
+        assert matrix
+        names.update(f"{job} ({v})" for v in literal_eval(matrix[1]))
+    assert REQUIRED == names

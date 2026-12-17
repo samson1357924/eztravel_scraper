@@ -4,7 +4,7 @@
 
 ## Docker Compose
 
-需要 Docker Compose v2（支援 `--wait`）與 Docker Engine 28.0.0 以上版本；舊版可能讓同一網段主機存取發布到 loopback 的連接埠。在專案根目錄執行：
+映像使用 Node.js 26 建置前端，執行環境為 Python 3.15。需要 Docker Compose v2（支援 `--wait`）與 Docker Engine 28.0.0 以上版本；舊版可能讓同一網段主機存取發布到 loopback 的連接埠。在專案根目錄執行：
 
 ```sh
 docker compose build web
@@ -62,7 +62,7 @@ docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --wait
 
 ## systemd 非容器部署
 
-以下範例假設專案置於 `/opt/eztravel`，建立專用非 root `eztravel` 帳號及 0700 的 `/var/lib/eztravel`，由該帳號擁有。以 Python 3.12 建立 `/opt/eztravel/.venv` 並在專案根目錄啟用該虛擬環境，執行 `python -m pip install --require-hashes -r requirements.lock.txt -r requirements-v3.lock.txt`，並在建置環境的 `frontend/` 下以 Node 24 執行 `npm ci` 和 `npm run build`，將 `frontend/dist` 放到該路徑。依本機環境調整 [systemd 範例](../deploy/systemd/)，再複製到 `/etc/systemd/system/` 並執行 `systemctl daemon-reload`。
+以下範例假設專案置於 `/opt/eztravel`，建立專用非 root `eztravel` 帳號及 0700 的 `/var/lib/eztravel`，由該帳號擁有。以 Python 3.12 建立 `/opt/eztravel/.venv` 並在專案根目錄啟用該虛擬環境，執行 `python -m pip install --require-hashes -r requirements.lock.txt -r requirements-v3.lock.txt`，並在建置環境的 `frontend/` 下以 Node 26 執行 `npm ci` 和 `npm run build`，將 `frontend/dist` 放到該路徑。依本機環境調整 [systemd 範例](../deploy/systemd/)，再複製到 `/etc/systemd/system/` 並執行 `systemctl daemon-reload`。
 
 先用服務帳號執行 `python -m backend.auth --data-dir /var/lib/eztravel` 設定密碼。啟用 `eztravel-web.service` 和 `eztravel-worker.service`；兩者依賴同一個 oneshot migration 服務。升級時先停止兩個服務，備份後停止 `eztravel-migrate.service`，再啟動服務以重新執行 migration。維持單一 worker。以 `systemctl status`、`journalctl -u eztravel-web -u eztravel-worker` 及 [API 存活與就緒檢查](api.md)檢查服務；遠端使用 HTTPS 時需修改 Web 的啟動參數為實際 `--public-origin`，由本機代理轉送並限制入口。
 

@@ -31,7 +31,7 @@
 
 ### 本機 Python 安裝
 
-既有單次及排程 CLI 沿用下方安裝方式。V3 採獨立的 Linux、Python 3.12 環境，使用本機磁碟上的 SQLite 與 WAL。請勿放在 NFS 或多主機共用目錄。以下命令僅適用首次安裝及建立空資料庫。既有部署請依[安全遷移步驟](docs/maintenance.md)先停 Web 與 Worker、備份、演練還原並在副本測試升級。請同步升級兩者，先核對[收件設定變更](docs/alerts.md#收件設定變更)，舊版未綁定的排隊通知不會補送。
+既有單次及排程 CLI 沿用下方安裝方式。V3 的 Docker 映像使用 Python 3.15，以下手動安裝步驟使用獨立的 Linux、Python 3.12 環境，使用本機磁碟上的 SQLite 與 WAL。請勿放在 NFS 或多主機共用目錄。以下命令僅適用首次安裝及建立空資料庫。既有部署請依[安全遷移步驟](docs/maintenance.md)先停 Web 與 Worker、備份、演練還原並在副本測試升級。請同步升級兩者，先核對[收件設定變更](docs/alerts.md#收件設定變更)，舊版未綁定的排隊通知不會補送。
 
 ```sh
 python3.12 -m venv .venv

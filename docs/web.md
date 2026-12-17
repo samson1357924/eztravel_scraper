@@ -2,9 +2,11 @@
 
 使用 Linux 和 Python 3.12，先依 [README](../README.md) 安裝 V3 套件並完成資料庫遷移。下列命令從專案根目錄、已啟用的 Python 虛擬環境執行。資料目錄須位於本機磁碟，限服務帳號讀寫。請勿把私人檔案放在 `frontend/`。
 
+`npm run typecheck` 與建置使用 TypeScript 7（套件別名 `typescript-compiler`）。ESLint 與 OpenAPI 型別產生工具仍需要 `typescript` 5.9，待兩者支援 7 版後即可移除別名並統一版本。
+
 ## 在本機啟動
 
-1. 準備與 `frontend/.node-version` 一致的 Node.js 24 版本。建置完成後只需要 Python 和靜態檔案。
+1. 準備與 `frontend/.node-version` 一致的 Node.js 26 版本。建置完成後只需要 Python 和靜態檔案。
 2. 首次使用時設定[管理密碼](auth.md)，之後啟動時可略過密碼設定。重設密碼會撤銷現有登入。
 3. 啟動 [API](api.md)，從同一台電腦開啟 <http://127.0.0.1:8000>。
 

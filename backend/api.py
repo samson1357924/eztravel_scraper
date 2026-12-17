@@ -33,6 +33,9 @@ ERRORS = {
     code: {"model": dto.ErrorResponse}
     for code in (400, 401, 403, 404, 405, 409, 411, 413, 415, 422, 429, 500, 503)
 }
+# FastAPI otherwise picks up different HTTPStatus phrases across Python versions.
+ERRORS[413]["description"] = "Request Entity Too Large"
+ERRORS[422]["description"] = "Unprocessable Entity"
 
 
 def _error(status: int, code: str, message: str):
