@@ -2,10 +2,23 @@
 
 from datetime import date
 
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, func, select
 
 from backend.database import Database
 from backend.schema import monitor_tasks, price_observations, runs
+
+
+def stable_price():
+    """Complete price from a finished, uncancelled collection."""
+    p, r = price_observations.c, runs.c
+    return and_(
+        p.complete,
+        p.status == "price",
+        p.price_minor > 0,
+        p.observed_at <= r.finished_at,
+        r.status.in_(("succeeded", "partial")),
+        ~r.cancel_requested,
+    )
 
 
 def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[dict]:
@@ -19,7 +32,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
         raise ValueError("expected a range of 1 to 366 days")
     p, t, r = price_observations.c, monitor_tasks.c, runs.c
     keys = (p.departure_date, p.source, p.currency)
-    valid = case((p.complete, p.price_minor))
+    valid = case((stable_price(), p.price_minor))
     rank = func.row_number().over(
         partition_by=keys,
         order_by=(r.started_at.desc(), r.created_at.desc(), p.id.desc()),

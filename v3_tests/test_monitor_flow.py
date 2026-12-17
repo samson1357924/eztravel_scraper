@@ -109,7 +109,7 @@ def test_finished_run_recovers_alert_without_refetch(tmp_path, monkeypatch):
     rid = store.enqueue(task["id"], now)["id"]
     store.claim(now)
     store.record_price(rid, now.date(), "Ct", now, "price", 12000)
-    store.finish(rid, "partial", now)
+    store.finish(rid, "partial", now, completed=1)
     settings = Channels(tmp_path)
     settings.update(
         "line", True, {"LINE_CHANNEL_ACCESS_TOKEN": "test", "LINE_USER_ID": "fake"}

@@ -1,0 +1,91 @@
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from backend import maintenance
+from backend.database import Database, migrate
+
+
+@pytest.mark.parametrize("revision", ["0001", "0002", "0003", "0004"])
+def test_restore_then_upgrade(tmp_path, revision):
+    source, copy = tmp_path / "source", tmp_path / "copy"
+    migrate(source, revision)
+    maintenance.restore_database(source, copy)
+    with closing(sqlite3.connect(copy)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
+            revision,
+        )
+    migrate(copy)
+    assert Database(copy).schema_ready()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "",
+        "CREATE TABLE unrelated(id)",
+        "UPDATE alembic_version SET version_num='future'",
+        "DROP TABLE pending_evaluations",
+        "ALTER TABLE deliveries RENAME TO old;"
+        "CREATE TABLE deliveries AS SELECT * FROM old; DROP TABLE old",
+        "DROP INDEX single_worker",
+        "DROP INDEX single_worker;"
+        "CREATE UNIQUE INDEX single_worker ON runs(status) WHERE status = 'queued'",
+        "DROP TABLE worker_state; CREATE TABLE worker_state(id)",
+        "INSERT INTO pending_evaluations VALUES ('missing')",
+    ],
+)
+def test_reject_invalid_snapshot(tmp_path, sql):
+    source, copy = tmp_path / "source", tmp_path / "copy"
+    if sql and not sql.startswith("CREATE"):
+        migrate(source)
+    with closing(sqlite3.connect(source)) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.executescript(sql)
+    with pytest.raises(ValueError):
+        maintenance.restore_database(source, copy)
+    assert {p.name for p in tmp_path.iterdir()} <= {
+        "source",
+        "source-wal",
+        "source-shm",
+    }
+
+
+def test_interrupted_validation_never_publishes(tmp_path, monkeypatch):
+    source, copy = tmp_path / "source", tmp_path / "copy"
+    migrate(source)
+
+    def interrupt(db):
+        assert not copy.exists()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(maintenance, "_validate_snapshot", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        maintenance.backup_database(source, copy)
+    assert {p.name for p in tmp_path.iterdir()} <= {
+        "source",
+        "source-wal",
+        "source-shm",
+    }
+
+
+def test_concurrent_publication(tmp_path, monkeypatch):
+    source, copy = tmp_path / "source", tmp_path / "copy"
+    migrate(source)
+    link = maintenance.os.link
+
+    def race(snapshot, path):
+        path.write_bytes(b"winner")
+        link(snapshot, path)
+
+    monkeypatch.setattr(maintenance.os, "link", race)
+    with pytest.raises(FileExistsError):
+        maintenance.backup_database(source, copy)
+    assert copy.read_bytes() == b"winner"
+    assert {p.name for p in tmp_path.iterdir()} <= {
+        "source",
+        "source-wal",
+        "source-shm",
+        "copy",
+    }

@@ -130,6 +130,7 @@ legacy_baselines = Table(
     Column("departure_date", Text, primary_key=True),
     Column("price_minor", Integer, nullable=False),
     Column("imported_at", Text, nullable=False),
+    Column("source_confirmed", Boolean, nullable=False, server_default=text("0")),
     CheckConstraint("typeof(price_minor) = 'integer' AND price_minor > 0"),
 )
 

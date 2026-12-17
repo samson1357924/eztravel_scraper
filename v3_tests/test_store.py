@@ -200,7 +200,17 @@ def test_event_and_per_channel_delivery_retry(store):
     assert events[0] == events[1] == events[2]
     assert store.list_events(key) == events[:1]
     assert events[0]["payload"]["baseline_minor"] == 600
+    for rules, channels, baseline in [
+        (["target"], ["line", "email"], 600),
+        (["target", "history_low"], ["line"], 600),
+        (["target", "history_low"], ["line", "email"], 601),
+    ]:
+        with pytest.raises(Conflict):
+            store.queue_event(obs["id"], rules, channels, NOW, baseline_minor=baseline)
     email, line = store.list_deliveries(events[0]["id"])
+    for invalid in (False, 0, "", NOW.replace(tzinfo=None), NOW):
+        with pytest.raises(ValueError):
+            store.record_delivery(line["id"], "retry", NOW, retry_at=invalid)
     store.record_delivery(email["id"], "sent", NOW)
     store.record_delivery(line["id"], "retry", NOW, retry_at=LATER)
     for delivery in (email, line):
@@ -231,3 +241,117 @@ def test_cancel_cannot_consume_a_notification_key(store):
     with pytest.raises(Conflict):
         store.queue_event(obs["id"], ["target"], ["line"], NOW)
     assert store.list_events(task_id) == []
+
+
+def test_invalid_copies_never_reach_storage(store):
+    task = store.create_task(SPEC, NOW)
+    invalid = SPEC.model_copy(update={"interval_minutes": 0})
+    with pytest.raises(ValueError):
+        store.create_task(invalid, NOW)
+    with pytest.raises(ValueError):
+        store.update_task(task["id"], invalid, 1, LATER)
+    assert store.list_tasks() == [task]
+
+
+def test_invalid_legacy_rows_do_not_starve_queue(store, caplog):
+    from backend.schema import monitor_tasks, runs
+
+    bad = store.create_task(SPEC, NOW)["id"]
+    queued = store.enqueue(bad, NOW)["id"]
+    healthy = store.create_task(SPEC, LATER)["id"]
+    with store.write() as conn:
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == bad)
+            .values(spec={"interval_minutes": 0})
+        )
+        conn.execute(runs.update().where(runs.c.id == queued).values(snapshot={}))
+    assert [r["task_id"] for r in store.enqueue_due(LATER)] == [healthy]
+    assert bad in caplog.text
+    assert store.get_task(bad)["next_run_at"] is None
+    assert store.claim(LATER)["task_id"] == healthy
+    assert store.get_run(queued)["status"] == "config_error"
+    assert store.update_task(bad, SPEC, 1, LATER)["next_run_at"] == utc(LATER)
+
+
+@pytest.mark.parametrize(
+    ("state", "complete", "expected"),
+    [
+        ("price", True, "succeeded"),
+        ("sold_out", True, "empty"),
+        ("price", False, "partial"),
+        ("sold_out", False, "failed"),
+        ("missing", True, "failed"),
+    ],
+)
+def test_terminal_coverage(store, state, complete, expected):
+    key = store.create_task(SPEC, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    started = NOW + timedelta(days=1)
+    assert store.claim(started)["planned"] == 2
+    with pytest.raises(ValueError):
+        store.record_price(rid, DAY, "Ct", started, "sold_out")
+    for status in ("succeeded", "empty", "partial"):
+        with pytest.raises(ValueError):
+            store.finish(rid, status, started)
+    for source in SPEC.sources:
+        store.record_price(
+            rid,
+            started.date(),
+            source,
+            started,
+            state,
+            450 if state == "price" else None,
+            complete=complete,
+        )
+    for status in ("succeeded", "empty", "partial"):
+        with pytest.raises(ValueError):
+            store.finish(rid, status, started, completed=1)
+        if status != expected:
+            with pytest.raises(ValueError):
+                store.finish(rid, status, started, completed=2)
+    assert store.unfinished_evaluations() == []
+    assert store.get_run(rid)["completed"] == 0
+    assert store.finish(rid, expected, started, completed=2)["status"] == expected
+
+
+def test_full_progress_cannot_replace_missing_observations(store):
+    key = store.create_task(SPEC, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    store.record_price(rid, DAY, "Ct", NOW, "price", 450)
+    for status in ("succeeded", "empty"):
+        for completed in (1, 4):
+            with pytest.raises(ValueError):
+                store.finish(rid, status, NOW, completed=completed)
+    for day in (DAY, DAY + timedelta(days=1)):
+        store.record_price(rid, day, "EzTravel", NOW, "sold_out")
+    store.record_price(rid, DAY + timedelta(days=1), "Ct", NOW, "sold_out")
+    store.progress(rid, completed=4, requests=4)
+    with pytest.raises(ValueError):
+        store.finish(rid, "succeeded", NOW, error="timeout")
+    assert store.finish(rid, "partial", NOW, error="timeout")["status"] == "partial"
+
+
+def test_deleted_task_pending_evaluation_is_discarded(store, tmp_path):
+    from backend.worker import Worker
+
+    task = store.create_task(SPEC, NOW)
+    rid = store.enqueue(task["id"], NOW)["id"]
+    store.claim(NOW)
+    obs = store.record_price(rid, DAY, "Ct", NOW, "price", 450)
+    store.finish(rid, "partial", NOW, completed=1, requests=1)
+    assert rid in store.unfinished_evaluations()
+    store.delete_task(task["id"], task["version"])
+    with pytest.raises(NotFound):
+        store.queue_event(obs["id"], ["target"], ["line"], NOW)
+
+    class Channels:
+        def enabled(self):
+            return ["line"]
+
+    worker = object.__new__(Worker)
+    worker.store, worker.channels, worker.now = store, Channels(), lambda: NOW
+    worker.evaluate(rid)
+    assert rid not in store.unfinished_evaluations()
+    assert store.list_events(task["id"]) == []

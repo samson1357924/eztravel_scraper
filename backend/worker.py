@@ -13,7 +13,7 @@ import time
 
 from .calendar import Criteria, ExportCache, OfflineCalendar
 from .contracts import TaskSpec
-from .store import Conflict, Store
+from .store import Conflict, NotFound, Store
 
 
 def clock():
@@ -195,7 +195,19 @@ class Worker:
     def evaluate(self, run_id):
         from .alerts import evaluate_run
 
-        evaluate_run(self.store, run_id, self.now(), self.channels.enabled())
+        run = self.store.get_run(run_id)
+        try:
+            self.store.get_task(run["task_id"])
+            evaluate_run(self.store, run_id, self.now(), self.channels.enabled())
+        except (NotFound, Conflict):
+            # Deletion can race evaluation, including event insertion. Only discard
+            # the evaluation if the task is actually gone; preserve other errors.
+            try:
+                self.store.get_task(run["task_id"])
+            except NotFound:
+                pass
+            else:
+                raise
         self.store.evaluation_complete(run_id)
 
     def tick(self):

@@ -101,13 +101,14 @@ def plan(start: date, end: date) -> list[date]:
     """First months of the minimum non-overlapping two-month windows."""
     if end < start:
         raise ValueError("end precedes start")
+    if (end - start).days >= 366:
+        raise ValueError("range must not exceed 366 days")
     month = start.replace(day=1)
     result = []
     while month <= end:
+        next_month = advance_month(month, 2)
         result.append(month)
-        if month.year == 9999 and month.month >= 11:
-            break
-        month = advance_month(month, 2)
+        month = next_month
     return result
 
 
@@ -210,9 +211,15 @@ class OfflineCalendar:
             )
         key = (export.criteria, export.first_month)
         previous = self._cache.get(key)
-        if previous is None or export.observed_at > previous.observed_at:
+        if (
+            previous is not None
+            and export.observed_at == previous.observed_at
+            and export != previous
+        ):
+            raise ValueError("conflicting export data for the same observation time")
+        if previous is None or export.observed_at >= previous.observed_at:
             self._cache[key] = export
-        return export
+        return self._cache[key]
 
     def query(
         self, criteria: Criteria, start: date, end: date, now: datetime
@@ -221,6 +228,8 @@ class OfflineCalendar:
             raise ValueError("now must be timezone-aware")
         if end < start:
             raise ValueError("end precedes start")
+        if (end - start).days >= 366:
+            raise ValueError("range must not exceed 366 days")
         results = []
         current = start
         while current <= end:
@@ -235,7 +244,7 @@ class OfflineCalendar:
                 if timedelta(0) <= now - e.observed_at <= self.max_age
             ]
             if valid:
-                export = max(valid, key=lambda e: e.observed_at)
+                export = max(valid, key=lambda e: (e.observed_at, e.first_month))
                 day = next((d for d in export.days if d.date == current), None)
                 results.append(
                     Result(

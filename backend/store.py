@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+import logging
 from uuid import uuid4
 
 from sqlalchemy import func, select
@@ -10,6 +11,7 @@ from sqlalchemy.dialects.sqlite import insert
 from .contracts import TaskSpec
 from .database import migrate, utc, Conflict, NotFound, _get, _page
 from .observations import Observations
+from .schema import price_observations as prices
 from .schema import monitor_tasks as tasks, runs, worker_state, pending_evaluations
 
 __all__ = ["Store", "Conflict", "NotFound", "migrate", "utc"]
@@ -28,7 +30,7 @@ FINAL = (
 ERROR_CODES = ("budget", "timeout", "rate_limited", "provider", "config", "internal")
 
 
-def _enqueue(conn, task, now, trigger):
+def _enqueue(conn, task, now, trigger, spec):
     old = (
         conn.execute(
             select(runs).where(runs.c.task_id == task["id"], runs.c.status.in_(ACTIVE))
@@ -38,7 +40,6 @@ def _enqueue(conn, task, now, trigger):
     )
     if old:
         return dict(old)
-    spec = TaskSpec.model_validate(task["spec"])
     start, end = spec.dates(now)
     key = uuid4().hex
     conn.execute(
@@ -46,7 +47,7 @@ def _enqueue(conn, task, now, trigger):
             id=key,
             task_id=task["id"],
             task_version=task["version"],
-            snapshot=task["spec"],
+            snapshot=spec.model_dump(mode="json"),
             status="queued",
             trigger=trigger,
             created_at=utc(now),
@@ -56,8 +57,33 @@ def _enqueue(conn, task, now, trigger):
     return _get(conn, runs, key)
 
 
+def _validate_result(conn, run, values):
+    # record_price restricts rows to the claimed window and source set.
+    # The unique constraint makes a count sufficient to prove coverage.
+    rows = conn.execute(
+        select(prices.c.status, prices.c.complete).where(prices.c.run_id == run["id"])
+    ).all()
+    if not rows or len(rows) != values.get("completed", run["completed"]):
+        raise ValueError("progress must match recorded observations")
+    has_price = any(row.status == "price" for row in rows)
+    complete = (
+        values["error"] is None
+        and len(rows) == run["planned"]
+        and all(row.complete and row.status in ("price", "sold_out") for row in rows)
+    )
+    if complete:
+        expected = "succeeded" if has_price else "empty"
+    elif has_price or any(row.complete and row.status == "sold_out" for row in rows):
+        expected = "partial"
+    else:
+        raise ValueError("no usable observations")
+    if values["status"] != expected:
+        raise ValueError("status inconsistent with observation coverage")
+
+
 class Store(Observations):
     def create_task(self, spec: TaskSpec, now: datetime):
+        spec = TaskSpec.model_validate(spec)
         key, stamp = uuid4().hex, utc(now)
         with self.write() as conn:
             conn.execute(
@@ -97,6 +123,7 @@ class Store(Observations):
     def update_task(self, task_id, spec: TaskSpec, version: int, now: datetime):
         with self.write() as conn:
             task = _get(conn, tasks, task_id, version)
+            spec = TaskSpec.model_validate(spec)
             due = task["next_run_at"] or utc(now)
             conn.execute(
                 tasks.update()
@@ -133,28 +160,38 @@ class Store(Observations):
         if trigger not in ("manual", "scheduled", "cli"):
             raise ValueError("invalid trigger")
         with self.write() as conn:
-            return _enqueue(conn, _get(conn, tasks, task_id), now, trigger)
+            task = _get(conn, tasks, task_id)
+            return _enqueue(
+                conn, task, now, trigger, TaskSpec.model_validate(task["spec"])
+            )
 
     def enqueue_due(self, now):
         with self.write() as conn:
-            due = (
-                conn.execute(
-                    select(tasks)
-                    .where(tasks.c.next_run_at <= utc(now))
-                    .order_by(tasks.c.next_run_at, tasks.c.id)
-                    .limit(100)
-                )
-                .mappings()
-                .all()
-            )
+            due = conn.scalars(
+                select(tasks.c.id)
+                .where(~tasks.c.deleted, tasks.c.next_run_at <= utc(now))
+                .order_by(tasks.c.next_run_at, tasks.c.id)
+                .limit(100)
+            ).all()
             result = []
-            for task in due:
-                result.append(_enqueue(conn, task, now, "scheduled"))
-                interval = timedelta(minutes=task["spec"]["interval_minutes"])
+            for key in due:
+                # Pause corrupt legacy rows until an edit restores their schedule.
+                next_run_at = None
+                try:
+                    task = _get(conn, tasks, key)
+                    spec = TaskSpec.model_validate(task["spec"])
+                except ValueError:
+                    logging.getLogger(__name__).warning("Paused invalid task %s", key)
+                else:
+                    if spec.enabled:
+                        result.append(_enqueue(conn, task, now, "scheduled", spec))
+                        next_run_at = utc(
+                            now + timedelta(minutes=spec.interval_minutes)
+                        )
                 conn.execute(
                     tasks.update()
-                    .where(tasks.c.id == task["id"])
-                    .values(next_run_at=utc(now + interval))
+                    .where(tasks.c.id == key)
+                    .values(next_run_at=next_run_at)
                 )
             return result
 
@@ -223,20 +260,35 @@ class Store(Observations):
             }
 
     def claim(self, now):
+        utc(now)
         with self.write() as conn:
             if conn.scalar(select(runs.c.id).where(runs.c.status == "running")):
                 return None
-            key = conn.scalar(
-                select(runs.c.id)
-                .where(runs.c.status == "queued")
-                .order_by(runs.c.created_at, runs.c.id)
-                .limit(1)
-            )
-            if key is None:
-                return None
-            run = _get(conn, runs, key)
-            spec = TaskSpec.model_validate(run["snapshot"])
-            start, end = spec.run_dates(datetime.fromisoformat(run["created_at"]), now)
+            while True:
+                key = conn.scalar(
+                    select(runs.c.id)
+                    .where(runs.c.status == "queued")
+                    .order_by(runs.c.created_at, runs.c.id)
+                    .limit(1)
+                )
+                if key is None:
+                    return None
+                try:
+                    run = _get(conn, runs, key)
+                    spec = TaskSpec.model_validate(run["snapshot"])
+                    start, end = spec.run_dates(
+                        datetime.fromisoformat(run["created_at"]), now
+                    )
+                except ValueError:
+                    conn.execute(
+                        runs.update()
+                        .where(runs.c.id == key)
+                        .values(
+                            status="config_error", error="config", finished_at=utc(now)
+                        )
+                    )
+                    continue
+                break
             planned = max(0, (end - start).days + 1) * len(spec.sources)
             conn.execute(
                 runs.update()
@@ -287,6 +339,8 @@ class Store(Observations):
                     values[k] = n
             if "status" in values and run["cancel_requested"]:
                 values["status"] = "cancelled"
+            elif values.get("status") in ("succeeded", "empty", "partial"):
+                _validate_result(conn, run, values)
             conn.execute(runs.update().where(runs.c.id == run_id).values(**values))
             if values.get("status") in ("succeeded", "partial"):
                 conn.execute(pending_evaluations.insert().values(run_id=run_id))

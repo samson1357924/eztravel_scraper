@@ -1,17 +1,40 @@
 # 資料庫維護與安全遷移
 
-使用本機檔案系統及受限權限的資料目錄。備份以 SQLite online backup API 讀取一致快照，包含已提交的 WAL；請勿只複製運作中的主資料庫檔案。`backend.maintenance.backup_database(source, destination)` 建立新備份，不覆寫既有檔案；`restore_database(backup, destination)` 還原到新路徑。切換資料庫前先停止 API 與 worker、關閉所有連線，保留原資料及 WAL，驗證還原結果後再切換。定期演練還原並保護備份。
+API、Worker 和本機管理命令都使用資料目錄下的 `monitor.sqlite3`。下列範例以 `/private/data` 作為資料目錄。請先確認實際部署路徑，避免誤建空白資料庫。
+
+使用本機檔案系統及受限權限的資料目錄。備份以 SQLite online backup API 讀取一致快照，包含已提交的 WAL。請勿只複製運作中的主資料庫檔案。`backend.maintenance.backup_database(source, destination)` 建立新備份，不覆寫既有檔案；`restore_database(backup, destination)` 還原到新路徑。切換資料庫前先停止 API 與 worker、關閉所有連線，保留原資料及 WAL，驗證還原結果後再切換。定期演練還原並保護備份。
+
+備份與還原會先在目的目錄建立私有暫存副本，檢查完整性及外鍵，並在記憶體執行對應版本的遷移，逐項比對必要的建表和索引 SQL。手動重建的等價結構若 SQL 文字不同，也可能被拒絕。通過後才以硬連結發布，請使用支援硬連結的本機檔案系統。既有目標及其 SQLite 附屬檔案都不會覆寫。若被強制中止，可能留下私有的 `.backup-*` 暫存目錄，請勿將其中的檔案當成完成的備份。還原舊版本後，請先在還原副本上執行 `migrate` 並核對資料，再切換服務。
+
+備份只含監控資料庫。登入、通知憑證、匯出日曆、請求額度和停查狀態須依[部署指引](deploy.md)分別處理。
 
 舊版遷移前確認 fresh clone 不含真憑證或 pyc，檢查舊備份與分支，確認歷史憑證已撤銷或輪換；不要公開憑證。可用時啟用 secret scanning 與 push protection。舊 GUI 不適合作為遠端管理介面。舊通知狀態僅代表送達基線，不是完整價格歷史；航線無法確認時不得匯入。
 
 以 Python 3.12 安裝 V3 依賴後執行下列命令（目的目錄須為使用者私有 0700，目的檔須不存在）：
 
 ```sh
-python -m backend.maintenance migrate /private/data/monitor.sqlite
-python -m backend.maintenance backup /private/data/monitor.sqlite /private/data/backup.sqlite
+python -m backend.maintenance migrate /private/data/monitor.sqlite3
+python -m backend.maintenance backup /private/data/monitor.sqlite3 /private/data/backup.sqlite
 python -m backend.maintenance restore /private/data/backup.sqlite /private/data/restored.sqlite
-python -m backend.maintenance import-legacy /private/data/monitor.sqlite /private/data/state.json --task-id TASK_ID --origin TPE --destination NRT --source Ct
-python -m backend.maintenance retain /private/data/monitor.sqlite --before 2026-01-01T00:00:00+00:00
+python -m backend.maintenance retain /private/data/monitor.sqlite3 --before 2026-01-01T00:00:00+00:00
 ```
 
-匯入前備份並確認任務、來源和航線，來源需明確指定；檔案中任何航線不符合即整批拒絕。舊價格以元換算為 TWD 分，同一基線重複匯入保留較低價格。清理保留各比較維度的最低及最新有效觀測、最近七天觀測和執行中的觀測；執行紀錄、通知事件、投遞及舊基線不刪除。此操作會刪除其他舊價格歷史，請先備份。
+## 匯入舊版通知基線
+
+舊版 `notified` 只保存航線、日期和已通知價格，多來源時記錄的是合併最低價。僅憑這個檔案無法判斷哪個來源提供該價格。**如果曾經混用來源或缺乏紀錄，請略過匯入**，讓新任務各自建立基準。
+
+先備份。只有在可從歷史設定與執行紀錄確認整份資料一直由單一來源產生時，才可明確加上 `--confirm-single-source`。例如整份檔案都來自 Ct 時可執行以下命令。
+
+```sh
+python -m backend.maintenance import-legacy /private/data/monitor.sqlite3 /private/data/state.json --task-id TASK_ID --origin TPE --destination NRT --source Ct --confirm-single-source
+```
+
+任務必須符合航線和來源，匯入檔中任何航線不符合即整批拒絕。價格以台幣元換算為分。先前版本匯入的基線在升級後視為尚未確認，不會抑制提醒。已確認的資料會取代未確認的舊值，此後同一基線重複匯入保留較低價格。
+
+## 歷史清理
+
+清理會保留各序列的最後結果、有效低價、最近有效價、提醒後的回升高點及維持觀測順序所需的資料。最近七天、執行中工作和仍待評估通知的任務也受到保護。執行紀錄、通知事件、投遞及舊基線不刪除。此操作會刪除其他舊價格歷史，請先備份。
+
+## 升級至 0004
+
+本版會將未經單一來源確認的舊基線標為未確認，並把舊版缺少下次投遞時間的 `retry` 紀錄標為 `failed`。由於這些紀錄無法證明是否已送達，升級時不會自行補送。請在通知紀錄中核對結果。

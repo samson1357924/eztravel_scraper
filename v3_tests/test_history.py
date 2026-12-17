@@ -40,6 +40,7 @@ def test_calendar_uses_latest_run_and_only_complete_lows(tmp_path):
                     status="partial",
                     created_at=stamp,
                     started_at=stamp,
+                    finished_at=stamp,
                     trigger="manual",
                 )
             )

@@ -6,35 +6,97 @@ import sqlite3
 from contextlib import closing
 
 
-def backup_database(source: Path, destination: Path) -> None:
-    """Create a consistent SQLite backup without overwriting an existing file.
+_SCHEMA_SQL = (
+    "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index')"
+)
 
-    SQLite's online backup API includes committed WAL pages. The destination is
-    created exclusively with private permissions and removed on failure.
-    """
+
+def _reference_schema(revision: str) -> set[tuple]:
+    """Replay only known migrations in memory, never on the candidate file."""
+    from alembic import command
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import create_engine
+    from sqlalchemy.pool import NullPool
+
+    from .database import MIGRATIONS
+
+    if revision not in {
+        rev.revision for rev in ScriptDirectory(str(MIGRATIONS)).walk_revisions()
+    }:
+        raise ValueError("unsupported application revision")
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with create_engine("sqlite://", poolclass=NullPool).begin() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, revision)
+        return {tuple(row) for row in conn.exec_driver_sql(_SCHEMA_SQL)}
+
+
+def _validate_snapshot(db: sqlite3.Connection) -> None:
+    from .schema import metadata
+
+    if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+        raise ValueError("backup integrity check failed")
+    if db.execute("PRAGMA foreign_key_check").fetchone():
+        raise ValueError("backup foreign key check failed")
+
+    tables = {
+        name
+        for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "alembic_version" not in tables:
+        raise ValueError("missing application revision")
+    versions = db.execute("SELECT version_num FROM alembic_version LIMIT 2").fetchall()
+    if len(versions) != 1:
+        raise ValueError("expected one application revision")
+    revision = versions[0][0]
+    # Compare the actual migration DDL, including inline keys, implicit
+    # unique indexes and partial index predicates. Extra user tables are OK.
+    expected = _reference_schema(revision)
+    required = {name for kind, name, _ in expected if kind == "table"}
+    if tables.intersection(metadata.tables) != required - {"alembic_version"}:
+        raise ValueError("application tables do not match revision")
+    if not expected.issubset(db.execute(_SCHEMA_SQL)):
+        raise ValueError("application schema does not match revision")
+
+
+def _check_destination(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = Path(str(path) + suffix)
+        if candidate.exists() or candidate.is_symlink():
+            raise FileExistsError(candidate)
+
+
+def backup_database(source: Path, destination: Path) -> None:
+    """Publish a validated SQLite snapshot including committed WAL pages."""
+    from tempfile import TemporaryDirectory
+
     source, destination = Path(source).resolve(), Path(destination).absolute()
     if not source.is_file():
         raise FileNotFoundError(source)
     if destination.parent.stat().st_mode & 0o077:
         raise PermissionError("destination directory must be private (0700)")
-    sidecars = [
-        Path(str(destination) + suffix) for suffix in ("-wal", "-shm", "-journal")
-    ]
-    if any(p.exists() or p.is_symlink() for p in sidecars):
-        raise FileExistsError("destination SQLite sidecar already exists")
-    fd = os.open(destination, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    os.close(fd)
-    try:
+    _check_destination(destination)
+    with TemporaryDirectory(dir=destination.parent, prefix=".backup-") as staging:
+        snapshot = Path(staging) / "snapshot"
+        snapshot.touch(mode=0o600, exist_ok=False)
         with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:
-            with closing(sqlite3.connect(destination)) as dst:
+            with closing(sqlite3.connect(snapshot)) as dst:
                 src.backup(dst)
-                if dst.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                    raise ValueError("backup integrity check failed")
-    except BaseException:
-        destination.unlink(missing_ok=True)
-        for sidecar in sidecars:
-            sidecar.unlink(missing_ok=True)
-        raise
+                _validate_snapshot(dst)
+        with snapshot.open("rb") as stream:
+            os.fsync(stream.fileno())
+        _check_destination(destination)
+        # link atomically fails if another publisher won the race.
+        os.link(snapshot, destination)
+        if os.name != "posix":
+            return
+        directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
 
 
 def restore_database(backup: Path, destination: Path) -> None:
@@ -42,18 +104,42 @@ def restore_database(backup: Path, destination: Path) -> None:
     backup_database(backup, destination)
 
 
+def legacy_price_minor(value, maximum: int) -> int:
+    from decimal import Decimal
+
+    if type(value) not in (int, float, Decimal):
+        raise ValueError("invalid legacy price")
+    amount = Decimal(str(value))
+    if not amount.is_finite() or not Decimal("0.01") <= amount <= maximum:
+        raise ValueError("invalid legacy price")
+    numerator, denominator = amount.as_integer_ratio()
+    price, remainder = divmod(numerator * 100, denominator)
+    if remainder or price > maximum:
+        raise ValueError("invalid legacy price")
+    return price
+
+
 def import_legacy(
-    store, path: Path, *, task_id: str, origin: str, destination: str, source: str, now
+    store,
+    path: Path,
+    *,
+    task_id: str,
+    origin: str,
+    destination: str,
+    source: str,
+    now,
+    confirm_single_source: bool = False,
 ) -> int:
     """Import explicitly mapped legacy delivered prices, never observations."""
     from datetime import date
-    from decimal import Decimal, InvalidOperation
-    from sqlalchemy import select, func
+    from sqlalchemy import select, or_
     from backend.schema import legacy_baselines, monitor_tasks
     from backend.database import utc
     from state_util import _read_dict_strict
 
-    data = _read_dict_strict(path)
+    if confirm_single_source is not True:
+        raise ValueError("independent confirmation of a single legacy source required")
+    data = _read_dict_strict(path, exact_decimal=True)
     notified = data.get("notified")
     if not isinstance(notified, dict) or source not in ("Ct", "EzTravel"):
         raise ValueError("invalid legacy mapping or notified object")
@@ -63,24 +149,9 @@ def import_legacy(
         if not key.startswith(prefix):
             raise ValueError("legacy route does not match explicit mapping")
         day = key[len(prefix) :]
-        if date.fromisoformat(day).isoformat() != day or type(value) not in (
-            int,
-            float,
-        ):
+        if date.fromisoformat(day).isoformat() != day:
             raise ValueError("invalid legacy entry")
-        try:
-            amount = Decimal(str(value)) * 100
-            if (
-                not amount.is_finite()
-                or amount <= 0
-                or amount != amount.to_integral_value()
-            ):
-                raise ValueError("invalid legacy price")
-            if amount > 2**63 - 1:
-                raise ValueError("legacy price too large")
-            price = int(amount)
-        except (InvalidOperation, TypeError):
-            raise ValueError("invalid legacy price") from None
+        price = legacy_price_minor(value, 2**63 - 1)
         entries.append((day, price))
     with store.write() as conn:
         task = (
@@ -109,6 +180,7 @@ def import_legacy(
                 departure_date=day,
                 price_minor=price,
                 imported_at=utc(now),
+                source_confirmed=True,
             )
             stmt = stmt.on_conflict_do_update(
                 index_elements=[
@@ -119,56 +191,132 @@ def import_legacy(
                     "departure_date",
                 ],
                 set_={
-                    "price_minor": func.min(
-                        legacy_baselines.c.price_minor, stmt.excluded.price_minor
-                    )
+                    "price_minor": stmt.excluded.price_minor,
+                    "source_confirmed": True,
+                    "imported_at": stmt.excluded.imported_at,
                 },
+                where=or_(
+                    legacy_baselines.c.source_confirmed.is_(False),
+                    stmt.excluded.price_minor < legacy_baselines.c.price_minor,
+                ),
             )
             conn.execute(stmt)
     return len(entries)
 
 
 def retain_observations(store, before) -> int:
-    """Keep the last result, latest complete price and low for each series.
-
-    Retain the whole relative-drop window, even if the operator supplies a
-    more recent cutoff. Active runs cannot replace a stable baseline.
-    """
+    """Keep calendar results and the observations needed by future alerts."""
     from datetime import UTC, datetime, timedelta
-    from sqlalchemy import text
+
+    from sqlalchemy import case, func, select
+
     from backend.database import utc
+    from backend.history import stable_price
+    from backend.schema import (
+        notification_events,
+        pending_evaluations,
+        price_observations,
+        runs,
+    )
 
     if before.utcoffset() is None:
         raise ValueError("expected timezone-aware cutoff")
     cutoff = utc(min(before, datetime.now(UTC) - timedelta(days=7)))
-    with store.write() as conn:
-        conn.execute(
-            text("""
-            WITH ranked AS (
-                SELECT p.id, p.observed_at,
-                    row_number() OVER (
-                        series ORDER BY r.started_at DESC, r.created_at DESC, p.id DESC
-                    ) AS latest,
-                    row_number() OVER (
-                        series ORDER BY (p.complete AND p.price_minor IS NOT NULL) DESC,
-                            p.observed_at DESC, p.id DESC
-                    ) AS recent_price,
-                    row_number() OVER (
-                        series ORDER BY (p.complete AND p.price_minor IS NOT NULL) DESC,
-                            p.price_minor, p.observed_at DESC, p.id DESC
-                    ) AS lowest
-                FROM price_observations p JOIN runs r ON r.id = p.run_id
-                WHERE r.status NOT IN ('queued', 'running')
-                WINDOW series AS (PARTITION BY p.task_id, p.origin, p.destination,
-                    p.source, p.mode, p.departure_date, p.currency)
-            )
-            DELETE FROM price_observations WHERE id IN (
-                SELECT id FROM ranked WHERE observed_at < :cutoff
-                  AND latest > 1 AND recent_price > 1 AND lowest > 1
-            )
-        """),
-            {"cutoff": cutoff},
+    p, r, e = price_observations.c, runs.c, notification_events.c
+    dimensions = (
+        "origin",
+        "destination",
+        "source",
+        "mode",
+        "departure_date",
+        "currency",
+    )
+    keys = (p.task_id, *(p[name] for name in dimensions))
+    order = (r.started_at, r.created_at, p.id)
+    joined = price_observations.join(runs, r.id == p.run_id)
+    # Pending runs need the history as of their own start, including any
+    # older peaks and lows since superseded by newer collections.
+    pending_tasks = select(r.task_id).join(
+        pending_evaluations, pending_evaluations.c.run_id == r.id
+    )
+    candidates = (
+        select(
+            p.id,
+            p.observed_at,
+            func.row_number()
+            .over(partition_by=keys, order_by=[col.desc() for col in order])
+            .label("latest"),
         )
+        .select_from(joined)
+        .where(~r.status.in_(("queued", "running")), p.task_id.not_in(pending_tasks))
+        .cte()
+    )
+    last_alert = (
+        select(e.payload["observed_at"].as_string())
+        .where(
+            e.task_id == p.task_id,
+            e.rule != "summary",
+            *(e.payload[name].as_string() == p[name] for name in dimensions),
+        )
+        .order_by(e.created_at.desc())
+        .limit(1)
+        .correlate(price_observations)
+        .scalar_subquery()
+    )
+    # _history accepts only strictly advancing export times in collection
+    # order. Keep the blocker before any repeated or out-of-order export
+    # so a surviving stale row cannot start contributing after cleanup.
+    valid = (
+        select(
+            *keys,
+            p.id,
+            p.observed_at,
+            p.price_minor,
+            func.max(p.observed_at)
+            .over(partition_by=keys, order_by=order, rows=(None, -1))
+            .label("previous"),
+            func.lead(p.observed_at)
+            .over(partition_by=keys, order_by=order)
+            .label("following"),
+            (p.observed_at > last_alert).label("after_alert"),
+        )
+        .select_from(joined)
+        .where(stable_price(), p.task_id.not_in(pending_tasks))
+        .cte()
+    )
+    v = valid.c
+    series = [v.task_id, *(v[name] for name in dimensions)]
+    advances = v.previous.is_(None) | (v.observed_at > v.previous)
+    price = case((advances, v.price_minor))
+    peak = case((advances & v.after_alert, v.price_minor))
+
+    def winner(value, descending=False):
+        order = value.desc() if descending else value.asc()
+        return value.is_not(None) & (
+            func.row_number().over(
+                partition_by=series, order_by=(order.nulls_last(), v.id)
+            )
+            == 1
+        )
+
+    protected = select(
+        v.id,
+        (
+            (advances & (v.following <= v.observed_at))
+            | winner(v.price_minor)
+            | winner(price)
+            | winner(peak, descending=True)
+            | winner(case((advances, v.observed_at)), descending=True)
+        ).label("keep"),
+    ).cte()
+    c = candidates.c
+    expired = select(c.id).where(
+        c.observed_at < cutoff,
+        c.latest > 1,
+        c.id.not_in(select(protected.c.id).where(protected.c.keep)),
+    )
+    with store.write() as conn:
+        conn.execute(price_observations.delete().where(p.id.in_(expired)))
         return conn.exec_driver_sql("SELECT changes()").scalar_one()
 
 
@@ -186,6 +334,13 @@ def main(argv=None):
     migration = sub.add_parser("migrate")
     migration.add_argument("database", type=Path)
     legacy = sub.add_parser("import-legacy")
+    legacy.add_argument(
+        "--confirm-single-source",
+        action="store_true",
+        required=True,
+        help="Confirm independent evidence that only --source produced these prices. "
+        "Legacy state omits sources and mixed prices can suppress valid alerts.",
+    )
     legacy.add_argument("database", type=Path)
     legacy.add_argument("json_file", type=Path)
     for flag in ("task-id", "origin", "destination", "source"):
@@ -220,6 +375,7 @@ def main(argv=None):
                 origin=args.origin,
                 destination=args.destination,
                 source=args.source,
+                confirm_single_source=args.confirm_single_source,
                 now=datetime.now(timezone.utc),
             )
         else:

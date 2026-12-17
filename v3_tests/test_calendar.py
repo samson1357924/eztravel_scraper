@@ -262,3 +262,118 @@ def test_worker_scan_larger_than_cache(tmp_path, monkeypatch):
         assert result["completed"] == 1
         assert parses == expected
         assert len(worker._exports._entries) == 128
+
+
+def test_calendar_range_limits_and_year_9999():
+    from backend.calendar import advance_month
+
+    assert plan(date(9999, 1, 1), date(9999, 10, 31)) == [
+        date(9999, 1, 1),
+        date(9999, 3, 1),
+        date(9999, 5, 1),
+        date(9999, 7, 1),
+        date(9999, 9, 1),
+    ]
+    with pytest.raises(ValueError, match="supported dates"):
+        plan(date(9999, 11, 1), date(9999, 12, 31))
+    with pytest.raises(ValueError, match="supported dates"):
+        advance_month(date(9999, 12, 1), 2)
+    with pytest.raises(ValueError, match="366 days"):
+        plan(date(2024, 1, 1), date(2025, 1, 1))
+
+
+def test_query_rejects_year_overflow_and_oversized_range(tmp_path):
+    criteria = Criteria(origin="TPE", destination="NRT")
+    calendar = OfflineCalendar(tmp_path, timedelta(days=1))
+    now = datetime(9999, 12, 31, tzinfo=timezone.utc)
+    with pytest.raises(ValueError, match="366 days"):
+        calendar.query(criteria, date(9998, 12, 30), date(9999, 12, 31), now)
+    assert [
+        x.date
+        for x in calendar.query(criteria, date(9999, 12, 30), date(9999, 12, 31), now)
+    ] == [date(9999, 12, 30), date(9999, 12, 31)]
+
+
+def test_same_time_conflicting_export_rejected(tmp_path):
+    criteria = Criteria(origin="TPE", destination="NRT")
+    now = datetime(2024, 1, 2, tzinfo=timezone.utc)
+    payload = dict(
+        criteria=criteria.model_dump(),
+        first_month="2024-01-01",
+        observed_at=now.isoformat(),
+        currency="TWD",
+        verified=False,
+        days=[],
+    )
+    (tmp_path / "first.json").write_text(json.dumps(payload))
+    provider = OfflineCalendar(tmp_path, timedelta(days=1))
+    provider.import_file("first.json", now)
+    payload["verified"] = True
+    (tmp_path / "second.json").write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="conflicting"):
+        provider.import_file("second.json", now)
+
+
+def test_overlapping_equal_time_windows_choose_later_month_in_any_import_order(
+    tmp_path,
+):
+    now = datetime(2024, 3, 1, tzinfo=timezone.utc)
+    criteria = Criteria(origin="TPE", destination="NRT")
+    exports = [
+        ("jan.json", "2024-01-01", 111),
+        ("feb.json", "2024-02-01", 222),
+    ]
+    for name, month, price in exports:
+        (tmp_path / name).write_text(
+            json.dumps(
+                dict(
+                    criteria=criteria.model_dump(),
+                    first_month=month,
+                    observed_at=now.isoformat(),
+                    currency="TWD",
+                    verified=False,
+                    days=[dict(date="2024-02-15", status="price", price_minor=price)],
+                )
+            )
+        )
+    for order in (("jan.json", "feb.json"), ("feb.json", "jan.json")):
+        calendar = OfflineCalendar(tmp_path, timedelta(days=1))
+        for filename in order:
+            calendar.import_file(filename, now)
+        assert (
+            calendar.query(criteria, date(2024, 2, 15), date(2024, 2, 15), now)[
+                0
+            ].price_minor
+            == 222
+        )
+
+
+def test_older_same_month_export_does_not_replace_newer(tmp_path):
+    criteria = Criteria(origin="TPE", destination="NRT")
+    newer = datetime(2024, 3, 2, tzinfo=timezone.utc)
+    older = newer - timedelta(days=1)
+    for filename, observed, price in (
+        ("new.json", newer, 222),
+        ("old.json", older, 111),
+    ):
+        (tmp_path / filename).write_text(
+            json.dumps(
+                dict(
+                    criteria=criteria.model_dump(),
+                    first_month="2024-02-01",
+                    observed_at=observed.isoformat(),
+                    currency="TWD",
+                    verified=False,
+                    days=[dict(date="2024-02-15", status="price", price_minor=price)],
+                )
+            )
+        )
+    calendar = OfflineCalendar(tmp_path, timedelta(days=3))
+    active = calendar.import_file("new.json", newer)
+    assert calendar.import_file("old.json", newer) is active
+    assert (
+        calendar.query(criteria, date(2024, 2, 15), date(2024, 2, 15), newer)[
+            0
+        ].price_minor
+        == 222
+    )

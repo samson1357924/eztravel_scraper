@@ -226,7 +226,7 @@ def test_history_calendar_and_delivery_snapshots(client):
     store.record_price(
         run["id"], NOW.date(), "EzTravel", NOW, "missing", complete=False
     )
-    store.finish(run["id"], "partial", NOW)
+    store.finish(run["id"], "partial", NOW, completed=2)
     store.queue_event(price["id"], ["target"], ["telegram", "email"], NOW)
     calendar = path + f"/calendar?start={DAY}&end={DAY}"
     rows = client.get(calendar).json()
@@ -264,7 +264,7 @@ def test_source_edit_filters_history_before_pagination(client):
     store.record_price(run["id"], NOW.date(), "Ct", NOW, "price", 10000)
     later = NOW.replace(minute=1)
     store.record_price(run["id"], NOW.date(), "EzTravel", later, "price", 20000)
-    store.finish(run["id"], "succeeded", later)
+    store.finish(run["id"], "succeeded", later, completed=2)
     prices = path + "/prices?limit=1"
     assert client.get(prices).json()[0]["source"] == "EzTravel"
     client.put(

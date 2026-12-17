@@ -2,12 +2,12 @@
 
 import argparse
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import sys
 
 from .contracts import TaskSpec
+from .maintenance import legacy_price_minor
 from .store import Store, migrate
 
 
@@ -28,19 +28,7 @@ def legacy_spec(path):
         raise ValueError("legacy fields must be literals")
     target = values.get("TARGET_PRICE")
     if target is not None:
-        if type(target) not in (int, float):
-            raise ValueError("invalid target")
-        try:
-            amount = Decimal(str(target)) * 100
-        except InvalidOperation as exc:
-            raise ValueError("invalid target") from exc
-        if (
-            not amount.is_finite()
-            or not 0 < amount <= 2147483647
-            or amount != amount.to_integral_value()
-        ):
-            raise ValueError("invalid target")
-        target = int(amount)
+        target = legacy_price_minor(target, 2147483647)
     candidate = dict(
         name="Imported task",
         origin=values.get("FROM_CITY"),

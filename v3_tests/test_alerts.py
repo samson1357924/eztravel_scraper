@@ -42,13 +42,15 @@ def collect(
     *amounts,
     source="EzTravel",
     complete=True,
-    status="succeeded",
+    status=None,
     channels=("line",),
     observed=None,
 ):
     now = NOW + at * HOUR
     run_id = store.enqueue(key, now)["id"]
-    store.claim(now)
+    run = store.claim(now)
+    if status is None:
+        status = "succeeded" if run["planned"] == len(amounts) else "partial"
     for i, amount in enumerate(amounts):
         store.record_price(
             run_id,
@@ -100,7 +102,7 @@ def test_invalid_data_never_establishes_price_or_issues_warning(store):
     assert not collect(store, key, 0, 700000, status="failed")
     assert not collect(store, key, 1, 650000, complete=False, status="partial")
     assert not collect(store, key, 2, "sold_out")
-    assert not collect(store, key, 3, "stale")
+    assert not collect(store, key, 3, "stale", status="failed")
     assert not collect(store, key, 4, 600000)
     assert not collect(store, key, 5, 300000, observed=NOW)
     (event,) = collect(store, key, 6, 500000, status="partial")
@@ -198,6 +200,7 @@ def test_imported_price_only_suppresses_legacy_target(store, tmp_path):
     import_legacy(
         store,
         legacy,
+        confirm_single_source=True,
         task_id=key,
         origin="TPE",
         destination="KIX",
@@ -282,3 +285,35 @@ def test_cached_export_can_supply_new_daily_summary_but_not_another_alert(store)
     (second,) = collect(store, key, 2, 420000, observed=NOW)
     assert second["rule"] == "summary"
     assert not collect(store, key, 3, 420000, observed=NOW)
+
+
+def test_unverified_legacy_price_cannot_suppress_target(tmp_path):
+    from backend.schema import legacy_baselines
+
+    path = tmp_path / "old.db"
+    migrate(path, "0003")
+    old = Store(path)
+    key = task(old, target_price_minor=500000, notify_first=True)
+    mapping = dict(task_id=key, origin="TPE", destination="KIX", source="EzTravel")
+    with old.write() as conn:
+        conn.execute(
+            legacy_baselines.insert().values(
+                **mapping,
+                departure_date=DAY.isoformat(),
+                price_minor=100,
+                imported_at=NOW.isoformat(),
+            )
+        )
+    old.engine.dispose()
+    migrate(path)
+    store = Store(path)
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({"notified": {"TPE->KIX|2027-03-01": 4800}}))
+    with pytest.raises(ValueError):
+        import_legacy(store, legacy, **mapping, now=NOW)
+    (event,) = collect(store, key, 0, 490000)
+    assert event["rule"] == "first,target"
+    import_legacy(store, legacy, **mapping, now=NOW, confirm_single_source=True)
+    with store.engine.connect() as conn:
+        row = conn.execute(legacy_baselines.select()).one()
+        assert row.source_confirmed and row.price_minor == 480000

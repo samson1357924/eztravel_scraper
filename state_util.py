@@ -41,6 +41,7 @@ run_schedule），與 sanitize_util 相同的理由：scheduler 必須能在 con
 
 import errno
 import json
+from decimal import Decimal, InvalidOperation
 import math
 import os
 import tempfile
@@ -141,7 +142,7 @@ def _read_dict(path, *, fail_on_io_error=False):
         return {}
 
 
-def _validate_strict_json_value(value):
+def _validate_strict_json_value(value, *, allow_decimal=False):
     """深度掃描驗證值層級可無損 round-trip 為標準 JSON（strict 寫前／讀後共用；str/int/dict 子類別 reload 後為原生型別，屬維護 mutator 同行程信任域）。
 
     迭代式 stack（不遞迴，深度炸彈由 _STRICT_MAX_DEPTH 觸頂拒絕）：
@@ -162,6 +163,8 @@ def _validate_strict_json_value(value):
                 stack.append((sub, depth + 1))
         elif isinstance(current, list):
             stack.extend((item, depth + 1) for item in current)
+        elif allow_decimal and isinstance(current, Decimal) and current.is_finite():
+            pass
         elif isinstance(current, float):
             if not math.isfinite(current):
                 raise ValueError('非有限數值，拒絕修改（未寫入）')
@@ -194,7 +197,15 @@ def _object_pairs_no_duplicates(pairs):
     return obj
 
 
-def _read_dict_strict(path):
+def _parse_exact_decimal(text):
+    _parse_finite_float(text)  # Preserve the strict reader’s overflow rejection.
+    try:
+        return Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError("invalid decimal") from exc
+
+
+def _read_dict_strict(path, *, exact_decimal=False):
     """嚴格讀回 JSON dict（維護用）：任何讀取失敗都不吞錯，語意亦嚴格。
 
     缺檔的 FileNotFoundError、壞 JSON 的 json.JSONDecodeError、壞 UTF-8 的
@@ -202,18 +213,18 @@ def _read_dict_strict(path):
     另拒絕非標準常數（NaN／Infinity）、重複鍵（任一巢狀層級，含同值
     重複）與非有限數值（1e400 溢位），並以 _validate_strict_json_value
     攔截過深巢狀（解析期 RecursionError 亦轉譯為 ValueError）。
-    與 _read_dict（容錯版）語意相反，僅供 update_state_strict 使用。
+    與 _read_dict（容錯版）語意相反，exact_decimal 僅供唯讀匯入保留小數精度。
     """
     with open(path, 'r', encoding='utf-8') as f:
         try:
             data = json.load(f, object_pairs_hook=_object_pairs_no_duplicates,
                              parse_constant=_reject_json_constant,
-                             parse_float=_parse_finite_float)
+                             parse_float=_parse_exact_decimal if exact_decimal else _parse_finite_float)
         except RecursionError:
             raise ValueError('巢狀層級過深，拒絕修改') from None
     if not isinstance(data, dict):
         raise ValueError(f'狀態檔根物件必須為 JSON 物件（型別 {type(data).__name__}）: {path}')
-    _validate_strict_json_value(data)
+    _validate_strict_json_value(data, allow_decimal=exact_decimal)
     return data
 
 

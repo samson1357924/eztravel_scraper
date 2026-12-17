@@ -13,6 +13,7 @@ from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
 from .contracts import TaskSpec
 from .database import utc
+from .history import stable_price
 from .observations import CHANNELS
 from .schema import (
     deliveries,
@@ -103,6 +104,7 @@ def _history(conn, run, criteria, spec, today):
     if spec.mode == "detail":
         b = legacy_baselines.c
         baseline = select(legacy_baselines).where(
+            b.source_confirmed.is_(True),
             b.task_id == task_id,
             b.origin == spec.origin,
             b.destination == spec.destination,
@@ -124,11 +126,7 @@ def _history(conn, run, criteria, spec, today):
             p.currency == "TWD",
             p.source.in_(spec.sources),
             p.departure_date.between(start, end),
-            p.complete,
-            p.status == "price",
-            p.observed_at <= r.finished_at,
-            r.status.in_(("succeeded", "partial")),
-            ~r.cancel_requested,
+            stable_price(),
             r.finished_at <= run["started_at"],
         )
         .order_by(r.started_at, r.created_at, p.id)

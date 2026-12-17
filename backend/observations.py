@@ -14,6 +14,7 @@ from .schema import (
     notification_events as events,
     price_observations as prices,
     runs,
+    monitor_tasks as tasks,
 )
 
 PRICE_STATES = {
@@ -79,7 +80,10 @@ class Observations(Database):
             if run["status"] != "running":
                 raise Conflict("run is not active")
             spec = TaskSpec.model_validate(run["snapshot"])
-            start, end = spec.dates(datetime.fromisoformat(run["created_at"]))
+            start, end = spec.run_dates(
+                datetime.fromisoformat(run["created_at"]),
+                datetime.fromisoformat(run["started_at"]),
+            )
             if source not in spec.sources or not start <= departure_date <= end:
                 raise ValueError("observation outside run snapshot")
             values = dict(
@@ -219,8 +223,27 @@ class Observations(Database):
                 .mappings()
                 .first()
             )
+            payload = dict(
+                **dimensions,
+                **summary,
+                reasons=sorted(rules),
+                observed_at=row["observed_at"],
+                verified=row["verified"],
+                baseline_minor=baseline_minor,
+                task_version=run["task_version"],
+            )
             if old:
+                existing_channels = set(
+                    conn.execute(
+                        select(deliveries.c.channel).where(
+                            deliveries.c.event_id == old["id"]
+                        )
+                    ).scalars()
+                )
+                if old["payload"] != payload or existing_channels != channels:
+                    raise Conflict("event intent differs from existing event")
                 return dict(old)
+            _get(conn, tasks, row["task_id"])
             event = dict(
                 id=uuid4().hex,
                 task_id=row["task_id"],
@@ -228,15 +251,7 @@ class Observations(Database):
                 rule=",".join(sorted(rules)),
                 dedupe_key=key,
                 created_at=stamp,
-                payload=dict(
-                    **dimensions,
-                    **summary,
-                    reasons=sorted(rules),
-                    observed_at=row["observed_at"],
-                    verified=row["verified"],
-                    baseline_minor=baseline_minor,
-                    task_version=run["task_version"],
-                ),
+                payload=payload,
             )
             conn.execute(events.insert().values(event))
             conn.execute(
@@ -294,13 +309,16 @@ class Observations(Database):
         ):
             raise ValueError("invalid delivery result")
         stamp = utc(now)
-        retry = utc(retry_at) if retry_at else None
+        if retry_at is not None and not isinstance(retry_at, datetime):
+            raise ValueError("expected timezone-aware datetime")
+        retry = utc(retry_at) if retry_at is not None else None
         if retry and retry <= stamp:
             raise ValueError("retry must be in the future")
         with self.write() as conn:
             row = _get(conn, deliveries, delivery_id)
             if (
                 row["status"] not in ("pending", "retry")
+                or row["next_attempt_at"] is None
                 or row["next_attempt_at"] > stamp
             ):
                 raise Conflict("delivery is not due")

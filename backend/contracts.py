@@ -8,7 +8,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 
 class TaskSpec(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="forbid")
+    model_config = ConfigDict(
+        frozen=True, extra="forbid", revalidate_instances="always"
+    )
 
     name: str = Field(min_length=1, max_length=200)
     origin: str = Field(pattern=r"^[A-Z]{3,4}$")
@@ -101,7 +103,7 @@ class TaskSpec(BaseModel):
             raise ValueError("origin and destination must differ")
         try:
             ZoneInfo(self.timezone)
-        except (ZoneInfoNotFoundError, ValueError) as exc:
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
             raise ValueError("invalid timezone") from exc
         return self
 

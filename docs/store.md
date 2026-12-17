@@ -14,9 +14,15 @@ Alembic migrations 管理 schema；部署時明確執行 `backend.database.migra
 | `notification_events` / `deliveries` | 去重鍵唯一的事件，以及每事件每管道一筆投遞狀態、嘗試次數與下次重試時間。 |
 | `pending_evaluations` | 完成執行但尚未處理完價格規則的 run ID，Worker 重啟後接續處理。 |
 | `worker_state` | 單一 worker heartbeat。 |
-| `legacy_baselines` | 明確映射匯入的舊通知價格基線，不是觀測歷史。 |
+| `legacy_baselines` | 舊通知價格基線。只有經確認為單一來源的資料才用來抑制相同來源的目標價提醒。 |
 
 任務規格由 `TaskSpec` 驗證：detail 最長 62 日、calendar 最長 366 日；calendar 只接受 EzTravel。價格以正整數最小貨幣單位（通常分）保存；僅 `status='price'` 可有正價格，無票、失敗、未知等狀態價格必為 NULL，不能以 0 代表。幣別與來源需隨觀測解讀，日曆參考價和明細價屬不同模式。時間以含時區 ISO 字串保存，`utc()` 將其正規化為 UTC。
+
+### 執行與觀測的一致性
+
+建立及更新任務時會再次驗證設定。排程器遇到損壞的舊設定時會暫停該任務，避免其他任務一起停擺。修正後請重新儲存並確認下次執行時間。
+
+`succeeded` 和 `empty` 要求已保存的完整觀測涵蓋認領當下仍有效的每個日期及來源。前者至少一筆有價，後者全部售罄。若只取得部分可用資料，須以 `partial` 結束。執行中的候選價可以顯示，但歷史低價只採計已完成且未取消的成功或部分成功輪次中，觀測時間不晚於完成時間的完整正價。
 
 ## Repository 使用
 
@@ -28,6 +34,10 @@ Alembic migrations 管理 schema；部署時明確執行 `backend.database.migra
 - 維護：`backend.maintenance` 提供一致性 SQLite backup/restore、明確欄位映射的舊 JSON 基線匯入及觀測 retention CLI；restore 目的地須是新檔，切換前應停止使用者。
 
 錯誤以 `Conflict` 表示版本過舊、狀態不允許或 worker 已執行；`NotFound` 表示資源不存在；輸入不合法會拋 `ValueError`。這些是 Python repository 介面，尚不是 HTTP 狀態碼或 Pydantic API 回應契約。
+
+### 投遞一致性
+
+`queue_event` 收到相同去重鍵時，會核對事件內容與管道集合。內容一致才回傳原事件，若意圖不同則回報 `Conflict`，不會默默丟棄新要求或重送原通知。已刪除任務不得再建立事件。重試必須指定含時區且晚於當下的時間。
 
 ## 邊界與後續
 
