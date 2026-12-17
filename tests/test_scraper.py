@@ -3981,7 +3981,7 @@ def test_save_state_write_failure_warns_sanitized():
         cfg.TELEGRAM_BOT_TOKEN = secret
         scraper.STATE_FILE = os.path.join(tmpdir, 'state.json')
 
-        def boom(path, mutator, indent=None):
+        def boom(path, mutator, indent=None, **kwargs):
             raise RuntimeError(f'write failed {secret}')
 
         scraper.update_state = boom
@@ -6747,6 +6747,57 @@ def test_query_one_resource_mixed_currency_success_warns_excluded_count():
     assert 'USD' not in out
 
 
+
+def test_mixed_valid_and_bad_prices_are_degraded_but_keep_price():
+    body = {'head': {'code': 0}, 'data': {'routings': [
+        {'prices': [{'price': 4500, 'currency': 'TWD'}, {'price': 'bad'}]},
+        'malformed',
+    ]}}
+    real = with_mocked_post(body)
+    try:
+        result = scraper.query_one_resource(FakeDate(), 'Ct')
+    finally:
+        restore_post(real)
+    assert result == (True, 4500, None)
+    assert result.causes == {scraper._CAUSE_PARSE, scraper._CAUSE_STRUCT}
+    out = []
+    code, _sends, _queries, state = _main_exit_case(result, True, stdout_out=out)
+    assert code == scraper.EXIT_OK
+    assert state['partial_failure_streak'] == 1
+    assert '價格解析失敗' in out[0] and '回應結構異常' in out[0]
+    assert '4,500' in out[0]
+
+
+def test_mixed_valid_and_foreign_price_is_not_degraded():
+    body = {'head': {'code': 0}, 'data': {'routings': [{'prices': [
+        {'price': 4500, 'currency': 'TWD'}, {'price': 100, 'currency': 'USD'},
+    ]}]}}
+    real = with_mocked_post(body)
+    try:
+        result = scraper.query_one_resource(FakeDate(), 'Ct')
+    finally:
+        restore_post(real)
+    assert result == (True, 4500, None)
+    assert not result.causes
+    code, _sends, _queries, state = _main_exit_case(result, True)
+    assert code == scraper.EXIT_OK
+    assert state.get('partial_failure_streak', 0) == 0
+    for invalid in ({'currency': '???'}, {'currency': 840}, {'currency': 'X' * 129},
+                    {'currency': 'TWD', 'currencyCode': 'USD'},
+                    {'currency': 'USD', 'currencyCode': 'NTD'}):
+        body['data']['routings'][0]['prices'][1] = {'price': 100, **invalid}
+        real = with_mocked_post(body)
+        try:
+            result = scraper.query_one_resource(FakeDate(), 'Ct')
+        finally:
+            restore_post(real)
+        assert result == (True, 4500, None)
+        assert result.causes == {scraper._CAUSE_CURRENCY}
+        code, _sends, _queries, state = _main_exit_case(result, True)
+        assert code == scraper.EXIT_OK
+        assert state['partial_failure_streak'] == 1
+
+
 def test_run_scraper_all_foreign_currency_total_failure_wording():
     # P2-1：主流程全外幣時，彙總與通知措辭須指向幣別而非網路／API 結構異常
     sends = []
@@ -7089,7 +7140,7 @@ def test_run_scraper_currency_then_rate_limited_wording():
     assert '請檢查 API 幣別欄位與暫定 TWD 假設' in sends[0]
     assert '限流/拒絕停止: HTTP 429' in sends[0]
     assert '幣別排除' in sends[0] and '限流/拒絕停止' in sends[0]
-    assert '本輪已提前停止，下輪再試' in sends[0]
+    assert '本輪已提前停止，請確認權限及冷卻期限' in sends[0]
     assert '遇限流/拒絕提前停止（HTTP 429' in out
     # 純限流首呼叫子案：{RATE} 一般句，通知無幣別字樣
     code, out, sends, _state = _run_core_with_fake_post(_sequence_fake_post([({}, 429)]))
@@ -7845,6 +7896,91 @@ def test_query_one_resource_403_non_json_raises_before_parse():
     assert '片段: ***' in caught.message
 
 
+def test_unauthorized_stops_before_body_and_requires_manual_reset():
+    from unittest.mock import patch
+
+    now = 1_700_000_000.0
+    for status in (401, 403):
+        result = _main_http_case({'Retry-After': '0'}, fixed_time=now,
+                                 status_code=status, body_unreadable=True)
+        assert result['first_posts'] == 1 and result['second_posts'] == 0
+        assert result['body_accesses'] == [] and result['closed_count'] == 1
+        assert result['sends'] == []
+        state = result['first_state']
+        assert state['request_blocked'] == f'http_{status}'
+        ok = [(True, None, None)] * 2
+        code, sends, queries, _ = _main_exit_case(
+            ok, True, seed_state=state, fixed_time=now + 86400)
+        assert (code, sends, queries) == (7, [], [])
+        del state['request_blocked']
+        code, _, queries, _ = _main_exit_case(
+            ok, True, seed_state=state, fixed_time=now + 86400)
+        assert code == 0 and len(queries) == 2
+
+    # 寫入失敗時只能保證本輪已停止，摘要與對外通知都須提示手動停機。
+    with patch.object(scraper, 'save_state', return_value=False):
+        result = _main_http_case({}, fixed_time=now, status_code=403,
+                                 suppress_failure_alert=False, send_result=True)
+    assert result['first_posts'] == 1 and result['second_posts'] == 2
+    assert 'request_blocked' not in result['first_state']
+    assert len(result['sends']) == 1
+    for message in (result['stdout'], result['sends'][0]):
+        assert '停用未寫入，請立即停機' in message
+        assert '已停用' not in message
+
+    # 暫時性失敗時僅補寫狀態，未追加任何 HTTP 查詢。
+    save = scraper.save_state
+    attempts = []
+
+    def transient(payload):
+        attempts.append(payload)
+        return len(attempts) > 1 and save(payload)
+
+    with patch.object(scraper, 'save_state', side_effect=transient):
+        result = _main_http_case({}, fixed_time=now, status_code=403,
+                                 suppress_failure_alert=False, send_result=True)
+    assert result['first_posts'] == 1 and result['second_posts'] == 0
+    assert result['first_state']['request_blocked'] == 'http_403'
+    assert '已停用查詢' in result['sends'][0]
+    assert '停用未寫入' not in result['stdout']
+
+
+def test_extended_retry_after_stops_until_exact_deadline():
+    from email.utils import formatdate
+    now = 1_700_000_000.25
+    for status, header, deadline in (
+            (429, '7200', now + 7200),
+            (503, formatdate(int(now) + 7200, usegmt=True), int(now) + 7200)):
+        result = _main_http_case({'Retry-After': header}, fixed_time=now, status_code=status,
+                                 suppress_failure_alert=False, send_result=True)
+        state = result['first_state']
+        assert state['rate_limit_until'] == deadline
+        assert state['rate_limit_issued_at'] == now
+        assert state['rate_limit_extended'] is True
+        assert result['first_posts'] == 1 and result['second_posts'] == 0
+        assert len(result['sends']) == 1  # 告警存檔不能清除長冷卻
+        for when in (now - 1, now + 3600, deadline - 0.01, deadline):
+            code, sends, queries, _ = _main_exit_case(
+                [(True, None, None)] * 2, True, fixed_time=when, seed_state=state)
+            assert (code, len(queries)) == ((0, 2) if when == deadline else (7, 0))
+            assert not sends
+
+
+def test_unrepresentable_retry_after_requires_manual_reset():
+    now = 1_700_000_000.0
+    at_limit = _main_http_case({'Retry-After': str(365 * 86400)}, fixed_time=now)
+    assert 'request_blocked' not in at_limit['first_state']
+    assert at_limit['first_state']['rate_limit_until'] == now + 365 * 86400
+    for header in ('9' * 300, str(365 * 86400 + 1)):
+        result = _main_http_case({'Retry-After': header}, fixed_time=now)
+        state = result['first_state']
+        assert state['request_blocked'] == 'retry_after_out_of_range'
+        assert header not in result['stdout'] and header not in result['state_raw']
+        code, sends, queries, _ = _main_exit_case(
+            [(True, None, None)] * 2, True, seed_state=state, fixed_time=now + 366 * 86400)
+        assert (code, sends, queries) == (7, [], [])
+
+
 def test_query_one_resource_503_retry_after_sanitized():
     # Phase 3：503 的 Retry-After 顯示為已驗證套用秒數的固定格式（原文不回顯）
     real = with_mocked_post({'head': {'code': 0}, 'data': None}, 503, headers={'Retry-After': '120'})
@@ -8314,10 +8450,10 @@ def test_main_rate_limited_stop_cheap_undelivered_code4():
 
 
 def test_parse_retry_after_cooldown_seconds_delta_httpdate_and_clamps():
-    # B1：Retry-After 解析——delta-seconds 與 HTTP-date、夾限 [0, 3600]、缺失/不可解析套用預設 300
+    # B1：Retry-After 解析——delta-seconds 與 HTTP-date、夾限 [0, 365 天]、缺失/不可解析套用預設 300
     from datetime import timezone as _timezone
     from email.utils import format_datetime as _format_datetime
-    assert scraper.RATE_LIMIT_MAX_COOLDOWN_SECONDS == 3600
+    assert scraper.LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS == 3600
     assert scraper.RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS == 300
     _now = 1_700_000_000.0
     parse = scraper._parse_retry_after_cooldown_seconds
@@ -8326,10 +8462,10 @@ def test_parse_retry_after_cooldown_seconds_delta_httpdate_and_clamps():
     # RFC delta-seconds 非負：負非零值視為無效而保守套用預設 300（非夾至 0）；'-0' 量值為零仍為 0。
     assert parse('-30', _now) == 300
     assert parse('-0', _now) == 0
-    assert parse('7200', _now) == 3600  # 上限夾限 RATE_LIMIT_MAX_COOLDOWN_SECONDS
+    assert parse('7200', _now) == 7200
     assert parse(45, _now) == 45
-    assert parse(7200, _now) == 3600  # 數字型別同樣夾上限
-    assert parse(10**400, _now) == 3600  # 超大整數先以整數比較夾限，不因 float 溢位套用預設 300
+    assert parse(7200, _now) == 7200
+    assert parse(10**400, _now) == 365 * 86400  # 超大整數先以整數比較夾限，不因 float 溢位套用預設 300
     assert parse(-10**400, _now) == 300  # 超大負整數為負非零無效值（非夾下限 0）
     assert parse(None, _now) == 300
     assert parse('', _now) == 300
@@ -8343,7 +8479,7 @@ def test_parse_retry_after_cooldown_seconds_delta_httpdate_and_clamps():
     assert parse(_past_http_date, _now) == 0  # 已過去的日期夾限為 0
     _far_http_date = _format_datetime(
         datetime.fromtimestamp(_now + 7200, tz=_timezone.utc), usegmt=True)
-    assert parse(_far_http_date, _now) == 3600  # HTTP-date 換算後同樣夾上限
+    assert parse(_far_http_date, _now) == 7200
 
 
 def test_rate_limit_cooldown_persisted_and_second_round_zero_queries():
@@ -8373,7 +8509,10 @@ def test_rate_limit_cooldown_persisted_and_second_round_zero_queries():
         assert _code2 == 7 == scraper.EXIT_RATE_LIMITED_INCOMPLETE, _status
         assert _queries2 == [], _status
         assert _sends2 == [], _status
-        assert '120' in _stdout2[0] and '冷卻' in _stdout2[0], (_status, _stdout2)
+        if _status == 403:
+            assert 'request_blocked' in _stdout2[0]
+        else:
+            assert '120' in _stdout2[0] and '冷卻' in _stdout2[0], (_status, _stdout2)
         shutil.rmtree(_tmpdir, ignore_errors=True)
 
 
@@ -8456,7 +8595,7 @@ def test_rate_limit_cooldown_far_future_invalid_allows_queries():
     assert 'rate_limit_until' in _stdout[0] and '警告' in _stdout[0], _stdout
     # B1(d2) 邊界釘選（併入本函式，維持總數）：恰 3600 秒仍有效 → exit 7、零查詢、零通知；
     # fixed_time 凍結時鐘使剩餘恰為 3600（`>` 誤改 `>=` 時本段應變紅：會誤判過遠而照常查詢）。
-    assert scraper.RATE_LIMIT_MAX_COOLDOWN_SECONDS == 3600
+    assert scraper.LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS == 3600
     _stdout3600 = []
     _code, _sends, _queries, _state = _main_exit_case(
         (True, 9999.0, None), True, fixed_time=_fixed,
@@ -8953,13 +9092,13 @@ def test_retry_after_cooldown_info_and_exception_verified_fields():
     assert _parse(float('inf'), _int_now) == 300
     assert _parse('１２０', _int_now) == 300  # 嚴格 ASCII [0-9]，拒絕全形數字
     assert _parse('+120', _int_now) == 120
-    assert _parse('9' * 100, _int_now) == 3600  # 界內長純數字串位數守衛夾限
-    assert _parse('9' * 300, _int_now) == 300  # strip 後 >256 一律拒絕（非截斷解析）
+    assert _parse('9' * 100, _int_now) == 365 * 86400  # 界內長純數字串位數守衛夾限
+    assert _parse('9' * 300, _int_now) == 365 * 86400
     assert _parse(-0.0, _int_now) == 0  # float -0.0 量值為零 → 0（非負非零無效）
     assert _parse(-120, _int_now) == 300  # int 負非零 → 預設（非夾 0）
     _long_info = scraper._retry_after_cooldown_info('9' * 300, _int_now)
-    assert _long_info['seconds'] == 300 and _long_info['clamped'] is False, _long_info
-    assert _long_info['deadline'] == _int_now + 300, _long_info
+    assert _long_info['seconds'] == 365 * 86400 and _long_info['clamped'] is True, _long_info
+    assert _long_info['deadline'] == _int_now + 365 * 86400, _long_info
     # 時鐘取樣失敗：包裝函式回預設；舊手建例外推導不到 → 已驗證欄位全 None。
     _real_time = scraper.time
 
@@ -8995,29 +9134,30 @@ def test_retry_after_cooldown_info_and_exception_verified_fields():
     assert _err.retry_after_deadline is None
     assert _err.retry_after_issued_at is None
     assert _err.retry_after_clamped is None
+    limit = scraper.RATE_LIMIT_MAX_COOLDOWN_SECONDS
     _err = scraper._RateLimitedError(
-        'm', 429, '7200', retry_after_seconds=7200,
-        retry_after_deadline=_int_now + 3600, retry_after_issued_at=_int_now,
+        'm', 429, str(limit + 1), retry_after_seconds=limit + 1,
+        retry_after_deadline=_int_now + limit, retry_after_issued_at=_int_now,
         retry_after_clamped=True)
-    assert _err.retry_after_seconds == 3600
-    assert _err.retry_after_deadline == _int_now + 3600
+    assert _err.retry_after_seconds == limit
+    assert _err.retry_after_deadline == _int_now + limit
     assert _err.retry_after_clamped is True
-    # 跨欄一致性：deadline 早於 issued_at 或超過 issued+3600 → deadline 作廢（seconds 保留）。
-    for _bad_deadline in (_int_now - 1, _int_now + 3601):
+    # 跨欄一致性：deadline 早於 issued_at 或超過 issued+limit → deadline 作廢（seconds 保留）。
+    for _bad_deadline in (_int_now - 1, _int_now + limit + 1):
         _err = scraper._RateLimitedError(
             'm', 429, '120', retry_after_seconds=120,
             retry_after_deadline=_bad_deadline, retry_after_issued_at=_int_now,
             retry_after_clamped=False)
         assert _err.retry_after_deadline is None, _bad_deadline
         assert _err.retry_after_seconds == 120, _bad_deadline
-    # 原始 seconds 超上限被夾至 3600 時強制 clamped=True（即使傳入 False）。
+    # 原始 seconds 超上限被夾至 limit 時強制 clamped=True（即使傳入 False）。
     _err = scraper._RateLimitedError(
-        'm', 429, '7200', retry_after_seconds=7200,
-        retry_after_deadline=_int_now + 3600, retry_after_issued_at=_int_now,
+        'm', 429, str(limit + 1), retry_after_seconds=limit + 1,
+        retry_after_deadline=_int_now + limit, retry_after_issued_at=_int_now,
         retry_after_clamped=False)
-    assert _err.retry_after_seconds == 3600
+    assert _err.retry_after_seconds == limit
     assert _err.retry_after_clamped is True
-    # 偽造 clamped=True（duration 與 seconds 皆 <3600）→ 改 False；deadline 本身保留。
+    # 偽造 clamped=True（duration 與 seconds 皆小於上限）→ 改 False；deadline 本身保留。
     _err = scraper._RateLimitedError(
         'm', 429, '120', retry_after_seconds=120,
         retry_after_deadline=_int_now + 120, retry_after_issued_at=_int_now,
@@ -9039,8 +9179,8 @@ def test_http_retry_after_delta_real_path_exact_persistence():
         ({'Retry-After': '120'}, 120),
         ({'Retry-After': '0' * 60 + '120'}, 120),
         ({'Retry-After': '0' * 48 + '120'}, 120),
-        ({'Retry-After': '0007200'}, 3600),
-        ({'Retry-After': '9' * 100}, 3600),
+        ({'Retry-After': '0007200'}, 7200),
+        ({'Retry-After': '9' * 100}, 365 * 86400),
         ({'Retry-After': '+120'}, 120),
     ]
     for _headers, _secs in _cases:
@@ -9114,7 +9254,7 @@ def test_http_retry_after_http_dates_exact_deadline_real_path():
 
 
 def test_http_retry_after_clamped_warning_real_path():
-    # Phase 1：原始要求超過上限時落盤夾至 3600，並印恰一行含顯示值與 3600 的警告。
+    # 一小時以上的冷卻按實際期限落盤，超過可表示上限應停用。
     from datetime import timezone as _timezone
     from email.utils import format_datetime as _format_datetime
     _fixed_int = 1_700_000_000.0
@@ -9122,23 +9262,26 @@ def test_http_retry_after_clamped_warning_real_path():
     _far_date = _format_datetime(
         datetime.fromtimestamp(1_700_007_200.0, tz=_timezone.utc), usegmt=True)
     _cases = [
-        ({'Retry-After': '0007200'}, _fixed_int, _fixed_int + 3600, '0007200'),
-        ({'Retry-After': '9' * 100}, _fixed_int, _fixed_int + 3600, '9' * 50),
-        ({'Retry-After': _far_date}, _fixed_frac, _fixed_frac + 3600, _far_date),
+        ({'Retry-After': '0007200'}, _fixed_int, _fixed_int + 7200, '0007200'),
+        ({'Retry-After': '9' * 100}, _fixed_int, _fixed_int + 365 * 86400, '9' * 50),
+        ({'Retry-After': _far_date}, _fixed_frac, _fixed_int + 7200, _far_date),
     ]
     for _headers, _fixed, _expected_deadline, _raw_probe in _cases:
         _res = _main_http_case(_headers, fixed_time=_fixed)
         assert _res['first_posts'] == 1, _headers
         assert _res['first_state']['rate_limit_until'] == _expected_deadline, (
             _headers, _res['first_state'])
-        assert _res['stdout'].count('已夾限至 3600 秒') == 1, _res['stdout']
-        # 有界診斷：停輪顯示統一為已夾限的已驗證套用秒數，原始標頭值不回顯。
-        assert '有標頭，套用 3600 秒（已夾限）' in _res['stdout'], _res['stdout']
+        if _headers['Retry-After'] == '9' * 100:
+            assert '超出自動冷卻範圍' in _res['stdout']
+            assert _res['first_state']['request_blocked'] == 'retry_after_out_of_range'
+        else:
+            assert '有標頭，套用 7200 秒' in _res['stdout']
+            assert 'request_blocked' not in _res['first_state']
         assert _raw_probe not in _res['stdout'], _res['stdout']
         assert _res['second_posts'] == 0, (_headers, _res)
         assert _res['sends'] == [], _headers
     # Phase 3 閘門：partial 偽造 clamped（seconds=120、duration=120）即使事後改寫旗標
-    # 繞過建構子正規化，落盤端亦不得印「套用 3600 秒」失真警告（真實 7200 上行已驗仍警告）。
+    # 繞過建構子正規化，落盤端亦不得印「套用 3600 秒」失真警告。
     _forged = scraper._RateLimitedError(
         'HTTP 429 限流/拒絕停止（Retry-After: 120，片段: limited）', 429, '120',
         retry_after_seconds=120, retry_after_deadline=_fixed_int + 120,
@@ -9151,10 +9294,12 @@ def test_http_retry_after_clamped_warning_real_path():
     assert _state['rate_limit_until'] == _fixed_int + 120, _state
     assert '已夾限至 3600 秒' not in _stdout[0], _stdout
     assert '套用 3600 秒' not in _stdout[0], _stdout
-    # 邊界：恰 3600 是合法上限而非夾限，不得印夾限警告。
+    assert 'request_blocked' not in _state
+    # 邊界：恰 3600 仍可採用舊格式。
     _res = _main_http_case({'Retry-After': '3600'}, fixed_time=_fixed_int)
     assert _res['first_posts'] == 1
     assert _res['first_state']['rate_limit_until'] == _fixed_int + 3600, _res['first_state']
+    assert 'rate_limit_extended' not in _res['first_state']
     assert _res['stdout'].count('已夾限至 3600 秒') == 0, _res['stdout']
     assert '有標頭，套用 3600 秒' in _res['stdout'], _res['stdout']
     assert '（已夾限）' not in _res['stdout'], _res['stdout']
@@ -9492,6 +9637,7 @@ def test_http_retry_after_flaky_clock_first_sample_defaults_300():
     assert _res['second_code'] == 7 == scraper.EXIT_RATE_LIMITED_INCOMPLETE
     assert _res['sends'] == []
     assert '有標頭，無法驗證' in _res['stdout'], _res['stdout']
+    assert _res['first_state']['request_blocked'] == 'clock_unavailable'
     _res_ok = _main_http_case(_headers, fixed_time=_fixed)
     assert _res_ok['first_posts'] == 1
     assert _res_ok['first_state']['rate_limit_until'] == _fixed + 120, _res_ok['first_state']
@@ -13006,6 +13152,38 @@ def test_ledger_all_failed_mixed_currency_and_ledger_record_attribution():
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def test_rate_limit_partial_alert_marker_requires_delivery_and_persistence():
+    from unittest.mock import patch
+
+    now = 1_700_000_000.0
+    stop = scraper._RateLimitedError(
+        'HTTP 429', 429, '120', retry_after_seconds=120,
+        retry_after_deadline=now + 120, retry_after_issued_at=now, retry_after_clamped=False)
+    save = scraper.save_state
+    for delivered, persisted in ((True, True), (False, True), (True, False)):
+        def save_alert(payload):
+            if not persisted and '_partial_failure_alert_absolute' in payload:
+                return False
+            return save(payload)
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), patch.object(scraper, 'save_state', save_alert):
+            code, sends, queries, state = _main_exit_case(
+                [(True, 9999.0, None), stop], delivered, fixed_time=now,
+                seed_state={'partial_failure_streak': 2})
+        assert code == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+        assert len(queries) == 2 and len(sends) == 1
+        assert '部分查詢失敗持續' in sends[0] and 'HTTP 429' in sends[0]
+        assert state['rate_limit_until'] == now + 120
+        if delivered and persisted:
+            assert state['last_partial_failure_alert'] == now
+            expected = scraper.STOP_REASON_PARTIAL_ALERT_DELIVERED
+        else:
+            assert 'last_partial_failure_alert' not in state
+            expected = scraper.STOP_REASON_RATE_LIMITED_STOP
+        assert err.getvalue().splitlines() == [scraper.STOP_REASON_PREFIX + expected]
+
+
 def test_ledger_partial_failure_alert_attributes_ledger_only_no_path_or_exc():
     # 真實查詢失敗 + ledger record 失敗停輪（streak==2 種子）：
     # 真實失敗推進 partial streak，告警可送出；通知歸因含「本地請求帳本寫入失敗」與固定停輪句，
@@ -13640,6 +13818,44 @@ def test_ledger_unverifiable_clock_rollback_preflight_and_mid_round():
             shutil.rmtree(tmpdir, ignore_errors=True)
     finally:
         _ledger_mod.time.localtime = real_localtime
+
+
+
+def test_state_io_failure_stops_before_query_and_preserves_state():
+    import builtins
+    import errno
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, 'state.json')
+        original = '{"rate_limit_until": 2000000000}'
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(original)
+        real_open = builtins.open
+
+        def denied(file, mode='r', *args, **kwargs):
+            if os.fspath(file) == path and 'r' in mode:
+                raise OSError(errno.EIO, 'private detail')
+            return real_open(file, mode, *args, **kwargs)
+
+        with patch.object(scraper, 'STATE_FILE', path), patch('builtins.open', denied), \
+             patch.object(scraper, 'query_one_resource', side_effect=AssertionError('unexpected query')):
+            _, rc = scraper.run_scraper(FUTURE, FUTURE)
+            assert rc == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+            assert scraper.save_state({'rate_limit_until': 1}) is False
+        with open(path, encoding='utf-8') as f:
+            assert f.read() == original
+
+
+def test_state_reread_io_failure_preserves_failure_exit():
+    import errno
+    from unittest.mock import patch
+
+    with patch.object(scraper, 'load_state', side_effect=[{}, OSError(errno.EIO, 'private')]):
+        code, sends, queries, _state = _main_exit_case((False, None, 'error'), True)
+    assert queries
+    assert sends
+    assert code == scraper.EXIT_TOTAL_FAILURE_ALERTED
 
 
 def run_all():

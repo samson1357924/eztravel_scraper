@@ -27,7 +27,7 @@ run_schedule），與 sanitize_util 相同的理由：scheduler 必須能在 con
   深度掃描攔截、寫入期由 _validate_strict_json_value 驗證 mutator
   結果），任一不符皆 raise ValueError 且不寫入。供人工停機維護
   （如刪單一去重鍵）使用，避免讀取失敗被誤寫成空狀態；一般運行時
-  路徑維持 update_state 的容錯語意，不受影響。
+  路徑使用 update_state，scraper 以 fail_on_io_error=True 保護非缺檔讀取錯誤。
 - backup_state(path)：在同目錄以 mkstemp（O_EXCL、隨機後綴）建立不覆寫
   任何既有檔的備份，回傳備份路徑。複製原始位元組（不驗 JSON 語意），
   出生即 0600；任一步失敗即清掉半成品並上拋（目錄 fsync 除外）。不自動清理舊備份。
@@ -127,12 +127,16 @@ def atomic_write_json(path, data, *, indent=None):
         raise
 
 
-def _read_dict(path):
-    """讀回 JSON dict；缺檔／內容損毀／非 dict 一律回 {}（與既有 loader 一致）。"""
+def _read_dict(path, *, fail_on_io_error=False):
+    """缺檔／內容損毀／非 dict 回 {}；fail_on_io_error 時其他 I/O 錯誤上拋。"""
     try:
         with open(path, 'r', encoding='utf-8') as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
+    except OSError as exc:
+        if fail_on_io_error and exc.errno != errno.ENOENT:
+            raise
+        return {}
     except Exception:
         return {}
 
@@ -213,16 +217,17 @@ def _read_dict_strict(path):
     return data
 
 
-def update_state(path, mutator, *, indent=None):
+def update_state(path, mutator, *, indent=None, fail_on_io_error=False):
     """在行程間鎖內讀-改-寫狀態檔，回傳寫入的新 dict。
 
     mutator 收到目前狀態的 dict 副本，必須回傳完整的新 dict（不可
     回傳 None；回傳 None 會寫出 JSON null）。因在鎖內重讀，mutator
     永遠看到最新內容，不會以舊快照覆蓋他人在等待期間寫入的值。
-    寫入失敗／開鎖失敗的例外往上拋，由呼叫端決定吞或警告。
+    寫入失敗／開鎖失敗的例外往上拋；fail_on_io_error=True 時鎖內讀取的
+    非 ENOENT I/O 錯誤也上拋、不寫入。預設保留舊容錯行為。
     """
     with state_lock(path):
-        current = _read_dict(path)
+        current = _read_dict(path, fail_on_io_error=fail_on_io_error)
         new = mutator(dict(current))
         atomic_write_json(path, new, indent=indent)
         return new
@@ -240,8 +245,8 @@ def update_state_strict(path, mutator, *, indent=None):
     進入 atomic_write_json 之前即拒絕。mutator 本身拋例外時沿用
     update_state 控制流：不進入 atomic_write_json、鎖正常釋放、例外
     照常上拋。
-    一般運行時呼叫端（scraper.save_state／run_schedule）維持容錯版
-    update_state，不受本函式影響。
+    一般運行時呼叫端使用可容忍格式錯誤的
+    update_state，scraper.save_state 另啟用 fail_on_io_error。
     """
     with state_lock(path):
         current = _read_dict_strict(path)
