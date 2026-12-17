@@ -1,23 +1,32 @@
 """Exit successfully for a fresh worker heartbeat, without printing private data."""
 
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
+import time
 import sqlite3
 import sys
 
 
-def healthy(database: Path) -> bool:
+def healthy(database: Path, started: Path) -> bool:
+    """A heartbeat from a prior container must never satisfy startup."""
     try:
+        minimum = started.stat().st_mtime
         uri = database.absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=3)) as connection:
-            # Same 90-second freshness window as the dashboard.
-            return connection.execute(
-                "SELECT 1 FROM worker_state WHERE id = 1 "
-                "AND unixepoch() - unixepoch(heartbeat_at) BETWEEN 0 AND 89"
-            ).fetchone() is not None
-    except sqlite3.Error:
+            row = connection.execute(
+                "SELECT heartbeat_at FROM worker_state WHERE id = 1"
+            ).fetchone()
+        if not row:
+            return False
+        stamp = datetime.fromisoformat(row[0])
+        if stamp.utcoffset() is None:
+            return False
+        observed = stamp.timestamp()
+        return minimum <= observed and 0 <= time.time() - observed < 90
+    except (sqlite3.Error, OSError, TypeError, ValueError, OverflowError):
         return False
 
 
 if __name__ == "__main__":
-    raise SystemExit(0 if healthy(Path(sys.argv[1])) else 1)
+    raise SystemExit(0 if healthy(Path(sys.argv[1]), Path(sys.argv[2])) else 1)

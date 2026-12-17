@@ -21,7 +21,7 @@ x-service: &service
 
 x-health: &health
   interval: 15s
-  timeout: 5s
+  timeout: 10s
   start_period: 15s
   retries: 3
 
@@ -46,18 +46,18 @@ services:
         - CMD
         - python
         - -c
-        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/readyz', timeout=3).close()"
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/readyz', timeout=8).close()"
 
   worker:
     <<: *service
-    command: [python, -m, backend.worker, --data-dir, /data]
+    command: ["sh", "-ec", "touch /tmp/worker-start && exec python -m backend.worker --data-dir /data"]
     networks: [outbound]
     environment:
       EZTRAVEL_ALLOW_LIVE: "${EZTRAVEL_ALLOW_LIVE:-0}"
-    stop_grace_period: 2m
+    stop_grace_period: 5m
     healthcheck:
       <<: *health
-      test: [CMD, python, deploy/worker_health.py, /data/monitor.sqlite3]
+      test: [CMD, python, deploy/worker_health.py, /data/monitor.sqlite3, /tmp/worker-start]
 
 networks:
   frontend:

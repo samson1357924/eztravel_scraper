@@ -4,7 +4,7 @@
 
 ## Docker Compose
 
-需要 Docker Compose v2（支援 `--wait`）。在專案根目錄執行：
+需要 Docker Compose v2（支援 `--wait`）與 Docker Engine 28.0.0 以上版本；舊版可能讓同一網段主機存取發布到 loopback 的連接埠。在專案根目錄執行：
 
 ```sh
 docker compose build web
@@ -15,13 +15,13 @@ docker compose up -d --wait
 
 Compose 的一次性 `migrate` 服務完成後才會啟動 web 與 worker；不要同時從其他程序執行 migration。資料位於本機 named volume，容器以 UID/GID 10001 執行。預設只在 `127.0.0.1:${MONITOR_PORT:-8000}` 發布 Web，開啟 `http://127.0.0.1:8000`；變更 `MONITOR_PORT` 時網址也要改。不要把主機連接埠改成對外監聽。日常重啟不要再次設定密碼，因為這會撤銷所有登入工作階段。
 
-用 `docker compose ps` 查看服務健康狀態。Compose 以 `/readyz` 確認 Web 可讀取監控及登入資料庫，另以心跳檢查 Worker。若 `curl -f http://127.0.0.1:8000/healthz` 成功但 `/readyz` 回傳 503，請先核對遷移版本、管理員初始化與檔案權限。登入後可查看 Worker 心跳、佇列及最近結果。
+用 `docker compose ps` 查看服務健康狀態。Compose 以 `/readyz` 確認 Web 可讀取監控及登入資料庫，另以心跳檢查 Worker。若 `curl -f http://127.0.0.1:8000/healthz` 成功但 `/readyz` 回傳 503，請先核對遷移版本、管理員初始化與檔案權限。此檢查只驗證讀取與 schema，不能保證寫入可用；冷啟動缺少必要檔案時程序可能直接退出，無法回傳 503。登入後可查看 Worker 心跳、佇列及最近結果。
 
 以 `docker compose logs --tail=100 web worker` 查看日誌。日誌可能含操作資訊，請限制存取。詳見 [Worker 與通知](worker.md)和[登入及權限](auth.md)。離線 Compose 驗證可執行 `python3 scripts/smoke_compose.py`，需要 Docker 和 Compose v2。
 
 ### 匯入日曆與查價限制
 
-Worker 預設不進行外部查價。若先前曾使用舊版 CLI，請先停止舊排程並閱讀[共用帳本與鎖](detail.md)。Compose 的帳本日期預設以容器系統時區 UTC 計算，任務的出發日期另依任務時區決定。建議直接使用容器內的 `backend.cli` 管理佇列。不要在主機上用另一份帳本平行查價。
+Worker 預設不進行外部查價。若先前曾使用舊版 CLI，請先停止舊排程並閱讀[共用帳本與鎖](detail.md)。Compose 的帳本日期預設以容器系統時區 UTC 計算，任務的出發日期另依任務時區決定。切換前必須確認舊 CLI 與容器使用相同系統時區；否則舊帳本無法保證當日額度連續，請保持停查，直到能安全確認額度。建議直接使用容器內的 `backend.cli` 管理佇列。不要在主機上用另一份帳本平行查價。
 
 將[獲准匯出的雙月 JSON](calendar.md)放到已啟動的服務中。以下操作從主機的 `export.json` 讀取資料，先寫暫存檔再改名，會取代同名匯出。不同航線或不同月份請分別命名。Worker 下一次執行任務時才會讀取。沒有匯入資料的日期會記錄為缺漏。
 
@@ -54,7 +54,7 @@ docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --wait
 
 升級前停止 web 和 worker，備份整個資料目錄至受保護的主機外位置，包含 `monitor.sqlite3`、登入資料、日曆匯出與設定；通知設定 `channels.json` 含秘密，應另外加密並限制存取。停止所有使用者後備份可避免 SQLite WAL 與其他檔案不一致。也可用 `python -m backend.maintenance backup SOURCE DESTINATION` 建立一致的 SQLite 備份；此命令不包含其他檔案。備份前記錄映像版本與 schema 版本，並定期在隔離環境驗證還原。
 
-**請保留最新的請求限制。** 不論還原或回退，先停止所有相關程序，包括舊 CLI。另存目前的 `.request_ledger.json`、`.scraper_state.json` 與相關鎖檔。請核對備份之後的請求紀錄，避免以舊快照覆蓋新用量、停查、冷卻或 `detail_in_flight` 標記。確認限制完整保留後才能恢復外部查價。無法確認時請保持 `EZTRAVEL_ALLOW_LIVE=0`、停止舊 CLI，並依[未完成請求的復原流程](detail.md)處理。舊快照中的待送通知也可能重送，請在啟動 Worker 前核對管道與待送事件。
+**請保留最新的請求限制。** 不論還原或回退，先停止所有相關程序，包括舊 CLI。另存目前的 `.request_ledger.json`、`.scraper_state.json` 與相關鎖檔。請核對備份之後的請求紀錄，避免以舊快照覆蓋新用量、停查、冷卻或 `detail_in_flight` 標記。確認限制完整保留且回退版本能正確遵守所有現有停查和冷卻標記後才能恢復外部查價。還原驗收時也要停用通知並停止 Worker，因為停用查價不會停用通知。無法確認時請保持 `EZTRAVEL_ALLOW_LIVE=0`、停止舊 CLI，並依[未完成請求的復原流程](detail.md)處理。舊快照中的待送通知也可能重送，請在啟動 Worker 前核對管道與待送事件。
 
 還原時停止 web、worker 及任何其他資料庫使用者，先保存目前資料，再將相容版本的完整備份還原到私有本機 volume，確保目錄 0700、檔案僅擁有者可讀寫，容器 UID/GID 為 10001。SQLite 的 `restore SOURCE DESTINATION` 要求目的地為新檔；切換前不要留下舊資料庫的 WAL/SHM 檔。還原登入資料可能恢復舊密碼及工作階段，重新開放前依上方命令重設密碼。確認 migration 成功、健康狀態和任務資料後再開放存取。
 
@@ -65,3 +65,35 @@ docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --wait
 以下範例假設專案置於 `/opt/eztravel`，建立專用非 root `eztravel` 帳號及 0700 的 `/var/lib/eztravel`，由該帳號擁有。以 Python 3.12 建立 `/opt/eztravel/.venv` 並在專案根目錄啟用該虛擬環境，執行 `python -m pip install --require-hashes -r requirements.lock.txt -r requirements-v3.lock.txt`，並在建置環境的 `frontend/` 下以 Node 24 執行 `npm ci` 和 `npm run build`，將 `frontend/dist` 放到該路徑。依本機環境調整 [systemd 範例](../deploy/systemd/)，再複製到 `/etc/systemd/system/` 並執行 `systemctl daemon-reload`。
 
 先用服務帳號執行 `python -m backend.auth --data-dir /var/lib/eztravel` 設定密碼。啟用 `eztravel-web.service` 和 `eztravel-worker.service`；兩者依賴同一個 oneshot migration 服務。升級時先停止兩個服務，備份後停止 `eztravel-migrate.service`，再啟動服務以重新執行 migration。維持單一 worker。以 `systemctl status`、`journalctl -u eztravel-web -u eztravel-worker` 及 [API 存活與就緒檢查](api.md)檢查服務；遠端使用 HTTPS 時需修改 Web 的啟動參數為實際 `--public-origin`，由本機代理轉送並限制入口。
+
+### 在全新 volume 演練還原
+
+以下在原專案根目錄執行。先停止原專案的 Web、Worker、舊 CLI 及所有會使用該資料庫的程序。請使用預設 Compose 設定和已建置的本機映像，確認沒有另設共用或外部 volume。此演練只驗證監控資料庫，其他狀態仍須依前節另行備份。備份含有私人資料，請在受保護的目錄執行。
+
+```sh
+set -eu
+umask 077
+docker compose stop web worker
+backup_dir=$(mktemp -d)
+docker compose run --rm --no-deps -T migrate sh -ec '
+  mkdir -m 700 /tmp/private
+  python -m backend.maintenance backup /data/monitor.sqlite3 /tmp/private/snapshot.sqlite >&2
+  cat /tmp/private/snapshot.sqlite
+' > "$backup_dir/snapshot.sqlite"
+test -s "$backup_dir/snapshot.sqlite"
+export MONITOR_IMAGE="$(docker compose config --format json | python3 -c 'import sys,json; print(json.load(sys.stdin)["services"]["migrate"]["image"])')"
+trial="restore-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
+printf '演練專案 %s，備份 %s\n' "$trial" "$backup_dir"
+docker compose -p "$trial" run --rm --no-deps -T migrate sh -ec '
+  cat > /tmp/snapshot.sqlite
+  python -m backend.maintenance restore /tmp/snapshot.sqlite /data/monitor.sqlite3
+  python -m backend.cli --data-dir /data init
+  python -m backend.cli --data-dir /data status
+' < "$backup_dir/snapshot.sqlite"
+```
+
+演練僅使用沒有網路的 migrate 服務，不啟動 Worker。保留演練的 volume 和備份供核對。先確認版本、任務、待送紀錄、真實收件者與最新帳本，切勿直接對演練專案執行 `up`。只想驗證原本 Web 時，可在完成 migration 並重設密碼後執行 `docker compose up -d --no-deps web`。
+
+Worker 的健康檢查要求本次容器啟動後有新心跳，且距今少於 90 秒。緩慢的 SMTP 或檔案操作也可能讓心跳逾時，請先檢查工作進度。停止寬限為 5 分鐘，超時強制結束仍可能造成已送達通知重送。備份前確認容器實際已停止。
+
+本機 smoke 只接受 Unix socket 和 Docker Engine 28 以上，請先確認 socket 沒有轉送到外部主機，並使用本機預設 builder。腳本不會改動原專案的 volume。
