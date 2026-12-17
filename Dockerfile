@@ -22,6 +22,9 @@ COPY backend/ backend/
 COPY migrations/ migrations/
 COPY deploy/worker_health.py deploy/
 COPY --from=ui /frontend/dist/ frontend/dist/
+# A private checkout (umask 077) can give root-owned sources mode 0600.
+# Grant the runtime read/traverse access only inside the application tree.
+RUN chmod -R a+rX,go-w /app
 USER 10001:10001
 ENTRYPOINT ["sh", "-c", "umask 077; exec \"$@\"", "--"]
 CMD ["python", "-m", "backend.api", "--data-dir", "/data", "--dist", "/app/frontend/dist"]
