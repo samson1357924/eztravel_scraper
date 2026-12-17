@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from notification_util import channel_configured, send_notification
-from state_util import atomic_write_json, state_lock
+from state_util import _object_pairs_no_duplicates, atomic_write_json, state_lock
 
 MAX_CHANNEL_BYTES = 262144
 FIELDS = {
@@ -59,6 +59,7 @@ class Channels:
             info = os.fstat(fd)
             if (
                 not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
                 or info.st_uid != os.geteuid()
                 or info.st_mode & 0o077
             ):
@@ -66,7 +67,10 @@ class Channels:
             data = stream.read(MAX_CHANNEL_BYTES + 1)
             if len(data) > MAX_CHANNEL_BYTES:
                 raise ValueError("invalid channel file")
-            rows = json.loads(data)
+            try:
+                rows = json.loads(data.decode("utf-8"), object_pairs_hook=_object_pairs_no_duplicates)
+            except (ValueError, RecursionError):
+                raise ValueError("invalid channel file") from None
             if not isinstance(rows, dict) or rows.keys() - FIELDS.keys():
                 raise ValueError("invalid channel file")
             return rows

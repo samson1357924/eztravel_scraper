@@ -463,3 +463,27 @@ def test_readiness_auth_locked_returns_503(data):
         finally:
             db.rollback()
         assert c.get("/readyz").status_code == 200
+
+
+def test_concurrent_readiness_does_not_queue_database_probes(data, monkeypatch):
+    from threading import Event
+
+    entered, release = Event(), Event()
+
+    def slow_probe():
+        entered.set()
+        assert release.wait(15)
+        return True
+
+    with browser(data) as c, ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(c.app.state.monitor, "schema_ready", slow_probe)
+        pending = pool.submit(c.get, "/readyz")
+        try:
+            assert entered.wait(10)
+            result = c.get("/readyz")
+            assert result.status_code == 503 and result.json() == {"ok": False}
+            assert c.get("/healthz").status_code == 200
+        finally:
+            release.set()
+        assert pending.result().status_code == 200
+        assert c.get("/readyz").status_code == 200

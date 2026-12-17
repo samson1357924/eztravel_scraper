@@ -239,3 +239,22 @@ def test_warning_retries_failed_cooldown_update(tmp_path, monkeypatch):
             run, datetime(2028, 1, 1, tzinfo=UTC) + timedelta(minutes=minutes)
         )
     assert len(calls) == 2
+
+
+def test_reject_ambiguous_or_hardlinked_recipient_settings(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    post = Mock()
+    monkeypatch.setattr("backend.channels.send_notification", post)
+    raw = settings.path.read_text()
+    alias = tmp_path / "copy"
+    alias.hardlink_to(settings.path)
+    assert not settings.send("line", "test")
+    alias.unlink()
+    settings.path.write_text(raw.replace('"LINE_USER_ID":', '"LINE_USER_ID":"other","LINE_USER_ID":'))
+    with pytest.raises(ValueError, match="invalid channel file"):
+        settings.summary()
+    assert not settings.send("line", "test")
+    post.assert_not_called()

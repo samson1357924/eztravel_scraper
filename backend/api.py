@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 import logging
 from pathlib import Path
+from threading import Lock
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
@@ -188,10 +189,18 @@ def create_app(
     def alive() -> dto.OK:
         return dto.OK(ok=True)
 
+    # Never allow slow SQLite probes to occupy the entire request thread pool.
+    probe = Lock()
+
     @app.get("/readyz", responses={503: {"model": Readiness}})
     def ready(request: Request, response: Response) -> Readiness:
         state = request.app.state
-        ok = state.monitor.schema_ready() and state.auth.ready()
+        ok = False
+        if probe.acquire(blocking=False):
+            try:
+                ok = state.monitor.schema_ready() and state.auth.ready()
+            finally:
+                probe.release()
         if not ok:
             response.status_code = 503
         return Readiness(ok=ok)
