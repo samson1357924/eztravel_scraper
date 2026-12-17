@@ -146,3 +146,33 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
   expect(failures).toEqual([]);
 });
+
+test("a rejected logout clears the workspace and permits a fresh login", async ({
+  page,
+}) => {
+  const password = page.getByLabel("管理密碼");
+  const logout = page.getByRole("button", { name: "登出" });
+  const login = async () => {
+    await password.fill(process.env.WEB_TEST_PASSWORD!);
+    await page.getByRole("button", { name: "登入" }).click();
+    await expect(logout).toBeVisible();
+  };
+  await page.goto("/");
+  await login();
+  await page.route(
+    "**/api/v1/logout",
+    (route) => route.fulfill({ status: 403, json: {} }),
+    { times: 1 },
+  );
+  const rejected = page.waitForResponse(
+    (r) => r.url().endsWith("/api/v1/logout") && r.status() === 403,
+  );
+  await logout.click();
+  await rejected;
+  await expect(password).toHaveValue("");
+  await expect(page.getByRole("navigation")).toHaveCount(0);
+  await login();
+  await logout.click();
+  await expect(password).toBeVisible();
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
+});
