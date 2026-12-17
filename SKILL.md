@@ -15,7 +15,14 @@ description: >
 
 請在已下載的原始碼根目錄依 README 快速開始操作。憑證保護與問題回報方式見 [SECURITY.md](SECURITY.md)，舊設定遷移見 [MIGRATION.md](MIGRATION.md)。
 
-## 核心功能
+## 自架多航線服務（V3）
+
+- 先讀[架構與舊版遷移](docs/architecture.md)和[部署指南](docs/deploy.md)。使用 Linux、本機磁碟、Python 3.12 及單一 Worker。Node.js 24 僅供前端建置與測試。
+- [瀏覽器工作台](docs/web.md)與[管理命令](docs/worker.md)皆可入隊。預設只讀本機匯出的日曆，啟用明細前須取得許可。與舊 CLI 並行時須設定相同的[請求帳本與鎖](docs/detail.md)。
+- 使用獨立的管理密碼與通知設定，無須貼上 Cookie 或提供舊憑證。備份與升級見[資料庫維護](docs/maintenance.md)。V3 比價規則和重試方式見[提醒文件](docs/alerts.md)。
+- 驗證 V3 須另外安裝 `requirements-v3.lock.txt` 和 `requirements-v3-test.lock.txt`，執行 `python -m pytest v3_tests -q`。前端與離線瀏覽器測試步驟見[WebUI 文件](docs/web.md)。
+
+## 單航線 CLI 核心功能
 1. **票價監控**：自動抓取指定日期範圍與航線的機票價格（直營 Ct + 聯營 EzTravel 兩種來源合併取價）。
 2. **多管道通知**：LINE Messaging API、Email（Gmail）、Telegram（選配）；各管道獨立運作。
 3. **通知去重**：同一張便宜票不重複發送，只有新日期或價格再跌才通知（去重鍵為航線範圍 `FROM->TO|日期`，詳見下方 invariants）。
@@ -57,7 +64,7 @@ pip install --require-hashes -r requirements.lock.txt
 pip install --require-hashes -r requirements-dev.lock.txt
 ```
 
-`pip-audit` 不裝入主環境：CI 以 Python 3.12 的同一 audit job，分別執行 `pip-audit --strict -r` 掃描 runtime、dev、audit 三份 lock；僅涵蓋該平台適用的 dependency markers。一般跑測試不需要 pip-audit。測試不需 `config.py`；`test_ignore_rules.py` 只需 PATH 中有 git executable（不需 git checkout／.git，tarball/解壓副本亦可：在系統臨時目錄建一次性 repo 驗證）。網路守門是 defense-in-depth 而非 sandbox：pytest session 期間，`tests/conftest.py` 於 import 時即安裝守門（涵蓋 collection／import 期，精確範圍見 README「測試」段：主行程的 `connect`／`connect_ex`／`sendto`／`sendmsg` 與五個 DNS 函式）；經補載 conftest 的直接執行，主行程自 import 起受守門至 process 結束（此路徑無 sessionfinish 還原）；不涵蓋 conftest import 之前的窗口、安裝前已保存的舊參照、subprocess 子行程、ctypes／原生呼叫，proxy 環境變數清除僅在 pytest session 內；經補載 conftest 的直接執行路徑同樣自 import 起清除至 process 結束（與守門範圍一致；無 sessionfinish 還原）。
+`pip-audit` 不裝入主環境：CI 以 Python 3.12 的同一 audit job，分別執行 `pip-audit --strict -r` 掃描 CLI 與 V3 執行期、開發、V3 測試及稽核工具共五份 lock；僅涵蓋該平台適用的 dependency markers。一般跑測試不需要 pip-audit。測試不需 `config.py`；`test_ignore_rules.py` 只需 PATH 中有 git executable（不需 git checkout／.git，tarball/解壓副本亦可：在系統臨時目錄建一次性 repo 驗證）。網路守門是 defense-in-depth 而非 sandbox：pytest session 期間，`tests/conftest.py` 於 import 時即安裝守門（涵蓋 collection／import 期，精確範圍見 README「測試」段：主行程的 `connect`／`connect_ex`／`sendto`／`sendmsg` 與五個 DNS 函式）；經補載 conftest 的直接執行，主行程自 import 起受守門至 process 結束（此路徑無 sessionfinish 還原）；不涵蓋 conftest import 之前的窗口、安裝前已保存的舊參照、subprocess 子行程、ctypes／原生呼叫，proxy 環境變數清除僅在 pytest session 內；經補載 conftest 的直接執行路徑同樣自 import 起清除至 process 結束（與守門範圍一致；無 sessionfinish 還原）。
 
 ```bash
 python -m pytest tests              # 共 2091 個（test_scraper 402 + test_request_ledger 111 + test_run_schedule 230 + test_state_util 46 + test_ignore_rules 7 + test_telegram_flow 6 + test_conftest_network_guard 18 + test_check_lock 57 + test_ci_compileall 4 + test_domain_models 254 + test_settings_loader 646 + test_notification_util 96 + test_sanitize_util 8 + test_price_rules 203 + test_doc_test_counts 3）
@@ -71,11 +78,11 @@ python tests/test_conftest_network_guard.py # 直接執行（該檔 __main__ 轉
 python tests/test_doc_test_counts.py # 文件測試數守門 meta-test（3 個）
 python -m pytest tests/test_check_lock.py   # 需以 pytest 執行（無 __main__ 入口；57 個）
 python tests/test_ci_compileall.py    # CI compileall 共用腳本測試（4 個）
-python -m pytest tests/test_domain_models.py   # 需以 pytest 執行（254 個；階段一領域模型，尚未接線）
-python -m pytest tests/test_settings_loader.py # 需以 pytest 執行（646 個；階段一設定載入器，尚未接線）
+python -m pytest tests/test_domain_models.py   # 需以 pytest 執行（254 個；V3 提醒使用的領域模型）
+python -m pytest tests/test_settings_loader.py # 需以 pytest 執行（646 個；設定載入與舊任務遷移）
 python tests/test_notification_util.py # 共用通知 adapter 測試（96 個）
 python tests/test_sanitize_util.py    # 脫敏模組測試（8 個）
-python -m pytest tests/test_price_rules.py # 需以 pytest 執行（203 個；#3 階段一純規則引擎，尚未接線）
+python -m pytest tests/test_price_rules.py # 需以 pytest 執行（203 個；V3 價格規則引擎）
 ```
 
 - 依賴與 lock 檔案：`requirements.txt`／`requirements.lock.txt`（runtime）、`requirements-dev.txt`／`requirements-dev.lock.txt`（dev）、`requirements-audit.txt`／`requirements-audit.lock.txt`（audit，僅隔離環境）；lock 驗證器為 `scripts/check_lock.py`（安裝後 full 模式：runtime 完整閉包以 test job 全矩陣（3.10–3.15）+ audit job（Python 3.12，分別掃描 runtime/dev/audit lock）為準，dev/audit full 為安裝後檢查），其測試為 `tests/test_check_lock.py`。完整說明與 lock 重產指令以 README 為準。

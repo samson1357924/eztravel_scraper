@@ -1,0 +1,12 @@
+[Unit]
+Description=EzTravel database migration
+Before=eztravel-web.service eztravel-worker.service
+
+[Service]
+Type=oneshot
+User=eztravel
+Group=eztravel
+WorkingDirectory=/opt/eztravel
+UMask=0077
+ExecStart=/opt/eztravel/.venv/bin/python -m backend.maintenance migrate /var/lib/eztravel/monitor.sqlite3
+RemainAfterExit=yes

@@ -1,0 +1,68 @@
+x-monitor: &monitor
+  image: ${MONITOR_IMAGE:-${COMPOSE_PROJECT_NAME}-monitor:local}
+  pull_policy: never
+  volumes:
+    - data:/data
+  read_only: true
+  tmpfs:
+    - /tmp:size=64m,noexec,nosuid,nodev
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  cpus: 1
+  mem_limit: 512m
+  pids_limit: 128
+
+x-service: &service
+  <<: *monitor
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+  restart: unless-stopped
+
+x-health: &health
+  interval: 15s
+  timeout: 5s
+  start_period: 15s
+  retries: 3
+
+services:
+  migrate:
+    <<: *monitor
+    network_mode: none
+    command: [python, -m, backend.cli, --data-dir, /data, init]
+    restart: "no"
+
+  web:
+    <<: *service
+    build: .
+    command: [python, -m, backend.api, --data-dir, /data, --dist, /app/frontend/dist,
+              --host, 0.0.0.0, --container-loopback]
+    networks: [frontend]
+    ports:
+      - "127.0.0.1:${MONITOR_PORT:-8000}:8000"
+    healthcheck:
+      <<: *health
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/healthz', timeout=3).close()"
+
+  worker:
+    <<: *service
+    command: [python, -m, backend.worker, --data-dir, /data]
+    networks: [outbound]
+    environment:
+      EZTRAVEL_ALLOW_LIVE: "${EZTRAVEL_ALLOW_LIVE:-0}"
+    stop_grace_period: 2m
+    healthcheck:
+      <<: *health
+      test: [CMD, python, deploy/worker_health.py, /data/monitor.sqlite3]
+
+networks:
+  frontend:
+  outbound:
+
+volumes:
+  data:
+    driver: local

@@ -1,0 +1,65 @@
+# 單機部署
+
+此部署使用一台 Linux 主機、本機檔案系統及單一 worker。Web 與 worker 共用私有資料目錄；不要將 SQLite 放在跨主機共享的網路檔案系統。Web 提供同源介面與 API，worker 不發布連接埠。無預設管理員密碼。資料庫、登入資料及通知設定均屬敏感資料。
+
+## Docker Compose
+
+需要 Docker Compose v2（支援 `--wait`）。在專案根目錄執行：
+
+```sh
+docker compose build web
+# 從受保護的單行 UTF-8 秘密檔輸入；只在首次設定或重設時執行
+docker compose run --rm --no-deps -T web python -m backend.auth --data-dir /data --password-stdin < /run/secrets/monitor_password
+docker compose up -d --wait
+```
+
+Compose 的一次性 `migrate` 服務完成後才會啟動 web 與 worker；不要同時從其他程序執行 migration。資料位於本機 named volume，容器以 UID/GID 10001 執行。預設只在 `127.0.0.1:${MONITOR_PORT:-8000}` 發布 Web，開啟 `http://127.0.0.1:8000`；變更 `MONITOR_PORT` 時網址也要改。不要把主機連接埠改成對外監聽。日常重啟不要再次設定密碼，因為這會撤銷所有登入工作階段。
+
+以 `docker compose ps` 及 `docker compose logs --tail=100 web worker` 檢查服務；`curl -f http://127.0.0.1:8000/healthz` 只檢查 Web 存活，不代表 worker 正常。登入介面查看 worker 心跳、佇列及最近結果。排程和通知設定見 [worker](worker.md)；登入及權限見 [auth](auth.md)。日誌可能含操作資訊，請限制存取。離線 Compose 驗證可執行 `python3 scripts/smoke_compose.py`，需要 Docker 和 Compose v2。
+
+### 匯入日曆與查價限制
+
+Worker 預設不進行外部查價。若先前曾使用舊版 CLI，請先停止舊排程並閱讀[共用帳本與鎖](detail.md)。Compose 的帳本日期預設以容器系統時區 UTC 計算，任務的出發日期另依任務時區決定。建議直接使用容器內的 `backend.cli` 管理佇列。不要在主機上用另一份帳本平行查價。
+
+將[獲准匯出的雙月 JSON](calendar.md)放到已啟動的服務中。以下操作從主機的 `export.json` 讀取資料，先寫暫存檔再改名，會取代同名匯出。不同航線或不同月份請分別命名。Worker 下一次執行任務時才會讀取。沒有匯入資料的日期會記錄為缺漏。
+
+```sh
+docker compose exec -T worker sh -ec '
+  umask 077
+  mkdir -p /data/calendar
+  part=$(mktemp /data/calendar/import.XXXXXXXX)
+  cat > "$part"
+  mv "$part" /data/calendar/export.json
+' < export.json
+```
+
+明細查價必須事先確認存取許可、帳本和冷卻狀態，才可設定 `EZTRAVEL_ALLOW_LIVE=1` 並重新建立 Worker。這個開關只影響查價，已啟用的通知仍可對外傳送。
+
+## 私人遠端存取
+
+優先使用私人 VPN，僅允許可信客戶端連線。若用 HTTPS，將 [Caddyfile](../deploy/Caddyfile) 的網域換成自己的網域，設定 DNS、憑證與防火牆，限制代理入口僅供可信網路使用；Caddy 需能連到主機的 loopback 埠。不要在代理上記錄敏感標頭或請求內容；設定入口流量限制。反向代理須保留 Host 與 Origin，目前介面採用同源 REST 輪詢。後端不信任轉送標頭。
+
+以 Caddy 預設 HTTPS 埠和本機 8000 為例，在專案根目錄設定實際來源並使用覆寫檔：
+
+```sh
+export MONITOR_ORIGIN=https://monitor.example.com
+docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --wait
+```
+
+非預設 HTTPS 埠須包含在來源中。Caddy 的上游埠須與 `MONITOR_PORT` 一致，並確保後端無法從外部直接存取。之後所有 Compose 操作請使用相同的 `-f` 參數與來源設定。HTTPS 模式不可使用 `--container-loopback`；Cookie、來源驗證與限制詳見 [auth](auth.md)。此範例不是公開網際網路的存取控制，TLS 不取代 VPN 或防火牆。
+
+## 備份、還原與升級
+
+升級前停止 web 和 worker，備份整個資料目錄至受保護的主機外位置，包含 `monitor.sqlite3`、登入資料、日曆匯出與設定；通知設定 `channels.json` 含秘密，應另外加密並限制存取。停止所有使用者後備份可避免 SQLite WAL 與其他檔案不一致。也可用 `python -m backend.maintenance backup SOURCE DESTINATION` 建立一致的 SQLite 備份；此命令不包含其他檔案。備份前記錄映像版本與 schema 版本，並定期在隔離環境驗證還原。
+
+**請保留最新的請求限制。** 不論還原或回退，先停止所有相關程序，包括舊 CLI。另存目前的 `.request_ledger.json`、`.scraper_state.json` 與相關鎖檔。請核對備份之後的請求紀錄，避免以舊快照覆蓋新用量、停查、冷卻或 `detail_in_flight` 標記。確認限制完整保留後才能恢復外部查價。無法確認時請保持 `EZTRAVEL_ALLOW_LIVE=0`、停止舊 CLI，並依[未完成請求的復原流程](detail.md)處理。舊快照中的待送通知也可能重送，請在啟動 Worker 前核對管道與待送事件。
+
+還原時停止 web、worker 及任何其他資料庫使用者，先保存目前資料，再將相容版本的完整備份還原到私有本機 volume，確保目錄 0700、檔案僅擁有者可讀寫，容器 UID/GID 為 10001。SQLite 的 `restore SOURCE DESTINATION` 要求目的地為新檔；切換前不要留下舊資料庫的 WAL/SHM 檔。還原登入資料可能恢復舊密碼及工作階段，重新開放前依上方命令重設密碼。確認 migration 成功、健康狀態和任務資料後再開放存取。
+
+升級時先保存備份與舊版映像，再建置新版，停止服務，執行一次 migration 並啟動；失敗時保留日誌。回退程式碼不保證能讀取新版 schema：停止服務，將升級前的完整備份與舊版映像一起還原，不要直接對新版資料庫啟動舊版。勿使用 `docker compose down -v`，除非確定要刪除資料 volume。
+
+## systemd 非容器部署
+
+以下範例假設專案置於 `/opt/eztravel`，建立專用非 root `eztravel` 帳號及 0700 的 `/var/lib/eztravel`，由該帳號擁有。以 Python 3.12 建立 `/opt/eztravel/.venv` 並在專案根目錄啟用該虛擬環境，執行 `python -m pip install --require-hashes -r requirements.lock.txt -r requirements-v3.lock.txt`，並在建置環境的 `frontend/` 下以 Node 24 執行 `npm ci` 和 `npm run build`，將 `frontend/dist` 放到該路徑。依本機環境調整 [systemd 範例](../deploy/systemd/)，再複製到 `/etc/systemd/system/` 並執行 `systemctl daemon-reload`。
+
+先用服務帳號執行 `python -m backend.auth --data-dir /var/lib/eztravel` 設定密碼。啟用 `eztravel-web.service` 和 `eztravel-worker.service`；兩者依賴同一個 oneshot migration 服務。升級時先停止兩個服務，備份後停止 `eztravel-migrate.service`，再啟動服務以重新執行 migration。維持單一 worker。以 `systemctl status`、`journalctl -u eztravel-web -u eztravel-worker` 及 `/healthz` 檢查；遠端使用 HTTPS 時需修改 Web 的啟動參數為實際 `--public-origin`，由本機代理轉送並限制入口。

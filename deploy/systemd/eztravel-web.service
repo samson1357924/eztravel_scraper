@@ -1,0 +1,19 @@
+[Unit]
+Description=EzTravel web
+Requires=eztravel-migrate.service
+After=eztravel-migrate.service network.target
+
+[Service]
+User=eztravel
+Group=eztravel
+WorkingDirectory=/opt/eztravel
+UMask=0077
+ExecStart=/opt/eztravel/.venv/bin/python -m backend.api --data-dir /var/lib/eztravel --dist /opt/eztravel/frontend/dist
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/eztravel
+
+[Install]
+WantedBy=multi-user.target

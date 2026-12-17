@@ -1,0 +1,53 @@
+"""Reject tracked private state and legacy build products without reading them."""
+
+from pathlib import PurePosixPath
+import subprocess
+import sys
+
+
+def private_path(name: str) -> bool:
+    path = PurePosixPath(name.casefold())
+    if path.as_posix() in {
+        "config.py.template",
+        "config.json.template",
+        "config.json.example",
+    }:
+        return False
+    return (
+        bool(
+            {"__pycache__", "monitor-data", "monitor-backups"}.intersection(path.parts)
+        )
+        or path.name.endswith((".pyc", ".pyo", ".pem", ".key"))
+        or path.name.startswith(
+            (
+                "config.py",
+                "config.json",
+                "credentials.py",
+                "credentials.json",
+                "channels.json",
+                ".request_ledger.json",
+                ".scraper_state.json",
+                ".scheduler_state.json",
+                ".worker-alert.json",
+            )
+        )
+        or path.name == ".env"
+        or any(
+            path.match(pattern) for pattern in ("*.sqlite*", "*.db", "*.db-*", "*.db.*")
+        )
+    )
+
+
+def main():
+    paths = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+    count = sum(
+        private_path(path.decode("utf-8", "surrogateescape")) for path in paths if path
+    )
+    if count:
+        print(f"Found {count} private or generated tracked file(s).", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

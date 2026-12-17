@@ -1,0 +1,4 @@
+# 與根目錄 compose.yaml 一起使用，後端仍只發布在 loopback。
+services:
+  web:
+    command: ["python", "-m", "backend.api", "--data-dir", "/data", "--dist", "/app/frontend/dist", "--host", "0.0.0.0", "--public-origin", "${MONITOR_ORIGIN:?Set MONITOR_ORIGIN to the HTTPS origin}"]

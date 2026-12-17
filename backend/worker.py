@@ -61,6 +61,7 @@ class Worker:
             calendar = None
             if spec.mode == "calendar":
                 directory = self.data_dir / "calendar"
+                directory.mkdir(mode=0o700, exist_ok=True)
                 calendar = OfflineCalendar(directory, timedelta(days=7))
                 for path in sorted(directory.glob("*.json")):
                     calendar.import_file(path.name, self.now())

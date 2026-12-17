@@ -17,17 +17,13 @@ python -m backend.auth --data-dir "$DATA"
 python -m backend.auth --data-dir "$DATA" --password-stdin < /run/secrets/monitor_password
 ```
 
-Docker 範例假設已建置本機映像 `monitor:local`，Web 使用相同的主機目錄與 UID。請以非 root 帳號執行，將映像名稱和秘密檔案路徑換成實際值。
+使用本專案的 Docker Compose 時，請依[部署文件](deploy.md)先建置映像。在專案根目錄執行下列命令，讓管理密碼保存於 Web 使用的同一個資料卷。這裡以 `-T` 關閉 TTY，從受限檔案讀取。
 
 ```sh
-mkdir -p -m 700 "$DATA"
-docker run --rm -i --network none --user "$(id -u):$(id -g)" \
-  --mount "type=bind,src=$DATA,dst=/data" --entrypoint python \
-  monitor:local -m backend.auth --data-dir /data --password-stdin \
-  < /run/secrets/monitor_password
+docker compose run --rm --no-deps -T web python -m backend.auth --data-dir /data --password-stdin < /run/secrets/monitor_password
 ```
 
-使用 `-i` 傳入標準輸入，勿加 `-t`。請勿把密碼寫在命令列、環境變數、映像、建置參數或 CI 日誌中。初始化命令僅在建立或重設密碼時執行，每次部署重跑會讓全部使用者登出。
+請勿把密碼寫在命令列、環境變數、映像、建置參數或 CI 日誌中。初始化命令僅在建立或重設密碼時執行，每次部署重跑會讓全部使用者登出。
 
 ## 監聽範圍
 

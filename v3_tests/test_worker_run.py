@@ -88,3 +88,40 @@ def test_worker_boundaries(tmp_path, kind, expected):
     run = worker.store.claim(NOW)
     result = worker.run_one(run)
     assert result["status"] == expected
+
+
+@pytest.mark.parametrize("cache", ["absent", "public", "symlink"])
+def test_calendar_first_run(tmp_path, cache):
+    directory = tmp_path / "private"
+    migrate(directory / "monitor.sqlite3")
+    calendar = directory / "calendar"
+    if cache == "public":
+        calendar.mkdir()
+        calendar.chmod(0o755)
+    elif cache == "symlink":
+        target = tmp_path / "target"
+        target.mkdir(mode=0o700)
+        calendar.symlink_to(target)
+    else:
+        assert not calendar.exists()
+
+    worker = Worker(directory, channels=Channels(), now=lambda: NOW)
+    spec = TaskSpec(
+        name="trip", origin="TPE", destination="NRT", mode="calendar", rolling_days=2
+    )
+    task = worker.store.create_task(spec, NOW)
+    run = worker.store.enqueue(task["id"], NOW)
+    worker.run_one(worker.store.claim(NOW))
+
+    store = Worker(directory, channels=Channels(), now=lambda: NOW).store
+    result = store.get_run(run["id"])
+    prices = store.list_prices(task["id"], run_id=run["id"])
+    assert result["requests"] == 0
+    if cache == "absent":
+        assert calendar.stat().st_mode & 0o777 == 0o700
+        assert result["error"] is None
+        assert result["completed"] == 2
+        assert [row["status"] for row in prices] == ["missing", "missing"]
+    else:
+        assert result["error"] == "internal"
+        assert prices == []

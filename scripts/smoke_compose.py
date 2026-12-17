@@ -1,0 +1,224 @@
+"""Smoke-test an isolated local deployment without scheduling provider requests."""
+
+import argparse
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import subprocess
+import time
+
+
+RUNTIME_CHECK = """
+from importlib.util import find_spec
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+
+assert os.geteuid() != 0
+for name in ("node", "npm", "npx", "ruff", "pytest"):
+    assert not shutil.which(name), name
+for name in ("pytest", "ruff", "httpx2"):
+    assert find_spec(name) is None, name
+data = Path("/data")
+for path in (data, data / "monitor.sqlite3", data / "web-auth.sqlite3"):
+    info = path.stat()
+    assert info.st_uid == os.geteuid() and not info.st_mode & 0o077, path
+with sqlite3.connect(data / "monitor.sqlite3") as db:
+    assert db.execute("SELECT version_num FROM alembic_version").fetchone()
+"""
+
+
+def check_http(port, password, compose):
+    # Direct connection only. Never use host proxy settings or follow redirects.
+    headers = {"Origin": f"http://127.0.0.1:{port}"}
+
+    def request(path, status=200, body=None):
+        conn = HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            if body is None:
+                conn.request("GET", path, headers=headers)
+            else:
+                conn.request(
+                    "POST",
+                    path,
+                    json.dumps(body),
+                    headers | {"Content-Type": "application/json"},
+                )
+            response = conn.getresponse()
+            assert response.status == status, (path, response.status)
+            cookie = response.getheader("Set-Cookie")
+            if cookie:
+                headers["Cookie"] = cookie.split(";")[0]
+            return response.read()
+        finally:
+            conn.close()
+
+    assert json.loads(request("/healthz")) == {"ok": True}
+    index = request("/").decode()
+    assert request("/tasks/example").decode() == index
+    bundle = re.search(r'src="(/assets/[^"]+\.js)"', index)
+    assert bundle
+    script = request(bundle[1])
+    assert script and script != index.encode()
+    assert "error" in json.loads(request("/api/v1/missing", 404))
+    assert "error" in json.loads(request("/api/v1/tasks", 401))
+    session = json.loads(request("/api/v1/login", body={"password": password}))
+    assert session["csrf"] and json.loads(request("/api/v1/tasks")) == []
+    headers["X-CSRF-Token"] = session["csrf"]
+    spec = {
+        "name": "Compose persistence smoke",
+        "origin": "TPE",
+        "destination": "NRT",
+        "enabled": False,
+        "mode": "calendar",
+        "rolling_days": 30,
+        "sources": ["EzTravel"],
+    }
+    task = json.loads(request("/api/v1/tasks", body=spec))
+    assert task["id"] and all(task["spec"][k] == v for k, v in spec.items())
+    assert task["next_run_at"] is None
+
+    def heartbeat():
+        health = json.loads(request("/api/v1/health"))
+        assert health["queue_depth"] == 0 and health["heartbeat_at"]
+        return health["heartbeat_at"]
+
+    before = heartbeat()
+    # Recreate both processes and rerun migration against the same named volume.
+    compose("down")
+    start(compose)
+    assert json.loads(request("/api/v1/session")) == session
+    restored = json.loads(request(f"/api/v1/tasks/{task['id']}"))
+    assert restored["id"] == task["id"] and restored["spec"] == task["spec"]
+    assert restored["next_run_at"] is None
+    deadline = time.monotonic() + 20
+    while heartbeat() == before:
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Worker heartbeat did not advance after restart")
+        time.sleep(1)
+
+
+def start(compose):
+    compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "90")
+    for service in ("web", "worker"):
+        compose("exec", "-T", service, "python", "-c", RUNTIME_CHECK)
+    other = compose(
+        "exec",
+        "-T",
+        "worker",
+        "python",
+        "-m",
+        "backend.worker",
+        "--data-dir",
+        "/data",
+        "--once",
+        check=False,
+        capture_output=True,
+    )
+    assert other.returncode and "worker already running" in other.stderr, other.stderr
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--no-build", action="store_true", help="Reuse local MONITOR_IMAGE"
+    )
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("Run without Python optimization to enable assertions")
+    if args.no_build and not os.environ.get("MONITOR_IMAGE"):
+        parser.error("--no-build requires MONITOR_IMAGE")
+
+    project = "smoke-" + secrets.token_hex(12)
+    image = os.environ["MONITOR_IMAGE"] if args.no_build else project + ":local"
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("COMPOSE_", "MONITOR_", "EZTRAVEL_"))
+    }
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env.update(EZTRAVEL_ALLOW_LIVE="0", MONITOR_PORT=str(port), MONITOR_IMAGE=image)
+
+    def compose(*args, check=True, **kwargs):
+        return subprocess.run(
+            [
+                "docker",
+                "compose",
+                "--env-file",
+                os.devnull,
+                "-p",
+                project,
+                "-f",
+                "compose.yaml",
+                *args,
+            ],
+            cwd=Path(__file__).resolve().parents[1],
+            env=env,
+            text=True,
+            check=check,
+            **kwargs,
+        )
+
+    # Fail before changing a password or removing volumes if the deployment
+    # ever starts using host state, external volumes or a shared image tag.
+    config = json.loads(
+        compose("config", "--format", "json", capture_output=True).stdout
+    )
+    volumes = config["volumes"]
+    assert set(volumes) == {"data"}
+    assert volumes["data"]["name"] == f"{project}_data"
+    assert not volumes["data"].get("external") and not volumes["data"].get(
+        "driver_opts"
+    )
+    for name, service in config["services"].items():
+        assert service["image"] == image
+        mounts = service["volumes"]
+        assert len(mounts) == 1 and mounts[0]["type"] == "volume"
+        assert mounts[0]["source"] == "data" and mounts[0]["target"] == "/data"
+        ports = service.get("ports", [])
+        if name == "web":
+            assert len(ports) == 1 and ports[0]["host_ip"] == "127.0.0.1"
+            assert int(ports[0]["published"]) == port and ports[0]["target"] == 8000
+        else:
+            assert not ports
+
+    if not args.no_build:
+        compose("build", "web")
+    try:
+        password = secrets.token_urlsafe(32)
+        compose(
+            "run",
+            "--rm",
+            "--no-deps",
+            "-T",
+            "web",
+            "python",
+            "-m",
+            "backend.auth",
+            "--data-dir",
+            "/data",
+            "--password-stdin",
+            input=password + "\n",
+        )
+        start(compose)
+        check_http(port, password, compose)
+    except Exception:
+        compose("ps", "-a", check=False)
+        compose("logs", "--tail", "50", check=False)
+        raise
+    finally:
+        compose("down", "--volumes")
+        if not args.no_build:
+            subprocess.run(["docker", "image", "rm", image], check=True)
+    print("Compose smoke passed")
+
+
+if __name__ == "__main__":
+    main()

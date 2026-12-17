@@ -1,0 +1,4 @@
+# 替換網域，並以防火牆或 VPN 限制可連線的客戶端。
+monitor.example.com {
+    reverse_proxy 127.0.0.1:8000
+}

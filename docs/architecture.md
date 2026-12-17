@@ -1,0 +1,34 @@
+# 單機監控的資料流
+
+系統只需要一台 Linux 主機、一個本機資料目錄和一個執行排程的 Worker。瀏覽器關閉、Web 重啟或開啟多個分頁都不會啟動另一份排程。
+
+```text
+瀏覽器 ── 同源 HTTPS 或本機 HTTP ── FastAPI ── MonitorService ──┐
+                                                            ├─ Store ── SQLite
+本機管理命令 ── backend.cli ───────────────────────────────────┘             │
+                                                                           │
+授權匯出的 JSON ── OfflineCalendar ──┐                                      │
+                                    ├─ Worker ── 價格觀測與提醒判斷 ──────────┘
+獲准使用的明細來源 ── DetailProvider ─┘      └── Channels ── 通知服務
+```
+
+## 程式邊界
+
+- `backend.api` 處理 HTTP、授權與錯誤。輸入和輸出的欄位由 `contracts`、`dto` 定義。瀏覽器只保存目前工作階段所需的短期資訊，透過 [API](api.md) 輪詢執行紀錄與價格。後端不執行從瀏覽器上傳的設定。
+- `backend.services` 擴充本機 CLI 與 Worker 使用的 Store，加入管理頁需要的查詢。Store 透過 SQLAlchemy 交易處理版本衝突、入隊、防重、認領與完成工作。[資料庫文件](store.md)說明金額、時間與資料保留方式。
+- `backend.worker` 取得單機檔鎖，合併到期排程和手動工作。每次執行使用不可變的任務快照，編輯只影響後續工作。日曆只讀取[本機匯出檔](calendar.md)，[明細](detail.md)透過隔離的相容層重用既有查價及解析邏輯。Worker 預設不啟用外部查價。
+- `backend.alerts` 使用 `domain_models` 與 `price_rules` 比較相同口徑的觀測。事件保存觸發原因及基準，各管道分別記錄投遞結果。送達後若來不及落盤，重試可能重送。詳見[提醒與重試](alerts.md)。
+- 根目錄的 `scraper.py` 和 `run_schedule.py` 保留單航線 CLI。常駐部署使用 `backend.cli` 入隊。舊 CLI 若仍須使用，務必依[共用設定](detail.md)指定同一資料目錄、系統時區和執行帳號，避免各自計算用量。
+
+## 從舊版轉移
+
+1. 停止舊排程與查詢，限制備份的讀取權限。使用現行版本的乾淨 checkout。從舊 GUI 遷移時，請勿啟動或匯入歷史憑證模組。無須提供 Cookie、瀏覽器請求或第三方轉換結果。
+2. 依[部署指引](deploy.md)初始化資料庫並設定新管理密碼，先保持 Worker 停止。透過[介面](web.md)建立任務，或依[管理命令](worker.md)使用 `add --legacy` 從可信的本機 Python 檔案提取字面量。請檢查實際日期、航線、來源和金額，動態運算的設定請手動重建。匯入任務預設啟用。
+3. 依[資料維護文件](maintenance.md)選擇是否匯入能確認航線與來源的舊送達基線。使用同一帳本保留當日用量及拒絕狀態。另行設定已輪換的通知憑證。確認准許的資料來源後再啟動 Worker。
+4. 檢查最近一次執行、下次排程與通知狀態。切換期間避免讓舊排程和新 Worker 重複監控同一航線。
+
+## 維護者檢查
+
+在 repo 根目錄執行 `python3 scripts/check_tracked_files.py`。此檢查只讀 Git 索引中的檔名，可找出已追蹤的常見設定、資料庫、舊憑證檔及 Python 編譯產物。它無法偵測其他檔案內的秘密或證明歷史憑證已撤銷。
+
+擁有者應核對舊憑證、備份、封存 tag 和既有 checkout，確認涉及的服務已撤銷或輪換憑證，並限制舊副本存取。在 GitHub 功能及權限允許時，啟用 secret scanning、push protection，並設定主分支規則要求 CI 通過。請勿將原值、截圖或含密碼的報錯貼到 issue。
