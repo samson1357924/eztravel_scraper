@@ -1,0 +1,134 @@
+"""SQLAlchemy Core tables for the single-host monitor."""
+
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    CheckConstraint,
+    Column,
+    ForeignKey,
+    Index,
+    Integer,
+    MetaData,
+    Table,
+    Text,
+    UniqueConstraint,
+    text,
+)
+
+metadata = MetaData()
+
+monitor_tasks = Table(
+    "monitor_tasks",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("version", Integer, nullable=False),
+    Column("spec", JSON, nullable=False),
+    Column("next_run_at", Text, index=True),
+    Column("created_at", Text, nullable=False),
+    Column("updated_at", Text, nullable=False),
+    Column("deleted", Boolean, nullable=False, default=False),
+)
+
+runs = Table(
+    "runs",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("task_id", ForeignKey("monitor_tasks.id"), nullable=False),
+    Column("task_version", Integer, nullable=False),
+    Column("snapshot", JSON, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("trigger", Text, nullable=False),
+    Column("created_at", Text, nullable=False),
+    Column("started_at", Text),
+    Column("finished_at", Text),
+    Column("cancel_requested", Boolean, nullable=False, default=False),
+    Column("completed", Integer, nullable=False, default=0),
+    Column("planned", Integer, nullable=False, default=0),
+    Column("requests", Integer, nullable=False, default=0),
+    Column("error", Text),
+    CheckConstraint("0 <= completed AND completed <= planned AND requests >= 0"),
+    Index("task_runs", "task_id", "created_at"),
+    Index("queue", "status", "created_at"),
+    Index(
+        "active_task",
+        "task_id",
+        unique=True,
+        sqlite_where=text("status IN ('queued', 'running')"),
+    ),
+    Index(
+        "single_worker", "status", unique=True, sqlite_where=text("status = 'running'")
+    ),
+)
+
+price_observations = Table(
+    "price_observations",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("run_id", ForeignKey("runs.id"), nullable=False),
+    Column("task_id", ForeignKey("monitor_tasks.id"), nullable=False),
+    Column("origin", Text, nullable=False),
+    Column("destination", Text, nullable=False),
+    Column("source", Text, nullable=False),
+    Column("mode", Text, nullable=False),
+    Column("departure_date", Text, nullable=False),
+    Column("observed_at", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("complete", Boolean, nullable=False),
+    Column("verified", Boolean, nullable=False),
+    Column("price_minor", Integer),
+    Column("currency", Text, nullable=False),
+    CheckConstraint(
+        "(status = 'price' AND typeof(price_minor) = 'integer' AND price_minor > 0) OR "
+        "(status <> 'price' AND price_minor IS NULL)"
+    ),
+    UniqueConstraint("run_id", "source", "departure_date"),
+    Index("price_history", "task_id", "departure_date", "observed_at"),
+    Index("latest_prices", "task_id", "observed_at"),
+)
+
+worker_state = Table(
+    "worker_state",
+    metadata,
+    Column("id", Integer, primary_key=True),
+    Column("heartbeat_at", Text, nullable=False),
+)
+
+notification_events = Table(
+    "notification_events",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("task_id", ForeignKey("monitor_tasks.id"), nullable=False),
+    Column("run_id", ForeignKey("runs.id"), nullable=False),
+    Column("rule", Text, nullable=False),
+    Column("dedupe_key", Text, unique=True, nullable=False),
+    Column("payload", JSON, nullable=False),
+    Column("created_at", Text, nullable=False),
+    Index("task_events", "task_id", "created_at"),
+)
+
+deliveries = Table(
+    "deliveries",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("event_id", ForeignKey("notification_events.id"), nullable=False),
+    Column("channel", Text, nullable=False),
+    Column("status", Text, nullable=False),
+    Column("attempts", Integer, nullable=False, default=0),
+    Column("next_attempt_at", Text),
+    Column("updated_at", Text, nullable=False),
+    UniqueConstraint("event_id", "channel"),
+    Index("pending_deliveries", "status", "next_attempt_at"),
+)
+
+legacy_baselines = Table(
+    "legacy_baselines",
+    metadata,
+    Column("task_id", ForeignKey("monitor_tasks.id"), primary_key=True),
+    Column("origin", Text, primary_key=True),
+    Column("destination", Text, primary_key=True),
+    Column("source", Text, primary_key=True),
+    Column("departure_date", Text, primary_key=True),
+    Column("price_minor", Integer, nullable=False),
+    Column("imported_at", Text, nullable=False),
+    CheckConstraint("typeof(price_minor) = 'integer' AND price_minor > 0"),
+)

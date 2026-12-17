@@ -1,0 +1,105 @@
+"""Private local SQLite files, short serialized writes and explicit migrations."""
+
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+import sqlite3
+from typing import Iterator
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy import Connection, create_engine, event, select
+from sqlalchemy.pool import NullPool
+
+from .schema import monitor_tasks as tasks
+
+
+def utc(value: datetime) -> str:
+    if value.utcoffset() is None:
+        raise ValueError("expected timezone-aware datetime")
+    return value.astimezone(UTC).isoformat()
+
+
+class Database:
+    def __init__(self, path: Path):
+        self.path = Path(path).absolute()
+        if self.path.is_symlink() or not self.path.is_file():
+            raise ValueError("expected migrated local SQLite file")
+        if self.path.parent.stat().st_mode & 0o077 or self.path.stat().st_mode & 0o077:
+            raise PermissionError("database and its parent must be private")
+        self.engine = create_engine(
+            "sqlite://",
+            poolclass=NullPool,
+            creator=lambda: sqlite3.connect(
+                self.path.as_uri() + "?mode=rw", uri=True, timeout=3
+            ),
+            hide_parameters=True,
+        )
+        event.listen(self.engine, "connect", _foreign_keys)
+
+    @contextmanager
+    def write(self) -> Iterator[Connection]:
+        with self.engine.begin() as conn:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+            yield conn
+
+
+def _foreign_keys(connection, _record):
+    connection.execute("PRAGMA foreign_keys=ON")
+
+
+def migrate(path: Path, revision: str = "head") -> None:
+    """Single deployment step, never called on API or worker startup."""
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.parent.stat().st_mode & 0o077:
+        raise PermissionError("database parent must be private")
+    if not path.exists():
+        path.touch(mode=0o600, exist_ok=False)
+    db = Database(path)
+    with db.engine.connect() as conn:
+        if conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() != "wal":
+            raise RuntimeError("local WAL support required")
+    config = Config()
+    config.set_main_option(
+        "script_location",
+        str(Path(__file__).resolve().parents[1] / "migrations").replace("%", "%%"),
+    )
+    with db.write() as conn:
+        config.attributes["connection"] = conn
+        command.upgrade(config, revision)
+
+
+class Conflict(Exception):
+    """Stale version, invalid state transition or another active worker."""
+
+
+class NotFound(Exception):
+    """No matching resource."""
+
+
+def _page(conn, query, limit, offset):
+    if (
+        type(limit) is not int
+        or type(offset) is not int
+        or not (1 <= limit <= 500 and offset >= 0)
+    ):
+        raise ValueError("expected limit 1..500 and nonnegative offset")
+    return [
+        dict(row) for row in conn.execute(query.limit(limit).offset(offset)).mappings()
+    ]
+
+
+_UNSET = object()
+
+
+def _get(conn, table, key, version=_UNSET):
+    query = select(table).where(table.c.id == key)
+    if table is tasks:
+        query = query.where(~tasks.c.deleted)
+    row = conn.execute(query).mappings().first()
+    if not row:
+        raise NotFound("resource not found")
+    if version is not _UNSET and (type(version) is not int or version != row["version"]):
+        raise Conflict("stale task version")
+    return dict(row)

@@ -1,0 +1,4 @@
+# Optional monitor service on CPython 3.12. Install alongside requirements.lock.txt.
+SQLAlchemy>=2.0.59,<2.1
+alembic>=1.20.1,<2
+pydantic>=2.14.4,<3

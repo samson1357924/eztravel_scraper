@@ -1,0 +1,215 @@
+"""Offline calendar exports. This module never fetches flight details or performs HTTP."""
+
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+import os
+import re
+import stat
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class Criteria(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    origin: str = Field(pattern=r"^[A-Z]{3,4}$")
+    destination: str = Field(pattern=r"^[A-Z]{3,4}$")
+    journey: Literal["oneway"] = "oneway"
+    cabin: Literal["Any"] = "Any"
+    adults: Literal[1] = 1
+    source: Literal["EzTravel"] = "EzTravel"
+
+    @field_validator("adults", mode="before")
+    @classmethod
+    def strict_adults(cls, value):
+        if type(value) is not int or value != 1:
+            raise ValueError("adults must be integer 1")
+        return value
+
+
+def iso_date(value):
+    if (
+        type(value) is date
+        or isinstance(value, str)
+        and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)
+    ):
+        return value
+    raise ValueError("date must be YYYY-MM-DD")
+
+
+class Day(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    date: date
+    status: Literal["price", "sold_out", "blank", "not_loaded", "error"]
+    price_minor: int | None = Field(default=None, strict=True, gt=0, le=2147483647)
+
+    _validate_date = field_validator("date", mode="before")(iso_date)
+
+    @model_validator(mode="after")
+    def validate_price(self):
+        if (self.status == "price") != (self.price_minor is not None):
+            raise ValueError("only price status has a positive price_minor")
+        return self
+
+
+class Export(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    criteria: Criteria
+    first_month: date
+    observed_at: datetime
+    currency: Literal["TWD"]
+    verified: bool = Field(strict=True)
+    days: tuple[Day, ...]
+
+    _validate_date = field_validator("first_month", mode="before")(iso_date)
+
+    @field_validator("first_month")
+    @classmethod
+    def month_start(cls, value):
+        if value.day != 1:
+            raise ValueError("first_month must be the first day of a month")
+        return value
+
+    @field_validator("observed_at")
+    @classmethod
+    def aware(cls, value):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError("observed_at must include a timezone")
+        return value.astimezone(timezone.utc)
+
+    @model_validator(mode="after")
+    def validate_days(self):
+        end = advance_month(self.first_month, 2)
+        dates = [d.date for d in self.days]
+        if len(set(dates)) != len(dates) or any(
+            not self.first_month <= d < end for d in dates
+        ):
+            raise ValueError("days must be unique and inside the visible window")
+        return self
+
+
+def advance_month(month: date, count: int) -> date:
+    index = month.year * 12 + month.month - 1 + count
+    if index // 12 > 9999:
+        raise ValueError("window exceeds supported dates")
+    return date(index // 12, index % 12 + 1, 1)
+
+
+def plan(start: date, end: date) -> list[date]:
+    """First months of the minimum non-overlapping two-month windows."""
+    if end < start:
+        raise ValueError("end precedes start")
+    month = start.replace(day=1)
+    result = []
+    while month <= end:
+        result.append(month)
+        if month.year == 9999 and month.month >= 11:
+            break
+        month = advance_month(month, 2)
+    return result
+
+
+@dataclass(frozen=True)
+class Result:
+    date: date
+    status: str
+    price_minor: int | None = None
+    observed_at: datetime | None = None
+    currency: str | None = None
+    verified: bool | None = None
+    semantic: str = "calendar_reference"
+
+
+class OfflineCalendar:
+    """Import only explicitly named JSON files directly inside a private directory."""
+
+    def __init__(self, private_dir: Path, max_age: timedelta):
+        if max_age <= timedelta(0):
+            raise ValueError("max_age must be positive")
+        directory = Path(private_dir)
+        if directory.is_symlink():
+            raise ValueError("private directory must not be a symlink")
+        self.private_dir = directory.resolve()
+        self._check_directory()
+        self.max_age = max_age
+        self._cache: dict[tuple[Criteria, date], Export] = {}
+
+    def _check_directory(self):
+        info = self.private_dir.stat()
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
+            raise ValueError(
+                "private directory must be owned by the user and inaccessible to group/others"
+            )
+
+    def import_file(self, filename: str, now: datetime | None = None) -> Export:
+        if Path(filename).name != filename or not filename.endswith(".json"):
+            raise ValueError("expected a JSON filename in the private directory")
+        self._check_directory()
+        path = self.private_dir / filename
+        if path.is_symlink() or path.resolve().parent != self.private_dir:
+            raise ValueError("file must be inside the private directory")
+        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 2_000_000:
+                raise ValueError("export must be a regular file under 2 MB")
+            data = stream.read(2_000_001)
+            if len(data) > 2_000_000:
+                raise ValueError("export exceeds 2 MB")
+        export = Export.model_validate_json(data)
+        now = now or datetime.now(timezone.utc)
+        if now.tzinfo is None or now.utcoffset() is None or export.observed_at > now:
+            raise ValueError(
+                "now must be aware and observation must not be in the future"
+            )
+        key = (export.criteria, export.first_month)
+        previous = self._cache.get(key)
+        if previous is None or export.observed_at > previous.observed_at:
+            self._cache[key] = export
+        return export
+
+    def query(
+        self, criteria: Criteria, start: date, end: date, now: datetime
+    ) -> list[Result]:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        if end < start:
+            raise ValueError("end precedes start")
+        results = []
+        current = start
+        while current <= end:
+            candidates = [
+                e
+                for (c, m), e in self._cache.items()
+                if c == criteria and m <= current < advance_month(m, 2)
+            ]
+            valid = [
+                e
+                for e in candidates
+                if timedelta(0) <= now - e.observed_at <= self.max_age
+            ]
+            if valid:
+                export = max(valid, key=lambda e: e.observed_at)
+                day = next((d for d in export.days if d.date == current), None)
+                results.append(
+                    Result(
+                        current,
+                        day.status if day else "missing",
+                        day.price_minor if day else None,
+                        export.observed_at,
+                        export.currency,
+                        export.verified,
+                    )
+                )
+            else:
+                results.append(Result(current, "stale" if candidates else "missing"))
+            if current == end:
+                break
+            current += timedelta(days=1)
+        return results

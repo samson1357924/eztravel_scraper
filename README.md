@@ -21,6 +21,21 @@
 
 > Python 版本：最低需求 3.10+，已測試於 3.15；建議使用仍在維護期內的 Python 版本。
 
+## 自架監控服務（V3，選用）
+
+既有單次及排程 CLI 沿用下方安裝方式。V3 採獨立的 Linux、Python 3.12 環境，使用本機磁碟上的 SQLite 與 WAL。請勿放在 NFS 或多主機共用目錄。安裝與升級前先閱讀[資料庫維護與安全遷移](docs/maintenance.md)，並在停止服務、完成備份後只執行一次 migration。
+
+```sh
+python3.12 -m venv .venv
+. .venv/bin/activate
+python -m pip install --require-hashes -r requirements.lock.txt -r requirements-v3.lock.txt
+python -m backend.maintenance migrate monitor-data/monitor.sqlite3
+```
+
+[任務、佇列與觀測資料](docs/store.md)按來源保存所有有效觀測，包括高於門檻的票價。資料庫中的 TWD 金額為新台幣百分之一元整數。查詢日曆會依任務目前航線和來源分開列出最近一次查詢狀態及完整資料的歷史低價。失敗與缺漏不填零，也不以舊價格冒充現價。日曆模式只讀取[獲准匯出的雙月資料](docs/calendar.md)，不連線推測未公開的日曆端點。
+
+開發環境另安裝 `python -m pip install --require-hashes -r requirements-dev.lock.txt`，以 `python -m pytest v3_tests -q` 驗證資料層與日曆。本機預設 `python -m pytest` 保留 CLI 測試集，CI 會分別執行兩組。重新產生 V3 依賴鎖的命令位於 `requirements-v3.lock.txt` 開頭，更新後須在乾淨環境以 `python scripts/check_lock.py --manifest requirements-v3.txt --lock requirements-v3.lock.txt` 驗證。
+
 ## 🚀 主要功能
 
 - **自動監控**：支援設定日期範圍與起降城市，自動抓取票價（直營 + 聯營兩種來源合併取價）

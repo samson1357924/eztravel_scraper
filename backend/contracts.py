@@ -1,0 +1,115 @@
+"""Immutable task configuration shared by API, store and worker."""
+
+from datetime import date, datetime, timedelta
+from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+class TaskSpec(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    name: str = Field(min_length=1, max_length=200)
+    origin: str = Field(pattern=r"^[A-Z]{3,4}$")
+    destination: str = Field(pattern=r"^[A-Z]{3,4}$")
+    enabled: bool = Field(default=True, strict=True)
+    mode: Literal["detail", "calendar"] = "detail"
+    start_date: date | None = None
+    end_date: date | None = None
+    rolling_days: int | None = Field(default=None, ge=1, le=366, strict=True)
+    timezone: str = "Asia/Taipei"
+    interval_minutes: int = Field(default=60, ge=60, le=525600, strict=True)
+    sources: tuple[Literal["Ct", "EzTravel"], ...] = ("Ct", "EzTravel")
+    target_price_minor: int | None = Field(
+        default=None, gt=0, le=2147483647, strict=True
+    )
+    history_low: bool = Field(default=False, strict=True)
+    relative_drop_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
+    rearm_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
+    cooldown_minutes: int = Field(default=0, ge=0, le=525600, strict=True)
+    notify_first: bool = Field(default=False, strict=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def calendar_default_source(cls, value):
+        if (
+            isinstance(value, dict)
+            and value.get("mode") == "calendar"
+            and "sources" not in value
+        ):
+            return {**value, "sources": ("EzTravel",)}
+        return value
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def strip_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("start_date", "end_date", mode="before")
+    @classmethod
+    def validate_date(cls, value):
+        import re
+
+        if value is not None and (
+            isinstance(value, datetime)
+            or not (
+                type(value) is date
+                or isinstance(value, str)
+                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)
+            )
+        ):
+            raise ValueError("date must be YYYY-MM-DD")
+        return value
+
+    @model_validator(mode="after")
+    def validate_task(self):
+        if not (
+            (
+                self.rolling_days is not None
+                and self.start_date is None
+                and self.end_date is None
+            )
+            or (
+                self.rolling_days is None
+                and self.start_date is not None
+                and self.end_date is not None
+            )
+        ):
+            raise ValueError(
+                "provide either rolling_days or both start_date and end_date"
+            )
+        if self.start_date and self.end_date and self.start_date > self.end_date:
+            raise ValueError("start_date must not be after end_date")
+        limit = 62 if self.mode == "detail" else 366
+        if (
+            self.rolling_days is not None
+            and self.rolling_days > limit
+            or self.start_date
+            and self.end_date
+            and (self.end_date - self.start_date).days + 1 > limit
+        ):
+            raise ValueError("date range exceeds mode limit")
+        if self.mode == "calendar" and self.sources != ("EzTravel",):
+            raise ValueError("calendar supports only EzTravel")
+        if not self.sources or len(set(self.sources)) != len(self.sources):
+            raise ValueError("sources must be nonempty and unique")
+        if self.origin == self.destination:
+            raise ValueError("origin and destination must differ")
+        try:
+            ZoneInfo(self.timezone)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError("invalid timezone") from exc
+        return self
+
+    def dates(self, now: datetime) -> tuple[date, date]:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        if self.rolling_days is not None:
+            start = now.astimezone(ZoneInfo(self.timezone)).date()
+            try:
+                return start, start + timedelta(days=self.rolling_days - 1)
+            except OverflowError as exc:
+                raise ValueError("date range exceeds supported dates") from exc
+        assert self.start_date is not None and self.end_date is not None
+        return self.start_date, self.end_date

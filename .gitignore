@@ -169,3 +169,11 @@ Thumbs.db
 desktop.ini
 .idea/
 .vscode/
+
+# Private monitor data, calendar imports, SQLite snapshots and sidecars
+/monitor-data/
+/monitor-backups/
+*.sqlite3.backup*
+*.sqlite3.bak*
+*.db.backup*
+*.db.bak*

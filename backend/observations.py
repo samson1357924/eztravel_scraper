@@ -1,0 +1,277 @@
+"""Observation history and the durable notification outbox. No provider I/O."""
+
+from datetime import date, datetime
+from hashlib import sha256
+import json
+from uuid import uuid4
+
+from sqlalchemy import select
+
+from .contracts import TaskSpec
+from .database import Database, utc, Conflict, _get, _page
+from .schema import (
+    deliveries,
+    notification_events as events,
+    price_observations as prices,
+    runs,
+)
+
+PRICE_STATES = {
+    "price",
+    "sold_out",
+    "blank",
+    "not_loaded",
+    "missing",
+    "error",
+    "stale",
+    "unknown",
+}
+RULES = {
+    "target",
+    "history_low",
+    "relative_drop",
+    "rearm",
+    "first",
+    "range_lowest",
+    "summary",
+}
+CHANNELS = {"line", "telegram", "email"}
+
+
+def _positive(value):
+    return type(value) is int and 0 < value < 2**63
+
+
+def _day(value):
+    if type(value) is not date:
+        raise ValueError("expected departure date")
+    return value.isoformat()
+
+
+class Observations(Database):
+    def record_price(
+        self,
+        run_id,
+        departure_date: date,
+        source,
+        observed_at: datetime,
+        status,
+        price_minor=None,
+        *,
+        currency="TWD",
+        complete=True,
+        verified=False,
+    ):
+        if status not in PRICE_STATES or currency != "TWD":
+            raise ValueError("invalid price status or currency")
+        if (
+            status == "price"
+            and not _positive(price_minor)
+            or status != "price"
+            and price_minor is not None
+        ):
+            raise ValueError("only prices have a positive integer amount")
+        if type(complete) is not bool or type(verified) is not bool:
+            raise ValueError("expected boolean flags")
+        day = _day(departure_date)
+        with self.write() as conn:
+            run = _get(conn, runs, run_id)
+            if run["status"] != "running":
+                raise Conflict("run is not active")
+            spec = TaskSpec.model_validate(run["snapshot"])
+            start, end = spec.dates(datetime.fromisoformat(run["created_at"]))
+            if source not in spec.sources or not start <= departure_date <= end:
+                raise ValueError("observation outside run snapshot")
+            values = dict(
+                run_id=run_id,
+                task_id=run["task_id"],
+                origin=spec.origin,
+                destination=spec.destination,
+                source=source,
+                mode=spec.mode,
+                departure_date=day,
+                observed_at=utc(observed_at),
+                status=status,
+                price_minor=price_minor,
+                currency=currency,
+                complete=complete,
+                verified=verified,
+            )
+            old = (
+                conn.execute(
+                    select(prices).where(
+                        prices.c.run_id == run_id,
+                        prices.c.source == source,
+                        prices.c.departure_date == day,
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if old:
+                if any(old[k] != v for k, v in values.items()):
+                    raise Conflict("observation already recorded")
+                return dict(old)
+            row = dict(id=uuid4().hex, **values)
+            conn.execute(prices.insert().values(row))
+            return row
+
+    def list_prices(
+        self,
+        task_id,
+        start=None,
+        end=None,
+        *,
+        source=None,
+        mode=None,
+        currency=None,
+        run_id=None,
+        origin=None,
+        destination=None,
+        limit=50,
+        offset=0,
+    ):
+        p = prices.c
+        query = (
+            select(prices)
+            .where(p.task_id == task_id)
+            .order_by(p.observed_at.desc(), p.id)
+        )
+        if start is not None:
+            query = query.where(p.departure_date >= _day(start))
+        if end is not None:
+            query = query.where(p.departure_date <= _day(end))
+        if start is not None and end is not None and start > end:
+            raise ValueError("invalid date range")
+        for column, value in (
+            (p.source, source),
+            (p.mode, mode),
+            (p.currency, currency),
+            (p.run_id, run_id),
+            (p.origin, origin),
+            (p.destination, destination),
+        ):
+            if value is not None:
+                query = query.where(column == value)
+        with self.engine.connect() as conn:
+            return _page(conn, query, limit, offset)
+
+    def queue_event(
+        self, observation_id, rules, channels, now, *, baseline_minor=None, generation=0
+    ):
+        """One event per price and re-arm generation, with one row per channel."""
+        rules, channels = set(rules), set(channels)
+        if not rules or not rules <= RULES or not channels or not channels <= CHANNELS:
+            raise ValueError("invalid rules or channels")
+        if baseline_minor is not None and not _positive(baseline_minor):
+            raise ValueError("invalid comparison price")
+        if type(generation) is not int or generation < 0:
+            raise ValueError("invalid rearm generation")
+        stamp = utc(now)
+        with self.write() as conn:
+            row = _get(conn, prices, observation_id)
+            if row["status"] != "price" or not row["complete"]:
+                raise Conflict("expected complete price")
+            run = _get(conn, runs, row["run_id"])
+            if run["cancel_requested"] or run["status"] not in ("succeeded", "partial"):
+                raise Conflict("run not eligible for notification")
+            dimensions = {
+                k: row[k]
+                for k in (
+                    "task_id",
+                    "origin",
+                    "destination",
+                    "departure_date",
+                    "mode",
+                    "source",
+                    "currency",
+                    "price_minor",
+                )
+            }
+            dimensions.update(generation=generation, version=1)
+            key = sha256(json.dumps(dimensions, sort_keys=True).encode()).hexdigest()
+            old = (
+                conn.execute(select(events).where(events.c.dedupe_key == key))
+                .mappings()
+                .first()
+            )
+            if old:
+                return dict(old)
+            event = dict(
+                id=uuid4().hex,
+                task_id=row["task_id"],
+                run_id=row["run_id"],
+                rule=",".join(sorted(rules)),
+                dedupe_key=key,
+                created_at=stamp,
+                payload=dict(
+                    **dimensions,
+                    reasons=sorted(rules),
+                    observed_at=row["observed_at"],
+                    verified=row["verified"],
+                    baseline_minor=baseline_minor,
+                    task_version=run["task_version"],
+                ),
+            )
+            conn.execute(events.insert().values(event))
+            conn.execute(
+                deliveries.insert(),
+                [
+                    dict(
+                        id=uuid4().hex,
+                        event_id=event["id"],
+                        channel=ch,
+                        status="pending",
+                        updated_at=stamp,
+                        next_attempt_at=stamp,
+                    )
+                    for ch in sorted(channels)
+                ],
+            )
+            return event
+
+    def list_events(self, task_id, limit=50, offset=0):
+        query = (
+            select(events)
+            .where(events.c.task_id == task_id)
+            .order_by(events.c.created_at.desc(), events.c.id)
+        )
+        with self.engine.connect() as conn:
+            return _page(conn, query, limit, offset)
+
+    def list_deliveries(self, event_id):
+        query = (
+            select(deliveries)
+            .where(deliveries.c.event_id == event_id)
+            .order_by(deliveries.c.channel)
+        )
+        with self.engine.connect() as conn:
+            return [dict(row) for row in conn.execute(query).mappings()]
+
+    def record_delivery(self, delivery_id, status, now, *, retry_at=None):
+        if status not in ("sent", "failed", "retry") or (status == "retry") != (
+            retry_at is not None
+        ):
+            raise ValueError("invalid delivery result")
+        stamp = utc(now)
+        retry = utc(retry_at) if retry_at else None
+        if retry and retry <= stamp:
+            raise ValueError("retry must be in the future")
+        with self.write() as conn:
+            row = _get(conn, deliveries, delivery_id)
+            if (
+                row["status"] not in ("pending", "retry")
+                or row["next_attempt_at"] > stamp
+            ):
+                raise Conflict("delivery is not due")
+            conn.execute(
+                deliveries.update()
+                .where(deliveries.c.id == delivery_id)
+                .values(
+                    status=status,
+                    attempts=row["attempts"] + 1,
+                    updated_at=stamp,
+                    next_attempt_at=retry,
+                )
+            )
+            return _get(conn, deliveries, delivery_id)
