@@ -40,6 +40,8 @@ import codecs
 import io
 import json
 import math
+import re
+from datetime import date
 import os
 import stat
 import tempfile
@@ -632,6 +634,32 @@ def load_private_json(path, expected_version):
         raise SettingsError('config.json 無法確認版本')
     raw = _load_json_raw(path, expected_version=expected_version)
     settings = Settings(**raw, source='json')
+    # Validate runnable CLI settings here, before caching or starting a scheduler.
+    # Generic settings readers still support incomplete templates for migration.
+    for key in ('START_DATE', 'END_DATE', 'FROM_CITY', 'TO_CITY', 'TARGET_PRICE'):
+        if key not in raw:
+            raise SettingsError(f'config.json 缺少必要欄位 {key}')
+    for key in ('START_DATE', 'END_DATE'):
+        value = getattr(settings, key)
+        try:
+            if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+                raise ValueError
+            date.fromisoformat(value)
+        except (TypeError, ValueError):
+            raise SettingsError(f'config.json {key} 須為有效的 YYYY-MM-DD') from None
+    if settings.START_DATE > settings.END_DATE:
+        raise SettingsError('config.json START_DATE 不可晚於 END_DATE')
+    if not settings.TARGET_PRICE or settings.TARGET_PRICE <= 0:
+        raise SettingsError('config.json TARGET_PRICE 必須大於零')
+    for key in ('FROM_CITY', 'TO_CITY'):
+        if not re.fullmatch(r'[A-Z]{3,4}', getattr(settings, key)):
+            raise SettingsError(f'config.json {key} 須為 3 至 4 個大寫英文字母')
+    if settings.FROM_CITY == settings.TO_CITY:
+        raise SettingsError('config.json FROM_CITY 和 TO_CITY 須不同')
+    sources = settings.RESOURCE_TYPES
+    if (not sources or len(set(sources)) != len(sources)
+            or any(name not in ('Ct', 'EzTravel') for name in sources)):
+        raise SettingsError('config.json RESOURCE_TYPES 須為非空、不重複的 Ct 或 EzTravel 清單')
     if private_json_version(path) != expected_version:
         raise SettingsError('config.json 讀取期間已變更')
     return settings

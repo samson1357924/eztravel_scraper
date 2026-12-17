@@ -9,6 +9,7 @@ import pytest
 from cli_fixture import copy_cli
 
 SETTINGS = {
+    'FROM_CITY': 'TPE', 'TO_CITY': 'KIX',
     'START_DATE': '2026-01-01', 'END_DATE': '2026-01-30',
     'TARGET_PRICE': 1234, 'SCHEDULE_INTERVAL_MINUTES': 17,
     'RESOURCE_TYPES': ['Ct'], 'REQUEST_DELAY_SECONDS': 0.7,
@@ -116,7 +117,7 @@ assert scraper.main() == scraper.EXIT_CONFIG_ERROR
     assert 'config.py' in result.stdout + result.stderr
 
 
-@pytest.mark.parametrize('kind', ['unreadable', 'missing_target'])
+@pytest.mark.parametrize('kind', ['unreadable', 'broken_symlink'])
 def test_unavailable_json_never_falls_back_to_executable_config(app, kind):
     path = app / 'config.json'
     if kind == 'unreadable':
@@ -127,13 +128,69 @@ def test_unavailable_json_never_falls_back_to_executable_config(app, kind):
         result = run(app, f'import {module}; raise SystemExit({module}.initialize_cli())' if module == 'run_schedule'
                      else 'import scraper; raise SystemExit(scraper.main())')
         assert result.returncode == 1, result.stdout + result.stderr
+        assert 'config.json' in result.stderr and 'Traceback' not in result.stderr
         assert not (app / 'legacy-executed').exists()
 
 
-def test_missing_required_fields_fail_scraper(app):
-    write_json(app, {'TARGET_PRICE': 100})
-    result = run(app, 'import scraper; raise SystemExit(scraper.main())')
-    assert result.returncode == 1
+def test_missing_required_fields_fail_both_entrypoints(app):
+    for name in ('START_DATE', 'END_DATE', 'TARGET_PRICE', 'FROM_CITY', 'TO_CITY'):
+        write_json(app, {k: v for k, v in SETTINGS.items() if k != name})
+        result = run(app, """
+import scraper, run_schedule
+assert scraper.main() == 1
+assert run_schedule.initialize_cli() == 1
+""")
+        assert result.returncode == 0, result.stderr
+        assert result.stderr.count(name) == 2
+        assert not (app / 'schedule.log').exists()
+        assert not (app / 'legacy-executed').exists()
+
+
+def test_json_rejects_invalid_query_without_silent_normalization(app):
+    write_json(app, SETTINGS)
+    result = run(app, """
+import json, os
+import scraper, run_schedule
+from pathlib import Path
+p = Path('config.json')
+valid = json.loads(p.read_text())
+for change in ([dict(RESOURCE_TYPES=v) for v in ([], [''], ['Ct', ' '], ['Ct', 'Ct'], ['OTHER'])]
+               + [dict(TARGET_PRICE=0), dict(FROM_CITY=''), dict(TO_CITY='TPE'),
+                  dict(START_DATE='2026-02-30'), dict(END_DATE='2025-01-01')]):
+    q = Path('next.json')
+    q.write_text(json.dumps(valid | change))
+    q.chmod(0o600)
+    os.replace(q, p)
+    assert scraper.main() == 1
+    assert run_schedule.initialize_cli() == 1
+""")
+    assert result.returncode == 0, result.stderr
+    assert 'OTHER' not in result.stderr
+    assert not (app / 'schedule.log').exists()
+    assert not (app / 'legacy-executed').exists()
+
+
+def test_script_link_selects_real_config_and_rechecks_json_before_send(app):
+    write_json(app, SETTINGS | dict(LINE_CHANNEL_ACCESS_TOKEN='offline', LINE_USER_ID='U'+'1'*32))
+    result = run(app, """
+from pathlib import Path
+from unittest.mock import patch
+import notification_util, scraper, sanitize_util
+link = Path('alias/scraper.py')
+link.parent.mkdir()
+link.symlink_to(Path('scraper.py').resolve())
+link.with_name('config.json').write_text('invalid')
+assert sanitize_util.startup_config(link).TARGET_PRICE == 1234
+original = notification_util._send_line
+def replace(*args, **kwargs):
+    Path('config.json').unlink()
+    return original(*args, **kwargs)
+with patch.object(notification_util, '_send_line', replace), patch.object(notification_util, '_http_post') as post:
+    assert not scraper.send_notification_text('test')
+    post.assert_not_called()
+assert not Path('config.json').exists()
+""")
+    assert result.returncode == 0, result.stderr
     assert not (app / 'legacy-executed').exists()
 
 
