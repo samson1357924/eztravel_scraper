@@ -263,7 +263,8 @@ def test_webhook_set_declining_delete_never_prints_webhook_url():
     assert '已設定' in out
     assert '未繼續查詢' in out
     assert 'webhook 啟用期間無法使用 getUpdates' in out
-    assert '自行填入 config.py' in out
+    assert '自行填入目前使用的設定檔' in out
+    assert 'config.py' not in out
     assert 'chat_id 清單' not in out
     assert FAKE_WEBHOOK_URL not in out
     assert FAKE_WEBHOOK_SECRET not in out
