@@ -61,7 +61,7 @@ def _password_hash(password: str, salt: bytes) -> bytes:
 
 
 @contextmanager
-def _database(data_dir: Path, *, setup: bool = False):
+def _database(data_dir: Path, *, setup: bool = False, timeout: float = 5):
     """Only the local password CLI may create the database."""
     path = data_dir / "web-auth.sqlite3"
     try:
@@ -85,7 +85,7 @@ def _database(data_dir: Path, *, setup: bool = False):
         ):
             raise PermissionError
         with closing(
-            sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True)
+            sqlite3.connect(path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)
         ) as db:
             with db:
                 yield db
@@ -138,7 +138,7 @@ class Auth:
 
     def ready(self) -> bool:
         try:
-            with _database(self.data_dir) as db:
+            with _database(self.data_dir, timeout=1) as db:
                 db.execute("SELECT digest, origin, expires FROM sessions LIMIT 0")
                 db.execute("SELECT occurred FROM failures LIMIT 0")
                 rows = db.execute(

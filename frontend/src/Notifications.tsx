@@ -63,12 +63,12 @@ function ChannelSettings({ item }: { item: Channel }) {
   </li>
 }
 
-function EventRow({ event }: { event: AlertEvent }) {
+export function EventRow({ event }: { event: AlertEvent }) {
   const {payload, deliveries} = event
   return <li className="event">
     <div>
       <Link to={"/tasks/" + event.task_id}>{payload.origin} → {payload.destination}&emsp;{payload.departure_date}</Link>
-      <p className="muted">{stamp(event.created_at, true)} · {payload.source}</p>
+      <p className="muted">{stamp(event.created_at, true)} · {payload.source} · {payload.mode === "calendar" ? "日曆參考價" : "明細票價"} · {payload.verified ? "已驗證" : "未驗證"} · 觀測 {stamp(payload.observed_at, true)} · 任務版本 {payload.task_version}{payload.summary_date && ` · 摘要 ${payload.summary_date}（${payload.summary_count} 筆）`}</p>
     </div>
     <div>
       TWD {money(payload.price_minor)}

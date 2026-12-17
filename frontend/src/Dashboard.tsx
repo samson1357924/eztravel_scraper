@@ -1,8 +1,8 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useParams } from "react-router-dom"
 import { ArrowRight, Pencil, Play, Plus } from "lucide-react"
-import { api, type Task, type TaskListItem } from "./api"
+import { api, type Run, type Task, type TaskListItem } from "./api"
 import { active, addDays, firstDay, intervalLabel, rules, runLabel, stamp, status } from "./format"
 import { Feedback, Pager } from "./ui"
 import TaskEditor, { TaskAction } from "./TaskEditor"
@@ -30,6 +30,11 @@ function TaskList({ tasks, selected }: { tasks: TaskListItem[], selected?: strin
   </ul>
 }
 
+export function PreviousRun({ run, version }: { run: Run, version: number }) {
+  if (run.task_version === version) return null
+  return <p className="warning">以下為舊版本 {run.task_version} 的執行：{run.snapshot.origin} → {run.snapshot.destination} · {run.snapshot.mode === "calendar" ? "日曆參考價" : "明細票價"} · {run.snapshot.sources.join("、")}{active(run) && "；請等待或取消後再執行目前版本。"}</p>
+}
+
 function Detail({ task }: { task: Task }) {
   const { id, spec } = task
   const [editor, setEditor] = useState<Task>()
@@ -41,6 +46,8 @@ function Detail({ task }: { task: Task }) {
     mutationFn: () => api.enqueue(id, task.version),
     onSuccess: () => client.invalidateQueries({queryKey: ["runs"]}),
   })
+  const [, setNow] = useState(Date.now())
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 60000); return () => clearInterval(timer) }, [])
   const start = firstDay(spec)
   const end = spec.end_date ?? (start && addDays(start, (spec.rolling_days ?? 1) - 1))
 
@@ -64,6 +71,7 @@ function Detail({ task }: { task: Task }) {
       </div>
       <div>
         {latest ? <>
+          <PreviousRun run={latest} version={task.version}/>
           <RunStatus run={latest}/>&emsp;{stamp(latest.finished_at ?? latest.created_at)}
           {active(latest) && <>&emsp;進度 {latest.completed} / {latest.planned}</>}&emsp;{latest.requests} 筆請求
         </> : "尚無執行紀錄"}

@@ -432,3 +432,34 @@ def test_detail_guard_is_visible_without_unblocking(client, data):
         health = client.get(API + "/health").json()
         assert health["blocked"]
         assert health["detail_in_flight"] == (marker == "detail_in_flight")
+
+
+def test_readiness_rechecks_monitor_permissions(data):
+    path = data / "monitor.sqlite3"
+    with browser(data) as c:
+        assert c.get("/readyz").status_code == 200
+        path.chmod(0o644)
+        try:
+            assert c.get("/readyz").status_code == 503
+        finally:
+            path.chmod(0o600)
+        assert c.get("/readyz").status_code == 200
+
+
+@pytest.mark.parametrize("filename", ["web-auth.sqlite3", "monitor.sqlite3"])
+def test_readiness_cold_start_missing_file_fails_startup(data, filename):
+    (data / filename).unlink()
+    with pytest.raises(Exception):
+        with browser(data):
+            pass
+    assert not (data / filename).exists()
+
+
+def test_readiness_auth_locked_returns_503(data):
+    with browser(data) as c, closing(sqlite3.connect(data / "web-auth.sqlite3")) as db:
+        db.execute("BEGIN EXCLUSIVE")
+        try:
+            assert c.get("/readyz").status_code == 503
+        finally:
+            db.rollback()
+        assert c.get("/readyz").status_code == 200

@@ -74,7 +74,7 @@ export default function History({task,day,rows,source,revision}: Props) {
     </div>
     <p className="muted mt-2">{day} 出發 · TWD</p>
     <div className="flex flex-wrap gap-x-6 mt-2">
-      {rows.map(row => <span key={row.id}>{row.source} 歷史最低&emsp;{money(row.low_minor)}</span>)}
+      {rows.map(row => <span key={row.id}>{row.source} 歷史最低&emsp;{money(row.low_minor)} · 最新觀測 {stamp(row.observed_at, true)}</span>)}
     </div>
     <Feedback pending={history.isPending} error={history.error}/>
     {data?.length === 0 && <p className="empty">此日期尚無票價紀錄</p>}

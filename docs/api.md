@@ -24,7 +24,7 @@ python -m backend.api --data-dir monitor-data --dist frontend/dist
 - `GET /healthz` 確認 Web 程序能回應，回傳 `{"ok":true}`。
 - `GET /readyz` 檢查監控資料庫的遷移版本、必要表格和欄位，以及登入資料庫與管理員設定。就緒時回傳 HTTP 200 與 `{"ok":true}`，檢查失敗時回傳 HTTP 503 與 `{"ok":false}`。公開回應不含故障細節。
 
-兩項檢查都不會查票或要求 Worker 在線。登入後可透過 `GET /api/v1/health` 查看 Worker 狀態。
+就緒檢查為讀取檢查，不保證資料庫可寫或登入流程可用；必要檔案缺失時冷啟動可能直接失敗而無法回應。兩項檢查都不會查票或要求 Worker 在線。登入後可透過 `GET /api/v1/health` 查看 Worker 狀態。
 
 1. 以同源 `POST /login` 傳送 `{"password":"…"}`。瀏覽器保留 HttpOnly Cookie，應用程式只在記憶體保存回應中的 `csrf`。
 2. 後續同源要求一律攜帶 Cookie。重載頁面可透過 `GET /session` 取得目前的 `csrf`。除登入外，所有寫入操作都須帶 `X-CSRF-Token`。寫入時必須有符合來源的 Origin，瀏覽器會自動送出。
@@ -77,7 +77,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 ## 契約與離線驗證
 
-[OpenAPI JSON](openapi.json) 列出欄位、列舉值及回應。變更後端契約後，在專案根目錄重新產生文件與 TypeScript 型別。測試需安裝 V3 測試依賴，使用臨時 SQLite 與虛構資料。
+[OpenAPI JSON](openapi.json) 以本機模式產生，Cookie 名稱為 `eztravel_session`；HTTPS 部署使用 `__Host-eztravel_session`。規格列出欄位、列舉值及回應。變更後端契約後，在專案根目錄重新產生文件與 TypeScript 型別。測試需安裝 V3 測試依賴，使用臨時 SQLite 與虛構資料。
 
 ```sh
 python -m scripts.export_openapi
