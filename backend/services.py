@@ -7,11 +7,11 @@ import stat
 import request_ledger
 import state_util
 
-from .channels import Channels
+from .channels import Channels, ChannelTestCooldown
 from .history import calendar_rows
 from .store import Conflict, NotFound, Store
 
-__all__ = ["Conflict", "MonitorService", "NotFound"]
+__all__ = ["ChannelTestCooldown", "Conflict", "MonitorService", "NotFound"]
 
 
 def _request_status(data_dir: Path, now: datetime):
@@ -59,6 +59,15 @@ class MonitorService(Store):
 
     def health(self):
         return super().health() | _request_status(self.path.parent, datetime.now(UTC))
+
+    def channel_summary(self):
+        return self.channels.summary()
+
+    def configure_channel(self, channel, enabled, values):
+        self.channels.update(channel, enabled, values)
+
+    def queue_channel_test(self, channel):
+        self.channels.queue_test(channel)
 
     def calendar(self, task_id, start, end, *, version=None):
         self.get_task(task_id, version=version)

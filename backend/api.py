@@ -19,10 +19,8 @@ from starlette.exceptions import HTTPException
 
 from . import dto
 from .auth import Auth, AuthError, validate_bind
-from .calendar import iso_date
-from .channels import ChannelTestCooldown
-from .contracts import TaskSpec
-from .services import Conflict, MonitorService, NotFound
+from .contracts import TaskSpec, iso_date
+from .services import ChannelTestCooldown, Conflict, MonitorService, NotFound
 
 PREFIX = "/api/v1"
 Limit = Annotated[int, Query(ge=1, le=500)]
@@ -306,7 +304,7 @@ def create_app(
 
     @routes.get("/channels", response_model=list[dto.Channel])
     def channels(service: Service):
-        return service.channels.summary()
+        return service.channel_summary()
 
     @routes.put("/channels/{channel}")
     def configure_channel(
@@ -315,12 +313,12 @@ def create_app(
         values = None
         if body.values is not None:
             values = {k: v.get_secret_value() for k, v in body.values.items()}
-        service.channels.update(channel, body.enabled, values)
+        service.configure_channel(channel, body.enabled, values)
         return dto.OK(ok=True)
 
     @routes.post("/channels/{channel}/test")
     def test_channel(channel: dto.ChannelName, service: Service) -> dto.OK:
-        service.channels.queue_test(channel)
+        service.queue_channel_test(channel)
         return dto.OK(ok=True)
 
     app.include_router(routes)

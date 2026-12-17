@@ -1,10 +1,20 @@
 """Immutable task configuration shared by API, store and worker."""
 
 from datetime import date, datetime, timedelta
+import re
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def iso_date(value):
+    """Reject datetime objects and implicit epoch conversions at data boundaries."""
+    if type(value) is date or (
+        isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)
+    ):
+        return value
+    raise ValueError("date must be YYYY-MM-DD")
 
 
 class TaskSpec(BaseModel):
@@ -54,18 +64,7 @@ class TaskSpec(BaseModel):
     @field_validator("start_date", "end_date", mode="before")
     @classmethod
     def validate_date(cls, value):
-        import re
-
-        if value is not None and (
-            isinstance(value, datetime)
-            or not (
-                type(value) is date
-                or isinstance(value, str)
-                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)
-            )
-        ):
-            raise ValueError("date must be YYYY-MM-DD")
-        return value
+        return None if value is None else iso_date(value)
 
     @model_validator(mode="after")
     def validate_task(self):

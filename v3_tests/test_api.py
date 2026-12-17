@@ -57,6 +57,28 @@ def error(response, status):
     assert response.json()["error"].keys() == {"code", "message"}
 
 
+def test_channel_routes_use_application_service(client):
+    class Service:
+        def __init__(self):
+            self.calls = []
+
+        def channel_summary(self):
+            return [{"channel": "line", "configured": False, "enabled": False, "test": None}]
+
+        def configure_channel(self, channel, enabled, values):
+            self.calls.append((channel, enabled, values))
+
+        def queue_channel_test(self, channel):
+            self.calls.append((channel,))
+
+    service = Service()
+    client.app.state.monitor = service
+    assert client.get(API + "/channels").json()[0]["channel"] == "line"
+    assert client.put(API + "/channels/line", json={"enabled": True, "values": {"token": "secret"}}).status_code == 200
+    assert client.post(API + "/channels/line/test").status_code == 200
+    assert service.calls == [("line", True, {"token": "secret"}), ("line",)]
+
+
 @pytest.mark.parametrize(
     "filename, damage",
     [
