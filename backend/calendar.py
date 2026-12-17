@@ -4,6 +4,7 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+import json
 import os
 import re
 import stat
@@ -11,6 +12,10 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from state_util import _object_pairs_no_duplicates
+
+from .contracts import iso_date
 
 
 class Criteria(BaseModel):
@@ -28,16 +33,6 @@ class Criteria(BaseModel):
         if type(value) is not int or value != 1:
             raise ValueError("adults must be integer 1")
         return value
-
-
-def iso_date(value):
-    if (
-        type(value) is date
-        or isinstance(value, str)
-        and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)
-    ):
-        return value
-    raise ValueError("date must be YYYY-MM-DD")
 
 
 class Day(BaseModel):
@@ -66,6 +61,56 @@ class Export(BaseModel):
 
     _validate_date = field_validator("first_month", mode="before")(iso_date)
 
+    @classmethod
+    def from_bytes(cls, data: bytes) -> "Export":
+        # A duplicate price or route must never be silently resolved by key order.
+        try:
+            payload = json.loads(
+                data.decode("utf-8"), object_pairs_hook=_object_pairs_no_duplicates
+            )
+        except RecursionError:
+            raise ValueError("export is nested too deeply") from None
+        return cls.model_validate(payload)
+
+    @model_validator(mode="before")
+    @classmethod
+    def displayed_days(cls, value):
+        """Optional transcription of a TWD per-adult date picker, never verified."""
+        if not isinstance(value, dict) or not isinstance(
+            value.get("days"), (list, tuple)
+        ):
+            return value
+        days = []
+        for row in value["days"]:
+            if not isinstance(row, dict) or "display_twd" not in row:
+                days.append(row)
+                continue
+            if (
+                set(row) != {"date", "display_twd"}
+                or value.get("verified") is not False
+            ):
+                raise ValueError("display rows require date only and verified=false")
+            label = row["display_twd"]
+            if not isinstance(label, str):
+                raise ValueError("expected a displayed TWD string")
+            label = label.strip()
+            day = {"date": row["date"]}
+            if not label:
+                day["status"] = "blank"
+            elif label == "查價" or re.fullmatch(r"[1-9][0-9]*(?:[.][0-9]+)?萬", label):
+                # A rounded label cannot establish a precise low or trigger an alert.
+                day["status"] = "not_loaded"
+            elif len(label) <= 10 and re.fullmatch(
+                r"[1-9][0-9]*|[1-9][0-9]{0,2}(?:,[0-9]{3})+", label
+            ):
+                day.update(
+                    status="price", price_minor=int(label.replace(",", "")) * 100
+                )
+            else:
+                raise ValueError("unsupported TWD display label")
+            days.append(day)
+        return {**value, "days": days}
+
     @field_validator("first_month")
     @classmethod
     def month_start(cls, value):
@@ -73,12 +118,30 @@ class Export(BaseModel):
             raise ValueError("first_month must be the first day of a month")
         return value
 
+    @field_validator("observed_at", mode="before")
+    @classmethod
+    def timestamp(cls, value):
+        # Pydantic would also accept numbers and numeric strings as UNIX time.
+        if isinstance(value, datetime) or (
+            isinstance(value, str)
+            and re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}"
+                r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:[Zz]|[+-][0-9]{2}:?[0-9]{2})",
+                value,
+            )
+        ):
+            return value
+        raise ValueError("observed_at must be an ISO timestamp with a timezone")
+
     @field_validator("observed_at")
     @classmethod
     def aware(cls, value):
         if value.tzinfo is None or value.utcoffset() is None:
             raise ValueError("observed_at must include a timezone")
-        return value.astimezone(timezone.utc)
+        try:
+            return value.astimezone(timezone.utc)
+        except OverflowError as exc:
+            raise ValueError("observation outside supported dates") from exc
 
     @model_validator(mode="after")
     def validate_days(self):
@@ -98,12 +161,16 @@ def advance_month(month: date, count: int) -> date:
     return date(index // 12, index % 12 + 1, 1)
 
 
-def plan(start: date, end: date) -> list[date]:
-    """First months of the minimum non-overlapping two-month windows."""
+def _check_range(start: date, end: date):
     if end < start:
         raise ValueError("end precedes start")
     if (end - start).days >= 366:
         raise ValueError("range must not exceed 366 days")
+
+
+def plan(start: date, end: date) -> list[date]:
+    """First months of the minimum non-overlapping two-month windows."""
+    _check_range(start, end)
     month = start.replace(day=1)
     result = []
     while month <= end:
@@ -122,6 +189,14 @@ class Result:
     currency: str | None = None
     verified: bool | None = None
     semantic: str = "calendar_reference"
+    criteria: Criteria | None = None
+    first_month: date | None = None
+
+
+@dataclass
+class ScanCounts:
+    files_read: int = 0
+    cache_hits: int = 0
 
 
 def _identity(info: os.stat_result):
@@ -136,19 +211,21 @@ class ExportCache:
     def __init__(self):
         self._entries: OrderedDict[tuple[int, ...], Export] = OrderedDict()
 
-    def read(self, stream, *, cache: bool) -> Export:
+    def read(self, stream, *, cache: bool, counts: ScanCounts) -> Export:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > 2_000_000:
             raise ValueError("export must be a regular file under 2 MB")
         key = _identity(info)
         if cache and key in self._entries:
+            counts.cache_hits += 1
             self._entries.move_to_end(key)
             return self._entries[key]
 
+        counts.files_read += 1
         data = stream.read(2_000_001)
         if len(data) != info.st_size or _identity(os.fstat(stream.fileno())) != key:
             raise ValueError("export changed during read")
-        export = Export.model_validate_json(data)
+        export = Export.from_bytes(data)
         if not cache:
             return export
         self._entries[key] = export
@@ -176,6 +253,7 @@ class OfflineCalendar:
         self._check_directory(self.private_dir.lstat())
         self.max_age = max_age
         self._exports = exports if exports is not None else ExportCache()
+        self.counts = ScanCounts()
         self._cache: dict[tuple[Criteria, date], Export] = {}
 
     def _check_directory(self, info):
@@ -205,6 +283,10 @@ class OfflineCalendar:
     def scan(self, criteria, start, end, now, checkpoint):
         """Build just the overlapping windows, returning the number of unusable files."""
         self._cache.clear()
+        self.counts = ScanCounts()
+        _check_range(start, end)
+        if now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
         windows = {}
         conflicts = set()
         skipped = 0
@@ -254,14 +336,13 @@ class OfflineCalendar:
         return self._retain(self._cache, export)
 
     def _read(self, directory, filename, now, cache):
-        if stat.S_ISLNK(
-            os.stat(filename, dir_fd=directory, follow_symlinks=False).st_mode
-        ):
-            raise ValueError("file must be inside the private directory")
+        info = os.stat(filename, dir_fd=directory, follow_symlinks=False)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("expected a regular file inside the private directory")
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         fd = os.open(filename, flags, dir_fd=directory)
         with os.fdopen(fd, "rb") as stream:
-            export = self._exports.read(stream, cache=cache)
+            export = self._exports.read(stream, cache=cache, counts=self.counts)
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None or now.utcoffset() is None or export.observed_at > now:
             raise ValueError(
@@ -293,38 +374,45 @@ class OfflineCalendar:
     ) -> list[Result]:
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be timezone-aware")
-        if end < start:
-            raise ValueError("end precedes start")
-        if (end - start).days >= 366:
-            raise ValueError("range must not exceed 366 days")
+        _check_range(start, end)
+        # Select once per month, without substituting older observations for
+        # holes in the latest window. Overlapping exports never duplicate a day.
+        selected = {}
+        for (key, month), export in self._cache.items():
+            if key != criteria or export.observed_at > now:
+                continue
+            for covered in (month, advance_month(month, 1)):
+                previous = selected.get(covered)
+                if previous is None or (export.observed_at, month) > (
+                    previous.observed_at,
+                    previous.first_month,
+                ):
+                    selected[covered] = export
+
         results = []
         current = start
         while current <= end:
-            candidates = [
-                e
-                for (c, m), e in self._cache.items()
-                if c == criteria and m <= current < advance_month(m, 2)
-            ]
-            valid = [
-                e
-                for e in candidates
-                if timedelta(0) <= now - e.observed_at <= self.max_age
-            ]
-            if valid:
-                export = max(valid, key=lambda e: (e.observed_at, e.first_month))
-                day = next((d for d in export.days if d.date == current), None)
+            month = current.replace(day=1)
+            export = selected.get(month)
+            if current == start or current == month:
+                days = {d.date: d for d in export.days} if export else {}
+            if export is None:
+                results.append(Result(current, "missing", criteria=criteria))
+            else:
+                stale = now - export.observed_at > self.max_age
+                day = None if stale else days.get(current)
                 results.append(
                     Result(
                         current,
-                        day.status if day else "missing",
+                        day.status if day else "stale" if stale else "missing",
                         day.price_minor if day else None,
                         export.observed_at,
                         export.currency,
-                        export.verified,
+                        export.verified if day else False,
+                        criteria=criteria,
+                        first_month=export.first_month,
                     )
                 )
-            else:
-                results.append(Result(current, "stale" if candidates else "missing"))
             if current == end:
                 break
             current += timedelta(days=1)

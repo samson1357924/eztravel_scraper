@@ -238,7 +238,7 @@ def test_worker_scan_larger_than_cache(tmp_path, monkeypatch):
     for i in range(129):
         (directory / f"{i:03}.json").write_text(payload)
 
-    validate = Export.model_validate_json
+    validate = Export.from_bytes
     parses = 0
 
     def count(data):
@@ -246,7 +246,7 @@ def test_worker_scan_larger_than_cache(tmp_path, monkeypatch):
         parses += 1
         return validate(data)
 
-    monkeypatch.setattr(Export, "model_validate_json", count)
+    monkeypatch.setattr(Export, "from_bytes", count)
     worker = Worker(tmp_path, now=lambda: now, channels=object())
     for i, expected in enumerate((129, 130)):
         spec = TaskSpec(
@@ -475,3 +475,38 @@ def test_interrupted_scan_never_exposes_a_partial_window(tmp_path):
     with pytest.raises(InterruptedError):
         calendar.scan(criteria, now.date(), now.date(), now, interrupt)
     assert not calendar.has_windows
+
+
+@pytest.mark.parametrize("content", [
+    '{"criteria":{"origin":"TPE","origin":"KIX","destination":"NRT"}}',
+    '{"days":[{"price_minor":1,"price_minor":2}]}',
+])
+def test_export_rejects_duplicate_json_keys(content):
+    from backend.calendar import Export
+
+    with pytest.raises(ValueError):
+        Export.from_bytes(content.encode())
+
+
+@pytest.mark.parametrize("timestamp", [1704067200, "1704067200", "2024-01-01T00:00:00", "0001-01-01T00:00:00+14:00"])
+def test_export_rejects_invalid_observation_timestamps(timestamp):
+    from backend.calendar import Export
+
+    with pytest.raises(ValueError):
+        Export.model_validate(dict(criteria=dict(origin="TPE", destination="NRT"),
+            first_month="2024-01-01", observed_at=timestamp, currency="TWD", verified=False, days=[]))
+
+
+def test_calendar_provider_rejects_other_task_or_source(tmp_path):
+    from backend.contracts import TaskSpec
+    from backend.providers import CalendarProvider
+
+    now = datetime(2024, 1, 1, tzinfo=timezone.utc)
+    spec = TaskSpec(name="one", mode="calendar", origin="TPE", destination="NRT", rolling_days=1)
+    other = spec.model_copy(update={"destination": "KIX"})
+    provider = CalendarProvider(OfflineCalendar(tmp_path, timedelta(days=1)), spec,
+                                now.date(), now.date(), now, lambda _: None)
+    with pytest.raises(ValueError, match="outside calendar task"):
+        provider.fetch(other, now.date(), "EzTravel", now)
+    with pytest.raises(ValueError, match="outside calendar task"):
+        provider.fetch(spec, now.date(), "Ct", now)

@@ -9,7 +9,7 @@ from backend.store import Store, migrate
 from backend.worker import Worker
 
 
-def test_overlapping_tasks_reuse_export_offline(tmp_path, monkeypatch):
+def test_overlapping_tasks_reuse_export_offline(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("EZTRAVEL_ALLOW_LIVE", raising=False)
     now = datetime(2028, 1, 1, tzinfo=UTC)
     migrate(tmp_path / "monitor.sqlite3")
@@ -50,7 +50,7 @@ def test_overlapping_tasks_reuse_export_offline(tmp_path, monkeypatch):
             )
         )
     )
-    original = Export.model_validate_json
+    original = Export.from_bytes
     calls = []
 
     def validate(*args, **kwargs):
@@ -58,7 +58,7 @@ def test_overlapping_tasks_reuse_export_offline(tmp_path, monkeypatch):
         calls.append(result)
         return result
 
-    monkeypatch.setattr(Export, "model_validate_json", validate)
+    monkeypatch.setattr(Export, "from_bytes", validate)
 
     def no_provider(*args, **kwargs):
         raise AssertionError("calendar tasks must not create a provider")
@@ -67,6 +67,15 @@ def test_overlapping_tasks_reuse_export_offline(tmp_path, monkeypatch):
     worker.serve(once=True)
     worker.serve(once=True)
     assert len(calls) == 1
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    metrics = [event for event in events if event.get("event") == "calendar_import"]
+    assert len(metrics) == 2
+    for event, reads, hits in zip(metrics, (1, 0), (0, 1)):
+        assert {key: event[key] for key in (
+            "files_read", "cache_hits", "windows_used", "days_requested",
+            "priced_days", "sold_out_days", "page_navigations", "http_requests", "detail_queries"
+        )} == dict(files_read=reads, cache_hits=hits, windows_used=1, days_requested=60,
+                   priced_days=60, sold_out_days=0, page_navigations=0, http_requests=0, detail_queries=0)
     assert isinstance(calls[0].days, tuple)
     for task in tasks:
         runs = store.list_runs(task["id"])

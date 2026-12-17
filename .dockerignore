@@ -25,6 +25,7 @@
 !backend/history.py
 !backend/maintenance.py
 !backend/observations.py
+!backend/providers.py
 !backend/schema.py
 !backend/services.py
 !backend/store.py

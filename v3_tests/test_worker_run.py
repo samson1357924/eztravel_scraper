@@ -161,7 +161,7 @@ def test_cancel_before_calendar_import(tmp_path, monkeypatch, during_scan):
     def forbidden(*args, **kwargs):
         pytest.fail("cancelled run parsed an export")
 
-    monkeypatch.setattr(Export, "model_validate_json", forbidden)
+    monkeypatch.setattr(Export, "from_bytes", forbidden)
     result = worker.run_one(run)
     assert result["status"] == "cancelled"
     assert result["completed"] == result["requests"] == 0

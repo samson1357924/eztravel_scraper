@@ -1,7 +1,8 @@
 """Single-process persistent worker. Network access is opt-in."""
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -14,9 +15,10 @@ import time
 
 from sqlalchemy.exc import OperationalError
 
-from .calendar import Criteria, ExportCache, OfflineCalendar
+from .calendar import ExportCache, OfflineCalendar
 from .channels import Channels
 from .contracts import TaskSpec
+from .providers import CalendarProvider, Provider
 from .store import Conflict, NotFound, Store
 
 
@@ -50,6 +52,45 @@ class Worker:
             channels = Channels(self.data_dir)
         self.provider_factory, self.channels = provider_factory, channels
 
+    @contextmanager
+    def _provider(self, spec, start, end, run_id, deadline) -> Iterator[Provider]:
+        if spec.mode == "detail":
+            with self.provider_factory(
+                self.data_dir,
+                allow_live=os.environ.get("EZTRAVEL_ALLOW_LIVE") == "1",
+            ) as provider:
+                yield provider
+            return
+
+        def checkpoint(index):
+            if time.monotonic() >= deadline:
+                raise TimeoutError()
+            if self.stop.is_set():
+                raise InterruptedError()
+            if index % 64 == 0:
+                self._heartbeat()
+                if self.store.get_run(run_id)["cancel_requested"]:
+                    raise InterruptedError()
+
+        directory = self.data_dir / "calendar"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        calendar = OfflineCalendar(directory, timedelta(days=7), exports=self._exports)
+        provider = CalendarProvider(calendar, spec, start, end, self.now(), checkpoint)
+        try:
+            if provider.skipped:
+                _log("calendar_exports_skipped", run_id=run_id, count=provider.skipped)
+                if not provider.has_windows:
+                    raise ValueError("no usable calendar exports")
+            yield provider
+        finally:
+            _log(
+                "calendar_import",
+                run_id=run_id,
+                files_read=calendar.counts.files_read,
+                cache_hits=calendar.counts.cache_hits,
+                **provider.metrics(),
+            )
+
     def run_one(self, run):
         from .detail import StopQuery
 
@@ -72,42 +113,7 @@ class Worker:
                     requests=0,
                     error="config",
                 )
-            calendar = None
-            if spec.mode == "calendar":
-                directory = self.data_dir / "calendar"
-                directory.mkdir(mode=0o700, exist_ok=True)
-                calendar = OfflineCalendar(
-                    directory, timedelta(days=7), exports=self._exports
-                )
-
-                def checkpoint(index):
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError()
-                    if self.stop.is_set():
-                        raise InterruptedError()
-                    if index % 64 == 0:
-                        self._heartbeat()
-                        if self.store.get_run(run_id)["cancel_requested"]:
-                            raise InterruptedError()
-
-                criteria = Criteria(origin=spec.origin, destination=spec.destination)
-                skipped = calendar.scan(criteria, start, end, self.now(), checkpoint)
-                if skipped:
-                    _log("calendar_exports_skipped", run_id=run_id, count=skipped)
-                    if not calendar.has_windows:
-                        raise ValueError("no usable calendar exports")
-                days = {
-                    r.date: r for r in calendar.query(criteria, start, end, self.now())
-                }
-            context = (
-                nullcontext(None)
-                if calendar
-                else self.provider_factory(
-                    self.data_dir,
-                    allow_live=os.environ.get("EZTRAVEL_ALLOW_LIVE") == "1",
-                )
-            )
-            with context as provider:
+            with self._provider(spec, start, end, run_id, deadline) as provider:
                 day = start
                 while day <= end:
                     for source in spec.sources:
@@ -126,18 +132,7 @@ class Worker:
                         if time.monotonic() >= deadline:
                             error = "timeout"
                             raise TimeoutError()
-                        if calendar:
-                            result = days[day]
-                            value = dict(
-                                status=result.status,
-                                price_minor=result.price_minor,
-                                complete=result.status in ("price", "sold_out"),
-                                verified=bool(result.verified),
-                                observed_at=result.observed_at or self.now(),
-                                requests=0,
-                            )
-                        else:
-                            value = provider.fetch(spec, day, source, self.now())
+                        value = provider.fetch(spec, day, source, self.now())
                         requests += value.pop("requests")
                         self.store.record_price(
                             run_id, day, source, value.pop("observed_at"), **value
