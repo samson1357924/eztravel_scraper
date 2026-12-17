@@ -1,0 +1,37 @@
+# ⚠️ 複製為 config.py 後，請先執行 chmod 600 config.py 再填入 token：此檔含有 LINE/Telegram/Gmail 憑證，複製預設可能對同機他人可讀；權限不合規（group/other 可讀寫）時所有通知發送將被阻斷（查詢照常），須 chmod 600 才恢復發送。
+# 原生 Windows 注意：st_mode 慣例（通常帶 group/other 讀寫位）使權限檢查恆阻斷通知，chmod 600 在原生 Windows 無效，請使用 WSL/Linux。
+# === Notification Settings ===
+# 管道啟用語意：LINE 須 token+user id 同時設定；Gmail 須帳號+密碼+收件人三者齊備；佔位符判定：LINE/Telegram 任一欄與 GMAIL_USER/GMAIL_PASSWORD 任一欄仍為 YOUR_ 即不啟用該管道；TO_EMAIL 的 RECEIVER_ 佔位符逐地址略過，僅當每個地址皆為佔位符時才視為未設定而不啟用 Email。
+LINE_CHANNEL_ACCESS_TOKEN = 'YOUR_LINE_TOKEN'      # LINE Messaging API 長效 Channel Access Token（LINE Developers Console；token 含空白/控制字元或非 ASCII 時，警告並略過 LINE 管道）
+LINE_USER_ID = 'YOUR_LINE_USER_ID'                 # LINE User ID（通常 U 開頭 + 32 碼小寫 hex；C/R 開頭的群組/房間 ID 亦接受，格式不符只警告仍嘗試送出；bot 需先加為好友）
+
+GMAIL_USER = 'YOUR_EMAIL@gmail.com'                # Gmail 帳號（需先開啟兩步驟驗證）
+GMAIL_PASSWORD = 'YOUR_GMAIL_APP_PASSWORD'         # Gmail「應用程式密碼」，不是帳號密碼（Google 帳號 > 安全性 > 應用程式密碼）
+TO_EMAIL = 'RECEIVER_EMAIL@gmail.com'              # 收件人（GMAIL_USER/GMAIL_PASSWORD/TO_EMAIL 三者缺一即不啟用 Email；可逗號分隔多位、支援顯示名稱，經 getaddresses 解析、依地址精確比對去重保序保留首次顯示名稱，大小寫變體視為不同地址；RECEIVER_ 佔位符地址逐一略過，混合清單只警告數量並僅送真實地址，僅當每個地址皆為佔位符時才視為未設定，無可解析地址如 ',' 則為失敗；實際信封為去重過濾後的地址清單；通常至少一位被接受即送達，但拒收回報含非空鍵卻對不上任何收件人時保守視為失敗；部分拒收警告、全部拒收失敗；尾端逗號可能解析為零地址而視為設定錯誤）
+TARGET_PRICE = 4000                                # 目標價格（數值/純數字含千分位/僅 ASCII NT$·NT·TWD·裸 $ 字串，或條目缺 currency/currencyCode 鍵、None/正規化後為空，依暫定 TWD 以 NT$ 比價；明確外幣字串或幣別欄位非 TWD 同義形（TWD/NTD/NT$/NT/TWD$/NTD$ 外，含裸 $ 值）跳過，僅查條目上精確鍵名（變體與 routing 層不查）；幣別/含稅/艙等未證實，通知每批內含、CLI 完成查詢迴圈後每輪印一次聲明、價格以訂票頁為準；不高於（≤）門檻才通知；<=0 或 bool 只警告）
+
+# === Scraper Range ===
+# 請先填入未來日期；留空時程式會拒絕執行，避免意外查詢。
+START_DATE = ''                          # YYYY-MM-DD（過去會警告並裁切至今天；END_DATE 過期則拒絕執行）
+END_DATE = ''                            # END_DATE 已過期會拒絕執行；START_DATE 在過去只會裁切至今天，不會查詢過去日期。
+
+# === ezTravel 設定 ===
+FROM_CITY = 'SPK'          # 出發城市 IATA 代碼（如 SPK 札幌、TYO 東京、KIX 大阪）
+TO_CITY = 'TPE'            # 目的城市 IATA 代碼
+
+# === 排程設定 ===
+SCHEDULE_INTERVAL_MINUTES = 60   # 排程間隔（分鐘，僅排程器使用，實際下限 5；僅環境變數 EZTRAVEL_ALLOW_SHORT_INTERVAL=1 時下限 1）；ezTravel 會擋頻繁請求，建議 ≥ 60（甚至每日 1 次）
+# 注意：裁切後的查詢日期範圍上限 62 天，超過會拒絕執行（需 EZTRAVEL_ALLOW_LONG_RANGE=1 放行，且即使放行仍硬上限 400 天）
+# 每日滾動請求預算（#6/D3，無 config 欄位可調，常數 DAILY_REQUEST_BUDGET=800 於 request_ledger.py）：跨輪累計實際嘗試上限 800 次／自然日（time.localtime 本地日期，手動與排程共用帳本須同 TZ）；今日已用＋本輪計劃＞800 時整輪拒絕（exit 7、零查詢），且每次查詢前鎖內執行 record_attempt(..., budget=DAILY_REQUEST_BUDGET) 原子閘門記帳——若開輪至查詢間跨日／時鐘變動致 used+1>800，BudgetExhausted 立即潔淨停輪（不寫入亦不計入該次嘗試、保留已取得便宜票並維持 2/3/4>7>8 優先序，mid-round 停止歸因與 ledger_record_failed 分開標示，stderr 輸出 EZTRAVEL_STOP_REASON=daily_budget_exhausted）。排程器僅對 daily_budget_exhausted 與 partial_failure_alert_delivered 以 INFO 記錄且不發失敗通知、不消耗冷卻；其餘 5 種 EZTRAVEL_STOP_REASON（ledger_read_failed／ledger_record_failed／clock_rollback_unverifiable／rate_limit_cooldown／rate_limited_stop）及未帶標記／無效之 rc=7 仍發失敗通知。帳本 .request_ledger.json（與狀態檔同目錄、POSIX 0600，schema version=1）含選填 history 欄位（寫入保留最近 7 日、讀取至多 16 筆且 key < date_local；缺欄位與舊版相容，顯式 null 或非法值視同損壞）：時鐘回撥至 history 內日期沿用並僅更新 history[today]；回撥至無歷史可驗證日期則拋 UnverifiableClockRollbackError fail-closed 不寫檔並輸出 clock_rollback_unverifiable。讀檔僅於 O_NOFOLLOW/O_NONBLOCK 經 os.lstat 確認為 symlink（S_ISLNK）或非一般/非目錄（ENXIO/EOPNOTSUPP）時自癒，未確認 OSError／lstat 失敗則上拋 fail-closed 不覆寫。跨日（超過帳本日期次日）自動重置；手動重置須先停止所有爬蟲與排程器實例後再刪該檔，並保留 .lock／.run.lock 勿刪；順序為鎖錯誤 5/6 > 日期錯誤 rc1 > Retry-After 冷卻 rc7 > 帳本讀取／預算 rc7，單輪 800 次預檢（rc1）不變。
+
+# === 進階（通常不用動）===
+# RESOURCE_TYPES = ['Ct', 'EzTravel']   # 查詢的訂票來源；預設兩種都查取全域最低價，只打一種會漏價（白名單僅 'Ct'、'EzTravel' 精確字串：格式合法但白名單外項目 exit 1 並印名稱、零查詢；非法/空元素會被過濾，空清單或過濾後無合法項目退回預設）
+# REQUEST_DELAY_SECONDS = 0.7           # 每個 API 請求之間的間隔（秒），避免觸發 ezTravel 風控（非法值退回 0.7，低於下限夾至 0.3；僅環境變數 EZTRAVEL_ALLOW_SHORT_DELAY=1 時下限 0，超過 60 夾限 60）
+#（SCHEDULE_INTERVAL_MINUTES 下限 5、REQUEST_DELAY 下限 0.3 為政策地板，僅各別以 EZTRAVEL_ALLOW_SHORT_INTERVAL=1／EZTRAVEL_ALLOW_SHORT_DELAY=1 放寬；頻率越高越容易觸發 ezTravel 限流）
+
+# === Telegram Settings（選配，留空即停用；兩者必須同時設定才會啟用）===
+# 申請步驟：Telegram 搜尋 @BotFather → /newbot 建立 bot 取得 token，私聊 bot 按 /start
+# 取得 chat_id 請依 README 步驟 2 的 Python 流程（getpass → getWebhookInfo → 確認後才 deleteWebhook → getUpdates，同流程可選 sendMessage，需真實終端機）
+# curl／無痕僅較不建議替代（curl 有 ps 殘餘、一般視窗禁止）；token 禁貼 issue／chat，洩漏向 @BotFather /revoke 輪換
+TELEGRAM_BOT_TOKEN = ''    # 例：'123456789:AAxxxx...'（須符合 數字:secret 形狀，不符會警告並略過此管道）
+TELEGRAM_CHAT_ID = ''      # 私聊為正整數如 '123456789'；普通群組為負整數如 '-123456789'；超級群組/頻道以 '-100' 開頭如 '-1001234567890'

@@ -1,0 +1,2302 @@
+import sys
+import re
+import os
+import json
+import math
+import random
+import string
+import time
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
+
+import requests
+
+import notification_util
+from sanitize_util import sanitize  # noqa: F401 （sanitize 為 scraper.sanitize 重匯出，測試直接存取）
+from sanitize_util import (
+    sanitize_truncated,
+    config_permission_warning,
+    config_permission_blocked,
+    config_version,
+    pin_loaded_config,
+    get_config,
+    one_line,
+)
+from state_util import try_acquire_lock, update_state
+
+import request_ledger
+
+
+def _safe_repr(value):
+    """import 時警告訊息用 repr：__repr__ 拋例外（如自訂物件）或 repr 本身
+    失敗（如 10**5000 超過整數轉字串位數上限）時，不得讓 import 崩潰成
+    traceback，改回固定占位字串。"""
+    try:
+        return repr(value)
+    except Exception:
+        return f"<{type(value).__name__} repr 失敗>"
+
+
+# CLI exit codes；run_schedule.py 鏡像同一組常數（scheduler 不得 import scraper），改值須兩處同步。
+# 置於 config import try block 之前，讓 import-time 的 sys.exit 也能用常數（值維持 1）。
+EXIT_OK = 0
+EXIT_CONFIG_ERROR = 1
+EXIT_TOTAL_FAILURE_ALERTED = 2
+EXIT_TOTAL_FAILURE_UNALERTED = 3
+EXIT_CHEAP_UNDELIVERED = 4
+EXIT_SKIPPED_ALREADY_RUNNING = 5
+EXIT_LOCK_ERROR = 6
+EXIT_RATE_LIMITED_INCOMPLETE = 7
+EXIT_STREAK_PERSIST_FAILED = 8  # 部分失敗連續計數無法落盤或告警時間取得例外，且本輪無更高優先序（2/3/4/7）時
+
+# 機器可判讀停輪原因標記（寫至 stderr）；run_schedule.py 鏡像同一組常數（scheduler 不得 import scraper），改值須兩處同步。
+STOP_REASON_PREFIX = 'EZTRAVEL_STOP_REASON='
+STOP_REASON_DAILY_BUDGET_EXHAUSTED = 'daily_budget_exhausted'
+STOP_REASON_LEDGER_READ_FAILED = 'ledger_read_failed'
+STOP_REASON_LEDGER_RECORD_FAILED = 'ledger_record_failed'
+STOP_REASON_RATE_LIMIT_COOLDOWN = 'rate_limit_cooldown'
+STOP_REASON_RATE_LIMITED_STOP = 'rate_limited_stop'
+STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE = 'clock_rollback_unverifiable'
+STOP_REASON_PARTIAL_ALERT_DELIVERED = 'partial_failure_alert_delivered'  # 子程序已送達同故障告警，排程器不重複通知
+
+
+def _emit_stop_reason(reason):
+    """向 stderr 輸出穩定可機器判讀的停止原因標記（純固定 ASCII token，不含路徑或例外原文）。"""
+    try:
+        print(f"{STOP_REASON_PREFIX}{reason}", file=sys.stderr)
+    except Exception:
+        pass
+
+
+try:
+    import config
+    pin_loaded_config()
+
+    # Basic field validation for critical settings
+    # 注意：LINE/Gmail/Telegram 皆為選配管道，未設定即略過，不強制要求
+    required_config = ['START_DATE', 'END_DATE', 'TARGET_PRICE']
+
+    for field in required_config:
+        if not hasattr(config, field):
+            raise AttributeError(f"config.py 缺少必要欄位: {field}")
+except ImportError:
+    print("找不到 config.py，請先執行: cp config.py.template config.py，並填入設定")
+    sys.exit(EXIT_CONFIG_ERROR)
+except AttributeError as e:
+    # 錯誤訊息經脫敏後顯示（欄位名訊息可存活於脫敏，保留可偵錯性）
+    print(f"config.py 格式錯誤: {sanitize_truncated(e, 200)}")
+    sys.exit(EXIT_CONFIG_ERROR)
+except SystemExit as e:
+    # config 頂層 sys.exit：比照一般載入失敗只印類別名並映射 EXIT_CONFIG_ERROR；
+    # 不印 e.code（可能為 sys.exit(字串) 夾帶的敏感值）。KeyboardInterrupt 不受影響
+    print(f"config.py 無法載入（{e.__class__.__name__}），請檢查格式後再試")
+    sys.exit(EXIT_CONFIG_ERROR)
+except Exception as e:
+    print(f"config.py 無法載入（{e.__class__.__name__}），請檢查格式後再試")
+    sys.exit(EXIT_CONFIG_ERROR)
+
+_target_price_raw = config.TARGET_PRICE
+try:
+    TARGET_PRICE = float(config.TARGET_PRICE)
+except (TypeError, ValueError, OverflowError):
+    print(f"config.py 格式錯誤: TARGET_PRICE 必須是數字（收到 {sanitize_truncated(_safe_repr(_target_price_raw), 120)}）")
+    sys.exit(EXIT_CONFIG_ERROR)
+if not math.isfinite(TARGET_PRICE):
+    print(f"config.py 格式錯誤: TARGET_PRICE 必須是有限數字（收到 {sanitize_truncated(_safe_repr(_target_price_raw), 120)}）")
+    sys.exit(EXIT_CONFIG_ERROR)
+if isinstance(_target_price_raw, bool) or TARGET_PRICE <= 0:
+    # bool（True==1.0）或非正門檻幾乎永遠不會觸發；僅警告、不改值也不退出
+    print(f"警告：TARGET_PRICE 設定為 bool 或非正數（收到 {sanitize_truncated(_safe_repr(_target_price_raw), 120)}），門檻將幾乎永遠不會觸發，請確認 config.py 設定")
+
+# 設定檔權限過寬時提醒（啟動時僅警告、不退出；實際發送時由 send_notification_text fail-closed 阻斷；與 run_schedule 對齊印至 stderr）
+if _perm_warning := config_permission_warning():
+    print(_perm_warning, file=sys.stderr)
+
+# === ezTravel API 設定 ===
+API_URL = 'https://flight.eztravel.com.tw/apiv2/flight/list'
+APP_ID = '10101'
+API_TIMEOUT = 30  # scheduler 預算以 2*API_TIMEOUT 估算（timeout 分別作用於 connect/read），須同步（scheduler 不能 import scraper）
+# 限流/拒絕狀態：命中時立即停止本輪後續查詢，並將 Retry-After 換算的冷卻寫入狀態檔
+# （rate_limit_until），跨輪/跨重啟遵守、冷卻內零查詢直接 exit 7（不再「下個排程週期」立即重打）。
+STOP_STATUSES = {403, 429, 503}
+# Retry-After 冷卻上限（秒，夾限）：bounded best-effort 本機政策上限——避免伺服器
+# 送出異常大秒數或過遠 HTTP-date 後本機鎖死數小時至數天不查；3600 秒（1 小時）
+# 足以涵蓋常見限流窗、又不超出通常排程尺度。伺服器要求 >3600 時本機夾限並告警、可能
+# 提早重試再被限流，此為刻意的 bounded 取捨，非完整遵守 Retry-After（非完整 RFC 遵守）。
+RATE_LIMIT_MAX_COOLDOWN_SECONDS = 3600
+# Retry-After 缺失或不可解析時的預設冷卻（秒）：300 秒（5 分鐘）讓 1 分鐘排程間隔
+# 不再立刻重轟，同時不讓單次無標頭的 403/503 把監控停擺過久。
+RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS = 300
+
+
+_RETRY_AFTER_UNSET = object()
+
+
+def _coerce_verified_retry_after_seconds(value):
+    """已驗證冷卻秒數的型別/範圍把關（供例外建構子）：非 bool 的 int/float
+    有限數值才接受，正分數向上取整、超過上限夾至 MAX；負數（-0.0 除外）、
+    非有限值與其他型別一律 None（不進入落盤路徑）。"""
+    if value is _RETRY_AFTER_UNSET or value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        if value < 0:
+            return None
+        return RATE_LIMIT_MAX_COOLDOWN_SECONDS if value > RATE_LIMIT_MAX_COOLDOWN_SECONDS else int(value)
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0:
+            return None
+        return min(RATE_LIMIT_MAX_COOLDOWN_SECONDS, int(math.ceil(value)))
+    return None
+
+
+class _RateLimitedError(Exception):
+    """ezTravel 回 403/429/503 時的本輪停止例外（由 query_one_resource 拋出）。
+
+    attrs:
+        status_code: HTTP 狀態碼（int；無法轉換為 int 時為 None，不保留原始物件）
+        retry_after: 有界診斷顯示字串（生產路徑為已驗證套用秒數之固定格式），或 None
+            （手建路徑入參為 None 時）；僅供顯示，絕不作為冷卻落盤的主要解析來源。
+            手建參數若含被空白切分的已知切分機密，不再以刪空白重組遮蔽，屬既有
+            sanitize 取捨（生產路徑不餵原文，故不依賴此重組）。
+        message: 已脫敏的說明訊息（同時作為 Exception 的 args[0]）
+        retry_after_seconds / retry_after_deadline / retry_after_issued_at /
+        retry_after_clamped: 由原始標頭在拋出前以單次取樣 now 驗證的欄位
+            （秒數 int、`deadline`/`issued_at` 為 epoch float 秒、`clamped` 為原始要求
+            是否超過上限而被夾限）；未提供已驗證欄位（舊手建路徑）時由顯示值
+            以 time.time() 單次取樣推導，取不到時為 None。落盤優先使用 deadline；
+            deadline 缺失時以已驗證 seconds/issued_at 推導，再缺失則保守預設 300 秒，
+            絕不以顯示字串重新解析。query 端時鐘取樣失敗時四欄位全為 None，核心
+            只能走保守預設 300——原始 delta 已無法恢復，此為刻意限制。
+    """
+
+    def __init__(self, message='', status_code=None, retry_after=None, *,
+                 retry_after_seconds=_RETRY_AFTER_UNSET,
+                 retry_after_deadline=_RETRY_AFTER_UNSET,
+                 retry_after_issued_at=_RETRY_AFTER_UNSET,
+                 retry_after_clamped=_RETRY_AFTER_UNSET):
+        try:
+            _status = int(status_code)
+        except Exception:
+            _status = None
+        self.status_code = _status
+        if retry_after is None:
+            self.retry_after = None
+        else:
+            try:
+                _ra = str(retry_after)
+            except Exception:
+                _ra = None
+            self.retry_after = _one_line(sanitize_truncated(_ra, 50), 50) if _ra is not None else None
+        self.message = _one_line(sanitize_truncated(message, 500), 500)
+        super().__init__(self.message)
+        if all(_v is _RETRY_AFTER_UNSET for _v in (
+                retry_after_seconds, retry_after_deadline,
+                retry_after_issued_at, retry_after_clamped)):
+            # 舊手建路徑（僅位置參數）：以顯示值推導已驗證欄位，單次取樣 time.time()；
+            # 顯示值長度 >=50 可能已被截斷，禁止推導（避免把截斷值誤當完整 delta），
+            # 四欄位維持 None 交落盤端走保守預設；時鐘失敗/非有限時亦同。
+            _derived = None
+            if isinstance(self.retry_after, str) and len(self.retry_after) < 50:
+                try:
+                    _derived = _retry_after_cooldown_info(self.retry_after, time.time())
+                except Exception:
+                    _derived = None
+            if _derived is None:
+                self.retry_after_seconds = None
+                self.retry_after_deadline = None
+                self.retry_after_issued_at = None
+                self.retry_after_clamped = None
+            else:
+                self.retry_after_seconds = _derived['seconds']
+                self.retry_after_deadline = _derived['deadline']
+                self.retry_after_issued_at = _derived['issued_at']
+                self.retry_after_clamped = _derived['clamped']
+        else:
+            # 明確傳入（含顯式 None＝取樣失敗訊號，四欄位全 None 時落盤走保守預設）：
+            # 只驗證已傳入者，未傳入者為 None，不得以顯示字串推導或二次取樣時間覆蓋。
+            # 跨欄一致性：deadline/issued_at 皆有限時須 issued<=deadline<=issued+3600，
+            # 否則 deadline 作廢（落盤改走已驗證 seconds 或預設）；原始 seconds 超上限
+            # 被夾至 3600 時強制 clamped=True；clamped=True 但 duration 與 seconds
+            # 皆 <3600 時視為偽造旗標，改為 False（僅 deadline 而無 issued 時跳過
+            # duration 檢查）。合法核心產出（clamped 時 duration=3600、seconds=3600）不受影響。
+            _raw_seconds_over_max = (
+                (isinstance(retry_after_seconds, int)
+                 and not isinstance(retry_after_seconds, bool)
+                 and retry_after_seconds > RATE_LIMIT_MAX_COOLDOWN_SECONDS)
+                or (isinstance(retry_after_seconds, float)
+                    and math.isfinite(retry_after_seconds)
+                    and retry_after_seconds > RATE_LIMIT_MAX_COOLDOWN_SECONDS))
+            self.retry_after_seconds = _coerce_verified_retry_after_seconds(retry_after_seconds)
+            self.retry_after_deadline = _finite_epoch_number(retry_after_deadline)
+            self.retry_after_issued_at = _finite_epoch_number(retry_after_issued_at)
+            self.retry_after_clamped = retry_after_clamped if isinstance(retry_after_clamped, bool) else None
+            if (self.retry_after_deadline is not None
+                    and self.retry_after_issued_at is not None
+                    and not (self.retry_after_issued_at <= self.retry_after_deadline
+                             <= self.retry_after_issued_at + RATE_LIMIT_MAX_COOLDOWN_SECONDS)):
+                self.retry_after_deadline = None
+            if _raw_seconds_over_max:
+                self.retry_after_clamped = True
+            if (self.retry_after_clamped is True
+                    and self.retry_after_deadline is not None
+                    and self.retry_after_issued_at is not None
+                    and self.retry_after_seconds is not None
+                    and (self.retry_after_deadline - self.retry_after_issued_at)
+                        < RATE_LIMIT_MAX_COOLDOWN_SECONDS
+                    and self.retry_after_seconds < RATE_LIMIT_MAX_COOLDOWN_SECONDS):
+                self.retry_after_clamped = False
+
+
+def _finite_epoch_number(value):
+    """狀態檔 epoch 秒數的有效值（float），否則 None。
+
+    bool 不算、非 int/float 不算；非有限值與超大整數轉換溢位（10**400）
+    一律視為無效（冷卻檢查忽略、merge 不採用），避免壞快照鎖死或崩潰。
+    有限但過遠的未來值（距 now 超過 RATE_LIMIT_MAX_COOLDOWN_SECONDS）不在此
+    攔截、仍回傳 float；冷卻檢查處，成對 pair（until/issued duration 合法）不受
+    距今距離影響判讀（回撥早於 issued 仍 rc7），僅 legacy 單鍵以 remaining>上限
+    視為壞快照失效並照常查詢；save_state merge 亦同：pair 候選繞過 now 過濾、
+    legacy 才以 time.time() 過濾（恰上限仍有效、時鐘不可用時不濾），兩側皆無
+    候選時 pop 兩鍵；如此之後合法落盤的冷卻值才不會被遠期原值吞噬，合法配對
+    亦不會因壁鐘回撥被誤判遠期而刪除或鎖死查詢。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        _value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return _value if math.isfinite(_value) else None
+
+
+def _retry_after_cooldown_info(raw, now):
+    """Retry-After 解析核心：以呼叫端單次取樣的 now（epoch 秒）換算已驗證資訊。
+
+    回傳 dict {'seconds': int[0, MAX], 'deadline': float epoch,
+    'issued_at': now(float), 'clamped': bool}；now 非有限數值（或型別錯誤）時
+    回傳 None，由呼叫端走保守預設（不得以顯示字串重解析原始值）。語意：
+    - 缺失（None）/bool/無法轉型/空字串/不可解析 → 預設 300 秒（deadline=now+300）；
+      字串 strip 後長度 >256 視為無效（拒絕，不截斷解析）。
+    - delta 字串嚴格 ASCII `[0-9]+`（可前導 `+`），前導零正確處理（在任何脫敏截斷
+      之前解析，呼叫端須傳入原始值）；位數守衛夾限，不把長數字串轉成大整數。
+    - 負 delta：量值為 0（'-0...'）→ 0 秒；量值 >0（字串或數字型別）→ 無效，預設 300
+      （RFC delta-seconds 非負，負值視為伺服器錯誤而非「已到期」）。
+    - 數字型別：int 超大先比較夾限；float 非有限→預設；正分數 ceil（never early，
+      秒數寧晚勿早）但 deadline 仍為 now+ceil；字串 '120.5' 非整數 delta → 預設。
+    - HTTP-date：parsedate_to_datetime，無 tz 視 UTC；deadline 為絕對 timestamp
+      （不經 int 截斷、與 now 小數部分精確併存）；過去→0 秒（deadline=now）；
+      超過 now+3600→夾至 now+3600 且 clamped=True；其餘 seconds=ceil(deadline-now)。
+    """
+    if isinstance(now, bool) or not isinstance(now, (int, float)):
+        return None
+    try:
+        _now = float(now)
+    except Exception:
+        return None
+    if not math.isfinite(_now):
+        return None
+
+    def _result(seconds, deadline, clamped=False):
+        return {
+            'seconds': int(seconds),
+            'deadline': float(deadline),
+            'issued_at': _now,
+            'clamped': bool(clamped),
+        }
+
+    def _default_result():
+        return _result(RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS,
+                       _now + RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS, False)
+
+    if raw is None or isinstance(raw, bool):
+        return _default_result()
+    if isinstance(raw, int):
+        # 超大整數（如 10**400）先以整數大小比較夾限，避免 float 溢位誤套預設值
+        if raw > RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+            return _result(RATE_LIMIT_MAX_COOLDOWN_SECONDS,
+                           _now + RATE_LIMIT_MAX_COOLDOWN_SECONDS, True)
+        if raw < 0:
+            return _default_result()  # 負非零 delta 無效（見 docstring）
+        return _result(raw, _now + raw, False)
+    if isinstance(raw, float):
+        if not math.isfinite(raw):
+            return _default_result()
+        if raw < 0:  # -0.0 的比較為 False，落入下方 ceil→0
+            return _default_result()
+        _secs = int(math.ceil(raw))
+        if _secs > RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+            return _result(RATE_LIMIT_MAX_COOLDOWN_SECONDS,
+                           _now + RATE_LIMIT_MAX_COOLDOWN_SECONDS, True)
+        return _result(_secs, _now + _secs, False)
+    try:
+        _text = raw.strip() if isinstance(raw, str) else str(raw).strip()
+    except Exception:
+        return _default_result()
+    if not isinstance(_text, str):
+        return _default_result()
+    if not _text:
+        return _default_result()
+    if len(_text) > 256:
+        return _default_result()  # 過長字串一律拒絕，不截斷後再解析
+    _neg_match = re.fullmatch(r'-([0-9]+)', _text)
+    if _neg_match is not None:
+        if _neg_match.group(1).lstrip('0'):
+            return _default_result()  # 負非零 delta 無效（見 docstring）
+        return _result(0, _now, False)
+    if re.fullmatch(r'\+?[0-9]+', _text):
+        _digits = _text.lstrip('+').lstrip('0')
+        if not _digits:
+            return _result(0, _now, False)
+        # 位數已超過上限位數必然 > 上限，以位數守衛夾限、不轉大整數
+        # （界內純數字長串如 '9'*100、'0'*60+'120' 皆在此處正確處理）。
+        if len(_digits) > len(str(RATE_LIMIT_MAX_COOLDOWN_SECONDS)):
+            return _result(RATE_LIMIT_MAX_COOLDOWN_SECONDS,
+                           _now + RATE_LIMIT_MAX_COOLDOWN_SECONDS, True)
+        _secs = int(_digits)
+        if _secs > RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+            return _result(RATE_LIMIT_MAX_COOLDOWN_SECONDS,
+                           _now + RATE_LIMIT_MAX_COOLDOWN_SECONDS, True)
+        return _result(_secs, _now + _secs, False)
+    try:
+        _dt = parsedate_to_datetime(_text)
+    except Exception:
+        return _default_result()
+    if _dt is None:
+        return _default_result()
+    try:
+        if _dt.tzinfo is None:
+            _dt = _dt.replace(tzinfo=timezone.utc)
+        _deadline = float(_dt.timestamp())  # 絕對 epoch，不經 int 截斷
+    except Exception:
+        return _default_result()
+    if not math.isfinite(_deadline):
+        return _default_result()
+    if _deadline <= _now:
+        return _result(0, _now, False)
+    if _deadline > _now + RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+        return _result(RATE_LIMIT_MAX_COOLDOWN_SECONDS,
+                       _now + RATE_LIMIT_MAX_COOLDOWN_SECONDS, True)
+    return _result(int(math.ceil(_deadline - _now)), _deadline, False)
+
+
+def _parse_retry_after_cooldown_seconds(retry_after, now=None):
+    """相容包裝：把 Retry-After 原值換算為冷卻秒數（int，夾限 [0, MAX]）。
+
+    既有測試直接呼叫本函式，故保留簽名；實作改以 _retry_after_cooldown_info
+    為核心（語意見該函式 docstring，含負 delta 非零→預設 300 的新語意）。
+    now=None 時以 time.time() 單次取樣，取樣失敗或非有限 now → 預設 300。
+    """
+    if now is None:
+        try:
+            _now = time.time()
+        except Exception:
+            return RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS
+    else:
+        _now = now
+    _info = _retry_after_cooldown_info(retry_after, _now)
+    return _info['seconds'] if _info is not None else RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS
+
+
+USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
+# 前端每次搜尋會同時查兩種資源（直營 / 聯營），任一單邊都會漏價，
+# 因此預設兩種都查並取全域最低價。
+_resource_types = getattr(config, 'RESOURCE_TYPES', ['Ct', 'EzTravel'])
+if not isinstance(_resource_types, (list, tuple)) or not _resource_types:
+    print(f"警告：RESOURCE_TYPES 必須是非空清單（收到 {sanitize_truncated(_safe_repr(_resource_types), 120)}），改用預設 ['Ct', 'EzTravel']")
+    _resource_types = ['Ct', 'EzTravel']
+_cleaned_resource_types = []
+_seen_resource_types = set()
+for _rt in _resource_types:
+    if not isinstance(_rt, str):
+        continue
+    try:
+        _rt_cleaned = _rt.strip()
+    except Exception:
+        continue
+    if not _rt_cleaned or not re.fullmatch(r'[A-Za-z]+', _rt_cleaned):
+        continue
+    if _rt_cleaned not in _seen_resource_types:
+        _seen_resource_types.add(_rt_cleaned)
+        _cleaned_resource_types.append(_rt_cleaned)
+if not _cleaned_resource_types:
+    print(f"警告：RESOURCE_TYPES 沒有合法項目（收到 {sanitize_truncated(_safe_repr(_resource_types), 120)}），改用預設 ['Ct', 'EzTravel']")
+    _cleaned_resource_types = ['Ct', 'EzTravel']
+# N3 白名單：維持既有 strip／格式（^[A-Za-z]+$）／保序去重順序後，僅允許
+# {'Ct', 'EzTravel'} 精確字串；格式合法但白名單外項目 → 比照格式錯誤路徑
+# exit 1（印不合法項目名稱本身，來源名稱非秘密）並零查詢。空清單／清洗後
+# 無合法項目已於上方退回預設（白名單內），不在此拒絕路徑。
+_invalid_resource_types = [_rt for _rt in _cleaned_resource_types if _rt not in {'Ct', 'EzTravel'}]
+if _invalid_resource_types:
+    print(f"config.py 格式錯誤: RESOURCE_TYPES 含不被允許的來源項目 {sanitize_truncated(_safe_repr(_invalid_resource_types), 120)}（僅允許 'Ct'、'EzTravel' 精確字串），已拒絕執行")
+    sys.exit(EXIT_CONFIG_ERROR)
+RESOURCE_TYPES = _cleaned_resource_types
+
+
+def _reject_city_code_format(config_name, value):
+    print(f"config.py 格式錯誤: {config_name} 格式不正確（收到 {sanitize_truncated(_safe_repr(value), 120)}，須為 3-4 碼大寫英文字母城市碼），已拒絕執行")
+    sys.exit(EXIT_CONFIG_ERROR)
+
+
+def _normalize_city_code(config_name, default):
+    value = getattr(config, config_name, default)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        print(f"config.py 型別錯誤: {config_name} 必須是字串（收到非字串值），已拒絕執行")
+        sys.exit(EXIT_CONFIG_ERROR)
+    normalized = value.strip()
+    if normalized and not normalized.isascii():
+        _reject_city_code_format(config_name, normalized)
+    return normalized.upper() if normalized else default
+
+
+FROM_CITY = _normalize_city_code('FROM_CITY', 'SPK')
+TO_CITY = _normalize_city_code('TO_CITY', 'TPE')
+if not re.fullmatch(r'[A-Z]{3,4}', FROM_CITY):
+    _reject_city_code_format('FROM_CITY', FROM_CITY)
+if not re.fullmatch(r'[A-Z]{3,4}', TO_CITY):
+    _reject_city_code_format('TO_CITY', TO_CITY)
+# 每個請求之間的禮貌性間隔（秒），避免連續轟炸 ezTravel
+# N3 地板（兩處同步）：下限 0.3 秒；僅 EZTRAVEL_ALLOW_SHORT_DELAY 精確 '1' 時
+# 維持原 0 下限。run_schedule._compute_job_timeout_seconds() 鏡像同一地板／
+# override 語意，改值須兩處同步。
+try:
+    _rd = float(getattr(config, 'REQUEST_DELAY_SECONDS', 0.7))
+    if not math.isfinite(_rd):
+        raise ValueError("not finite")
+    _delay_floor = 0.0 if os.environ.get('EZTRAVEL_ALLOW_SHORT_DELAY') == '1' else 0.3
+    REQUEST_DELAY = max(_delay_floor, _rd)
+    if REQUEST_DELAY > 60:
+        print(f"警告：REQUEST_DELAY_SECONDS（{REQUEST_DELAY}）超過上限，已改用 60 秒")
+        REQUEST_DELAY = 60.0
+except (TypeError, ValueError, OverflowError):
+    print("警告：REQUEST_DELAY_SECONDS 必須是有限數字，改用預設 0.7 秒")
+    REQUEST_DELAY = 0.7
+
+
+# 通知去重狀態檔（記錄已通知的航線→日期→價格），避免同一張便宜票在每次排程重複發送
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.scraper_state.json')
+# 每日滾動請求預算帳本（#6/D3，與 request_ledger 模組同源，語意詳見該模組 docstring）：
+# 自然日窗口以 time.localtime 本地日期為準、每日上限 800 次實際嘗試。帳本預設與
+# STATE_FILE 同目錄的 .request_ledger.json；REQUEST_LEDGER_FILE 非 None 時改用該
+# 路徑（測試隔離用，生產維持 None）。改上限只改 request_ledger.DAILY_REQUEST_BUDGET，
+# 本處鏡像同一常數供主流程預檢與訊息使用。注意：執行期改
+# request_ledger.DAILY_REQUEST_BUDGET 不會同步至本處鏡像（匯入時綁定一次）；
+# 主流程預檢以本處 scraper.DAILY_REQUEST_BUDGET 為準（呼叫時查全域），
+# 改上限須改 request_ledger 並重新匯入／重啟行程。
+REQUEST_LEDGER_FILE = None
+DAILY_REQUEST_BUDGET = request_ledger.DAILY_REQUEST_BUDGET
+
+
+def _request_ledger_path():
+    """本次執行的帳本路徑：REQUEST_LEDGER_FILE 明確設定（非 None，含空字串）
+    時用之，否則依目前 STATE_FILE 同目錄推導 .request_ledger.json（手動與
+    排程子行程共用同一檔）。空字串不再靜默回落推導，將於預檢 check_planned
+    階段直接 fail-closed 停輪 rc7（零查詢且不建立 .lock 鎖檔）。"""
+    if REQUEST_LEDGER_FILE is not None:
+        return os.fspath(REQUEST_LEDGER_FILE)
+    return request_ledger.ledger_path_for_state_file(STATE_FILE)
+
+
+def _ledger_error_class_name(exc):
+    """帳本例外類名清洗：比照通知路徑模式經 one_line 截斷 100 字並去
+    控制／換行字元（防自訂例外類名含換行造成日誌注入）；取類名本身失敗回
+    固定占位字串，絕不印例外原文。"""
+    try:
+        _name = exc.__class__.__name__
+    except Exception:
+        return '***'
+    return one_line(_name, 100)
+
+
+FAILURE_ALERT_COOLDOWN_SECONDS = 6 * 3600  # 全部查詢失敗時的告警冷卻時間（6 小時）
+PARTIAL_FAILURE_ALERT_STREAK_THRESHOLD = 3  # 連續部分失敗達此輪數才發部分失敗告警（B2/F2）
+_PARTIAL_FAILURE_STREAK_MAX = 1_000_000      # streak 損壞防護上限：超過視為無效（自癒歸 0）
+FAILURE_ALERT_EMAIL_SUBJECT = '【爬蟲告警】易遊網全部查詢失敗'  # 全部查詢失敗告警的 Email 主旨
+PARTIAL_FAILURE_ALERT_EMAIL_SUBJECT = '【爬蟲告警】易遊網部分查詢失敗持續'  # 部分查詢失敗告警的 Email 主旨
+MAX_FLIGHTS_PER_MESSAGE = 20               # 單則通知最多列出的筆數，避免超過 LINE/Telegram 長度上限
+MAX_MESSAGE_CHARS = 3800                   # 單則通知字元上限（Telegram 4096 留餘裕）
+
+
+def dedup_key(date_str):
+    """航線範圍去重鍵：``FROM->TO|YYYY-MM-DD``（改航線後舊通知不再抑制新航線）。"""
+    return f"{FROM_CITY}->{TO_CITY}|{date_str}"
+
+
+def _valid_price(value):
+    """有效已通知價格：parse_price 成功且 >0（bool 由 parse_price 排除），否則 None。"""
+    price = parse_price(value)
+    return price if price is not None and price > 0 else None
+
+
+def _valid_partial_failure_streak(value):
+    """有效 partial streak：非 bool 的 int 且 0<=v<=_PARTIAL_FAILURE_STREAK_MAX，否則 None。
+    型別無效／負數／超上限皆視為不存在（參與合併時以 0 論、讀取時歸 0 自癒）。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= _PARTIAL_FAILURE_STREAK_MAX else None
+
+
+def _valid_partial_failure_alert_ts(value):
+    """有效 last_partial_failure_alert 時間戳：非 bool 的有限正數（>0）int/float，否則 None
+    （零/負數同樣拒絕；超大整數轉 float 溢位者同樣不適用，處理方式與 last_failure_alert 一致）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return value if math.isfinite(value) and value > 0 else None
+    except OverflowError:
+        return None
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, 'r', encoding='utf-8') as f:
+            state = json.load(f)
+        if not isinstance(state, dict):
+            return {}
+        # intent 鍵僅供 save_state 合併時一次性消費、絕不落盤；檔內殘留
+        # （手工植入／舊快照）載入時剔除，避免全快照 save_state 誤消費
+        state.pop('_partial_failure_streak_absolute', None)
+        state.pop('_partial_failure_alert_absolute', None)
+        return state
+    except Exception as e:
+        if os.path.exists(STATE_FILE):
+            print(f"警告：狀態檔 {os.path.basename(STATE_FILE)} 讀取失敗（{e.__class__.__name__}），去重狀態已重置")
+        return {}
+
+
+def save_state(state):
+    # 在 state_util 的行程鎖內重讀最新狀態再合併寫回，保留 scraper 自身
+    # last_failure_alert 與 notified 鍵，避免彼此以舊快照覆蓋
+    def _merge(current):
+        if not isinstance(state, dict):
+            return state
+        merged = {**current, **state}
+        # notified 聯集合併：同鍵取兩側有效價格的 MIN（舊快照不得抬高已通知價格）；
+        # 僅一側有效用該側、兩側皆無效捨棄該鍵。舊版無 '|' 的日期鍵為 legacy，
+        # 無法航線定範圍，一律捨棄（之後可能重發一次，屬可接受的遷移成本）。
+        if 'notified' in current or 'notified' in state:
+            _cur_notified = current.get('notified') if isinstance(current.get('notified'), dict) else {}
+            _state_notified = state.get('notified') if isinstance(state.get('notified'), dict) else {}
+            _today = datetime.now().date()
+            _merged_notified = {}
+            for _key in sorted(k for k in (set(_cur_notified) | set(_state_notified)) if isinstance(k, str)):
+                if '|' not in _key:
+                    continue  # legacy 日期鍵，見上
+                _route, _, _date_part = _key.rpartition('|')
+                if not _route:
+                    continue
+                try:
+                    _date = datetime.strptime(_date_part, '%Y-%m-%d').date()
+                except (TypeError, ValueError):
+                    continue
+                if _date < _today:
+                    continue  # 過期鍵 pruning，避免狀態檔無限累積
+                _candidates = []
+                for _src in (_cur_notified, _state_notified):
+                    if _key in _src:
+                        _price = _valid_price(_src[_key])
+                        if _price is not None:
+                            _candidates.append(_price)
+                if _candidates:
+                    _merged_notified[_key] = min(_candidates)
+            merged['notified'] = _merged_notified
+            # version 不得降級：任一側有 int（非 bool）>=2 時保留較高者（例如既有 99 不被寫成 2）；
+            # 兩側皆無 >=2 的有效 int 時，notified 存在即設為 2。bool 不算有效 int。
+            def _valid_version(_v):
+                return isinstance(_v, int) and not isinstance(_v, bool) and _v >= 2
+            _versions = [_v for _v in (current.get('version'), state.get('version')) if _valid_version(_v)]
+            merged['version'] = max(_versions) if _versions else 2
+        # last_failure_alert 標量新鮮度：兩側皆為有限數值（非 bool）時取較新者，
+        # 避免舊快照把另一行程剛寫入的較新冷卻時間戳回退；其餘情況維持 state 覆蓋。
+        # 有限性以 math.isfinite 把關，超大整數轉 float 溢位者視為不適用 max 規則
+        # （run_scraper 會以 safe_float 回退並以新時間戳覆蓋）。current 為未來
+        # 時間戳時同樣不適用：run_scraper 已將其視為無效（時鐘跳躍／快照還原）
+        # 而重置，state 的新時間戳須能覆蓋，否則冷卻永遠被未來值鎖死。
+        _cur_alert = current.get('last_failure_alert')
+        _state_alert = state.get('last_failure_alert')
+        def _finite_number(value):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return False
+            try:
+                return math.isfinite(value)
+            except OverflowError:
+                return False
+        if _finite_number(_cur_alert) and _finite_number(_state_alert):
+            try:
+                _now = time.time()
+            except Exception:
+                _now = None
+            if _now is None or _cur_alert <= _now:
+                merged['last_failure_alert'] = max(_cur_alert, _state_alert)
+        # rate_limit_until/rate_limit_issued_at 整對取捨：每側先分類為候選
+        # (until, issued, paired)——pair 有效（兩者有限且 0<=duration<=3600）→
+        # paired 候選，不受 now 距過濾（壁鐘回撥至 issued 之前時 pair 仍存活，
+        # 此為 Phase 2 核心修復）；issued 有限但 duration 越界 → 該側無候選；
+        # legacy（issued 缺失/無效）→ 沿用既有 now_filter：now 可取且
+        # until-now>3600（恰上限仍有效）時無候選並印既有警告，取不到 now 時不濾。
+        # 贏家取 until 最大者，平手優先 paired、再優先 issued 較大者（確定性）；
+        # 贏家 paired → 兩鍵同步寫；贏家 legacy → 寫 until 並 pop issued（禁止
+        # 與別側 issued 混搭）；無候選 → pop 兩鍵（自癒）。過期 pair/legacy 保留
+        # （冷卻檢查以 now 比對後忽略），notified-only 存檔不吞盤上 pair。
+        try:
+            _now_rl = float(time.time())
+        except Exception:
+            _now_rl = None
+        if _now_rl is not None and not math.isfinite(_now_rl):
+            _now_rl = None
+
+        def _rl_candidate(_until_raw, _issued_raw, _far_label):
+            _until = _finite_epoch_number(_until_raw)
+            if _until is None:
+                return None
+            _issued = _finite_epoch_number(_issued_raw)
+            if _issued is not None:
+                if _issued <= _until <= _issued + RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+                    return (_until, _issued, True)
+                return None  # paired 無效：issued 有限但 duration 越界
+            if _now_rl is not None and _until - _now_rl > RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+                print(f"警告：{_far_label} rate_limit_until 過遠（收到 {sanitize_truncated(_safe_repr(_until), 120)}，距現在 {_until - _now_rl:.0f} 秒超過冷卻上限 {RATE_LIMIT_MAX_COOLDOWN_SECONDS} 秒），merge 時視為壞快照失效")
+                return None
+            return (_until, None, False)
+
+        _rl_candidates = []
+        _cur_candidate = _rl_candidate(
+            current.get('rate_limit_until'), current.get('rate_limit_issued_at'),
+            '狀態檔')
+        if _cur_candidate is not None:
+            _rl_candidates.append(_cur_candidate)
+        if isinstance(state, dict):  # state 非 dict 時 incoming 無候選（保留既有 guard）
+            _state_candidate = _rl_candidate(
+                state.get('rate_limit_until'), state.get('rate_limit_issued_at'),
+                '本次存檔')
+            if _state_candidate is not None:
+                _rl_candidates.append(_state_candidate)
+        if _rl_candidates:
+            _winner = max(
+                _rl_candidates,
+                key=lambda _c: (_c[0], _c[2], _c[1] if _c[1] is not None else float('-inf')))
+            merged['rate_limit_until'] = _winner[0]
+            if _winner[2]:
+                merged['rate_limit_issued_at'] = _winner[1]
+            else:
+                merged.pop('rate_limit_issued_at', None)
+        else:
+            merged.pop('rate_limit_until', None)
+            merged.pop('rate_limit_issued_at', None)
+        # partial_failure_streak／last_partial_failure_alert（B2/F2）：比照 notified 的
+        # 安全合併——型別無效視同不存在（streak 另含 >上限／負數損壞防護；時間戳另含未來值
+        # 防護，任一側未來值視為無效），有效側參與 max；兩側皆無效則移除該鍵（自癒為 0）。
+        # plain 的 streak 值採 max：舊快照不得把較新的 streak 回退。但主流程的「遞增／歸零」
+        # 是依本次載入快照計算的絕對意圖，max 語意下 plain 0 永遠沖不掉 current 的正值，
+        # 故主流程改以 '_partial_failure_streak_absolute'／'_partial_failure_alert_absolute'
+        # intent 鍵表達絕對設定（合併時消費並移除、絕不落盤）；alert intent 仍與 current
+        # 有效時間戳取 max，避免併發寫入下把較新的冷卻時間戳回退。
+        merged.pop('_partial_failure_streak_absolute', None)
+        merged.pop('_partial_failure_alert_absolute', None)
+        _abs_streak = (_valid_partial_failure_streak(state.get('_partial_failure_streak_absolute'))
+                       if '_partial_failure_streak_absolute' in state else None)
+        if _abs_streak is not None:
+            merged['partial_failure_streak'] = _abs_streak
+        elif 'partial_failure_streak' in current or 'partial_failure_streak' in state:
+            # intent 存在但無效時不得刪除 current 合法 streak：回退 plain max 候選邏輯
+            _streak_candidates = [
+                _v for _v in (_valid_partial_failure_streak(current.get('partial_failure_streak')),
+                              _valid_partial_failure_streak(state.get('partial_failure_streak')))
+                if _v is not None
+            ]
+            if _streak_candidates:
+                merged['partial_failure_streak'] = max(_streak_candidates)
+            else:
+                merged.pop('partial_failure_streak', None)
+        else:
+            merged.pop('partial_failure_streak', None)
+        # _partial_now 經 validator 把關：取樣失敗/非有限/非正視同取時失敗（None）
+        try:
+            _partial_now = _valid_partial_failure_alert_ts(time.time())
+        except Exception:
+            _partial_now = None
+
+        # intent 為送達後捕獲；成對 payload（streak 歸零 + alert）的 alert intent 無效/未來/merge 取時失敗皆整筆拒絕（fail-closed 原子），plain/單獨 intent 未來值仍回退自癒。
+        def _effective_partial_alert_ts(value):
+            # 下界（>0）由 _valid_partial_failure_alert_ts 單一來源把關；此處只另濾未來值
+            _ts = _valid_partial_failure_alert_ts(value)
+            if _ts is None or (_partial_now is not None and _ts > _partial_now):
+                return None  # 無效（型別/非有限/非正，見 validator）或未來時間戳（時鐘跳躍／快照還原）視同不存在
+            return _ts
+
+        if _abs_streak == 0 and '_partial_failure_alert_absolute' in state:
+            _paired_alert_ts = _valid_partial_failure_alert_ts(state.get('_partial_failure_alert_absolute'))
+            if _paired_alert_ts is None or _partial_now is None or _paired_alert_ts > _partial_now:
+                raise ValueError('partial alert intent rejected')
+        _alert_intent_ts = (_effective_partial_alert_ts(state.get('_partial_failure_alert_absolute'))
+                            if '_partial_failure_alert_absolute' in state else None)
+        if _alert_intent_ts is not None:
+            _alert_candidates = [
+                _v for _v in (_effective_partial_alert_ts(current.get('last_partial_failure_alert')),
+                              _alert_intent_ts)
+                if _v is not None
+            ]
+            if _alert_candidates:
+                merged['last_partial_failure_alert'] = max(_alert_candidates)
+            else:
+                merged.pop('last_partial_failure_alert', None)
+        elif ('last_partial_failure_alert' in current
+              or 'last_partial_failure_alert' in state):
+            # intent 存在但無效時比照 streak 回退 plain 候選（current 與 state plain 取 max），而非僅 current
+            _alert_candidates = [
+                _v for _v in (_effective_partial_alert_ts(current.get('last_partial_failure_alert')),
+                              _effective_partial_alert_ts(state.get('last_partial_failure_alert')))
+                if _v is not None
+            ]
+            if _alert_candidates:
+                merged['last_partial_failure_alert'] = max(_alert_candidates)
+            else:
+                merged.pop('last_partial_failure_alert', None)
+        else:
+            merged.pop('last_partial_failure_alert', None)
+        return merged
+
+    try:
+        update_state(STATE_FILE, _merge, indent=1)
+        return True
+    except Exception as e:
+        print(f"警告：無法寫入狀態檔 {os.path.basename(STATE_FILE)}（{e.__class__.__name__}）")
+        return False
+
+
+def safe_float(value, default=0.0):
+    try:
+        v = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return v if math.isfinite(v) else default
+
+
+def generate_ids():
+    """產生與前端相同格式的 clientID / transactionID（每次呼叫隨機）。"""
+    client_id = '0317' + ''.join(random.choices(string.digits, k=16))
+    transaction_id = ''.join(random.choices(string.ascii_lowercase + string.digits, k=16))
+    return client_id, transaction_id
+
+
+# 幣別判定分兩路徑：marker 清單只作用於價格字串路徑
+# （_has_explicit_foreign_currency_marker）——明確非 TWD 標記（常見字面形，
+# 大小寫不敏感）命中即拒絕當台幣解析；裸 '$' 不在此列（維持既有解析），
+# NT$/NT/TWD 亦不在此列（維持既有剔除後解析）。dict 幣別欄位路徑
+# （_is_explicit_foreign_currency）不查 marker，改走 TWD 白名單。
+# 符號清單不列 '￥'：compact 經 NFKC 後 ￥ 轉為 ¥，由 '¥' 涵蓋（行為零變化）。
+_FOREIGN_CURRENCY_MARKERS = (
+    'USD', 'US$', 'JPY', 'EUR', 'GBP', 'HKD', 'HK$',
+    'CNY', 'RMB', 'SGD', 'AUD', 'KRW',
+)
+_FOREIGN_CURRENCY_SYMBOLS = ('¥', '€', '£', '₹', '₩', '₽')
+_CURRENCY_EXCLUDED_PREFIX = "幣別不可比較"  # 幣別型失敗 error 前綴（主路徑以結構化 causes 分類，此前綴僅供外部 stub fallback 與 error 字串生成）
+
+_CAUSE_CURRENCY = 'currency_excluded'
+_CAUSE_PARSE = 'price_parse_failed'
+_CAUSE_STRUCT = 'routing_structure'
+_CAUSE_OTHER = 'other_query_failure'
+_CAUSE_RATE = 'rate_limited_stop'
+_CAUSE_LEDGER = 'ledger_record_failed'
+_CAUSE_CLOCK_ROLLBACK = 'clock_rollback_unverifiable'
+_CAUSE_BUDGET = 'daily_budget_exhausted'
+
+_CAUSE_ORDER = (_CAUSE_CURRENCY, _CAUSE_PARSE, _CAUSE_STRUCT, _CAUSE_OTHER, _CAUSE_RATE, _CAUSE_LEDGER, _CAUSE_CLOCK_ROLLBACK, _CAUSE_BUDGET)
+_CAUSE_LABELS = {
+    _CAUSE_CURRENCY: '幣別排除',
+    _CAUSE_PARSE: '價格解析失敗',
+    _CAUSE_STRUCT: '回應結構異常',
+    _CAUSE_OTHER: '其他查詢失敗',
+    _CAUSE_RATE: '限流/拒絕停止',
+    _CAUSE_LEDGER: '本地請求帳本寫入失敗',
+    _CAUSE_CLOCK_ROLLBACK: '系統時鐘回撥至無可驗證日期',
+    _CAUSE_BUDGET: '每日請求預算已達上限',
+}
+_CAUSE_GUIDES = {
+    _CAUSE_CURRENCY: '請檢查 API 幣別欄位與暫定 TWD 假設（見 README）',
+    _CAUSE_PARSE: '請檢查回應價格格式是否變更',
+    _CAUSE_STRUCT: '請檢查 ezTravel 回應結構（routings/prices）是否變更',
+    _CAUSE_OTHER: '請檢查網路連線與 ezTravel API 狀態',
+    _CAUSE_RATE: '本輪已提前停止，下輪再試',
+    _CAUSE_LEDGER: '本地請求帳本寫入失敗，剩餘查詢未執行，請檢查帳本檔案權限與磁碟狀態',
+    _CAUSE_CLOCK_ROLLBACK: '系統時鐘回撥至無可驗證日期，無法安全驗證當日剩餘額度，剩餘查詢未執行；請檢查系統時鐘，或於確認已停止所有排程器與 scraper 實例後手動刪除 .request_ledger.json（保留 .lock/.run.lock）',
+    _CAUSE_BUDGET: '今日請求預算已達上限，剩餘查詢未執行，跨日後自動恢復',
+}
+
+
+class _QueryResult(tuple):
+    """查詢結果：仍是 (ok, price, error) 三元 tuple，另附唯讀 causes frozenset。
+
+    docstring 明示：tuple 解包、len 與一般 tuple 相等比較皆不變（public tuple
+    契約不變），causes 僅供主流程彙總多原因，不得作為對外新欄位依賴。
+    """
+
+    def __new__(cls, ok, price, error, causes=()):
+        self = super().__new__(cls, (ok, price, error))
+        self._causes = frozenset(causes)
+        return self
+
+    @property
+    def causes(self):
+        return self._causes
+
+
+def _fallback_causes(error):
+    """外部 stub 純 tuple 的字串 fallback 分類（僅服務 stub，主路徑不用字串判分類）。
+
+    正規主路徑回傳 _QueryResult 並帶 causes；僅當呼叫端以純 tuple 替換
+    query_one_resource（如測試 stub）而無 causes 時，才以 error 前綴/字樣
+    回退分類，主流程不得對正規結果用此邏輯。
+    """
+    if isinstance(error, str) and error.startswith(_CURRENCY_EXCLUDED_PREFIX):
+        causes = {_CAUSE_CURRENCY}
+        if '無一可比較' in error:
+            causes.add(_CAUSE_PARSE)
+        return frozenset(causes)
+    return frozenset({_CAUSE_OTHER})
+
+
+def _compact_currency_code(text):
+    """幣別比對前正規化：先 strip()，NFKC 轉全形為半形並剝除 Cc/Cf 控制/格式字元
+    （涵蓋 ＵＳＤ 全形與 US\\x00D、US\\u200bD 切斷形），再去空白、轉大寫。"""
+    import unicodedata
+    stripped = text.strip()
+    # 守門以原值長度計，子類別 __len__ 說謊時 strip 後複驗；三呼叫端皆已包覆
+    if len(stripped) > 128:
+        raise ValueError('幣別字串過長')
+    normalized = unicodedata.normalize('NFKC', stripped)
+    without_control = ''.join(
+        ch for ch in normalized if unicodedata.category(ch) not in ('Cc', 'Cf')
+    )
+    return re.sub(r'\s+', '', without_control).upper()
+
+
+# 長度守門分工（上限 128，合法價格/幣別字串遠短於此）：parse_price 超長字串價格
+# 回 None；_is_explicit_foreign_currency 超長幣別值 fail-closed 回 True 跳過；
+# _has_explicit_foreign_currency_marker 超長回 False（視為解析失敗而非幣別標記，
+# 供 query 迴圈分類；此時 parse_price 已先以長度守門回 None）。
+def _has_explicit_foreign_currency_marker(text):
+    """價格字串是否含明確非 TWD 幣別標記（於剔除 NT$/TWD/$ 之前檢查）。"""
+    if len(text) > 128:
+        return False
+    compact = _compact_currency_code(text)
+    if any(symbol in compact for symbol in _FOREIGN_CURRENCY_SYMBOLS):
+        return True
+    return any(marker in compact for marker in _FOREIGN_CURRENCY_MARKERS)
+
+
+def _is_explicit_foreign_currency(value):
+    """dict 幣別欄位值是否應跳過（fail-closed）：鍵存在且值非 None、正規化後非空、
+    非 TWD 同義形時回 True；None/空值與 TWD 同義形回 False 維持取價。任何例外回 True
+    （跳過該條目），不得穿透 query_one_resource 呼叫端。
+
+    路徑分工：marker 清單只作用於價格字串路徑；dict 幣別欄位走 TWD 白名單，
+    非空非同義形一律跳過（含明確外幣代碼/符號、無法辨識的字串、未知代碼、數字碼、
+    所有非字串型如 840、bytes、list 與裸 $ 值），不查 marker。"""
+    try:
+        if value is None:
+            return False
+        if not isinstance(value, str):
+            return True
+        if len(value) > 128:  # 超長幣別值 fail-closed 跳過（見 _has_explicit_foreign_currency_marker 上方分工註解）
+            return True
+        code = _compact_currency_code(value)
+        if not code or code in ('TWD', 'NTD', 'NT$', 'NT', 'TWD$', 'NTD$'):
+            return False
+        return bool(code)
+    except Exception:
+        return True
+
+
+def _price_entry_has_foreign_currency(price_info):
+    """price dict 條目是否帶 currency/currencyCode 且應跳過（鍵不存在、值 None/空維持取價）；
+    dict 子類別 get/__contains__ 等任何例外 fail-closed 回 True。"""
+    try:
+        if not isinstance(price_info, dict):
+            return False
+        return any(
+            key in price_info and _is_explicit_foreign_currency(price_info.get(key))
+            for key in ('currency', 'currencyCode')
+        )
+    except Exception:
+        return True
+
+
+def parse_price(value):
+    """價格嚴格解析：只接受 int/float（不含 bool）與符合格式的字串，其餘一律回傳 None。
+
+    字串含明確非 TWD 幣別標記（USD/US$/JPY/EUR/GBP/HKD/CNY/RMB/SGD/AUD/KRW 等）
+    一律回傳 None，不當台幣比價；裸 $、純數字維持既有行為。字串先去除空白，
+    再僅剔除開頭單一錨定幣別前綴標記（NT$/NT/TWD/$，大小寫不敏感；僅前綴、
+    不剔除內嵌／重複／後綴標記，殘留字母由下方嚴格數字文法拒絕），再驗證：
+    含逗號者必須是千分位格式（如 4,518 或 4,518.00），之後必須完全符合 ^\\d+(\\.\\d+)?$（歐式小數逗號、
+    多個小數點、指數記法皆拒絕，避免格式變更被誤讀為價格）。
+
+    價格字串僅接受 ASCII 的 NT$/TWD/$ 等標記（含 NT）；全形形式（ＴＷＤ、＄）
+    視為不可解析回 None，屬 fail-closed 現行契約，不放寬文法。明確外幣 marker
+    前置檢查是防禦性第二道防線：現行嚴格數字文法本身亦拒絕外幣字串，未來若
+    放寬文法它才載重，並非現行拒絕外幣的唯一或主要依據。
+    """
+    try:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            try:
+                result = float(value)
+            except OverflowError:  # JSON 超大整數（例如 10**400）會丟出 OverflowError
+                return None
+            return result if math.isfinite(result) else None
+        if not isinstance(value, str):
+            return None
+        if len(value) > 128:  # 超長字串價格回 None（見 _has_explicit_foreign_currency_marker 上方分工註解）
+            return None
+        s = re.sub(r'\s+', '', value.strip())
+        if len(s) > 128:  # strip 後 plain 字串複驗：子類別 __len__ 說謊時以此攔截（輸出恆為 plain str）
+            return None
+        if _has_explicit_foreign_currency_marker(s):
+            return None
+        # 錨定文法：僅剔除開頭單一前綴標記（#9 殘餘收緊）；標記插入數字中間、
+        # 重複或後綴出現時不剔除，殘留字串由下方嚴格數字文法回 None
+        s = re.sub(r'(?i)^(?:NT\$|TWD|NT|\$)', '', s, count=1)
+        if ',' in s:
+            if not re.fullmatch(r'\d{1,3}(,\d{3})+(\.\d+)?', s):
+                return None
+            s = s.replace(',', '')
+        if not re.fullmatch(r'\d+(\.\d+)?', s):
+            return None
+        try:
+            result = float(s)
+        except (ValueError, OverflowError):
+            return None
+        return result if math.isfinite(result) else None
+    except Exception:  # 比照 _is_explicit_foreign_currency：str 子類別 strip、數值子類別 __float__ 等例外一律回 None，不穿透（不捕 BaseException）
+        return None
+
+
+_one_line = one_line  # 相容別名：既有測試／呼叫端使用 scraper._one_line
+
+# 通知 HTTP 詳情降級環境變數（名稱鏡像常數）：排程器以子程序啟動本程式時
+# 會設定此變數為 'status'，使 send_notification_text 改用只留狀態碼的模式，
+# 避免脫敏後摘要中的未知伺服器片段經 stdout 寫入 schedule_log.log。
+# run_schedule 不得 import 本模組，故在該處鏡像同一字面值，改名須兩處同步。
+NOTIFY_HTTP_DETAIL_ENV_VAR = 'EZTRAVEL_NOTIFY_HTTP_DETAIL'
+
+
+def send_notification_text_detailed(text, subject=None):
+    """將純文字訊息經共用 adapter 送出到所有已設定的通知管道（LINE/Email/Telegram）。
+    回傳 ``notification_util.NotificationResult``（各管道 sent/failed/disabled、
+    any_sent、config_unavailable、stopped_early、error_types、http_statuses、
+    adapter_error_type、delivery_unknown、messages），參數與相容包裝
+    ``send_notification_text`` 完全相同。若 adapter 拋例外或回傳無效結果，
+    channels 維持 disabled，adapter_error_type 僅含經 one_line 攤平／有界的
+    Python 例外類別名（adapter 回傳無效值時亦可能為回傳值的任意型別名；未脫敏，應視為不可信），且
+    delivery_unknown=True；一般 adapter 結果的 adapter_error_type 為 None、
+    delivery_unknown=False，故真實全 disabled 仍可區分。
+
+    呈現行為與既有 bool 路徑同一實作、逐字不變：adapter 訊息逐則印到 stdout
+    （#19 阻斷時略過兩則通用失效訊息，僅留準確警告；警告本身的印出點相同），
+    故 detailed 呼叫端若再自行印 ``result.messages`` 會重複，請勿重印。本函式
+    不新增任何輸出：不印結果 dict／憑證，底層逸出未預期例外時與既有路徑相同
+    只印經 one_line 攤平／有界但未脫敏的例外類別名（不印例外原文）；若 stdout
+    重新導向至持久 log，該類別名亦可能落盤。並回傳已取得的結果（供
+    ``any_sent`` 判斷已送達管道不回滾）；尚未取得結果時回傳全 disabled 的新
+    NotificationResult（any_sent=False），不拋例外（KeyboardInterrupt／
+    GeneratorExit 除外，仍原樣向上傳播）。
+
+    設定檔權限過寬（mode & 0o077）或版本漂移時 fail-closed：provider 於首查及每管道前
+    重驗權限並阻斷未開始的發送；每次通知呼叫至多印一次阻斷警告（多批次便宜機票可能每批
+    各一次）；已在途／已送達的發送無法撤回、已送達管道不回滾；查詢流程照常。
+    subject 省略時沿用 adapter 的 DEFAULT_SUBJECT（便宜機票通知）。
+    本 wrapper 明確 opt-in adapter 的 masked_body 模式：HTTP 錯誤內文經
+    脫敏後印到 stdout 供互動診斷。唯一的降級路徑：環境變數
+    ``EZTRAVEL_NOTIFY_HTTP_DETAIL`` 精確等於 ``'status'`` 時改用 status
+    模式（只印狀態碼）——排程器以子程序啟動本程式時會設定此變數，因其
+    stdout 會經脫敏後寫入 schedule_log.log，未知伺服器片段若隨脫敏摘要
+    落盤即成持久洩漏；其餘環境值（含未設定）一律維持 masked_body，任何
+    環境值都不得把手動執行升級或改變為 masked 以外的模式（僅降級）。
+
+    ``result.messages`` 與 ``result.to_dict()['messages']`` 是完整互動診斷，
+    並非可安全持久化的格式：手動預設 ``masked_body`` 下，已知憑證雖會遮蔽，
+    未知 provider／上游文字仍可能保留。持久化時建議只 allowlist 固定網域的
+    管道狀態（``sent``／``failed``／``disabled``）、布林欄位（``any_sent``、
+    ``config_unavailable``、``stopped_early``、``delivery_unknown``），以及經驗證的
+    HTTP 狀態整數（``http_statuses``）；呼叫端仍應按需求驗證值。明確排除
+    ``messages``、``error_types``、``provider_error_types`` 與
+    ``adapter_error_type``。這些錯誤類別欄位可能來自任意 Python 例外類別名；adapter
+    回傳無效值時，``adapter_error_type`` 也可能是任意回傳型別名。
+    ``one_line`` 只攤平／限制長度，不會脫敏或映射至封閉集合，必須視為不可信。
+    若需保存錯誤類別，請映射至應用程式自有的封閉集合。direct adapter 呼叫端需傳
+    ``http_error_detail='status'``，本 wrapper 則需令
+    ``EZTRAVEL_NOTIFY_HTTP_DETAIL`` 精確等於 ``'status'``；status-only 只會使
+    通知診斷省略 HTTP 回應內文，不會清理例外類別欄位，也不會清理無關的 stdout／log
+    資料。
+    """
+    _provider_calls = [0]
+    _perm_warned = [False]
+    _perm_blocked = [False]
+    _ver_state = {'set': False, 'ver': None}
+
+    def _expected_ver():
+        # 版本鍵必須在首次 get_config() 之後才取樣：get_config 可能因檔案變更而
+        # atomic reload 並更新 _config_ok_key，先取樣會把自己誤判為版本漂移。
+        if not _ver_state['set']:
+            _ver_state['ver'] = config_version()
+            _ver_state['set'] = True
+        return _ver_state['ver']
+
+    def _warn_blocked(perm_warning, first):
+        # 每個通知呼叫至多成功印一次阻斷警告（含 provider 與 send_gate 兩處）。
+        # 警告旗標只在印出成功後才記、阻斷旗標亦在印出後才設：印出失敗時兩者
+        # 維持 False，下個 provider 呼叫會重試印出；重試仍失敗則由 adapter
+        # _call_provider 吞下並浮現通用訊息（後備訊號），重試成功才正確略過
+        # 通用訊息。成功印出後絕不重複印出。
+        if not _perm_warned[0]:
+            stage = '本次通知發送' if first else '剩餘通知管道'
+            print(f"{perm_warning}，阻斷{stage}（查詢照常）")
+            _perm_warned[0] = True
+        _perm_blocked[0] = True
+
+    def _cfg_provider():
+        # 首查與每管道前各一次：權限與版本漂移都在每次呼叫時重驗（#19 語意），
+        # 不可只在入口檢查一次；blocked 回 None 讓 adapter 停止後續管道。
+        _provider_calls[0] += 1
+        cfg = get_config()
+        if cfg is None:
+            return None
+        blocked, perm_warning = config_permission_blocked(_expected_ver())
+        if blocked:
+            _warn_blocked(perm_warning, _provider_calls[0] == 1)
+            return None
+        return cfg
+
+    def _send_gate():
+        # 不可逆送出點前再驗一次（SMTP login／send_message、各 HTTP POST），
+        # 補足 provider 只在管道邊界檢查的空窗。
+        blocked, perm_warning = config_permission_blocked(_expected_ver())
+        if blocked:
+            _warn_blocked(perm_warning, False)
+            return False
+        return True
+
+    def _print_unexpected_error(error_type):
+        try:
+            print(f'通知發送發生未預期錯誤（{error_type}），停止後續通知發送')
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:
+            # stdout 不可用時仍交還已取得的結果／unknown-delivery fallback。
+            pass
+
+    def _safe_error_type_name(value):
+        # 動態類別的 __name__ 可被設為 str 子類別，其 __str__ 甚至能拋
+        # SystemExit；格式化失敗時使用固定占位字串，勿讓診斷阻斷 fallback。
+        try:
+            return one_line(type(value).__name__, 100)
+        except (KeyboardInterrupt, GeneratorExit):
+            raise
+        except BaseException:
+            return '***'
+
+    # 降級專用：僅當排程器在子程序環境精確設 'status' 時改用 status 模式；
+    # 環境值恆為 str，精確比對即可，其餘情境維持本 wrapper 的 masked_body。
+    _http_detail = (
+        notification_util.HTTP_ERROR_DETAIL_STATUS
+        if os.environ.get(NOTIFY_HTTP_DETAIL_ENV_VAR) == notification_util.HTTP_ERROR_DETAIL_STATUS
+        else notification_util.HTTP_ERROR_DETAIL_MASKED_BODY)
+    try:
+        result = notification_util.send_notification(
+            _cfg_provider, text, subject=subject or notification_util.DEFAULT_SUBJECT,
+            send_gate=_send_gate,
+            http_error_detail=_http_detail)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException as e:
+        # 類別名可能被惡意改寫成含換行或機密的字串：只印類別名、不印例外原文。
+        error_type = _safe_error_type_name(e)
+        _print_unexpected_error(error_type)
+        failed_result = notification_util.NotificationResult()
+        failed_result.adapter_error_type = error_type
+        failed_result.delivery_unknown = True
+        return failed_result
+
+    if not isinstance(result, notification_util.NotificationResult):
+        error_type = _safe_error_type_name(result)
+        _print_unexpected_error(error_type)
+        failed_result = notification_util.NotificationResult()
+        failed_result.adapter_error_type = error_type
+        failed_result.delivery_unknown = True
+        return failed_result
+
+    try:
+        for _level, _message in result.messages:
+            # 權限／版本閘門已印出準確警告時（_perm_blocked），略過 adapter 的兩則
+            # 通用訊息：「通知設定已失效…」（中途送出失效）與首查的
+            # 「通知設定無法使用…」，避免誤導成 config 真的損毀；真正的 config
+            # 遺失（未被權限閘門阻擋）仍照常顯示。其餘 adapter 訊息一律照印。
+            if _perm_blocked[0] and _message.startswith(('通知設定已失效', '通知設定無法使用')):
+                continue
+            print(_message)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException as e:
+        # 結果已取得：保留相同物件與已送達狀態；類別名可能不可信，且 stdout
+        # 若重新導向至持久 log 可能落盤，格式化失敗時使用固定占位字串。
+        _print_unexpected_error(_safe_error_type_name(e))
+        return result
+    return result
+
+
+def send_notification_text(text, subject=None):
+    """相容 bool 包裝：委派 ``send_notification_text_detailed`` 單一實作路徑，
+    回傳 True 若至少一個管道送出成功（即結果的 ``any_sent``），否則 False。
+    參數、權限／版本閘門與印出行為與 detailed 路徑完全相同（見其 docstring）。"""
+    return send_notification_text_detailed(text, subject=subject).any_sent
+
+# 每批通知訊息內含靜態聲明：幣別／含稅／艙等均未經 API 證實；置於 build_found_message 內
+# 恰一處，使 chunk_found_flights 以實測長度分批（3800 上限）時自動計入。有 dedup
+# suffix 時 suffix 跟在聲明之後，聲明未必在訊息最末，文中仍恰一處。
+PRICE_DISCLAIMER_LINE = "（幣別／含稅／艙等未經 API 證實，價格以訂票頁為準）\n"
+
+
+def build_found_message(found_flights, batch_index=None, batch_total=None, batch_label=None):
+    """組一則通知訊息：列出所給航班（不截斷，由呼叫端分批），標頭含航線。
+
+    可選批次標籤（向後相容單參數呼叫）：batch_index/batch_total 顯示「第 i/n 批」，
+    或直接給 batch_label 字串。
+    """
+    if batch_label is None and batch_index is not None:
+        batch_label = f"（第 {batch_index}/{batch_total} 批）" if batch_total is not None else f"（第 {batch_index} 批）"
+    message_body = "機票爬蟲任務 - 發現便宜機票！\n"
+    message_body += f"航線: {FROM_CITY}->{TO_CITY}\n"
+    if batch_label:
+        message_body += f"{batch_label}\n"
+    message_body += "（價格即時變動，請以下單頁為準）\n\n"
+    for flight in found_flights:
+        message_body += (
+            f"日期: {flight['date']}\n"
+            f"價格: NT$ {flight['price']:,.0f}（門檻 NT$ {TARGET_PRICE:,.0f}）\n"
+            f"連結: {flight['link']}\n\n"
+        )
+    message_body += PRICE_DISCLAIMER_LINE
+    return message_body
+
+
+def chunk_found_flights(found_flights, suffix='', max_chars=None):
+    """分批：每批 <=MAX_FLIGHTS_PER_MESSAGE 且實際組出的訊息 <=max_chars（預設 3800）。
+
+    以 build_found_message 實測長度（含批次標籤與 suffix 保守計入）決定邊界；
+    單筆本身即超限時仍單獨成一批（無法再拆單筆航班），但該批不得視為可送出：
+    run_scraper 的送出迴圈會將超限訊息視為未送達，不呼叫送出且不寫入去重狀態。
+    """
+    suffix = suffix or ''
+    limit = MAX_MESSAGE_CHARS if max_chars is None else max_chars
+    flights = list(found_flights)
+
+    def _chunk(assumed_total):
+        batches, current = [], []
+        for flight in flights:
+            index = len(batches) + 1
+            label_kwargs = (
+                {'batch_index': index, 'batch_total': assumed_total}
+                if assumed_total and assumed_total > 1 else {}
+            )
+            candidate = current + [flight]
+            candidate_len = len(build_found_message(candidate, **label_kwargs)) + len(suffix)
+            if current and (len(candidate) > MAX_FLIGHTS_PER_MESSAGE or candidate_len > limit):
+                batches.append(current)
+                current = [flight]
+            else:
+                current = candidate
+        if current:
+            batches.append(current)
+        return batches
+
+    batches = _chunk(None)
+    # 批次標籤會加長訊息：以實際批數迭代重分，直到批數穩定（通常 1-2 次）
+    for _ in range(5):
+        if len(batches) <= 1:
+            break
+        rechunked = _chunk(len(batches))
+        if len(rechunked) == len(batches):
+            batches = rechunked
+            break
+        batches = rechunked
+    # 最終保證：以實際標籤（多批時）+ 末批 suffix 實測，超限且非單筆者對半拆，直到合規
+    while True:
+        _split_at = None
+        for _i, _batch in enumerate(batches):
+            _kwargs = {'batch_index': _i + 1, 'batch_total': len(batches)} if len(batches) > 1 else {}
+            _len = len(build_found_message(_batch, **_kwargs)) + (len(suffix) if _i == len(batches) - 1 else 0)
+            if _len > limit and len(_batch) > 1:
+                _split_at = _i
+                break
+        if _split_at is None:
+            break
+        _mid = len(batches[_split_at]) // 2
+        batches[_split_at:_split_at + 1] = [batches[_split_at][:_mid], batches[_split_at][_mid:]]
+    return batches
+
+
+def _close_quietly(resp):
+    """守衛關閉 response：無close/非callable/property或close本身拋錯全吞(僅Exception)，不遮蔽原回傳/例外。"""
+    try:
+        _close = getattr(resp, 'close', None)
+        if callable(_close):
+            _close()
+    except Exception:
+        pass
+
+
+def _query_one_resource_impl(date_obj, resource_type):
+    """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
+
+    每次呼叫都重新產生 clientID/transactionID，避免同一日期兩種
+    resourceType 或連續查詢共用同一交易識別。
+
+    HTTP 狀態為 403/429/503（STOP_STATUSES）時，於解析 body 之前即拋出
+    _RateLimitedError，請呼叫端停止本輪後續查詢（已取得結果仍保留）。
+    先以串流取得 headers，停輪狀態不讀 body 即關閉，非停輪才按需讀取內容。
+    """
+    client_id, transaction_id = generate_ids()
+    payload = {
+        'head': {
+            'clientID': client_id,
+            'transactionID': transaction_id,
+            'userAgent': USER_AGENT,
+            'appid': APP_ID,
+        },
+        'data': {
+            'journeyType': 1,
+            'cabinType': 'Any',
+            'airlineCode': '',
+            'adultCnt': 1,
+            'childCnt': 0,
+            'infantCnt': 0,
+            'isDirectFlight': False,
+            'outboundDate': date_obj.strftime('%d/%m/%Y'),
+            'fromCityCode': FROM_CITY,
+            'toCityCode': TO_CITY,
+            'fromAirportCode': '',
+            'toAirportCode': '',
+            'resourceType': resource_type,
+        },
+    }
+    headers = {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'appid': APP_ID,
+        'clientid': client_id,
+        'transactionid': transaction_id,
+        'Origin': 'https://flight.eztravel.com.tw',
+        'Referer': f'https://flight.eztravel.com.tw/tickets-oneway-{FROM_CITY.lower()}-{TO_CITY.lower()}/',
+        'User-Agent': USER_AGENT,
+    }
+    try:
+        response = requests.post(API_URL, headers=headers, json=payload, timeout=API_TIMEOUT, allow_redirects=False, stream=True)
+    except requests.RequestException as e:
+        return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(sanitize_truncated(e, 200), 200)}", {_CAUSE_OTHER})
+    except Exception as e:
+        # 廣義例外契約：header 驗證 ValueError、RecursionError 等都不得中斷整個執行流程
+        # （BaseException 如 KeyboardInterrupt 不在此攔截範圍）
+        return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(sanitize_truncated(e, 200), 200)}", {_CAUSE_OTHER})
+
+    try:
+        _status = response.status_code
+    except Exception:
+        _status = None
+    try:
+        _is_stop_status = _status in STOP_STATUSES
+    except Exception:
+        _is_stop_status = False
+    if _is_stop_status:
+        # 狀態優先於 body 解析：限流頁可能是 HTML/非 JSON，仍須即時停止本輪查詢。
+        # 有界診斷：原始 Retry-After 值先純解析（不讀 body、不對原始值字串化顯示），
+        # 顯示字串僅由已驗證整數與 has_header 布林推導；標頭/body 原文不進例外、
+        # stdout 或通知，顯示字串絕不回餵 parser。
+        _headers = None
+        _raw_retry_after = None
+        try:
+            _headers = getattr(response, 'headers', None)
+            _raw_retry_after = _headers.get('Retry-After') if _headers is not None else None
+        except Exception:
+            _raw_retry_after = None
+        # 已驗證資訊以原始值 + 單次取樣 now 計算（time.time() 失敗/非有限時
+        # 核心回 None，四欄位全 None——原始 delta 無法恢復，落盤端只能保守預設
+        # 300，此為刻意限制；順序不可倒置）。
+        try:
+            _issued_now = time.time()
+        except Exception:
+            _issued_now = None
+        _cooldown_info = _retry_after_cooldown_info(_raw_retry_after, _issued_now) if _issued_now is not None else None
+        if _cooldown_info is None:
+            _verified_seconds = None
+            _verified_deadline = None
+            _verified_issued_at = None
+            _verified_clamped = None
+        else:
+            _verified_seconds = _cooldown_info['seconds']
+            _verified_deadline = _cooldown_info['deadline']
+            _verified_issued_at = _cooldown_info['issued_at']
+            _verified_clamped = _cooldown_info['clamped']
+        has_header = (_raw_retry_after is not None)
+        if _cooldown_info is not None:
+            secs = _verified_seconds
+            if has_header:
+                _retry_after = f'有標頭，套用 {secs} 秒'
+                if _verified_clamped is True:
+                    _retry_after += '（已夾限）'
+            else:
+                _retry_after = f'無標頭，套用 {secs} 秒'
+        else:
+            secs = None
+            _retry_after = '有標頭，無法驗證' if has_header else '無標頭，無法驗證'
+        _stop_message = f'HTTP {_status} 限流/拒絕停止（Retry-After: {_retry_after}，片段: ***）'
+        _close_quietly(response)
+        # raise 前刪除原始標頭與 response 等區域參考，避免原始值進 traceback frame locals
+        del has_header, secs, _raw_retry_after, _headers, headers, response, _cooldown_info, _issued_now, payload
+        raise _RateLimitedError(
+            _stop_message,
+            _status,
+            _retry_after,
+            retry_after_seconds=_verified_seconds,
+            retry_after_deadline=_verified_deadline,
+            retry_after_issued_at=_verified_issued_at,
+            retry_after_clamped=_verified_clamped,
+        )
+
+    try:
+        body = response.json()
+    except ValueError:
+        try:
+            body_snippet = _one_line(sanitize_truncated(response.text, 200), 200)
+        except Exception:
+            body_snippet = "***"
+        _close_quietly(response)
+        return _QueryResult(False, None, f"HTTP {_status if _status is not None else '?'}，回應不是 JSON（前 200 字: {body_snippet}）", {_CAUSE_OTHER})
+    except Exception as e:
+        _close_quietly(response)
+        return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(sanitize_truncated(e, 200), 200)}", {_CAUSE_OTHER})
+
+    try:
+        _body_snippet = _one_line(sanitize_truncated(response.text, 200), 200)
+    except Exception:
+        _body_snippet = "***"
+    _close_quietly(response)
+
+    try:
+        status_ok = 200 <= _status < 300
+    except Exception as e:
+        return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(sanitize_truncated(e, 200), 200)}", {_CAUSE_OTHER})
+    if not status_ok:
+        return _QueryResult(False, None, f"HTTP {_status}，回應狀態非 2xx（前 200 字: {_body_snippet}）", {_CAUSE_OTHER})
+
+    if not isinstance(body, dict):
+        return _QueryResult(False, None, f"HTTP {_status}，回應不是 JSON 物件（型別 {type(body).__name__}）", {_CAUSE_STRUCT})
+
+    head = body.get('head')
+    if not isinstance(head, dict):
+        return _QueryResult(False, None, f"回應結構異常：head 型別 {type(head).__name__}", {_CAUSE_STRUCT})
+    code = head.get('code')
+    try:
+        code_ok = float(str(code).strip()) == 0
+    except (TypeError, ValueError):
+        code_ok = False
+    if not code_ok:
+        # 400405 = 參數無效（程式 bug，不應重試）；其他錯誤也一律回報
+        code_display = _one_line(sanitize_truncated(code, 50), 50)
+        msg_display = _one_line(sanitize_truncated(head.get('message', ''), 200), 200)
+        return _QueryResult(False, None, f"HTTP {_status}，head.code={code_display}，message={msg_display}", {_CAUSE_OTHER})
+
+    _missing = object()
+    data = body.get('data', _missing)
+    if data is _missing:
+        return _QueryResult(False, None, "回應結構異常：缺少 data 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+    if data is None:
+        # 過去日期 / 無航班時 ezTravel 回 code:0 且 data:null，屬「當日無票」而非錯誤
+        return _QueryResult(True, None, None, frozenset())
+    if not isinstance(data, dict):
+        return _QueryResult(False, None, f"回應結構異常：data 型別 {type(data).__name__}", {_CAUSE_STRUCT})
+    if 'routings' not in data:
+        return _QueryResult(False, None, "回應結構異常：data 缺少 routings 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+
+    routings = data.get('routings')
+    if routings is None:
+        # 線上驗證（2026-12-15）：code=0 且 data 存在時 routings 可為 null（該來源當日無航班），屬合法空回應
+        return _QueryResult(True, None, None, frozenset())
+    if not isinstance(routings, list):
+        return _QueryResult(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
+
+    min_price = None
+    had_routings = False
+    saw_prices_list = False
+    malformed_routings = 0
+    currency_excluded = 0
+    parse_failed = 0
+    for routing in routings:
+        if not isinstance(routing, dict):
+            malformed_routings += 1
+            continue
+        try:
+            price_list = routing.get('prices')
+        except Exception:
+            malformed_routings += 1
+            continue
+        if not isinstance(price_list, list):
+            malformed_routings += 1
+            continue
+        saw_prices_list = True
+        if price_list:
+            had_routings = True
+        for price_info in price_list:
+            if not isinstance(price_info, dict):
+                parse_failed += 1
+                continue
+            if _price_entry_has_foreign_currency(price_info):
+                currency_excluded += 1
+                continue
+            try:
+                raw_price = price_info.get('price')
+                price = parse_price(raw_price)
+            except Exception:
+                parse_failed += 1
+                continue
+            if price is not None and price > 0:
+                min_price = price if min_price is None else min(min_price, price)
+                continue
+            # 無效價格：字串含明確外幣標記者歸幣別排除，其餘歸解析失敗
+            if isinstance(raw_price, str):
+                try:
+                    _is_currency = _has_explicit_foreign_currency_marker(raw_price)
+                except Exception:
+                    parse_failed += 1
+                    continue
+                if _is_currency:
+                    currency_excluded += 1
+                    continue
+            parse_failed += 1
+
+    if min_price is not None:
+        if malformed_routings:
+            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} 部分 routings 結構異常（{malformed_routings} 筆），已依其餘合法價格取價")
+        if currency_excluded > 0:
+            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} 有 {currency_excluded} 筆價格因幣別排除（非 TWD 或無法辨識為 TWD），已依其餘可比較價格取價")
+        if parse_failed > 0:
+            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} 有 {parse_failed} 筆價格無法比較（解析失敗或非正數），已依其餘可比較價格取價")
+        return _QueryResult(True, min_price, None, frozenset())
+
+    if had_routings:
+        _malformed_note = f"，另有結構異常 routings {malformed_routings} 筆" if malformed_routings else ""
+        _struct_causes = {_CAUSE_STRUCT} if malformed_routings else set()
+        if currency_excluded > 0 and parse_failed == 0:
+            _err = (
+                f"{_CURRENCY_EXCLUDED_PREFIX}：有航班資料但價格皆因幣別不支援或無法辨識為 TWD 而排除"
+                f"（幣別排除 {currency_excluded} 筆），無可比較票價{_malformed_note}"
+            )
+            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} {_err}")
+            return _QueryResult(False, None, _err, {_CAUSE_CURRENCY} | _struct_causes)
+        if currency_excluded > 0 and parse_failed > 0:
+            _err = (
+                f"{_CURRENCY_EXCLUDED_PREFIX}：有航班資料但價格無一可比較"
+                f"（幣別排除 {currency_excluded} 筆、解析失敗 {parse_failed} 筆），無可比較票價{_malformed_note}"
+            )
+            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} {_err}")
+            return _QueryResult(False, None, _err, {_CAUSE_CURRENCY, _CAUSE_PARSE} | _struct_causes)
+        print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} 有航班資料但價格全部解析失敗，ezTravel 回應格式可能已變更")
+        return _QueryResult(False, None, f"回應結構異常：有航班資料但價格全部解析失敗（ezTravel 回應格式可能已變更）{_malformed_note}", {_CAUSE_PARSE} | _struct_causes)
+
+    if routings and not saw_prices_list:
+        print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")
+        return _QueryResult(False, None, "回應結構異常：routings 無任何 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+
+    if malformed_routings:
+        return _QueryResult(False, None, "回應結構異常：部分 routings 缺少合法 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+
+    return _QueryResult(True, None, None, frozenset())
+
+
+def query_one_resource(date_obj, resource_type):
+    """查詢單一 resourceType；回傳 _QueryResult 三元 tuple (ok, min_price, error_message)。
+
+    直接回傳 _query_one_resource_impl 的結果（不剝除 causes，主流程據此彙總多原因）；
+    _RateLimitedError 照常穿透，不在此攔截。
+    """
+    return _query_one_resource_impl(date_obj, resource_type)
+
+
+def _acquire_run_lock():
+    """取得執行鎖；回傳 (lock_fd, error_code)。
+
+    成功回 (fd, None)；取鎖拋 OSError 回 (None, EXIT_LOCK_ERROR)、
+    鎖被占用回 (None, EXIT_SKIPPED_ALREADY_RUNNING)，兩者皆印既有
+    訊息且不查詢、不通知、不由呼叫端寫狀態。非同步中斷與 raw fd 跨層
+    所有權移交仍有極短殘餘窗口，詳見 `state_util.try_acquire_lock`。
+    """
+    try:
+        lock_fd = try_acquire_lock(STATE_FILE)
+    except OSError as e:
+        print(f"無法取得執行鎖（{e.__class__.__name__}），本次執行停止")
+        return None, EXIT_LOCK_ERROR
+    if lock_fd is None:
+        print("已有另一個爬蟲執行中，跳過本次執行")
+        return None, EXIT_SKIPPED_ALREADY_RUNNING
+    return lock_fd, None
+
+
+def _release_run_lock(lock_fd):
+    """釋放執行鎖；None 直接回傳，close 失敗僅印警告不重試、不改回傳值。"""
+    if lock_fd is None:
+        return
+    incoming_exc = sys.exc_info()[0]   # 從 finally 呼叫時即為 body 正在傳播的例外
+    try:
+        os.close(lock_fd)
+    except OSError as e:
+        try:
+            print(f"警告：執行鎖釋放失敗（{e.__class__.__name__}）")
+        except Exception:
+            pass                        # 一般警告輸出失敗仍吞沒（原行為）
+        except BaseException:
+            if incoming_exc is None:
+                raise                   # body 正常完成 → 警告階段新取消穿透
+            # 已有例外正在傳播 → 吞掉，維持既有例外優先
+
+
+def _run_scraper_core(start_date_str, end_date_str, *, lock_held=False):
+    """實際執行邏輯入口；回傳 (found_flights, exit_code)，不再以 sys.exit 結束。
+
+    執行鎖收進本層：lock_held=True 表示呼叫端（main）已持執行鎖，本層不
+    得重複取得（flock 以新 fd 再次非阻塞取得會自我判占用而死結）也不得
+    釋放呼叫端的鎖；lock_held=False（run_scraper 與直接呼叫本函式）由本
+    層自行取得執行鎖，占用時回 ([], EXIT_SKIPPED_ALREADY_RUNNING)（即
+    lock busy 對應碼 5）、取得拋 OSError 時回 ([], EXIT_LOCK_ERROR)，
+    兩者皆零查詢且保留與 main 相同訊息；成功取得者以 try/finally 釋放。
+    lock_held=True 者須持有 try_acquire_lock(目前 STATE_FILE) 的鎖，且
+    core 不代為釋放（由呼叫端持有並釋放）。日期/範圍驗證失敗由本體回
+    ([], EXIT_CONFIG_ERROR) 並保留既有訊息。非同步中斷與 raw fd 跨層
+    所有權移交仍有極短殘餘窗口，詳見 `state_util.try_acquire_lock`。
+    """
+    if lock_held:
+        return _run_scraper_core_body(start_date_str, end_date_str)
+    lock_fd, error_code = _acquire_run_lock()
+    if error_code is not None:
+        return [], error_code
+    try:
+        return _run_scraper_core_body(start_date_str, end_date_str)
+    finally:
+        _release_run_lock(lock_fd)
+
+
+def _run_scraper_core_body(start_date_str, end_date_str):
+    """_run_scraper_core 的實際查詢本體；回傳 (found_flights, exit_code)。
+
+    日期/範圍驗證失敗一律回 ([], EXIT_CONFIG_ERROR) 並保留既有錯誤訊息，
+    不再以 sys.exit 結束（exit_code 由呼叫端回傳，CLI 邊界再以 sys.exit(main()) 映射為行程退出碼）。
+    失敗原因彙總以 _QueryResult.causes 為準（多原因聯集）；僅外部 stub 回純
+    tuple 無 causes 時才走 _fallback_causes 字串回退（見該函式 docstring，
+    主路徑不用字串判分類）。
+
+    每日請求預算（#6/D3）開輪順序：日期驗證 rc1 > Retry-After 冷卻 rc7 >
+    每日帳本預檢 rc7（used + planned > 800 整輪拒絕、零查詢）；查詢迴圈內
+    每次實際嘗試前先 record_attempt（見 request_ledger 模組 docstring）。
+    """
+    try:
+        start_date = datetime.strptime(str(start_date_str), '%Y-%m-%d')
+        end_date = datetime.strptime(str(end_date_str), '%Y-%m-%d')
+    except ValueError:
+        print(f"日期格式錯誤：START_DATE/END_DATE 必須是 YYYY-MM-DD（收到 '{sanitize_truncated(start_date_str, 200)}' ~ '{sanitize_truncated(end_date_str, 200)}'）")
+        return [], EXIT_CONFIG_ERROR
+
+    if end_date < start_date:
+        print(f"START_DATE ({sanitize_truncated(start_date_str, 200)}) 晚於 END_DATE ({sanitize_truncated(end_date_str, 200)})，請修改 config.py")
+        return [], EXIT_CONFIG_ERROR
+
+    if end_date.date() < datetime.now().date():
+        print(f"END_DATE ({sanitize_truncated(end_date_str, 200)}) 已過期（所有日期皆為過去），ezTravel 對過去日期只會回 data:null。請更新 config.py")
+        return [], EXIT_CONFIG_ERROR
+
+    today = datetime.now().date()
+    if start_date.date() < today:
+        print(f"警告：START_DATE ({sanitize_truncated(start_date_str, 200)}) 在過去，已自動裁切至今天 {today.strftime('%Y-%m-%d')}")
+        start_date = datetime.combine(today, datetime.min.time())
+
+    n_days = (end_date - start_date).days + 1
+    if n_days < 1:
+        print("日期範圍裁切後無可查詢日期，已拒絕執行")
+        return [], EXIT_CONFIG_ERROR
+    n_requests = n_days * len(RESOURCE_TYPES)
+    if n_days > 400:
+        print(f"日期範圍 {n_days} 天超過 400 天上限（{n_requests} 次請求）：為避免對 ezTravel 造成過大負擔已拒絕執行。")
+        print("即使設定環境變數 EZTRAVEL_ALLOW_LONG_RANGE=1，日期範圍仍不得超過 400 天上限。")
+        return [], EXIT_CONFIG_ERROR
+    if n_days > 62:
+        if os.environ.get('EZTRAVEL_ALLOW_LONG_RANGE') != '1':
+            print(f"日期範圍 {n_days} 天超過 62 天上限（{n_requests} 次請求）：為避免對 ezTravel 造成過大負擔已拒絕執行。")
+            print("若確定要執行，請設環境變數 EZTRAVEL_ALLOW_LONG_RANGE=1 後再試。")
+            return [], EXIT_CONFIG_ERROR
+        print(f"警告：日期範圍 {n_days} 天偏大（已用 EZTRAVEL_ALLOW_LONG_RANGE=1 放行），請求數會是 {n_requests} 次")
+    if n_requests > 800:
+        print(f"日期範圍 {n_days} 天 × {len(RESOURCE_TYPES)} 種資源共 {n_requests} 次請求，超過 800 次請求上限：為避免對 ezTravel 造成過大負擔已拒絕執行。")
+        return [], EXIT_CONFIG_ERROR
+    date_range = [start_date + timedelta(days=x) for x in range(n_days)]
+
+    # 跨輪限流冷卻：日期驗證已通過、且在任何網路查詢之前先查落盤冷卻；
+    # 冷卻中直接以 rc7 結束本輪、零查詢（不送通知、僅印剩餘秒數），
+    # 冷卻到期後忽略過期值照常查詢。配對（until, issued_at 皆有限且
+    # 0<=until-issued<=3600）優先：now 早於 issued 視為壁鐘回撥，仍 rc7 且
+    # 絕不改狀態（避免把接近上限的合法冷卻誤判壞快照後查詢/於 merge pop）；
+    # 兩者皆有限但 duration 越界 → 壞快照警告後照常查詢（自癒留待 merge）；
+    # legacy（僅 until 有限）沿用既有 remaining>3600 判定（回撥殘餘限制見
+    # Phase 3 文件）。until 鍵缺失 → 照常查詢且不警告；鍵存在但型別/有限性無效
+    # → 僅印型別名稱一行警告（絕不印原值）後照常查詢。now 取不到（既有
+    # guarded 取樣）→ 照常查詢。
+    _cooldown_state = load_state()
+    _rate_limit_until = _finite_epoch_number(_cooldown_state.get('rate_limit_until'))
+    _rate_limit_issued_at = _finite_epoch_number(_cooldown_state.get('rate_limit_issued_at'))
+    if 'rate_limit_until' in _cooldown_state and _rate_limit_until is None:
+        print(f"警告：狀態檔 rate_limit_until 型別無效（型別: {sanitize_truncated(_one_line(type(_cooldown_state.get('rate_limit_until')).__name__, 120), 120)}），視為無冷卻，本輪照常查詢")
+    if _rate_limit_until is not None:
+        try:
+            _now_for_cooldown = float(time.time())
+        except Exception:
+            _now_for_cooldown = None
+        if _now_for_cooldown is not None and math.isfinite(_now_for_cooldown):
+            if (_rate_limit_issued_at is not None
+                    and _rate_limit_issued_at <= _rate_limit_until
+                    <= _rate_limit_issued_at + RATE_LIMIT_MAX_COOLDOWN_SECONDS):
+                # pair 有效
+                if _now_for_cooldown < _rate_limit_issued_at:
+                    print(f"警告：狀態檔限流冷卻配對時間異常（rate_limit_until={sanitize_truncated(_safe_repr(_rate_limit_until), 120)}，rate_limit_issued_at={sanitize_truncated(_safe_repr(_rate_limit_issued_at), 120)}，現在={sanitize_truncated(_safe_repr(_now_for_cooldown), 120)}），偵測到本機時鐘早於冷卻起算時間（時鐘回撥），本輪不查詢直接結束（exit {EXIT_RATE_LIMITED_INCOMPLETE}）")
+                    _emit_stop_reason(STOP_REASON_RATE_LIMIT_COOLDOWN)
+                    return [], EXIT_RATE_LIMITED_INCOMPLETE
+                if _now_for_cooldown < _rate_limit_until:
+                    _remaining = _rate_limit_until - _now_for_cooldown
+                    print(f"限流冷卻中：Retry-After 冷卻尚未到期，剩餘 {_remaining:.0f} 秒，本輪不查詢直接結束（exit {EXIT_RATE_LIMITED_INCOMPLETE}；冷卻到期後下一輪將自動恢復查詢）")
+                    _emit_stop_reason(STOP_REASON_RATE_LIMIT_COOLDOWN)
+                    return [], EXIT_RATE_LIMITED_INCOMPLETE
+            elif _rate_limit_issued_at is not None:
+                # 兩者皆有限（issued 有限）但 pair 無效（duration<0 或 >3600）
+                print(f"警告：狀態檔 rate_limit_until/rate_limit_issued_at 配對無效（rate_limit_until={sanitize_truncated(_safe_repr(_rate_limit_until), 120)}，rate_limit_issued_at={sanitize_truncated(_safe_repr(_rate_limit_issued_at), 120)}），視為壞快照失效，本輪照常查詢")
+            elif _now_for_cooldown < _rate_limit_until:
+                # legacy：僅 until 有限，沿用既有判定
+                _remaining = _rate_limit_until - _now_for_cooldown
+                if _remaining > RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+                    print(f"警告：狀態檔 rate_limit_until 過遠（收到 {sanitize_truncated(_safe_repr(_rate_limit_until), 120)}，距現在 {_remaining:.0f} 秒超過冷卻上限 {RATE_LIMIT_MAX_COOLDOWN_SECONDS} 秒），視為壞快照失效，本輪照常查詢")
+                else:
+                    print(f"限流冷卻中：Retry-After 冷卻尚未到期，剩餘 {_remaining:.0f} 秒，本輪不查詢直接結束（exit {EXIT_RATE_LIMITED_INCOMPLETE}；冷卻到期後下一輪將自動恢復查詢）")
+                    _emit_stop_reason(STOP_REASON_RATE_LIMIT_COOLDOWN)
+                    return [], EXIT_RATE_LIMITED_INCOMPLETE
+
+    # 每日滾動請求預算（#6/D3）：優先序在日期驗證 rc1（上方，含單輪 62/400 天與
+    # 800 次預檢）之後、Retry-After 冷卻 rc7 檢查（上方）之後——冷卻中先回冷卻
+    # 訊息，再查今日帳本：effective_used + 本輪計劃 n_requests > 每日上限 800
+    # 時整輪拒絕（exit 7 語意、零查詢、零通知），跨日自動重置（見 request_ledger）。
+    # 帳本讀取本身例外（本地日期取樣失敗等）fail-closed 同樣整輪拒絕 rc7，不發
+    # 任何查詢以守預算；損壞帳本由 request_ledger 模組內視同當日 0 並警告自癒，
+    # 不在此攔截。今日日期單次取樣後傳入 check_planned，避免讀帳與訊息跨午夜漂移。
+    _ledger_path = None
+    try:
+        _ledger_path = _request_ledger_path()
+        _today_local = request_ledger.local_today_str()
+        _ledger_used, _ledger_fits = request_ledger.check_planned(
+            _ledger_path, n_requests, today=_today_local, budget=DAILY_REQUEST_BUDGET)
+    except request_ledger.UnverifiableClockRollbackError as e:
+        print(f"警告：每日請求預算帳本偵測到時鐘回撥至無可驗證日期（{_ledger_error_class_name(e)}），fail-closed 本輪整輪拒絕執行不查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE}）")
+        _emit_stop_reason(STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE)
+        return [], EXIT_RATE_LIMITED_INCOMPLETE
+    except Exception as e:
+        print(f"警告：每日請求預算帳本讀取失敗（{_ledger_error_class_name(e)}），fail-closed 本輪整輪拒絕執行不查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE}）")
+        _emit_stop_reason(STOP_REASON_LEDGER_READ_FAILED)
+        return [], EXIT_RATE_LIMITED_INCOMPLETE
+    if not _ledger_fits:
+        print(f"每日請求預算不足：今日（{_today_local}，time.localtime 本地日期）已實際嘗試 {_ledger_used} 次，本輪計劃 {n_requests} 次，合計超過每日上限 {DAILY_REQUEST_BUDGET} 次，本輪整輪拒絕執行不查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE}；跨日自動重置；若需手動重置，請先停止所有執行中的排程與 scraper 後再刪除帳本檔 {one_line(os.path.basename(_ledger_path), 100)}，並保留鎖檔勿刪）")
+        _emit_stop_reason(STOP_REASON_DAILY_BUDGET_EXHAUSTED)
+        return [], EXIT_RATE_LIMITED_INCOMPLETE
+
+    found_cheap_flights = []
+    exit_code = EXIT_OK
+    # B2/F2 結構化涵蓋分類（逐日）：success／partial／failed(fail_days)／incomplete 四類互斥。
+    # stopped 且當日無價→incomplete；stopped 且有價→partial（走 day_min 分支，day_errors 含限流）；
+    # 有失敗且有成功（有價或空回應）→partial；全資源失敗→failed；其餘→success。
+    # 限流停止後未走訪的尾段日期全計 incomplete，維持四類總和 == len(date_range) 不變量。
+    success_days = 0
+    partial_days = 0
+    fail_days = []
+    visited_days = 0  # 已分類日期數（供限流停止後補計尾段未走訪日期）
+    undelivered_items = 0  # B2/F5：送出失敗批次的件數 + 超限跳過批的件數（>0 → exit 4）
+    delivered_items = 0  # 便宜機票批次已送達件數（統計行用）
+    dedup_persist_failed_items = 0  # 已送達但去重 delta 落盤失敗件數（已送達子集，統計行另計一段）
+    ok_resource_calls = 0  # 成功的 resourceType 請求次數（HTTP ok 且 head.code==0，且 query_one_resource 結構/價格解析通過）
+    attempted = 0  # 實際嘗試的請求次數（限流停止時可能小於計劃總數；record 失敗未發出的那次不計）
+    stopped = False  # 限流/拒絕停止旗標
+    ledger_stopped = False  # 帳本 record 失敗 fail-closed 停輪旗標（與限流 stopped 並列，exit 優先序同為 2/3/4 > 7）
+    ledger_stop_error = None  # record 失敗例外類別名（僅顯示，不印例外字串）
+    ledger_stop_date = None
+    ledger_stop_token = STOP_REASON_LEDGER_RECORD_FAILED
+    budget_stopped = False
+    budget_stop_date = None
+    stop_status = None
+    stop_retry_after = None
+    # 例外攜帶的已驗證欄位；停輪落盤時與 deadline 整對寫入 rate_limit_issued_at
+    # （Phase 2 配對落盤，見停輪區塊），供壁鐘回撥時冷卻檢查/merge 整對取捨。
+    stop_retry_after_seconds = None
+    stop_retry_after_deadline = None
+    stop_retry_after_issued_at = None
+    stop_retry_after_clamped = None
+    stop_date = None
+    incomplete_days = 0  # 因限流停止而未完成的日期數（不計成功/失敗）
+    real_failure_days = 0  # 至少有一次真實查詢失敗的日期數（供健康 streak；不含純 budget/ledger stop）
+    round_causes = set()
+    link_base = f"https://flight.eztravel.com.tw/tickets-oneway-{FROM_CITY.lower()}-{TO_CITY.lower()}/"
+
+    for idx, date in enumerate(date_range):
+        day_min = None
+        day_errors = []
+        day_real_failures = 0
+        day_any_ok = False
+        day_causes = set()
+        for r_idx, resource_type in enumerate(RESOURCE_TYPES):
+            # 每日預算記帳在實際查詢之前（#6）：record 成功才發出本次查詢，
+            # 一般失敗與限流停止的那次嘗試亦已計入帳本。record 失敗 fail-closed
+            # 停輪（不發出本次查詢）以守每日上限：record 為本機同目錄 flock +
+            # 原子寫入，正常僅毫秒級；flock 等待極端情形由排程器子行程逾時兜底
+            # 終止本輪，fail-open 續行則可能在帳本不可寫時無上限超額查詢，故不採。
+            # KeyboardInterrupt 等 BaseException 不在此攔截、照常向上傳播。
+            try:
+                request_ledger.record_attempt(_ledger_path, budget=DAILY_REQUEST_BUDGET)
+            except request_ledger.BudgetExhausted as e:
+                print(f"每日請求預算不足：鎖內重檢已達每日上限（已用 {e.used} / 上限 {e.budget}），停止本輪後續查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE} 語意；已實際嘗試 {attempted} 次）")
+                if attempted == 0:
+                    _emit_stop_reason(STOP_REASON_DAILY_BUDGET_EXHAUSTED)
+                    return [], EXIT_RATE_LIMITED_INCOMPLETE
+                budget_stopped = True
+                budget_stop_date = date.strftime('%Y-%m-%d')
+                round_causes.add(_CAUSE_BUDGET)
+                day_causes.add(_CAUSE_BUDGET)
+                day_errors.append(f"{sanitize_truncated(resource_type, 200)}: 每日請求預算已達上限（{e.used}/{e.budget}），停止後續查詢")
+                break
+            except Exception as e:
+                _is_rollback = isinstance(e, request_ledger.UnverifiableClockRollbackError)
+                _tok = STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE if _is_rollback else STOP_REASON_LEDGER_RECORD_FAILED
+                if _is_rollback:
+                    print(f"警告：系統時鐘回撥至無可驗證日期（{_ledger_error_class_name(e)}），無法安全驗證當日剩餘額度，fail-closed 停止本輪後續查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE} 語意；已實際嘗試 {attempted} 次）")
+                else:
+                    print(f"警告：每日請求預算帳本 record_attempt 失敗（{_ledger_error_class_name(e)}），fail-closed 停止本輪後續查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE} 語意；已實際嘗試 {attempted} 次）")
+                if attempted == 0:
+                    # 尚未發出任何查詢、無已取得結果可保留：直接整輪 rc7 結束，
+                    # 不走全部查詢失敗告警（本輪並非查詢失敗，而是未准許查詢）。
+                    _emit_stop_reason(_tok)
+                    return [], EXIT_RATE_LIMITED_INCOMPLETE
+                ledger_stopped = True
+                ledger_stop_error = _ledger_error_class_name(e)
+                ledger_stop_date = date.strftime('%Y-%m-%d')
+                ledger_stop_token = _tok
+                _stop_cause = _CAUSE_CLOCK_ROLLBACK if _is_rollback else _CAUSE_LEDGER
+                round_causes.add(_stop_cause)
+                day_causes.add(_stop_cause)
+                if _is_rollback:
+                    day_errors.append(f"{sanitize_truncated(resource_type, 200)}: 系統時鐘回撥至無可驗證日期（{ledger_stop_error}），fail-closed 停輪")
+                else:
+                    day_errors.append(f"{sanitize_truncated(resource_type, 200)}: 每日請求預算帳本 record 失敗（{ledger_stop_error}），fail-closed 停輪")
+                break
+            # transactionID/clientID 由 query_one_resource 每次呼叫重新產生，避免共用同一交易識別
+            attempted += 1
+            try:
+                result = query_one_resource(date, resource_type)
+                ok, min_price, error = result
+            except _RateLimitedError as e:
+                # 限流/拒絕：記錄後立即停止本輪（不 sleep、不再查詢其餘來源/日期）
+                round_causes.add(_CAUSE_RATE)
+                day_causes.add(_CAUSE_RATE)
+                stop_status = e.status_code
+                stop_retry_after = e.retry_after
+                stop_retry_after_seconds = getattr(e, 'retry_after_seconds', None)
+                stop_retry_after_deadline = getattr(e, 'retry_after_deadline', None)
+                stop_retry_after_issued_at = getattr(e, 'retry_after_issued_at', None)
+                stop_retry_after_clamped = getattr(e, 'retry_after_clamped', None)
+                stop_date = date.strftime('%Y-%m-%d')
+                stopped = True
+                day_errors.append(f"{sanitize_truncated(resource_type, 200)}: {_one_line(sanitize_truncated(e.message, 200), 200)}")
+                break
+            if ok:
+                day_any_ok = True
+                ok_resource_calls += 1
+                if min_price is not None:
+                    day_min = min_price if day_min is None else min(day_min, min_price)
+            else:
+                causes = getattr(result, 'causes', None)
+                if causes is None:
+                    causes = _fallback_causes(error)
+                round_causes.update(causes)
+                day_causes.update(causes)
+                day_real_failures += 1
+                day_errors.append(f"{sanitize_truncated(resource_type, 200)}: {error}")
+            # 除了整個執行流程的最後一次請求外，每次 API 請求後都要禮貌延遲
+            is_last_request = idx == len(date_range) - 1 and r_idx == len(RESOURCE_TYPES) - 1
+            if not is_last_request:
+                time.sleep(REQUEST_DELAY)
+
+        if day_min is not None:
+            # 至少一種 resourceType 成功有價：照常評估門檻；真實來源查詢失敗或限流停止 → partial。
+            # 若僅因預算/帳本停輪造成覆蓋不足（無真實查詢失敗、無限流），保留已取得票價但不推進故障 streak。
+            if day_real_failures > 0 or stopped:
+                partial_days += 1
+                print(f"警告：{date.strftime('%Y-%m-%d')} 部分查詢失敗（僅依未失敗的來源取價，可能漏掉較便宜的票）: {'; '.join(day_errors)}")
+            elif day_errors:
+                # 僅預算/帳本停輪造成的覆蓋不足（無真實查詢失敗）：不計入 partial_failure_streak。
+                incomplete_days += 1
+                print(f"警告：{date.strftime('%Y-%m-%d')} 因提前停止導致覆蓋不足（已保留已取得票價，不計入失敗計數）: {'; '.join(day_errors)}")
+            else:
+                success_days += 1
+            print(f"已抓取 {date.strftime('%Y-%m-%d')} 票價，當日最低可比較價: NT$ {day_min:,.0f}")
+            if day_min <= TARGET_PRICE:
+                found_cheap_flights.append({
+                    "date": date.strftime('%Y-%m-%d'),
+                    "price": day_min,
+                    # strftime 用 %% 跳脫，輸出 literal %2F（連結中的日期分隔符）
+                    "link": f"{link_base}?outbounddate={date.strftime('%d%%2F%m%%2F%Y')}"
+                })
+        elif day_any_ok and not stopped and not ledger_stopped and not budget_stopped:
+            # 至少一個來源成功但當日無可比較票價（全成功回空，或部分來源失敗致覆蓋不足）；
+            # 若該日另有真實失敗來源 → partial，全部來源成功（無錯誤）→ success。
+            # stopped／ledger_stopped／budget_stopped 的無價日（即使有 ok-empty）落入下方 incomplete（B2/F9）。
+            if day_real_failures > 0:
+                partial_days += 1
+                print(f"警告：{date.strftime('%Y-%m-%d')} 部分來源失敗（失敗來源無可比較票價，覆蓋不足）: {'; '.join(day_errors)}")
+                if _CAUSE_CURRENCY in day_causes:
+                    print(f"已抓取 {date.strftime('%Y-%m-%d')} 票價，當日僅就已成功且可比較的來源資料無可比較票價（部分來源幣別排除，覆蓋不足，無法判斷所有航班）")
+                else:
+                    print(f"已抓取 {date.strftime('%Y-%m-%d')} 票價，當日僅就已成功且可比較的來源資料無可比較票價（部分來源失敗，覆蓋不足，無法判斷所有航班）")
+            elif day_errors:
+                incomplete_days += 1
+                print(f"警告：{date.strftime('%Y-%m-%d')} 因提前停止導致覆蓋不足（無真實查詢失敗，不計入失敗計數）: {'; '.join(day_errors)}")
+            else:
+                success_days += 1
+                print(f"已抓取 {date.strftime('%Y-%m-%d')} 票價，當日無票價資訊")
+        elif stopped or ledger_stopped or budget_stopped:
+            # 限流停止／帳本 record 失敗停輪／每日預算用盡停輪且當日無價：覆蓋不足，該日計為未完成。
+            # 但若已有真實查詢失敗，不可因 stop 掩蓋故障（仍需推進健康 streak）。
+            incomplete_days += 1
+            if day_real_failures > 0:
+                real_failure_days += 1
+            if ledger_stopped:
+                if ledger_stop_token == STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE:
+                    print(f"警告：{date.strftime('%Y-%m-%d')} 遇系統時鐘回撥至無可驗證日期提前停止（{ledger_stop_error}），該日未完成，不計成功或失敗，請檢查系統時鐘後再試: {'; '.join(day_errors)}")
+                else:
+                    print(f"警告：{date.strftime('%Y-%m-%d')} 遇每日請求預算帳本 record 失敗提前停止（{ledger_stop_error}），該日未完成，不計成功或失敗，未完成部分下輪再試: {'; '.join(day_errors)}")
+            elif budget_stopped:
+                print(f"警告：{date.strftime('%Y-%m-%d')} 遇每日請求預算已達上限提前停止，該日未完成，不計成功或失敗，未完成部分跨日後再試: {'; '.join(day_errors)}")
+            else:
+                print(f"警告：{date.strftime('%Y-%m-%d')} 遇限流/拒絕提前停止（HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}），該日未完成，不計成功或失敗，未完成部分下輪再試: {'; '.join(day_errors)}")
+        else:
+            # 所有來源都失敗
+            fail_days.append(date.strftime('%Y-%m-%d'))
+            print(f"查詢 {date.strftime('%Y-%m-%d')} 失敗: {'; '.join(day_errors)}")
+
+        visited_days += 1
+        if stopped or ledger_stopped or budget_stopped:
+            break
+
+    # 限流／帳本／預算停輪後補計未走訪日期至 incomplete，維持 success+partial+failed+incomplete == len(date_range)
+    if stopped or ledger_stopped or budget_stopped:
+        incomplete_days += len(date_range) - visited_days
+    if stopped:
+        # 限流停輪：把 Retry-After 換算的冷卻寫入狀態檔（rate_limit_until epoch 秒）
+        # 以便下一輪（含重啟後）在查詢前檢查、冷卻內零查詢；落盤在告警/便宜票通知
+        # 流程之前執行，且 merge 整對候選取捨（見 _merge），後續 notified／告警存檔不會吞欄位
+        # 或以舊快照降低。落盤失敗僅警告（save_state 已印警告），不改變本輪 exit code，
+        # 但下輪將無法得知冷卻、可能立即重試。
+        # 分級 fallback（絕不重解析 stop_retry_after 顯示字串——其已脫敏且截斷 50 字）：
+        # 1) deadline 有限 → 直接使用；2) deadline 缺失但已驗證 seconds 存在 →
+        #    base（issued_at 有限時用之，否則單次取樣 now）+seconds，clamped 沿用
+        #    已驗證旗標（非 bool 視為 False）；3) 兩者皆缺失 → 保守預設 300
+        #    （以核心對 None 原始值換算）。query 端時鐘失敗時四欄位全 None，只能
+        #    走第 3 級——原始 delta 無法恢復，此為刻意限制，不得宣稱以顯示值修復。
+        # Phase 2 配對落盤：字典同時寫 rate_limit_until=deadline 與
+        # rate_limit_issued_at=base——tier1 用例外 issued_at、tier2/tier3 用推導
+        # base；tier1 而 issued 缺失時單次取樣 now，now<=deadline 才配對寫入，
+        # 否則只寫 until（legacy）。寫入前驗 pair 有效，不有效則只寫 until。
+        _rate_limit_until_new = _finite_epoch_number(stop_retry_after_deadline)
+        _rate_limit_issued_at_new = _finite_epoch_number(stop_retry_after_issued_at)
+        _cooldown_seconds = _coerce_verified_retry_after_seconds(stop_retry_after_seconds)
+        _retry_after_clamped_applied = stop_retry_after_clamped is True
+        if _rate_limit_until_new is None:
+            _fallback_base = _finite_epoch_number(stop_retry_after_issued_at)
+            if _fallback_base is None:
+                try:
+                    _now_single = time.time()
+                except Exception:
+                    _now_single = None
+                _fallback_base = _finite_epoch_number(_now_single)
+            if _fallback_base is not None:
+                _rate_limit_issued_at_new = _fallback_base
+                if _cooldown_seconds is not None:
+                    _rate_limit_until_new = _fallback_base + _cooldown_seconds
+                else:
+                    _fallback_info = _retry_after_cooldown_info(None, _fallback_base)
+                    if _fallback_info is not None:
+                        _cooldown_seconds = _fallback_info['seconds']
+                        _rate_limit_until_new = _fallback_info['deadline']
+                        _retry_after_clamped_applied = False
+        elif _cooldown_seconds is None:
+            _issued_at_value = _finite_epoch_number(stop_retry_after_issued_at)
+            if _issued_at_value is not None:
+                _cooldown_seconds = max(0, min(
+                    RATE_LIMIT_MAX_COOLDOWN_SECONDS,
+                    int(math.ceil(_rate_limit_until_new - _issued_at_value))))
+            else:
+                _cooldown_seconds = 0
+        if _rate_limit_until_new is not None and _rate_limit_issued_at_new is None:
+            # tier1 而 issued 缺失：單次取樣 now，now<=deadline 才可配對（now 作為 issued）
+            try:
+                _now_single = time.time()
+            except Exception:
+                _now_single = None
+            _now_candidate = _finite_epoch_number(_now_single)
+            if _now_candidate is not None and _now_candidate <= _rate_limit_until_new:
+                _rate_limit_issued_at_new = _now_candidate
+        # clamped 警告閘門：除旗標外須已驗證 seconds==3600，或 deadline/issued 皆有限
+        # 且 duration>=3600，否則不印「套用 3600 秒」（避免 partial 偽造 clamped 失真）。
+        # 真實路徑 core 對 >3600 要求產出 seconds=3600（必要時 duration=3600），仍會警告。
+        if _retry_after_clamped_applied and not (
+                _cooldown_seconds == RATE_LIMIT_MAX_COOLDOWN_SECONDS
+                or (_rate_limit_until_new is not None
+                    and _rate_limit_issued_at_new is not None
+                    and _rate_limit_until_new - _rate_limit_issued_at_new
+                        >= RATE_LIMIT_MAX_COOLDOWN_SECONDS)):
+            _retry_after_clamped_applied = False
+        if _retry_after_clamped_applied:
+            print(f"警告：Retry-After 超過冷卻上限，已夾限至 {RATE_LIMIT_MAX_COOLDOWN_SECONDS} 秒（Retry-After: {stop_retry_after or '無'}，套用 {RATE_LIMIT_MAX_COOLDOWN_SECONDS} 秒）")
+        if _rate_limit_until_new is not None and math.isfinite(_rate_limit_until_new):
+            _state_to_save = {'rate_limit_until': _rate_limit_until_new}
+            if (_rate_limit_issued_at_new is not None
+                    and _rate_limit_issued_at_new <= _rate_limit_until_new
+                    <= _rate_limit_issued_at_new + RATE_LIMIT_MAX_COOLDOWN_SECONDS):
+                _state_to_save['rate_limit_issued_at'] = _rate_limit_issued_at_new
+            if not save_state(_state_to_save):
+                print(f"警告：限流冷卻落盤失敗（rate_limit_until 未寫入狀態檔），下輪可能立即重試；本輪仍停止查詢（HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}，冷卻 {_cooldown_seconds} 秒，日期: {stop_date}）")
+        else:
+            print(f"警告：無法計算限流冷卻到期時間，本輪仍停止查詢但未落盤冷卻（HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}，日期: {stop_date}）")
+
+    print(PRICE_DISCLAIMER_LINE.strip())
+
+    summary_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    state = load_state()
+    # 防禦（stub 信任域健壯性）：先與已知 label 鍵求交集，未知 cause 常數不入 label/guide 與單ton判斷；交集後為空退回 {OTHER}，避免空白標籤句
+    _effective_causes = (round_causes & _CAUSE_LABELS.keys()) or {_CAUSE_OTHER}
+    _labels = '、'.join(_CAUSE_LABELS[_c] for _c in _CAUSE_ORDER if _c in _effective_causes)
+    _guides = '；'.join(_CAUSE_GUIDES[_c] for _c in _CAUSE_ORDER if _c in _effective_causes)
+    if ok_resource_calls == 0:
+        if stopped:
+            _stop_suffix = f"，遇限流/拒絕提前停止（HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}，日期: {stop_date}）"
+            _stop_line = f"限流/拒絕停止: HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}，日期: {stop_date}\n"
+        elif ledger_stopped:
+            if ledger_stop_token == STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE:
+                _stop_suffix = f"，遇系統時鐘回撥至無可驗證日期提前停止（{ledger_stop_error}，日期: {ledger_stop_date}），剩餘查詢未執行"
+                _stop_line = f"本地停止原因: 系統時鐘回撥至無可驗證日期，無法安全驗證當日剩餘額度，剩餘查詢未執行（日期: {ledger_stop_date}）\n"
+            else:
+                _stop_suffix = f"，遇本地請求帳本寫入失敗提前停止（{ledger_stop_error}，日期: {ledger_stop_date}），剩餘查詢未執行"
+                _stop_line = f"本地停止原因: 本地請求帳本寫入失敗，剩餘查詢未執行（日期: {ledger_stop_date}）\n"
+        elif budget_stopped:
+            _stop_suffix = f"，遇每日請求預算已達上限提前停止（日期: {budget_stop_date}），剩餘查詢未執行"
+            _stop_line = f"本地停止原因: 每日請求預算已達上限，剩餘查詢未執行（日期: {budget_stop_date}）\n"
+        else:
+            _stop_suffix = ''
+            _stop_line = ''
+        _example_dates = fail_days[:3] or (
+            [stop_date] if stop_date else (
+                [ledger_stop_date] if ledger_stop_date else (
+                    [budget_stop_date] if budget_stop_date else []
+                )
+            )
+        )
+        if _effective_causes == {_CAUSE_CURRENCY}:
+            _notify_tail = '全部資料皆因幣別不支援或無法辨識為 TWD 而排除，無可比較票價。請檢查 API 幣別欄位與暫定 TWD 假設（見 README）。'
+            print(f"[{summary_time}] 全部查詢失敗（實際嘗試 {attempted} 次請求皆未成功，皆因幣別排除無可比較票價）{_stop_suffix}，請檢查 API 幣別欄位與暫定 TWD 假設")
+        elif _effective_causes == {_CAUSE_OTHER} or _effective_causes == {_CAUSE_RATE}:
+            _notify_tail = '請檢查網路連線與 ezTravel API 是否變更。'
+            print(f"[{summary_time}] 全部查詢失敗（實際嘗試 {attempted} 次請求皆未成功）{_stop_suffix}，ezTravel API 可能已變更或網路異常")
+        else:
+            _notify_tail = f"觀察到的失敗原因：{_labels}，無可比較票價。{_guides}。"
+            print(f"[{summary_time}] 全部查詢失敗（實際嘗試 {attempted} 次請求皆未成功；觀察到的失敗原因：{_labels}）{_stop_suffix}，{_guides}")
+        last_alert = safe_float(state.get('last_failure_alert', 0))
+        _now_total = None
+        try:
+            _now_total = _valid_partial_failure_alert_ts(time.time())
+            if _now_total is None:
+                raise ValueError('invalid decision timestamp')
+        except Exception as e:
+            print(f"全部查詢失敗時間取得例外（{e.__class__.__name__}），略過本次告警")
+        if _now_total is not None and last_alert > _now_total:  # 未來時間戳（VM 快照還原／時鐘跳躍）視為無效，重新計冷卻
+            last_alert = 0.0
+        if _now_total is None:
+            exit_code = EXIT_TOTAL_FAILURE_UNALERTED
+        elif _now_total - last_alert >= FAILURE_ALERT_COOLDOWN_SECONDS:  # 恰好到期即送（>=，與排程器 < 略過一致）
+            try:
+                sent = send_notification_text(
+                    f"機票爬蟲任務 - 全部查詢失敗！\n"
+                    f"範圍: {date_range[0].strftime('%Y-%m-%d')} ~ {sanitize_truncated(end_date_str, 200)}（{len(date_range)} 個日期）\n"
+                    f"失敗範例: {'; '.join(_example_dates)}\n"
+                    f"{_stop_line}"
+                    f"{_notify_tail}",
+                    subject=FAILURE_ALERT_EMAIL_SUBJECT,
+                )
+            except (Exception, SystemExit) as e:
+                print(f"全部查詢失敗告警送出例外（{e.__class__.__name__}），視為未送出")
+                sent = False
+            if sent:
+                # 僅寫冷卻時間戳 delta，避免全快照以舊 plain streak 復活已歸零計數；persist 失敗仍回 2：告警已送達，僅冷卻未落盤
+                _delivered_total = None
+                try:
+                    _delivered_total = _valid_partial_failure_alert_ts(time.time())
+                    if _delivered_total is None:
+                        raise ValueError('invalid delivered timestamp')
+                except Exception as e:
+                    _delivered_total = None
+                    print(f"全部查詢失敗冷卻時間未取得（{e.__class__.__name__}），僅冷卻未落盤")
+                if _delivered_total is not None:
+                    save_state({'last_failure_alert': _delivered_total})
+                exit_code = EXIT_TOTAL_FAILURE_ALERTED
+            else:
+                print("全部查詢失敗告警未能送出（通知管道皆失敗），本次不寫入冷卻，下次執行將再嘗試")
+                exit_code = EXIT_TOTAL_FAILURE_UNALERTED
+        else:
+            print("（全部查詢失敗告警在冷卻期內，略過本次通知）")
+            exit_code = EXIT_TOTAL_FAILURE_ALERTED
+    elif found_cheap_flights:
+        # 去重（航線鍵）：同航線同日期已通知且價格未再跌 → 不重發；legacy 日期鍵不在航線鍵查詢範圍，自然不抑制
+        notified = state.get('notified', {}) if isinstance(state.get('notified', {}), dict) else {}
+        new_items = []
+        for f in found_cheap_flights:
+            _prev = _valid_price(notified.get(dedup_key(f['date'])))
+            if _prev is None or f['price'] < _prev:
+                new_items.append(f)
+        if new_items:
+            skipped = len(found_cheap_flights) - len(new_items)
+            suffix = f"（其餘 {skipped} 筆價格未再下跌，已通知過，未重發）\n" if skipped else ''
+            batches = chunk_found_flights(new_items, suffix=suffix)
+            print(f"[{summary_time}] Found {len(new_items)} new flights under budget!")
+            delivered = []
+            persist_failed = False
+            for _idx, _batch in enumerate(batches):
+                try:
+                    if len(batches) > 1:
+                        msg = build_found_message(_batch, batch_index=_idx + 1, batch_total=len(batches))
+                    else:
+                        msg = build_found_message(_batch)
+                    if suffix and _idx == len(batches) - 1:
+                        msg += suffix
+                    if len(msg) > MAX_MESSAGE_CHARS:
+                        # 單筆即超限（無法再拆）：不得截斷送出後標記已通知，直接視為未送達（F5 計入 undelivered）
+                        undelivered_items += len(_batch)
+                        print(f"警告：便宜機票通知第 {_idx + 1}/{len(batches)} 批訊息超過 {MAX_MESSAGE_CHARS} 字上限，該批視為未送達，不送出也不寫入去重狀態，繼續其餘批次")
+                        continue
+                    sent = send_notification_text(msg)
+                except (Exception, SystemExit) as e:
+                    print(f"便宜機票通知第 {_idx + 1}/{len(batches)} 批送出例外（{e.__class__.__name__}），繼續其餘批次")
+                    sent = False
+                if sent:
+                    delivered_items += len(_batch)
+                    delivered.extend(_batch)
+                    # 每批送達即落盤該批 delta（同鍵取 MIN，由 save_state 聯集合併），中斷時已送達批次不重發
+                    _delta = {}
+                    for _f in _batch:
+                        _k = dedup_key(_f['date'])
+                        if _k not in _delta or _f['price'] < _delta[_k]:
+                            _delta[_k] = _f['price']
+                    if not save_state({'version': 2, 'notified': _delta}):
+                        persist_failed = True
+                        dedup_persist_failed_items += len(_batch)
+                else:
+                    undelivered_items += len(_batch)  # F5：送出失敗批的全部件數計入未送達
+                    print(f"便宜機票通知第 {_idx + 1}/{len(batches)} 批未能送出（通知管道皆失敗），不寫入該批去重狀態")
+            if delivered:
+                if persist_failed:
+                    exit_code = EXIT_CHEAP_UNDELIVERED
+            else:
+                print("便宜機票通知未能送出（通知管道皆失敗），不寫入去重狀態，下次執行將再嘗試")
+                exit_code = EXIT_CHEAP_UNDELIVERED
+        else:
+            print(f"[{summary_time}] 便宜機票與先前通知相同（價格未再下跌），略過重複通知。")
+    else:
+        if partial_days + len(fail_days) + incomplete_days > 0:
+            print(f"[{summary_time}] 已成功來源中無低於目標價的可比較票價；部分日期覆蓋不足，無法判斷所有航班。")
+        else:
+            print(f"[{summary_time}] No flights under target price.")
+
+    failed_days = len(fail_days)
+    print(f"[{summary_time}] 涵蓋統計：成功 {success_days} 天 / 部分失敗 {partial_days} 天 / 失敗 {failed_days} 天 / 未完成 {incomplete_days} 天")
+    if fail_days:
+        print(f"[{summary_time}] 失敗日期: {', '.join(fail_days)}")
+    if delivered_items or undelivered_items or dedup_persist_failed_items:
+        _stats_line = f"[{summary_time}] 通知送達統計：已送達 {delivered_items} 件 / 未送達 {undelivered_items} 件"
+        if dedup_persist_failed_items:
+            _stats_line += f" / 已送達但去重寫入失敗 {dedup_persist_failed_items} 件"
+        print(_stats_line)
+
+    # B2/F5：便宜機票任一件未送達（送出失敗批或超限跳過批）且無更高優先序的 2/3 時統一 exit 4；
+    # 優先序仍高於限流的 7（下方 stopped 轉換只在 exit 仍為 0 時生效）。已送達批次的標記不受影響。
+    if undelivered_items > 0 and exit_code not in (EXIT_TOTAL_FAILURE_ALERTED, EXIT_TOTAL_FAILURE_UNALERTED):
+        exit_code = EXIT_CHEAP_UNDELIVERED
+
+    _streak_persist_failed = False
+    _partial_time_failed = False
+    _partial_alert_delivered_this_run = False
+
+    def _save_streak(payload, label):
+        nonlocal _streak_persist_failed
+        if save_state(payload):
+            return True
+        _streak_persist_failed = True
+        print(f"警告：partial_failure_streak（{label}）未落盤，下輪連續性不保證")
+        return False
+
+    # B2/F2 連續降級計數（僅就合格輪連續）：全掛輪（ok==0）與早期返回輪（函式開頭日期驗證回 ([], EXIT_CONFIG_ERROR)、尚未走到此處）
+    # 一律不異動 streak；降級輪（partial>0 或 failed>0，ok>0）遞增，達門檻且冷卻到期時告警（送達歸零並寫冷卻、未送達保留）；
+    # 完全乾淨輪（partial=0、failed=0、incomplete=0）歸零；僅 incomplete（限流中斷且無 partial/failed）為不合格輪，streak 不增不歸零、由非 0 exit（通常 7，便宜票未送達時為 4）排程器通知處理。
+    # 告警本身不改 exit code；僅 streak 落盤失敗且本輪 exit 為 0 時回 exit 8（優先序 2/3＞4＞7＞8，8 僅代替 0；告警送達失敗本身若落盤成功不回 8）。時間取得例外本輪亦同樣觸發 exit 8（streak 仍遞增落盤，僅告警略過）。
+    if ok_resource_calls > 0:
+        _loaded_streak = _valid_partial_failure_streak(state.get('partial_failure_streak'))
+        _loaded_streak = _loaded_streak if _loaded_streak is not None else 0
+        _degraded = partial_days > 0 or failed_days > 0 or real_failure_days > 0
+        if _degraded:
+            _new_streak = min(_loaded_streak + 1, _PARTIAL_FAILURE_STREAK_MAX)
+            _persist_payload = {'_partial_failure_streak_absolute': _new_streak}
+            _alert_persist_attempted = False
+            _alert_send_failed = False
+            _now_partial = None
+            if _new_streak >= PARTIAL_FAILURE_ALERT_STREAK_THRESHOLD:
+                try:
+                    _now_partial = _valid_partial_failure_alert_ts(time.time())
+                    if _now_partial is None:
+                        raise ValueError('invalid decision timestamp')
+                except Exception as e:
+                    print(f"部分失敗告警時間取得例外（{e.__class__.__name__}），略過本輪告警")
+                    _partial_time_failed = True
+                    _now_partial = None
+            if _new_streak >= PARTIAL_FAILURE_ALERT_STREAK_THRESHOLD and _now_partial is not None:
+                _last_partial_alert = _valid_partial_failure_alert_ts(
+                    state.get('last_partial_failure_alert'))
+                if _last_partial_alert is None or _last_partial_alert > _now_partial:
+                    _last_partial_alert = 0.0  # 無效／未來時間戳視同無冷卻紀錄
+                if _now_partial - _last_partial_alert >= FAILURE_ALERT_COOLDOWN_SECONDS:
+                    if stopped:
+                        _partial_stop_line = f"本輪並於 {stop_date} 遇限流/拒絕停止（HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}）\n"
+                    elif ledger_stopped:
+                        if ledger_stop_token == STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE:
+                            _partial_stop_line = f"本輪並於 {ledger_stop_date} 因系統時鐘回撥至無可驗證日期提前停止，剩餘查詢未執行\n"
+                        else:
+                            _partial_stop_line = f"本輪並於 {ledger_stop_date} 因本地請求帳本寫入失敗提前停止，剩餘查詢未執行\n"
+                    elif budget_stopped:
+                        _partial_stop_line = f"本輪並於 {budget_stop_date} 因每日請求預算已達上限提前停止，剩餘查詢未執行\n"
+                    else:
+                        _partial_stop_line = ''
+                    try:
+                        _partial_alert_sent = send_notification_text(
+                            f"機票爬蟲任務 - 部分查詢失敗持續！\n"
+                            f"航線: {FROM_CITY}->{TO_CITY}\n"
+                            f"{_partial_stop_line}"
+                            f"範圍: {date_range[0].strftime('%Y-%m-%d')} ~ {sanitize_truncated(end_date_str, 200)}（{len(date_range)} 個日期）\n"
+                            f"涵蓋統計：成功 {success_days} 天 / 部分失敗 {partial_days} 天 / 失敗 {failed_days} 天 / 未完成 {incomplete_days} 天\n"
+                            f"觀察到的失敗原因：{_labels}\n"
+                            f"連續部分失敗輪數: {_new_streak}（門檻 {PARTIAL_FAILURE_ALERT_STREAK_THRESHOLD}）\n"
+                            f"{_guides}",
+                            subject=PARTIAL_FAILURE_ALERT_EMAIL_SUBJECT,
+                        )
+                    except (Exception, SystemExit) as e:
+                        print(f"部分失敗告警送出例外（{e.__class__.__name__}），視為未送出")
+                        _partial_alert_sent = False
+                    if _partial_alert_sent:
+                        _delivered_at = None
+                        try:
+                            _delivered_at = _valid_partial_failure_alert_ts(time.time())
+                            if _delivered_at is None:
+                                raise ValueError('invalid delivered timestamp')
+                        except Exception as e:
+                            _partial_time_failed = True
+                            _delivered_at = None
+                            print(f"部分失敗告警已送達，但冷卻時間未取得（{e.__class__.__name__}），遞增計數將落盤，下輪重試")
+                        if _delivered_at is not None:
+                            _persist_payload = {
+                                '_partial_failure_streak_absolute': 0,
+                                '_partial_failure_alert_absolute': _delivered_at,
+                            }
+                            _alert_persist_attempted = True
+                            if _save_streak(_persist_payload, '告警送達後歸零與冷卻'):
+                                _partial_alert_delivered_this_run = True
+                                print("部分失敗告警已送達，連續部分失敗計數歸零")
+                            else:
+                                print("部分失敗告警已送達，但冷卻／計數未落盤，下輪可能重複告警")
+                    else:
+                        _alert_send_failed = True
+                else:
+                    print("（連續部分失敗告警在冷卻期內，略過本次通知）")
+            if not _alert_persist_attempted:
+                _label = '保留' if _alert_send_failed else '遞增'
+                if _save_streak(_persist_payload, _label) and _alert_send_failed:
+                    print("部分失敗告警未能送出（通知管道皆失敗），保留連續部分失敗計數，下輪將再嘗試")
+        elif partial_days == 0 and failed_days == 0 and incomplete_days == 0:
+            # 完全乾淨輪：歸零（已是 0 時免寫，避免干擾逐批落盤等既有存檔流程）
+            if _loaded_streak > 0:
+                _save_streak({'_partial_failure_streak_absolute': 0}, '歸零')
+
+    if (stopped or ledger_stopped or budget_stopped) and exit_code == EXIT_OK:
+        # 限流停輪、帳本 record fail-closed 停輪與每日預算達上限停輪同為 exit 7 語意，仍服從 2/3/4 > 7 優先序
+        exit_code = EXIT_RATE_LIMITED_INCOMPLETE
+        if stopped:
+            _emit_stop_reason(STOP_REASON_RATE_LIMITED_STOP)
+        elif ledger_stopped:
+            # 同一輪已送達含帳本/回撥原因的部分失敗告警時，改發「已送達」標記避免排程器重複通知；
+            # 未送達或未觸發告警時保留原始 token 供排程器處理。
+            _emit_stop_reason(STOP_REASON_PARTIAL_ALERT_DELIVERED if _partial_alert_delivered_this_run else ledger_stop_token)
+        elif budget_stopped:
+            _emit_stop_reason(STOP_REASON_DAILY_BUDGET_EXHAUSTED)
+    # exit 8 優先序最低（2/3＞4＞7＞8）：僅代替 0；告警送達失敗本身若落盤成功不回 8。時間取得例外本輪亦同樣觸發 exit 8（streak 仍遞增落盤，僅告警略過）。
+    if (_streak_persist_failed or _partial_time_failed) and exit_code == EXIT_OK:
+        exit_code = EXIT_STREAK_PERSIST_FAILED
+    if stopped:
+        _planned = len(date_range) * len(RESOURCE_TYPES)
+        print(f"[{summary_time}] 限流/拒絕提前停止：HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}，日期: {stop_date}（實際嘗試 {attempted} / 計劃 {_planned} 次請求，未完成 {incomplete_days} 天，未完成部分下輪再試）")
+    if ledger_stopped:
+        _planned = len(date_range) * len(RESOURCE_TYPES)
+        if ledger_stop_token == STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE:
+            print(f"[{summary_time}] 系統時鐘回撥至無可驗證日期 fail-closed 提前停止：{ledger_stop_error}，日期: {ledger_stop_date}（實際嘗試 {attempted} / 計劃 {_planned} 次請求，未完成 {incomplete_days} 天，請檢查系統時鐘後再試）")
+        else:
+            print(f"[{summary_time}] 每日請求預算帳本 record 失敗 fail-closed 提前停止：{ledger_stop_error}，日期: {ledger_stop_date}（實際嘗試 {attempted} / 計劃 {_planned} 次請求，未完成 {incomplete_days} 天，未完成部分下輪再試）")
+    if budget_stopped:
+        _planned = len(date_range) * len(RESOURCE_TYPES)
+        print(f"[{summary_time}] 每日請求預算已達上限提前停止：日期: {budget_stop_date}（實際嘗試 {attempted} / 計劃 {_planned} 次請求，未完成 {incomplete_days} 天，未完成部分跨日後再試）")
+
+    return found_cheap_flights, exit_code
+
+
+def run_scraper(start_date_str, end_date_str):
+    """public 入口：回傳 (found_flights, exit_code) 元組（不再只回 found 清單）。
+
+    經 _run_scraper_core 自行取得執行鎖：鎖占用回 ([], EXIT_SKIPPED_ALREADY_RUNNING)
+    （lock busy 對應碼 5）、鎖取得 OSError 回 ([], EXIT_LOCK_ERROR)（6），皆零查詢；
+    日期/範圍驗證錯誤回 ([], EXIT_CONFIG_ERROR)（1）而非拋 SystemExit；鎖於
+    core 層以 try/finally 釋放。呼叫端應解包元組並依 exit_code 判讀結果。
+    非同步中斷與 raw fd 跨層所有權移交仍有極短殘餘窗口，詳見
+    `state_util.try_acquire_lock`。
+    """
+    return _run_scraper_core(start_date_str, end_date_str)
+
+
+def main():
+    """CLI 入口：自行取得執行鎖（lock_held 不重取），結束於 finally 釋放；
+    非同步中斷與 raw fd 跨層所有權移交仍有極短殘餘窗口，詳見
+    `state_util.try_acquire_lock`。
+    """
+    lock_fd, error_code = _acquire_run_lock()
+    if error_code is not None:
+        return error_code
+    try:
+        _found, exit_code = _run_scraper_core(config.START_DATE, config.END_DATE, lock_held=True)
+        return exit_code
+    finally:
+        _release_run_lock(lock_fd)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

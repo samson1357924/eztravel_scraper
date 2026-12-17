@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ['3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            requirements.lock.txt
+            requirements-dev.lock.txt
+      # Pre-install static checks (before any pip install): roots coverage,
+      # strict lock format and '# via' reachability only -- static mode
+      # cannot see transitive entries missing from the lock, so this is
+      # NOT a full closure check (completeness comes from the post-install
+      # full-mode check below plus hash-locked installation).
+      - name: Pre-install static check (runtime roots/format/via only, not full closure)
+        run: python scripts/check_lock.py --static
+      - name: Pre-install static check (dev roots/format/via only, not full closure)
+        run: python scripts/check_lock.py --static --manifest requirements-dev.txt --lock requirements-dev.lock.txt
+      - name: Install runtime dependencies (hash-locked)
+        run: python -m pip install --require-hashes -r requirements.lock.txt
+      - name: Install dev dependencies (hash-locked)
+        run: python -m pip install --require-hashes -r requirements-dev.lock.txt
+      - name: Assert runtime lock covers manifest/closure/installed (post-install full mode)
+        run: python scripts/check_lock.py
+      - name: Assert dev lock covers manifest/closure/installed (post-install full mode)
+        run: python scripts/check_lock.py --manifest requirements-dev.txt --lock requirements-dev.lock.txt
+      - name: Check installed dependency consistency
+        run: python -m pip check
+      - name: Run ruff
+        run: ruff check .
+      - name: Compile all Python sources
+        run: bash scripts/compile_all.sh
+      - name: Run tests
+        run: python -m pytest tests -q -rs
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-audit.txt
+            requirements.lock.txt
+            requirements-audit.lock.txt
+      # Pre-install static checks (before any pip install, incl. the
+      # hash-locked runtime install below): roots coverage, strict lock
+      # format and '# via' reachability only -- NOT a full closure check
+      # (a transitive entry missing from the lock is invisible to static
+      # mode; the hash-locked runtime install, the post-install runtime
+      # full check below and pip-audit are the audit job's
+      # completeness/vulnerability defences).
+      - name: Pre-install static check (runtime roots/format/via only, not full closure)
+        run: python scripts/check_lock.py --static
+      - name: Pre-install static check (audit roots/format/via only, not full closure)
+        run: python scripts/check_lock.py --static --manifest requirements-audit.txt --lock requirements-audit.lock.txt
+      - name: Install runtime dependencies (hash-locked)
+        run: python -m pip install --require-hashes -r requirements.lock.txt
+      - name: Assert runtime lock covers manifest/closure/installed (post-install full mode)
+        run: python scripts/check_lock.py
+      - name: Check installed dependency consistency
+        run: python -m pip check
+      - name: Install audit tool in isolated venv (hash-locked)
+        run: |
+          python -m venv /tmp/audit-venv
+          /tmp/audit-venv/bin/python -m pip install --require-hashes -r requirements-audit.lock.txt
+      - name: Assert audit lock covers manifest/closure/installed via audit venv (post-install full mode)
+        run: /tmp/audit-venv/bin/python scripts/check_lock.py --manifest requirements-audit.txt --lock requirements-audit.lock.txt
+      - name: Audit runtime dependencies
+        run: /tmp/audit-venv/bin/pip-audit --strict -r requirements.lock.txt
+      - name: Audit development dependencies
+        run: /tmp/audit-venv/bin/pip-audit --strict -r requirements-dev.lock.txt
+      - name: Check the audit tool and its dependencies
+        run: /tmp/audit-venv/bin/pip-audit --strict -r requirements-audit.lock.txt

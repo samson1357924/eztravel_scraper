@@ -1,0 +1,4 @@
+# pip-audit 工具採 exact 釘版，與受審 runtime 隔離：僅安裝於 CI
+# audit job 建立的暫時 venv（或本機隔離環境），不裝入 test job 與
+# 主 runtime 環境，避免工具傳遞依賴污染受審套件集合。
+pip-audit==2.10.1

@@ -1,0 +1,21 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  # Runbook（pip 週更）：看到週更 PR 時先核對改了哪些檔（requirements.txt /
+  # requirements-dev.txt / requirements-audit.txt）；
+  # 2026-12 實測（#23/#24）：Dependabot 會一併更新 hash lock 的版本與
+  # hash 行，但不代表完整正確；合併前仍須依各 lock 檔頭指令以 uv 0.13.5
+  # 重產三份 lock（實測重產結果與 Dependabot 版本逐位元相同仍不可省），
+  # 並跑 scripts/check_lock.py 三組檢查：
+  #   python scripts/check_lock.py
+  #   python scripts/check_lock.py --manifest requirements-dev.txt --lock requirements-dev.lock.txt
+  #   (audit venv) python scripts/check_lock.py --manifest requirements-audit.txt --lock requirements-audit.lock.txt
+  # 同批 #21–#24 已整合為單一 PR #25 合併（同檔案改動集中驗證）。
+  # github-actions 部分照常合併。
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly

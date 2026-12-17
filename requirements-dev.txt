@@ -1,0 +1,12 @@
+# 開發／CI 工具依賴（exact 釘版，相容 Python 3.10–3.15）。
+# Runtime 依賴不再經由 `-r requirements.txt` 浮動引入：改由
+# requirements.lock.txt 的 hash-locked 套件組成提供（CI 先裝 lock，
+# 再裝本檔／requirements-dev.lock.txt）。requirements.lock.txt 僅在
+# 產生 requirements-dev.lock.txt 時作為 constraints 使用（僅生成期）；
+# 本次 requirements-dev.txt 的根套件與 runtime 根套件實際不交疊，
+# 故無交疊版本可供約束，一致性來自 CI 分別安裝兩份 lock 並由
+# scripts/check_lock.py 分別驗證，不依賴 constraints。
+# pip-audit 已移至 requirements-audit.txt，於隔離的 audit venv 執行，
+# 不安裝進受審 runtime／test 主環境。
+pytest==9.2.0
+ruff==0.17.7

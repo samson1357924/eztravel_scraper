@@ -1,0 +1,47 @@
+name: 回報程式錯誤
+description: 以虛構資料描述可重現的 CLI、排程或通知問題。
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **這份回報會公開。** 若涉及漏洞或憑證外洩，請停止填寫，依專案根目錄的 `SECURITY.md` 私下通報。
+        請勿附上 `config.py`、完整日誌、狀態檔、請求帳本、通知截圖或真實行程。
+  - type: input
+    id: environment
+    attributes:
+      label: 執行環境
+      description: 請填作業系統、Python 版本與專案版本或提交編號。請省略帳號、主機名稱和本機路徑。
+      placeholder: Ubuntu 24.04、Python 3.12、版本或提交編號
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 重現步驟
+      description: 說明如何啟動、使用哪些功能，以及問題何時出現。請用範本與虛構資料，無須再次連線查價或傳送通知。
+      placeholder: |
+        1. 使用一次性查詢或排程模式
+        2. 指出重現問題所需的設定欄位
+        3. 說明在哪個步驟發生錯誤
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 預期與實際結果
+      description: 分別說明預期行為與實際結果。若有結束碼，也請一併提供。
+    validations:
+      required: true
+  - type: textarea
+    id: excerpt
+    attributes:
+      label: 已去識別化的錯誤摘要
+      description: 只摘錄必要的錯誤行。請完整移除權杖、密碼、Cookie、網址參數、收件地址、使用者與聊天室 ID。
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 公開前確認
+      options:
+        - label: 我已檢查標題、內文和附件，確認沒有憑證、個資、真實行程或未公開的漏洞細節。
+          required: true

@@ -1,0 +1,6 @@
+# 保留空白 Issue，讓使用者在私密通報尚未啟用時只詢問聯絡管道。
+blank_issues_enabled: true
+contact_links:
+  - name: 如何私下通報安全漏洞
+    url: https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/report-privately
+    about: 請先閱讀本專案的 SECURITY.md。此連結開啟 GitHub 操作說明，請勿將漏洞細節貼到公開 Issue。

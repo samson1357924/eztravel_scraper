@@ -1,0 +1,171 @@
+# --- 設定與憑證（不入庫）---
+# 注意：本檔 config.py.*、*config_backup*、token、資料庫（DB）與憑證/金鑰材料區段的過寬 pattern 可能誤擋同名合法測試 fixture；
+# 例如 tokenizer.txt、sample.db、config.py.example、fixtures/server.key（命中 `*.key`）、server.key.bak（命中 `*.key.*`）、
+# sample.pem（命中 `*.pem`）、cert.pem.bak（命中 `*.pem.*`）、client.p12／client.pfx／client.pkcs12、client.p12.bak（命中 `*.p12.*`）、
+# app.jks／app.keystore、id_rsa.pub（命中 `id_rsa*`，連公開金鑰一併保守攔截）、client.ovpn、client.ovpn.bak（命中 `*.ovpn.*`）、
+# service-account.json、service-account-key.json（命中 `*service-account*.json`）、serviceAccountKey.json（命中 `*serviceAccount*.json`）、firebase-adminsdk-abc123.json（命中 `firebase-adminsdk*.json`）、private.ppk（命中 `*.ppk`）、AuthKey_TEST.p8（命中 `*.p8`）、
+# app.log.1（命中 `*.log.*`）等合法 fixture 可能被誤擋，
+# 逃生法為 `git add -f <path>` 強制提交，或在對應 pattern 行後加例外規則（例如 `!<path>`），避免日後無聲漏提交。
+# pattern 大小寫敏感（Linux/CI 語意），檔名請用小寫。
+config.py
+config.py.*
+# 錨定：僅根目錄範本放行，子目錄同名檔仍由 config.py.* 攔截
+!/config.py.template
+config.py.bak*
+config.py~
+config.py.save
+config.py.orig
+config.py.swp
+\#config.py#
+.#config.py
+# config.json 含與 config.py 相同的明文憑證（LINE／Gmail／Telegram token 等），同樣不入庫
+config.json
+config.json.*
+.cfg-*.tmp
+config.json~
+\#config.json#
+.#config.json
+# 錨定：僅根目錄範本放行，子目錄同名檔仍由 config.json.* 攔截
+!/config.json.template
+!/config.json.example
+credentials.py
+.env
+.env.*
+*.local
+secrets.json
+*config_backup*
+secrets.py
+token.txt
+*token*.txt
+*token_backup*
+*token*.bak*
+*token*.old*
+*token*.backup*
+*token*.json
+*token*.yaml
+*token*.yml
+token.py
+secrets.yaml
+secrets.yml
+credentials.json
+credentials.yaml
+credentials.yml
+secrets.py.*
+credentials.py.*
+secrets.json.*
+secrets.yaml.*
+secrets.yml.*
+credentials.json.*
+credentials.yaml.*
+credentials.yml.*
+
+# --- 憑證/金鑰材料（不入庫）---
+# TLS 私鑰/憑證束（*.pem/*.key/*.p12/*.pfx/*.pkcs12/*.keystore/*.jks/*.ppk/*.p8）、SSH 私鑰（id_rsa/id_ed25519/id_ecdsa/id_dsa 同族，連 .pub 公開金鑰一併保守攔截）、VPN 與雲端服務帳戶金鑰；公開憑證鏈依常用公開憑證副檔名放行（*.crt/*.cer），不在此攔截範圍（但 *.pem 公開憑證會被保守攔截）；ignore 僅比對路徑/檔名，不檢查內容，亦非安全保證。
+# *.der 公開／私鑰皆可、屬模糊格式，與 *.crt/*.cer 同樣刻意不攔截（若 DER 實際含私鑰則有外洩風險，本規則非安全保證，建議改用明確副檔名或私有忽略）；.envrc 不被上方 .env.* 涵蓋（無 .env. 前綴分隔），須單獨列出；輪替 log（*.log.*）可能含敏感輸出，一併不入庫。
+# 備份/變體後綴（*.pem.*/*.key.* 等）與 service-account / Firebase（含 camelCase、firebase-adminsdk）名稱變體可能過寬誤擋合法 fixture，與既有 config.py.*／*.json.* 慣例相同，可用 git check-ignore -v 查決定規則後再以 git add -f 或 !<path> 放行。
+*.pem
+*.pem.*
+*.key
+*.key.*
+*.p12
+*.p12.*
+*.pfx
+*.pfx.*
+*.pkcs12
+*.pkcs12.*
+*.keystore
+*.keystore.*
+*.jks
+*.jks.*
+*.ppk
+*.ppk.*
+*.p8
+*.p8.*
+secring.gpg
+secring.gpg.*
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+*.ovpn
+*.ovpn.*
+*service-account*.json
+*service-account*.json.*
+*service_account*.json
+*service_account*.json.*
+*serviceAccount*.json
+*serviceAccount*.json.*
+*ServiceAccount*.json
+*ServiceAccount*.json.*
+firebase-adminsdk*.json
+firebase-adminsdk*.json.*
+.envrc
+.envrc.*
+# 編輯器 tilde 備份（非 *.ext.* 形式）
+*.pem~
+*.key~
+*.p12~
+*.pfx~
+*.pkcs12~
+*.keystore~
+*.jks~
+*.ppk~
+*.p8~
+*.ovpn~
+*service-account*.json~
+*service_account*.json~
+*serviceAccount*.json~
+*ServiceAccount*.json~
+firebase-adminsdk*.json~
+secring.gpg~
+.envrc~
+*.log.*
+
+# --- 資料庫（預置，不入庫）---
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# --- Python ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+*.egg-info/
+
+# --- 執行期產物 ---
+*.log
+schedule_log.log*
+.scraper_state.json*
+.scheduler_state.json*
+.request_ledger.json*
+.test_scraper_state.json*
+.test_perm_state.json*
+*.json.lock
+*.json.run.lock
+*.lock
+
+# --- OS / 編輯器 ---
+.*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
