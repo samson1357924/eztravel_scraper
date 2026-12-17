@@ -200,6 +200,32 @@ def test_cli_shares_lock_budget_cooldown(tmp_path, post, monkeypatch):
     assert scraper.main() == scraper.EXIT_CONFIG_ERROR
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"{",
+        b'{"version":2,"date_local":"2025-01-01","used":0}',
+        b'{"version":1,"date_local":"2025-01-01","used":800,"used":0}',
+    ],
+)
+def test_invalid_ledger_blocks_worker_without_reset(tmp_path, post, monkeypatch, raw):
+    from backend.store import migrate
+    from backend.worker import Worker
+
+    path = tmp_path / request_ledger.LEDGER_FILENAME
+    path.write_bytes(raw)
+    migrate(tmp_path / "monitor.sqlite3")
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    worker = Worker(tmp_path, now=lambda: NOW)
+    worker.store.create_task(TASK, NOW)
+    result = worker.tick()
+    assert result["status"] == "failed" and result["error"] == "budget"
+    assert result["requests"] == 0 and result["completed"] == 0
+    assert path.read_bytes() == raw
+    assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+    post.assert_not_called()
+
+
 def test_cooldown_expiry_and_failed_budget_write(tmp_path, post, monkeypatch):
     path = tmp_path / STATE
     path.write_text(json.dumps({"rate_limit_until": time.time() - 1}))

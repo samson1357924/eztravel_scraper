@@ -341,6 +341,15 @@ def test_budget_visibility(client, data):
     assert client.get(url).json()["blocked"]
 
 
+def test_unverifiable_budget_is_unknown_and_blocked(client, data):
+    ledger = data / ".request_ledger.json"
+    for raw in (b"{", b'{"version":1,"date_local":"2025-01-01","used":800,"used":0}'):
+        ledger.write_bytes(raw)
+        health = client.get(API + "/health").json()
+        assert health["daily_used"] is None and health["blocked"] is True
+        assert ledger.read_bytes() == raw
+
+
 def test_spa_never_masks_api_errors_or_serves_private_files(data, tmp_path):
     dist = tmp_path / "dist"
     (dist / "assets").mkdir(parents=True)

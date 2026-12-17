@@ -210,6 +210,7 @@ class DetailProvider:
             )
         except (
             request_ledger.BudgetExhausted,
+            request_ledger.InvalidLedgerError,
             request_ledger.UnverifiableClockRollbackError,
         ):
             _finish_request(self._state)

@@ -10,9 +10,7 @@
   ``history[today]`` 計算並在回撥期間僅更新該日歷史、維持單調 ``date_local``
   不倒退；若 ``today`` 不在 ``history`` 中，fail-closed 拋出
   ``UnverifiableClockRollbackError`` 且不寫入帳本。
-- 損壞／未知 schema：視同當日 0 並印警告至 stderr，下一次 record 以合法
-  schema 覆寫自癒（取捨：損壞期間已用次數遺失，換取不因單檔損壞永久停擺；
-  須人工刪除才拒絕的替代方案未採，見 request_ledger 模組 docstring）。
+- 損壞／未知 schema、重複鍵和非一般檔案一律停止查詢並保留原檔。
 """
 import errno
 import json
@@ -158,16 +156,33 @@ def test_future_ledger_date_carries_used_not_reset(tmp_path, capsys):
     assert raw_next['date_local'] == DAY_AFTER_TOMORROW and raw_next['used'] == 1
 
 
-def test_corrupt_json_treated_as_zero_warns_and_self_heals(tmp_path, capsys):
-    path = str(tmp_path / '.request_ledger.json')
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write('not json{{')
-    assert request_ledger.read_used(path, today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
-    assert request_ledger.record_attempt(path, today=TODAY) == 1
-    assert '警告' in capsys.readouterr().err
-    assert _read_raw(path)['used'] == 1
-    assert request_ledger.read_used(path, today=TODAY) == 1
+def _assert_invalid_ledger(path):
+    before = _bytes(path)
+    for fn in (
+        lambda: request_ledger.read_used(path, today=TODAY),
+        lambda: request_ledger.check_planned(path, 1, today=TODAY),
+        lambda: request_ledger.planned_fits_budget(path, 1, today=TODAY),
+        lambda: request_ledger.record_attempt(path, today=TODAY),
+        lambda: request_ledger.record_attempt(path, today=TODAY, budget=800),
+    ):
+        with pytest.raises(request_ledger.InvalidLedgerError) as exc:
+            fn()
+        assert str(path) not in str(exc.value)
+        assert 'sensitive' not in str(exc.value)
+        assert _bytes(path) == before
+
+
+@pytest.mark.parametrize('raw', [
+    'not json{{',
+    '{"version":1,"date_local":"2026-12-16","used":800,"used":0}',
+    '{"version":1,"date_local":"2026-12-16","used":0,"history":{"2026-12-15":800,"2026-12-15":0}}',
+    '{"version":1,"date_local":"2026-12-16","used":0,"sensitive":1,"sensitive":1}',
+    '{"version":1,"date_local":"2026-12-16","used":0,"extra":1e400}',
+])
+def test_corrupt_json_never_grants_new_budget(tmp_path, raw, capsys):
+    path = tmp_path / '.request_ledger.json'
+    path.write_text(raw, encoding='utf-8')
+    _assert_invalid_ledger(path)
     assert capsys.readouterr().err == ''
 
 
@@ -189,12 +204,11 @@ _CORRUPT_CASES = [
 
 
 @pytest.mark.parametrize('corrupt', _CORRUPT_CASES)
-def test_unknown_or_invalid_schema_treated_as_zero(tmp_path, capsys, corrupt):
+def test_unknown_or_invalid_schema_stops_queries(tmp_path, corrupt):
     path = str(tmp_path / '.request_ledger.json')
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(corrupt, f)
-    assert request_ledger.read_used(path, today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
+    _assert_invalid_ledger(path)
 
 
 def test_extra_fields_ignored_and_bad_updated_at_ignored(tmp_path, capsys):
@@ -244,29 +258,23 @@ def test_concurrent_two_processes_record_no_lost_updates(tmp_path):
 
 def test_used_reasonable_upper_bound_huge_treated_corrupt(tmp_path, capsys):
     # used 寬鬆上限 1_000_000（1250×每日上限，單日不可能達此量級且每日重置）：
-    # 邊界值保留保守拒絕、超過（含 10**30 巨值）視同損壞歸 0 並自癒。
+    # 邊界值保留保守拒絕、超過（含 10**30 巨值）視同損壞並停止查詢。
     assert request_ledger.MAX_LEDGER_USED == 1_000_000
     path = str(tmp_path / '.request_ledger.json')
     _seed(path, used=request_ledger.MAX_LEDGER_USED)
     assert request_ledger.read_used(path, today=TODAY) == request_ledger.MAX_LEDGER_USED
     assert capsys.readouterr().err == ''
-    _seed(path, used=request_ledger.MAX_LEDGER_USED + 1)
-    assert request_ledger.read_used(path, today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
-    _seed(path, used=10**30)
-    assert request_ledger.read_used(path, today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
-    assert request_ledger.planned_fits_budget(path, 800, today=TODAY) is True
-    assert request_ledger.record_attempt(path, today=TODAY) == 1  # 自癒覆寫
+    for used in (request_ledger.MAX_LEDGER_USED + 1, 10**30):
+        _seed(path, used=used)
+        _assert_invalid_ledger(path)
 
 
-def test_used_huge_digit_string_in_file_is_corrupt_not_crash(tmp_path, capsys):
+def test_used_huge_digit_string_in_file_is_corrupt_not_crash(tmp_path):
     path = str(tmp_path / '.request_ledger.json')
     with open(path, 'w', encoding='utf-8') as f:
         f.write('{"version": 1, "date_local": "%s", "used": %s, "updated_at": 1.0}'
                 % (TODAY, '9' * 5000))
-    assert request_ledger.read_used(path, today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
+    _assert_invalid_ledger(path)
 
 
 def test_future_full_planned_check_does_not_write_or_normalize(tmp_path, capsys):
@@ -307,58 +315,50 @@ def test_directory_ledger_raises_is_a_directory_error(tmp_path):
         request_ledger.record_attempt(str(path), today=TODAY)
 
 
-def test_symlink_to_regular_file_corrupt_and_record_disconnects_link(tmp_path, capsys):
-    # 讀取端 O_NOFOLLOW：symlink 帳本視同損壞歸 0（不跟隨讀目標）；
-    # 寫入端維持既有 atomic replace 行為：record 後路徑變一般檔、目標原樣不動。
+def test_symlink_to_regular_file_is_preserved(tmp_path):
     target = tmp_path / 'target.json'
-    _seed(str(target), used=700)
-    with open(target, 'rb') as f:
-        target_before = f.read()
+    _seed(target, used=700)
+    before = target.read_bytes()
     link = tmp_path / '.request_ledger.json'
-    os.symlink(str(target), str(link))
-    assert request_ledger.read_used(str(link), today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
-    assert request_ledger.record_attempt(str(link), today=TODAY) == 1
-    assert not os.path.islink(str(link)) and link.is_file()
-    assert _read_raw(str(link))['used'] == 1
-    with open(target, 'rb') as f:
-        assert f.read() == target_before
+    link.symlink_to(target)
+    with pytest.raises(request_ledger.InvalidLedgerError):
+        request_ledger.read_used(link, today=TODAY)
+    with pytest.raises(request_ledger.InvalidLedgerError):
+        request_ledger.record_attempt(link, today=TODAY, budget=800)
+    assert link.is_symlink() and target.read_bytes() == before
 
 
 def test_oversized_ledger_treated_corrupt_without_echoing_content(tmp_path, capsys):
-    # 合法 JSON 但加尾空白填充超過 64KiB：視同損壞歸 0，警告不回顯內容。
-    path = str(tmp_path / '.request_ledger.json')
-    payload = json.dumps({'version': 1, 'date_local': TODAY, 'used': 700, 'updated_at': 1.0})
-    with open(path, 'w', encoding='utf-8') as f:
-        f.write(payload + ' ' * 70_000)
-    assert request_ledger.read_used(path, today=TODAY) == 0
-    err = capsys.readouterr().err
-    assert '警告' in err and '700' not in err
+    path = tmp_path / '.request_ledger.json'
+    payload = json.dumps({'version': 1, 'date_local': TODAY, 'used': 700, 'extra': 'sensitive'})
+    path.write_text(payload + ' ' * 70_000, encoding='utf-8')
+    _assert_invalid_ledger(path)
+    assert capsys.readouterr().err == ''
 
 
-def test_fifo_and_symlink_to_fifo_reads_do_not_block(tmp_path, capsys):
-    # FIFO（直接或經 symlink）以子行程＋timeout 驗證不阻塞：O_NONBLOCK 開啟後
-    # fstat 非一般檔案即視同異常回 0 並印警告；record_attempt 直接 replace 覆寫而不阻塞。
+def test_fifo_and_symlink_to_fifo_reads_do_not_block(tmp_path):
     if not hasattr(os, 'mkfifo'):
         pytest.skip('平台無 mkfifo')
     fifo = tmp_path / 'ledger.fifo'
-    os.mkfifo(str(fifo))
+    os.mkfifo(fifo)
     link = tmp_path / '.request_ledger.json'
-    os.symlink(str(fifo), str(link))
-    code = (
-        "import sys; sys.path.insert(0, %r); import request_ledger; "
-        "print(request_ledger.read_used(sys.argv[1], today=%r))" % (ROOT, TODAY)
-    )
-    for target in (str(fifo), str(link)):
-        proc = subprocess.run([sys.executable, '-c', code, target],
-                              cwd=str(tmp_path), capture_output=True, text=True, timeout=15)
-        assert proc.returncode == 0, (proc.stdout, proc.stderr)
-        assert proc.stdout.strip() == '0'
-        assert '警告' in proc.stderr
-    assert request_ledger.record_attempt(str(fifo), today=TODAY) == 1
-    assert '警告' in capsys.readouterr().err
-    assert not stat.S_ISFIFO(os.stat(str(fifo)).st_mode)
-    assert _read_raw(str(fifo))['used'] == 1
+    link.symlink_to(fifo)
+    code = f"""
+import sys
+sys.path.insert(0, {ROOT!r})
+import request_ledger
+for fn in (request_ledger.read_used, request_ledger.record_attempt):
+    try:
+        fn(sys.argv[1], today={TODAY!r})
+    except request_ledger.InvalidLedgerError:
+        continue
+    raise AssertionError('expected invalid ledger')
+"""
+    for target in (fifo, link):
+        subprocess.run([sys.executable, '-c', code, target], cwd=tmp_path,
+                       capture_output=True, text=True, timeout=15, check=True)
+    assert stat.S_ISFIFO(fifo.stat().st_mode)
+    assert link.is_symlink()
 
 
 def test_import_has_no_side_effects(tmp_path):
@@ -418,6 +418,13 @@ def test_transient_io_errors_propagate_without_clobbering_ledger(tmp_path, monke
         def __init__(self, inner):
             self._inner = inner
 
+        @property
+        def buffer(self):
+            return self
+
+        def fileno(self):
+            return self._inner.fileno()
+
         def read(self, *_args):
             raise OSError(errno.EIO, 'disk error')
 
@@ -430,7 +437,7 @@ def test_transient_io_errors_propagate_without_clobbering_ledger(tmp_path, monke
 
     def eio_fdopen(fd, mode='r', *args, **kwargs):
         fobj = real_fdopen(fd, mode, *args, **kwargs)
-        if mode == 'rb':
+        if mode == 'r':
             return _EioReader(fobj)
         return fobj
 
@@ -590,17 +597,15 @@ def test_check_planned_and_budget_and_now_ts_validation(tmp_path):
             request_ledger.record_attempt(path, today=TODAY, now_ts=bad_now_ts)
 
 
-def test_dangling_symlink_warns_and_record_replaces_without_creating_target(tmp_path, capsys):
+def test_dangling_symlink_is_not_a_fresh_ledger(tmp_path):
     missing_target = tmp_path / 'does_not_exist.json'
     link = tmp_path / '.request_ledger.json'
-    os.symlink(str(missing_target), str(link))
-    assert request_ledger.read_used(str(link), today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
-    assert request_ledger.record_attempt(str(link), today=TODAY) == 1
-    assert '警告' in capsys.readouterr().err
-    assert not os.path.islink(str(link)) and link.is_file()
-    assert not missing_target.exists()
-    assert _read_raw(str(link))['used'] == 1
+    link.symlink_to(missing_target)
+    with pytest.raises(request_ledger.InvalidLedgerError):
+        request_ledger.read_used(link, today=TODAY)
+    with pytest.raises(request_ledger.InvalidLedgerError):
+        request_ledger.record_attempt(link, today=TODAY, budget=800)
+    assert link.is_symlink() and not missing_target.exists()
 
 
 def test_max_ledger_bytes_boundary_and_post_fstat_growth(tmp_path, capsys, monkeypatch):
@@ -617,24 +622,16 @@ def test_max_ledger_bytes_boundary_and_post_fstat_growth(tmp_path, capsys, monke
     assert len(oversized) == request_ledger.MAX_LEDGER_BYTES + 1
     with open(path, 'wb') as f:
         f.write(oversized)
-    assert request_ledger.read_used(path, today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
-    assert request_ledger.record_attempt(path, today=TODAY) == 1
-    assert '警告' in capsys.readouterr().err
-    assert _read_raw(path)['used'] == 1
-
-    with open(path, 'wb') as f:
-        f.write(oversized)
-    real_fstat = request_ledger.os.fstat
+    _assert_invalid_ledger(path)
 
     class _SmallStat:
         st_mode = stat.S_IFREG | 0o600
         st_size = 100
 
     monkeypatch.setattr(request_ledger.os, 'fstat', lambda _fd: _SmallStat())
-    assert request_ledger.read_used(path, today=TODAY) == 0
-    assert '超過大小上限' in capsys.readouterr().err
-    monkeypatch.setattr(request_ledger.os, 'fstat', real_fstat)
+    with pytest.raises(request_ledger.InvalidLedgerError):
+        request_ledger.read_used(path, today=TODAY)
+    assert _bytes(path) == oversized
 
 
 def test_additional_corrupt_inputs_dates_paths_and_local_today_str(tmp_path, capsys):
@@ -646,8 +643,7 @@ def test_additional_corrupt_inputs_dates_paths_and_local_today_str(tmp_path, cap
     ):
         with open(path, 'wb') as f:
             f.write(raw_bytes)
-        assert request_ledger.read_used(path, today=TODAY) == 0
-        assert '警告' in capsys.readouterr().err
+        _assert_invalid_ledger(path)
 
     with pytest.raises(ValueError):
         request_ledger.read_used(path, today='2026-02-29')
@@ -801,27 +797,21 @@ def test_evicted_day_rollback_raises_unverifiable_never_resets_to_one(tmp_path):
     {YESTERDAY: {}}, {YESTERDAY: []}, {YESTERDAY: None},
     {f'2026-01-{d:02d}': 1 for d in range(1, 18)},
 ])
-def test_corrupt_history_treated_as_corrupt(tmp_path, capsys, history):
+def test_corrupt_history_treated_as_corrupt(tmp_path, history):
     path = str(tmp_path / '.request_ledger.json')
     _seed(path, date_local=TODAY, used=700, history=history)
-    assert request_ledger.read_used(path, today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
-    assert request_ledger.record_attempt(path, today=TODAY) == 1
-    assert _read_raw(path)['used'] == 1
+    _assert_invalid_ledger(path)
 
 
 @pytest.mark.parametrize('raw_json', [
     '{"version": 1, "date_local": "%s", "used": 700, "history": {"%s": NaN}}' % (TODAY, YESTERDAY),
     '{"version": 1, "date_local": "%s", "used": 700, "history": {"%s": Infinity}}' % (TODAY, YESTERDAY),
 ])
-def test_corrupt_history_raw_nan_infinity_treated_as_corrupt(tmp_path, capsys, raw_json):
+def test_corrupt_history_raw_nan_infinity_treated_as_corrupt(tmp_path, raw_json):
     path = str(tmp_path / '.request_ledger.json')
     with open(path, 'w', encoding='utf-8') as f:
         f.write(raw_json)
-    assert request_ledger.read_used(path, today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
-    assert request_ledger.record_attempt(path, today=TODAY) == 1
-    assert _read_raw(path)['used'] == 1
+    _assert_invalid_ledger(path)
 
 
 def test_history_boundary_sixteen_entries_valid_and_missing_is_empty(tmp_path, capsys):
@@ -844,7 +834,7 @@ def test_old_format_ledger_cross_day_adds_history(tmp_path):
     assert _read_raw(path)['history'] == {TODAY: 42}
 
 
-# --- 型別確認後才自癒（ENXIO/EOPNOTSUPP） ---
+# --- 檔案系統異常不得授予新額度 ---
 
 @pytest.mark.parametrize('err', [errno.EOPNOTSUPP, errno.ENXIO])
 def test_open_enxio_eopnotsupp_on_regular_file_propagates(tmp_path, monkeypatch, err):
@@ -869,56 +859,48 @@ def test_open_enxio_eopnotsupp_on_regular_file_propagates(tmp_path, monkeypatch,
     assert _bytes(path) == before
 
 
-def test_open_errno_with_lstat_failure_or_not_symlink_propagates(tmp_path, monkeypatch):
+@pytest.mark.parametrize('failure', [errno.ELOOP, errno.ENOENT])
+def test_open_errno_after_successful_lookup_propagates(tmp_path, monkeypatch, failure):
     path = str(tmp_path / '.request_ledger.json')
-    _seed(path, used=5)
+    _seed(path, used=800)
     before = _bytes(path)
     real_open = os.open
 
     def fake_open(p, *a, **kw):
         if p == path:
-            raise OSError(errno.ELOOP, 'loop')
+            raise OSError(failure, 'open failed')
         return real_open(p, *a, **kw)
 
     monkeypatch.setattr(request_ledger.os, 'open', fake_open)
-    with pytest.raises(OSError) as ei:  # 一般檔案不是 symlink：不自癒
-        request_ledger.read_used(path, today=TODAY)
-    assert ei.value.errno == errno.ELOOP
-
-    def bad_lstat(p):
-        raise PermissionError(errno.EACCES, 'denied')
-
-    monkeypatch.setattr(request_ledger.os, 'lstat', bad_lstat)
     with pytest.raises(OSError) as ei:
-        request_ledger.record_attempt(path, today=TODAY)
-    assert ei.value.errno == errno.ELOOP
+        request_ledger.read_used(path, today=TODAY)
+    assert ei.value.errno == failure
+    with pytest.raises(OSError) as ei:
+        request_ledger.record_attempt(path, today=TODAY, budget=800)
+    assert ei.value.errno == failure
     assert _bytes(path) == before
 
 
-def test_real_fifo_and_symlink_still_self_heal_after_confirmation(tmp_path, monkeypatch, capsys):
-    if not hasattr(os, 'mkfifo'):
-        pytest.skip('平台無 mkfifo')
-    # 強制 open 回報 ENXIO，再由 lstat 確認 FIFO 才自癒
-    fifo = tmp_path / '.request_ledger.json'
-    os.mkfifo(str(fifo))
-    real_open = os.open
+def test_lstat_failure_preserves_ledger(tmp_path, monkeypatch):
+    path = str(tmp_path / '.request_ledger.json')
+    _seed(path, used=800)
+    before = _bytes(path)
+    real_lstat = os.lstat
 
-    def fake_open(p, *a, **kw):
-        if p == str(fifo):
-            raise OSError(errno.ENXIO, 'no reader')
-        return real_open(p, *a, **kw)
+    def bad_lstat(p, *args, **kwargs):
+        if p == path:
+            raise PermissionError(errno.EACCES, 'denied')
+        return real_lstat(p, *args, **kwargs)
 
-    monkeypatch.setattr(request_ledger.os, 'open', fake_open)
-    assert request_ledger.read_used(str(fifo), today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
-    monkeypatch.undo()
-    target = tmp_path / 't.json'
-    _seed(str(target), used=9)
-    link = tmp_path / 'link.json'
-    os.symlink(str(target), str(link))
-    assert request_ledger.read_used(str(link), today=TODAY) == 0
-    assert '警告' in capsys.readouterr().err
-    assert request_ledger.record_attempt(str(link), today=TODAY) == 1
+    monkeypatch.setattr(request_ledger.os, 'lstat', bad_lstat)
+    with pytest.raises(PermissionError):
+        request_ledger.record_attempt(path, today=TODAY, budget=800)
+    assert _bytes(path) == before
+
+
+def test_missing_data_directory_does_not_grant_budget(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        request_ledger.read_used(tmp_path / 'missing' / '.request_ledger.json')
 
 
 # --- 閘門式 record ---

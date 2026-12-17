@@ -8262,6 +8262,88 @@ def test_unauthorized_stops_before_body_and_requires_manual_reset():
     assert '停用未寫入' not in result['stdout']
 
 
+def test_http_stop_survives_broken_stdout_and_transient_state_write_failure():
+    from itertools import product
+
+    class BrokenOutput:
+        def write(self, text):
+            # Even the first diagnostic must follow an attempted save.
+            assert attempts
+            raise BrokenPipeError()
+
+    now = 1_700_000_000.0
+    update = scraper.update_state
+    with io.TextIOWrapper(io.BytesIO(), encoding='ascii') as ascii_output:
+        for status, output in product((401, 403, 429, 503), (BrokenOutput(), ascii_output)):
+            attempts = []
+
+            def transient(*args, **kwargs):
+                attempts.append(status)
+                if len(attempts) == 1:
+                    raise OSError('temporary write failure')
+                return update(*args, **kwargs)
+
+            response = fake_resp({}, status, {'Retry-After': '7200'})
+            with tempfile.TemporaryDirectory() as directory, \
+                    patch.object(scraper, 'STATE_FILE', os.path.join(directory, 'state.json')), \
+                    patch.object(scraper, 'time', types.SimpleNamespace(time=lambda: now)), \
+                    patch.object(scraper, 'update_state', side_effect=transient), \
+                    patch.object(scraper.requests, 'post', return_value=response) as post, \
+                    patch.object(scraper, 'send_notification_text', return_value=False), \
+                    contextlib.redirect_stdout(output):
+                assert scraper.run_scraper(FUTURE, FUTURE)[1] == scraper.EXIT_TOTAL_FAILURE_UNALERTED
+                state = scraper.load_state()
+                assert state['rate_limit_until'] == now + 7200
+                assert state['rate_limit_issued_at'] == now and state['rate_limit_extended'] is True
+                assert state.get('request_blocked') == (f'http_{status}' if status in (401, 403) else None)
+                assert scraper.run_scraper(FUTURE, FUTURE)[1] == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+                assert len(attempts) == 2 and post.call_count == 1
+
+
+def test_http_stop_cli_preserves_exit_status_when_stdout_pipe_has_no_reader():
+    script = f"""
+import runpy, sys, types
+from unittest.mock import patch
+config = sys.modules['config'] = types.ModuleType('config')
+config.START_DATE = config.END_DATE = {FUTURE!r}
+config.TARGET_PRICE = 4000
+response = types.SimpleNamespace(status_code=403, headers={{'Retry-After': '7200'}})
+with patch('requests.post', return_value=response):
+    runpy.run_module('scraper', run_name='__main__')
+"""
+    with tempfile.TemporaryDirectory() as directory:
+        env = {k: v for k, v in os.environ.items() if not k.startswith('EZTRAVEL_')}
+        env.update(PYTHONPATH=child_root(), EZTRAVEL_DATA_DIR=directory)
+        env.pop('PYTHONUNBUFFERED', None)
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            result = subprocess.run([sys.executable, '-c', script], cwd=directory, env=env,
+                                    stdout=write_fd, stderr=subprocess.PIPE, timeout=20)
+        finally:
+            os.close(write_fd)
+        with open(os.path.join(directory, '.scraper_state.json'), encoding='utf-8') as handle:
+            assert json.load(handle)['request_blocked'] == 'http_403'
+        with open(os.path.join(directory, '.request_ledger.json'), encoding='utf-8') as handle:
+            assert json.load(handle)['used'] == 1
+        assert result.returncode == scraper.EXIT_TOTAL_FAILURE_UNALERTED, result.stderr
+
+
+def test_http_stop_persistence_signal_survives_broken_stderr():
+    class BrokenStderr:
+        def write(self, text):
+            raise BrokenPipeError()
+
+    signal = scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED
+    for status in (401, 403, 429, 503):
+        with patch.object(scraper, 'update_state', side_effect=OSError) as save, \
+                patch.object(os, 'write') as write, contextlib.redirect_stderr(BrokenStderr()):
+            result = _main_http_case({'Retry-After': '7200'}, fixed_time=1_700_000_000.0,
+                                     status_code=status)
+        assert result['first_posts'] == 1 and save.call_count == 2
+        write.assert_called_once_with(2, (signal + '\n').encode('ascii'))
+
+
 def test_stop_state_persistence_retries_transient_write_failure_once_for_all_statuses():
     from unittest.mock import patch
 
@@ -12947,13 +13029,16 @@ def test_ledger_future_seed_carries_and_refuses():
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def test_ledger_corrupt_self_heals_and_proceeds():
-    results, outs, sends, queries, ledger, _path, tmpdir = _ledger_run_case(seed_ledger_raw='garbage{{')
+def test_ledger_corrupt_refuses_and_preserves_original():
+    raw = 'garbage{{'
+    results, outs, sends, queries, ledger, path, tmpdir = _ledger_run_case(seed_ledger_raw=raw)
     try:
-        assert results == [([], 0)], outs
-        assert len(queries) == 2
-        assert '警告' in outs[0]
-        assert ledger is not None and ledger['used'] == 2 and ledger['version'] == 1
+        assert results == [([], 7)], outs
+        assert queries == [] and sends == []
+        assert f'{scraper.STOP_REASON_PREFIX}{scraper.STOP_REASON_LEDGER_READ_FAILED}' in outs[0]
+        assert raw not in outs[0] and ledger is None
+        with open(path, 'rb') as f:
+            assert f.read() == raw.encode()
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -13704,7 +13789,7 @@ def test_stop_reason_marker_emitted_for_all_5_rc7_reasons():
     import request_ledger as _ledger_mod
 
     def _run_with_stderr(*, seed_ledger=None, seed_state=None, query_behavior=None,
-                         check_stub=None, record_stub=None):
+                         check_stub=None, record_stub=None, closed_stdout=False):
         real_query, real_send = scraper.query_one_resource, scraper.send_notification_text
         real_state = scraper.STATE_FILE
         real_ledger = getattr(scraper, 'REQUEST_LEDGER_FILE', None)
@@ -13740,6 +13825,8 @@ def test_stop_reason_marker_emitted_for_all_5_rc7_reasons():
             if record_stub is not None:
                 _ledger_mod.record_attempt = record_stub
             out_buf, err_buf = io.StringIO(), io.StringIO()
+            if closed_stdout:
+                out_buf.close()
             with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
                 res = scraper.run_scraper(FUTURE, FUTURE)
             return res, err_buf.getvalue()
@@ -13769,9 +13856,11 @@ def test_stop_reason_marker_emitted_for_all_5_rc7_reasons():
     assert f'{scraper.STOP_REASON_PREFIX}{scraper.STOP_REASON_RATE_LIMIT_COOLDOWN}\n' in err
 
     # 2. ledger_read_failed
-    res, err = _run_with_stderr(check_stub=lambda *_a, **_k: (_ for _ in ()).throw(OSError('read fail')))
-    assert res == ([], 7)
-    assert f'{scraper.STOP_REASON_PREFIX}{scraper.STOP_REASON_LEDGER_READ_FAILED}\n' in err
+    for closed in (False, True):
+        res, err = _run_with_stderr(check_stub=lambda *_a, **_k: (_ for _ in ()).throw(OSError('read fail')),
+                                    closed_stdout=closed)
+        assert res == ([], 7)
+        assert f'{scraper.STOP_REASON_PREFIX}{scraper.STOP_REASON_LEDGER_READ_FAILED}\n' in err
 
     # 3. daily_budget_exhausted
     res, err = _run_with_stderr(
@@ -13856,14 +13945,15 @@ def test_stop_reason_marker_emitted_for_all_5_rc7_reasons():
 
 
 def test_ledger_cli_budget_exhausted_hint_parity():
-    # dot P3 #3：預檢預算不足 stdout 須提示停止所有排程與 scraper、保留鎖檔勿刪
+    # 用量不足時應保留當日紀錄與鎖檔，不能以刪檔重置額度。
     seed = {'version': 1, 'date_local': _ledger_today_str(), 'used': 800, 'updated_at': 1.0}
     results, outs, sends, queries, ledger, ledger_path, tmpdir = _ledger_run_case(seed_ledger=seed)
     try:
         assert results == [([], 7)], outs
         assert queries == [] and sends == []
         out = outs[0]
-        assert '停止' in out and '保留鎖檔' in out, out
+        assert '停止' in out and '保留帳本' in out and '鎖檔' in out, out
+        assert '手動重置' not in out and '刪除帳本' not in out
         assert os.path.basename(ledger_path) in out, out
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

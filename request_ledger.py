@@ -11,9 +11,8 @@ import 時零副作用（不讀寫任何檔案、不印訊息）。
   （兩者須在相同系統／環境時區 ``TZ`` 下執行，方對應同一自然日窗口）。
 - 權限 0600（經 ``state_util.atomic_write_json`` 的 mkstemp + replace，出生及
   目前權限皆 0600；**僅 POSIX 保證**，原生 Windows 無 POSIX mode／
-  ``os.fchmod``，權限由父目錄 ACL 決定）。手動重置方式為**先停止所有執行中
-  的爬蟲與排程器實例**後再刪除該檔，且**保留旁邊的 ``.lock``／``.run.lock``
-  鎖檔勿刪**（或等待跨日自動重置）。
+  ``os.fchmod``，權限由父目錄 ACL 決定）。跨日自動重置。無法確認當日用量時，先停止所有相關程序，
+  備份並核對帳本，勿刪除帳本或鎖檔。
 
 Schema（版本化）::
 
@@ -43,30 +42,15 @@ YYYY-MM-DD、值為非 bool 且 0..MAX_LEDGER_USED 的 int、≤ 16 筆），不
     - **無可驗證用量的回撥（``today`` 不在 ``history`` 中，含舊版無
       ``history`` 帳本或已被修剪淘汰之更早日期）**：印診斷警告至 ``stderr``
       並拋出 ``UnverifiableClockRollbackError``（fail-closed 不寫入帳本，
-      不重置亦不重發新額度），須修正系統時鐘，或停機刪除帳本（保留
-      ``.lock``）後重試。
+      不重置亦不重發新額度），請先核對系統時鐘與當日用量。
   - 手動與排程共用帳本時並須維持相同時區（``TZ``）前提。
 
-讀取嚴格性（擇一並測）：
-- 核心欄位（``version`` 必須為 int 1、``date_local`` 必須為合法 YYYY-MM-DD、
-  ``used`` 必須為非 bool 的非負 int 且 ≤ ``MAX_LEDGER_USED``（1,000,000，
-  寬鬆量級：每日上限 800、競態下僅可能略超，單日不可能達此量級且每日
-  重置，超過必為損壞／手改巨值））任一不符、根物件非 dict、JSON 損壞、
-  已確認之帳本讀取防線不符（symlink／FIFO 等非一般檔案、>64KiB）：
-  視同當日 used=0 並印一行警告至 stderr；下一次 ``record_attempt`` 以合法
-  schema 覆寫自癒。取捨：損壞期間先前已用次數遺失（每日額度可能因此多放
-  一輪），換取不因單檔損壞永久停擺至人工刪檔；本帳本是本機禮貌性節流而非
-  安全邊界，故採自癒而非 fail-closed 拒絕整輪。缺檔（首次執行）視同 0 且
-  不警告。額外欄位忽略（前向相容）；``updated_at`` 僅資訊欄位，缺失或型別
-  錯誤不視為損壞、不重置 used。
-- 自癒僅限「已確認檔案型別」：symlink 類 errno（ELOOP 等）須以 ``os.lstat`` 確認
-  最後一段為 symlink；``ENXIO``／``EOPNOTSUPP`` 須以 ``os.lstat`` 確認非一般檔案
-  且非目錄（FIFO／socket／裝置）才自癒；lstat 失敗或實為一般檔案／目錄則原錯誤
-  上拋（不視同 0、不覆寫）。
-- 未確認為損壞之暫態／OS／權限／目錄／無效路徑錯誤（``PermissionError``、
-  ``EIO``、``EMFILE``、``IsADirectoryError``，以及空字串／含 NUL／指向
-  目錄名或尾端分隔符等無效路徑）：絕不視同 0 次或覆寫原帳本，讀取與記帳
-  皆直接上拋，由呼叫端 fail-closed（scraper 回 exit 7、零查詢或停止後續查詢）。
+讀取嚴格性：
+- 僅在父目錄存在且帳本缺檔時允許從 0 起計。既有帳本無法讀取、非一般檔案、
+  超過 64 KiB、JSON 損壞（含重複鍵）、未知版本或核心欄位錯誤時，保留原檔並
+  上拋 OSError，呼叫端停止查詢。已存在的檔案在開啟前消失也視為讀取失敗。
+- 必要欄位為整數版本 1、合法日期 date_local 與 0..MAX_LEDGER_USED 的整數 used，
+  不接受 bool。額外欄位忽略，updated_at 僅供參考，不以其值決定用量。
 
 預檢與記帳語意：
 - ``planned_fits_budget(path, planned)``：``effective_used + planned <= 800``
@@ -103,7 +87,6 @@ YYYY-MM-DD、值為非 bool 且 0..MAX_LEDGER_USED 的 int、≤ 16 筆），不
 """
 
 import errno
-import json
 import math
 import os
 import stat
@@ -120,6 +103,7 @@ __all__ = [
     'MAX_LEDGER_BYTES',
     'MAX_LEDGER_USED',
     'BudgetExhausted',
+    'InvalidLedgerError',
     'UnverifiableClockRollbackError',
     'MAX_LEDGER_HISTORY_READ',
     'MAX_LEDGER_HISTORY_KEEP',
@@ -135,25 +119,16 @@ __all__ = [
 DAILY_REQUEST_BUDGET = 800
 LEDGER_FILENAME = '.request_ledger.json'
 LEDGER_SCHEMA_VERSION = 1
-# used 合理上限（寬鬆量級）：每日上限僅 800、競態下僅可能略超，跨日即重置，
-# 單日實際嘗試不可能達 1,000,000；超過視同損壞（警告＋自癒），避免手改巨值
-# （如 10**30）被保守保留而永久拒絕整輪。
+# 容許舊版已超額的計數，拒絕不合理巨值。
 MAX_LEDGER_USED = 1_000_000
-# 帳本讀取大小上限：合法帳本僅百餘位元組，64KiB 已寬鬆；超限視同損壞，
-# 不讀入內容（警告亦不回顯內容）。
 MAX_LEDGER_BYTES = 64 * 1024
 # history 有界：寫入至多保留最近 7 個日期；讀取至多容許 16 筆，超過視同損壞。
 MAX_LEDGER_HISTORY_KEEP = 7
 MAX_LEDGER_HISTORY_READ = 16
 
-_SYMLINK_ERRNOS = frozenset(
-    e for e in (errno.ELOOP, getattr(errno, 'EMLINK', None), getattr(errno, 'EFTYPE', None))
-    if e is not None
-)
-_NON_REGULAR_OPEN_ERRNOS = frozenset(
-    e for e in (getattr(errno, 'ENXIO', None), getattr(errno, 'EOPNOTSUPP', None))
-    if e is not None
-)
+
+class InvalidLedgerError(OSError):
+    """帳本存在但無法驗證用量。不可覆寫或繼續查詢。"""
 
 
 class BudgetExhausted(Exception):
@@ -249,129 +224,43 @@ def _warn(message):
         pass
 
 
-def _parse_ledger(raw_text):
-    """解析帳本原文：回傳 (data 或 None, corrupt_reason 或 None)。
-
-    核心欄位嚴格把關；updated_at 不把關（僅資訊欄位，見模組 docstring）。
-    """
+def _read_ledger(path):
+    """Only absence at the initial lookup permits a new ledger."""
     try:
-        data = json.loads(raw_text)
-    except Exception:
-        return None, 'JSON 損壞'
-    if not isinstance(data, dict):
-        return None, '根物件非 dict'
-    version = data.get('version')
-    if isinstance(version, bool) or not isinstance(version, int) or version != LEDGER_SCHEMA_VERSION:
-        return None, '未知或不符的 schema version'
-    date_local = data.get('date_local')
-    try:
-        _validate_today(date_local)
-    except Exception:
-        return None, 'date_local 不合法'
-    used = data.get('used')
-    if isinstance(used, bool) or not isinstance(used, int) or used < 0:
-        return None, 'used 不合法'
-    if used > MAX_LEDGER_USED:
-        return None, 'used 超過合理上限'
-    if 'history' not in data:
-        data['history'] = {}
-        return data, None
-    history = data['history']
-    if not isinstance(history, dict) or len(history) > MAX_LEDGER_HISTORY_READ:
-        return None, 'history 不合法'
-    for key, value in history.items():
-        try:
-            _validate_today(key)
-        except Exception:
-            return None, 'history 日期不合法'
-        if key >= date_local:
-            return None, 'history 日期不合法'
-        if isinstance(value, bool) or not isinstance(value, int) \
-                or value < 0 or value > MAX_LEDGER_USED:
-            return None, 'history 用量不合法'
-    return data, None
-
-
-def _read_raw(path):
-    """讀帳本原文（bytes）：缺檔回 (None, None)；可自癒非一般檔／超限回 (None, reason)。
-
-    讀取防線（僅本函式）：以 O_NOFOLLOW（平台無此旗標時 getattr 降級為 0）開啟，
-    遇到 symlink errnos（``_SYMLINK_ERRNOS``）須先以 ``os.lstat`` 確認最後一段
-    為符號連結（``stat.S_ISLNK``），遇到 ``ENXIO``／``EOPNOTSUPP``
-    （``_NON_REGULAR_OPEN_ERRNOS``）須先以 ``os.lstat`` 確認既非一般檔案亦非目錄
-    （``not stat.S_ISREG and not stat.S_ISDIR``）才視同可自癒異常；若 ``os.lstat``
-    失敗或未確認為上述型別，原 ``OSError`` 直接上拋（不視同 0、不覆寫）。
-    目錄（IsADirectoryError / S_ISDIR）與其餘 OSError（權限不足、EIO、EMFILE 等）
-    直接上拋，不可吞成 0 次或由 record 覆寫。併以 O_NONBLOCK 開啟避免對 FIFO 的
-    阻塞 open，再以 fstat 確認一般檔案且大小 ≤ MAX_LEDGER_BYTES，超限或非一般
-    檔案不讀入內容、直接視同異常（警告不回顯內容）。讀後再以實際讀回長度複驗
-    大小上限，防 fstat 後檔案增長。
-    """
-    flags = (os.O_RDONLY
-             | getattr(os, 'O_NOFOLLOW', 0)
-             | getattr(os, 'O_NONBLOCK', 0)
-             | getattr(os, 'O_BINARY', 0))
-    try:
-        fd = os.open(path, flags)
+        info = os.lstat(path)
     except FileNotFoundError:
-        return None, None
-    except IsADirectoryError:
-        raise
-    except OSError as e:
-        if e.errno in _SYMLINK_ERRNOS or e.errno in _NON_REGULAR_OPEN_ERRNOS:
-            # 僅在已確認檔案型別時自癒；無法確認則原樣上拋（不視同 0、不覆寫）。
-            try:
-                mode = os.lstat(path).st_mode
-            except OSError:
-                raise e from None
-            if e.errno in _SYMLINK_ERRNOS:
-                if stat.S_ISLNK(mode):
-                    return None, '符號連結'
-            elif not stat.S_ISREG(mode) and not stat.S_ISDIR(mode):
-                return None, '非一般檔案'
-        raise
+        # A missing data directory is not a fresh ledger.
+        os.stat(os.path.dirname(path) or '.')
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        raise IsADirectoryError(errno.EISDIR, '帳本路徑為目錄', path)
+
     try:
-        st = os.fstat(fd)
-        if stat.S_ISDIR(st.st_mode):
-            raise IsADirectoryError(errno.EISDIR, '帳本路徑為目錄', path)
-        if not stat.S_ISREG(st.st_mode):
-            return None, '非一般檔案'
-        if st.st_size > MAX_LEDGER_BYTES:
-            return None, '超過大小上限'
-        with os.fdopen(fd, 'rb') as f:
-            fd = None  # fd 已由 with 接管，finally 不再關閉
-            data = f.read(MAX_LEDGER_BYTES + 1)
-        if len(data) > MAX_LEDGER_BYTES:
-            return None, '超過大小上限'
-        return data, None
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        data = state_util._read_dict_strict(path, max_bytes=MAX_LEDGER_BYTES)
+        if type(data.get('version')) is not int or data['version'] != LEDGER_SCHEMA_VERSION:
+            raise ValueError
+        date_local = _validate_today(data.get('date_local'))
+        used = data.get('used')
+        if type(used) is not int or not 0 <= used <= MAX_LEDGER_USED:
+            raise ValueError
+        history = data.setdefault('history', {})
+        if not isinstance(history, dict) or len(history) > MAX_LEDGER_HISTORY_READ:
+            raise ValueError
+        for day, count in history.items():
+            if (_validate_today(day) >= date_local or type(count) is not int
+                    or not 0 <= count <= MAX_LEDGER_USED):
+                raise ValueError
+    except ValueError:
+        # Never include parser errors, keys or paths in diagnostics.
+        raise InvalidLedgerError('無法驗證請求預算帳本，請停機核對') from None
+    return data
 
 
-def _load_ledger_state(path, today_str, *, for_record=False):
-    """讀取並依日期窗口換算狀態 dict；無可驗證歷史之時鐘回撥拋出 UnverifiableClockRollbackError。
-
-    鍵：``used``（今日 effective used）、``date``（帳本最新日 date_local；損壞／
-    缺檔為 today）、``latest_used``（最新日 used）、``history``（dict 副本）、
-    ``rollback``（today < date_local 且 today 在 history 中）。
-    """
-    raw, read_corrupt_reason = _read_raw(path)
-    suffix = '起計並自癒覆寫' if for_record else '（下次 record 將自癒）'
-    fresh = {'used': 0, 'date': today_str, 'latest_used': 0, 'history': {}, 'rollback': False}
-    if raw is None:
-        if read_corrupt_reason is not None:
-            _warn(f"警告：請求預算帳本 {os.path.basename(path)} 異常（{read_corrupt_reason}），"
-                  f"視同當日已用 0 次{suffix}")
-        return fresh
-    data, parse_corrupt_reason = _parse_ledger(raw)
+def _load_ledger_state(path, today_str):
+    """Resolve usage for the local date without discarding newer history."""
+    data = _read_ledger(path)
     if data is None:
-        _warn(f"警告：請求預算帳本 {os.path.basename(path)} 損壞（{parse_corrupt_reason}），"
-              f"視同當日已用 0 次{suffix}")
-        return fresh
+        return {'used': 0, 'date': today_str, 'latest_used': 0, 'history': {}, 'rollback': False}
     date_local = data['date_local']
     history = dict(data['history'])
     state = {'used': data['used'], 'date': date_local, 'latest_used': data['used'],
@@ -405,10 +294,10 @@ def _validate_budget(budget):
 
 
 def read_used(path, *, today=None):
-    """回傳今日 effective used（缺檔 0 不警告；損壞／未知 schema 0 並警告；I/O／權限／目錄錯及無歷史回撥上拋）。"""
+    """回傳今日 effective used（缺檔為 0，既有帳本異常及無歷史回撥上拋）。"""
     path = _normalize_path(path)
     today_str = _resolve_today(today)
-    return _load_ledger_state(path, today_str, for_record=False)['used']
+    return _load_ledger_state(path, today_str)['used']
 
 
 def check_planned(path, planned, *, today=None, budget=DAILY_REQUEST_BUDGET):
@@ -432,8 +321,7 @@ def record_attempt(path, *, today=None, now_ts=None, budget=None):
     在具可靠 ``fcntl`` flock 之 Unix 環境，鎖內單次取樣時鐘並重讀帳本以最新
     內容累計（沿用 state_util.state_lock 的 flock 模式），兩行程同時 record
     不遺失（無 fcntl 時退化為 no-op，僅原子 replace 防 torn write、不防並發
-    遺失更新，見模組 docstring）。已確認損壞帳本在鎖內視同當日 0 起計並以合法
-    schema 覆寫自癒；暫態 I/O／權限／目錄／無效路徑錯與無可驗證歷史之時鐘
+    遺失更新，見模組 docstring）。損壞帳本、I/O 錯誤與無可驗證歷史之時鐘
     回撥（``UnverifiableClockRollbackError``）直接上拋且不寫入；可驗證回撥
     維持單調最大日期 ``date_local`` 不倒退；used 上限鉗制於 MAX_LEDGER_USED。
 
@@ -460,7 +348,7 @@ def record_attempt(path, *, today=None, now_ts=None, budget=None):
             today_str = local_today_str(sampled_ts)
         else:
             today_str = local_today_str()
-        state = _load_ledger_state(path, today_str, for_record=True)
+        state = _load_ledger_state(path, today_str)
         base_used = state['used']
         if budget is not None and base_used + 1 > budget:
             raise BudgetExhausted(base_used, budget)
