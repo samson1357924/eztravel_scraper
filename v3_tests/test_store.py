@@ -217,6 +217,8 @@ def test_event_and_per_channel_delivery_retry(store):
         with pytest.raises(Conflict):
             store.record_delivery(delivery["id"], "sent", NOW)
     assert Store(store.path).record_delivery(line["id"], "sent", LATER)["attempts"] == 2
+    assert queue(None) == events[0]
+    assert {d["status"] for d in store.list_deliveries(events[0]["id"])} == {"sent"}
     again = store.queue_event(obs["id"], ["rearm"], ["email"], LATER, generation=1)
     assert again["id"] != events[0]["id"]
 
@@ -443,3 +445,88 @@ def test_latest_run_breaks_timestamp_ties_in_insertion_order(store, monkeypatch)
     assert store.list_runs(key)[0]["id"] == "b"
     (row,) = calendar_rows(store, key, DAY, DAY)
     assert (row["run_id"], row["price_minor"], row["low_minor"]) == ("b", 500, 400)
+
+
+@pytest.mark.parametrize("value", ["{", "{}", 5])
+def test_invalid_snapshot_never_hides_valid_tasks_and_runs(store, value):
+    key = store.create_task(SPEC, NOW)["id"]
+    run = store.enqueue(key, NOW)["id"]
+    healthy = store.create_task(SPEC, LATER)["id"]
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE monitor_tasks SET spec=? WHERE id=?", (value, key))
+        conn.exec_driver_sql("UPDATE runs SET snapshot=? WHERE id=?", (value, run))
+    assert [r["task_id"] for r in store.enqueue_due(LATER)] == [healthy]
+    assert store.claim(LATER)["task_id"] == healthy
+    assert [r["id"] for r in store.list_tasks(limit=1, include_latest=True)] == [
+        healthy
+    ]
+    assert [r["task_id"] for r in store.list_runs(limit=1)] == [healthy]
+    assert store.update_task(key, SPEC, 1, LATER)["version"] == 2
+    assert store.list_tasks(limit=1, offset=1)[0]["id"] == healthy
+
+
+def test_invalid_queued_time_isolated(store):
+    key = store.create_task(SPEC, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE runs SET created_at=?", (b"invalid",))
+    assert store.claim(NOW) is None
+    assert store.get_run(rid)["status"] == "config_error"
+    assert store.list_runs() == []
+    assert store.enqueue(key, LATER)["status"] == "queued"
+    assert store.claim(LATER)["task_id"] == key
+
+
+def test_broken_snapshot_does_not_rollback_other_schedules(store):
+    key = store.create_task(SPEC, NOW)["id"]
+    store.enqueue(key, NOW)
+    healthy = store.create_task(SPEC, LATER)["id"]
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE runs SET snapshot='{'")
+    assert [r["task_id"] for r in store.enqueue_due(LATER)] == [healthy]
+    assert store.claim(LATER)["task_id"] == healthy
+    assert store.get_task(key)["next_run_at"] == utc(LATER + timedelta(hours=1))
+
+
+@pytest.mark.parametrize("status", ["price", "sold_out"])
+def test_finish_marks_future_observations_unusable(store, status):
+    from backend.history import calendar_rows
+
+    key = store.create_task(SPEC, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    for source in SPEC.sources:
+        for day in (DAY, DAY + timedelta(days=1)):
+            store.record_price(
+                rid, day, source, LATER, status, 500 if status == "price" else None
+            )
+    result = store.finish(
+        rid, "succeeded" if status == "price" else "empty", NOW, completed=4
+    )
+    assert (result["status"], result["error"]) == ("failed", "provider")
+    assert not store.unfinished_evaluations()
+    assert not any(row["complete"] for row in store.list_prices(key))
+    assert all(row["low_minor"] is None for row in calendar_rows(store, key, DAY, DAY))
+    store.enqueue(key, LATER)
+    assert store.claim(LATER)["task_id"] == key
+
+
+def test_worker_lock_is_private_and_does_not_follow_links(store):
+    path = store.path.with_name(store.path.name + ".worker.lock")
+    path.symlink_to(store.path)
+    with pytest.raises(OSError), store.worker_lock(NOW):
+        pytest.fail("followed symlink")
+    path.unlink()
+    with store.worker_lock(NOW):
+        assert path.stat().st_mode & 0o777 == 0o600
+    with store.engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+
+
+def test_empty_existing_database_is_not_a_new_install(tmp_path):
+    path = tmp_path / "empty"
+    path.touch(mode=0o600)
+    with pytest.raises(ValueError):
+        Store(path)
+    with pytest.raises(ValueError):
+        migrate(path)

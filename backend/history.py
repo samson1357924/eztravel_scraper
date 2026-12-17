@@ -2,7 +2,7 @@
 
 from datetime import date, datetime
 
-from sqlalchemy import Text, and_, case, func, literal_column, select
+from sqlalchemy import LargeBinary, and_, case, func, literal_column, select
 
 from backend.contracts import TaskSpec
 from backend.database import Database
@@ -39,7 +39,7 @@ def _mask_uncollected(conn, task_id, rows):
             r.created_at,
             r.started_at,
             r.finished_at,
-            r.snapshot.cast(Text).label("snapshot"),
+            r.snapshot.cast(LargeBinary).label("snapshot"),
         )
         .where(
             r.task_id == task_id,
@@ -56,7 +56,7 @@ def _mask_uncollected(conn, task_id, rows):
                 datetime.fromisoformat(run.created_at),
                 datetime.fromisoformat(run.started_at or run.created_at),
             )
-        except (ValueError, OverflowError):
+        except (ValueError, TypeError, OverflowError):
             continue  # A corrupt legacy snapshot cannot identify a window.
         for key, row in list(remaining.items()):
             if sequence[key] >= run.sequence:
@@ -93,7 +93,10 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
         raise ValueError("expected a range of 1 to 366 days")
     p, t, r = price_observations.c, monitor_tasks.c, runs.c
     keys = (p.departure_date, p.source, p.currency)
-    valid = case((stable_price(), p.price_minor))
+    # Only strictly advancing observations can establish new alert baselines.
+    previous = func.max(case((stable_price(), p.observed_at))).over(
+        partition_by=keys, order_by=RUN_SEQUENCE, rows=(None, -1)
+    )
     rank = func.row_number().over(
         partition_by=keys,
         order_by=RUN_SEQUENCE.desc(),
@@ -105,7 +108,8 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
         select(
             price_observations,
             RUN_SEQUENCE.label("sequence"),
-            func.min(valid).over(partition_by=keys).label("low_minor"),
+            stable_price().label("stable"),
+            previous.label("previous"),
             rank.label("position"),
         )
         .join(monitor_tasks, t.id == p.task_id)
@@ -121,14 +125,23 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
         )
         .subquery()
     )
+    c = rows.c
+    advancing = c.previous.is_(None) | (c.observed_at > c.previous)
+    lowest = func.min(case((c.stable & advancing, c.price_minor))).over(
+        partition_by=(c.departure_date, c.source, c.currency)
+    )
+    ranked = select(rows, lowest.label("low_minor")).subquery()
     query = (
-        select(*(col for col in rows.c if col.key != "position"))
-        .where(rows.c.position == 1)
-        .order_by(rows.c.departure_date, rows.c.source, rows.c.currency)
+        select(*(col for col in ranked.c if col.key not in ("position", "previous")))
+        .where(ranked.c.position == 1)
+        .order_by(ranked.c.departure_date, ranked.c.source, ranked.c.currency)
     )
     with db.engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
         result = [dict(row) for row in conn.execute(query).mappings()]
+        for row in result:
+            if not row.pop("stable") and row["status"] == "price":
+                row["complete"] = False
         if result:
             _mask_uncollected(conn, task_id, result)
         return result

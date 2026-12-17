@@ -64,6 +64,13 @@ def test_legacy_mapping_is_atomic_and_idempotent(tmp_path):
     with store.engine.connect() as conn:
         rows = conn.execute(select(legacy_baselines)).mappings().all()
         assert len(rows) == 1 and rows[0]["price_minor"] == 123400
+    with old.open("wb") as stream:
+        stream.truncate(8_000_001)
+    with pytest.raises(ValueError, match="大小"):
+        import_legacy(store, old, **kwargs)
+    old.write_text(json.dumps({"notified": {str(i): 1 for i in range(10_001)}}))
+    with pytest.raises(ValueError, match="too many"):
+        import_legacy(store, old, **kwargs)
     old.write_text(json.dumps({"notified": {"OTHER->NRT|2027-01-01": 12}}))
     with pytest.raises(ValueError):
         import_legacy(store, old, **kwargs)
@@ -134,6 +141,10 @@ def test_retain_preserves_minimum_latest_and_active(tmp_path):
                     currency="TWD",
                 )
             )
+    # Preserve the task's whole baseline until collection and evaluation finish.
+    assert retain_observations(store, datetime(2021, 1, 1, tzinfo=UTC)) == 0
+    with store.write() as conn:
+        conn.execute(runs.update().where(runs.c.id == "3").values(status="interrupted"))
     assert retain_observations(store, datetime(2021, 1, 1, tzinfo=UTC)) == 1
     with store.engine.connect() as conn:
         assert set(conn.execute(select(price_observations.c.id)).scalars()) == {

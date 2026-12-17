@@ -27,6 +27,12 @@ class Criteria(BaseModel):
     adults: Literal[1] = 1
     source: Literal["EzTravel"] = "EzTravel"
 
+    @model_validator(mode="after")
+    def distinct_airports(self):
+        if self.origin == self.destination:
+            raise ValueError("origin and destination must differ")
+        return self
+
     @field_validator("adults", mode="before")
     @classmethod
     def strict_adults(cls, value):
@@ -112,6 +118,11 @@ class Export(BaseModel):
                 raise ValueError("unsupported TWD display label")
             days.append(day)
         return {**value, "days": days}
+
+    @field_validator("days")
+    @classmethod
+    def by_departure_date(cls, days):
+        return tuple(sorted(days, key=lambda day: day.date))
 
     @field_validator("first_month")
     @classmethod
@@ -212,15 +223,32 @@ class ExportCache:
 
     def __init__(self):
         self._entries: OrderedDict[tuple[int, ...], Export] = OrderedDict()
+        self._previous = {}
+
+    @contextmanager
+    def scan(self):
+        # Keep the old prefix available until the new one is complete.
+        # Inserting an early filename must not evict the next 128 hits.
+        self._previous, self._entries = self._entries, OrderedDict()
+        try:
+            yield
+        except BaseException:
+            self._entries = self._previous
+            raise
+        finally:
+            self._previous = {}
 
     def read(self, stream, *, cache: bool, counts: ScanCounts) -> Export:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > 2_000_000:
             raise ValueError("export must be a regular file under 2 MB")
         key = _identity(info)
-        if cache and key in self._entries:
+        if cache and (key in self._entries or key in self._previous):
             counts.cache_hits += 1
-            self._entries.move_to_end(key)
+            if key in self._entries:
+                self._entries.move_to_end(key)
+            else:
+                self._entries[key] = self._previous[key]
             return self._entries[key]
 
         counts.files_read += 1
@@ -292,7 +320,7 @@ class OfflineCalendar:
         windows = {}
         conflicts = set()
         skipped = 0
-        with self._directory() as directory:
+        with self._exports.scan(), self._directory() as directory:
             names = []
             checkpoint(0)
             with os.scandir(directory) as entries:
@@ -319,8 +347,23 @@ class OfflineCalendar:
                 ):
                     self._retain(windows, export, conflicts)
             self._check_directory(os.fstat(directory))
-        if conflicts:
-            raise ValueError("conflicting exports at the latest observation time")
+            if conflicts:
+                selected = self._select(windows, criteria, now)
+                if any(
+                    start.replace(day=1) <= month <= end
+                    and now - export.observed_at <= self.max_age
+                    and (criteria, export.first_month) in conflicts
+                    for month, export in selected.items()
+                ):
+                    raise ValueError(
+                        "conflicting exports at the latest observation time"
+                    )
+                # Keep stale/missing coverage without retaining any disputed
+                # price for a subsequent query outside the scanned range.
+                for key in conflicts:
+                    windows[key] = windows[key].model_copy(
+                        update={"days": (), "verified": False}
+                    )
         self._cache = windows
         return skipped
 
@@ -371,16 +414,12 @@ class OfflineCalendar:
             windows[key] = export
         return windows[key]
 
-    def query(
-        self, criteria: Criteria, start: date, end: date, now: datetime
-    ) -> list[Result]:
-        if now.tzinfo is None or now.utcoffset() is None:
-            raise ValueError("now must be timezone-aware")
-        _check_range(start, end)
+    @staticmethod
+    def _select(windows, criteria, now):
         # Select once per month, without substituting older observations for
         # holes in the latest window. Overlapping exports never duplicate a day.
         selected = {}
-        for (key, month), export in self._cache.items():
+        for (key, month), export in windows.items():
             if key != criteria or export.observed_at > now:
                 continue
             for covered in (month, advance_month(month, 1)):
@@ -391,12 +430,29 @@ class OfflineCalendar:
                 ):
                     selected[covered] = export
 
+        return selected
+
+    def query(
+        self,
+        criteria: Criteria,
+        start: date,
+        end: date,
+        now: datetime,
+        *,
+        checkpoint=None,
+    ) -> list[Result]:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        _check_range(start, end)
+        selected = self._select(self._cache, criteria, now)
         results = []
         current = start
         while current <= end:
             month = current.replace(day=1)
             export = selected.get(month)
             if current == start or current == month:
+                if checkpoint is not None:
+                    checkpoint(len(results))
                 days = {d.date: d for d in export.days} if export else {}
             if export is None:
                 results.append(Result(current, "missing", criteria=criteria))

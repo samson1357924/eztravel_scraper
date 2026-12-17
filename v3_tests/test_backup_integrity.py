@@ -11,6 +11,8 @@ from backend.database import Database, migrate
 def test_restore_then_upgrade(tmp_path, revision):
     source, copy = tmp_path / "source", tmp_path / "copy"
     migrate(source, revision)
+    with closing(sqlite3.connect(source)) as db, db:
+        db.execute("INSERT INTO worker_state VALUES (1, '2026-01-01T00:00:00+00:00')")
     maintenance.restore_database(source, copy)
     with closing(sqlite3.connect(copy)) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
@@ -18,6 +20,10 @@ def test_restore_then_upgrade(tmp_path, revision):
         )
     migrate(copy)
     assert Database(copy).schema_ready()
+    with closing(sqlite3.connect(copy)) as db:
+        assert db.execute("SELECT * FROM worker_state").fetchall() == [
+            (1, "2026-01-01T00:00:00+00:00")
+        ]
 
 
 @pytest.mark.parametrize(
@@ -29,6 +35,9 @@ def test_restore_then_upgrade(tmp_path, revision):
         "DROP TABLE pending_evaluations",
         "ALTER TABLE deliveries RENAME TO old;"
         "CREATE TABLE deliveries AS SELECT * FROM old; DROP TABLE old",
+        "CREATE UNIQUE INDEX accidental ON notification_events(task_id)",
+        "CREATE TRIGGER unexpected AFTER INSERT ON runs BEGIN DELETE FROM runs; END",
+        "CREATE VIEW unexpected AS SELECT * FROM monitor_tasks",
         "DROP INDEX single_worker",
         "DROP INDEX single_worker;"
         "CREATE UNIQUE INDEX single_worker ON runs(status) WHERE status = 'queued'",
@@ -38,7 +47,7 @@ def test_restore_then_upgrade(tmp_path, revision):
 )
 def test_reject_invalid_snapshot(tmp_path, sql):
     source, copy = tmp_path / "source", tmp_path / "copy"
-    if sql and not sql.startswith("CREATE"):
+    if sql and not sql.startswith("CREATE TABLE unrelated"):
         migrate(source)
     with closing(sqlite3.connect(source)) as db:
         db.execute("PRAGMA foreign_keys=OFF")

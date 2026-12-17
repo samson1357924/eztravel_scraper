@@ -510,3 +510,85 @@ def test_calendar_provider_rejects_other_task_or_source(tmp_path):
         provider.fetch(other, now.date(), "EzTravel", now)
     with pytest.raises(ValueError, match="outside calendar task"):
         provider.fetch(spec, now.date(), "Ct", now)
+
+
+@pytest.mark.parametrize("count", [128, 129, 200])
+@pytest.mark.parametrize("insert", ["000-first.json", "064-middle.json"])
+def test_scan_prefix_changes_keep_hits(tmp_path, count, insert):
+    now = datetime(2028, 1, 1, tzinfo=timezone.utc)
+    criteria = Criteria(origin="TPE", destination="NRT")
+    args = criteria, now.date(), now.date(), now
+    calendar = OfflineCalendar(tmp_path, timedelta(days=1))
+    payload = json.dumps(dict(criteria=criteria.model_dump(), first_month="2028-01-01",
+                              observed_at=now.isoformat(), currency="TWD", verified=False, days=[]))
+    for index in range(count):
+        (tmp_path / f"{index:03}.json").write_text(payload)
+
+    def check(reads, hits):
+        calendar.scan(*args, lambda _: None)
+        assert (calendar.counts.files_read, calendar.counts.cache_hits) == (reads, hits)
+        assert len(calendar._exports._entries) == 128
+
+    check(count, 0)
+    check(count - 128, 128)
+    extra = tmp_path / insert
+    extra.write_text(payload)
+    check(count - 126, 127)
+    extra.unlink()
+    check(count - 127, 127)
+    tmp = tmp_path / "replacement"
+    tmp.write_text(payload)
+    tmp.replace(tmp_path / "001.json")
+    check(count - 127, 127)
+
+    def interrupt(index):
+        if calendar.counts.cache_hits > 5:
+            raise TimeoutError()
+
+    with pytest.raises(TimeoutError):
+        calendar.scan(*args, interrupt)
+    assert not calendar.has_windows
+    check(count - 128, 128)
+
+
+def test_scan_ignores_reordered_days_and_conflicts_outside_selection(tmp_path):
+    now = datetime(2028, 1, 1, tzinfo=timezone.utc)
+    criteria = Criteria(origin="TPE", destination="NRT")
+    args = criteria, now.date(), now.date(), now
+    calendar = OfflineCalendar(tmp_path, timedelta(days=1))
+    days = [dict(date="2028-01-01", status="price", price_minor=123),
+            dict(date="2028-01-02", status="blank")]
+    payload = dict(criteria=criteria.model_dump(), first_month="2028-01-01",
+                   observed_at=now.isoformat(), currency="TWD", verified=False, days=days)
+    (tmp_path / "good.json").write_text(json.dumps(payload))
+    (tmp_path / "reordered.json").write_text(json.dumps(dict(payload, days=days[::-1])))
+    for i in (0, 1):
+        other = dict(payload, criteria=dict(origin="TPE", destination="KIX"), verified=bool(i))
+        (tmp_path / f"other{i}.json").write_text(json.dumps(other))
+        old = dict(payload, first_month="2027-12-01", verified=bool(i),
+                   observed_at=(now - timedelta(hours=1)).isoformat())
+        (tmp_path / f"old{i}.json").write_text(json.dumps(old))
+    assert calendar.scan(*args, lambda _: None) == 0
+    assert calendar.query(*args)[0].price_minor == 123
+    (tmp_path / "good.json").unlink()
+    (tmp_path / "reordered.json").unlink()
+    with pytest.raises(ValueError, match="conflicting"):
+        calendar.scan(*args, lambda _: None)
+    later = criteria, now.date(), now.date(), now + timedelta(days=2)
+    assert calendar.scan(*later, lambda _: None) == 0
+    assert calendar.query(*later)[0].status == "stale"
+    assert calendar.query(*args)[0].price_minor is None
+
+
+@pytest.mark.parametrize("month", ["9999-11-01", "9999-12-01"])
+def test_invalid_window_rejected_at_import(tmp_path, month):
+    with pytest.raises(ValueError, match="must differ"):
+        Criteria(origin="TPE", destination="TPE")
+    now = datetime(2028, 1, 1, tzinfo=timezone.utc)
+    payload = dict(criteria=dict(origin="TPE", destination="NRT"), first_month=month,
+                   observed_at=now.isoformat(), currency="TWD", verified=False, days=[])
+    (tmp_path / "bad.json").write_text(json.dumps(payload))
+    calendar = OfflineCalendar(tmp_path, timedelta(days=1))
+    with pytest.raises(ValueError, match="supported dates"):
+        calendar.import_file("bad.json", now)
+    assert not calendar.has_windows

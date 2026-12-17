@@ -315,6 +315,23 @@ class Observations(Database):
         with self.engine.connect() as conn:
             return [dict(row) for row in conn.execute(query).mappings()]
 
+    def defer_delivery(self, delivery_id, now, retry_at):
+        """Back off before any provider attempt, preserving the original status."""
+        stamp, retry = utc(now), utc(retry_at)
+        if retry <= stamp:
+            raise ValueError("retry must be in the future")
+        with self.write() as conn:
+            d = deliveries.c
+            conn.execute(
+                deliveries.update()
+                .where(
+                    d.id == delivery_id,
+                    d.status.in_(("pending", "retry")),
+                    d.next_attempt_at <= stamp,
+                )
+                .values(next_attempt_at=retry, updated_at=stamp)
+            )
+
     def record_delivery(self, delivery_id, status, now, *, retry_at=None):
         if status not in ("sent", "failed", "retry") or (status == "retry") != (
             retry_at is not None

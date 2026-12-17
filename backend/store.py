@@ -3,6 +3,8 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import logging
+import os
+import stat
 from uuid import uuid4
 
 from sqlalchemy import case, func, literal_column, select
@@ -28,6 +30,23 @@ FINAL = (
     "config_error",
 )
 ERROR_CODES = ("budget", "timeout", "rate_limited", "provider", "config", "internal")
+
+
+def _readable(snapshot, created_at):
+    """Exclude damaged rows before LIMIT/OFFSET and SQLAlchemy JSON decoding."""
+    try:
+        if not isinstance(snapshot, str) or not isinstance(created_at, str):
+            return False
+        TaskSpec.model_validate_json(snapshot)
+        return datetime.fromisoformat(created_at).utcoffset() is not None
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return False
+
+
+def _config_page(conn, query, spec, limit, offset):
+    conn.connection.driver_connection.create_function("readable_config", 2, _readable)
+    query = query.where(func.readable_config(spec, spec.table.c.created_at))
+    return _page(conn, query, limit, offset)
 
 
 def _enqueue(conn, task, now, trigger, spec):
@@ -61,10 +80,25 @@ def _validate_result(conn, run, values):
     # record_price restricts rows to the claimed window and source set.
     # The unique constraint makes a count sufficient to prove coverage.
     rows = conn.execute(
-        select(prices.c.status, prices.c.complete).where(prices.c.run_id == run["id"])
+        select(prices.c.status, prices.c.complete, prices.c.observed_at).where(
+            prices.c.run_id == run["id"]
+        )
     ).all()
     if not rows or len(rows) != values.get("completed", run["completed"]):
         raise ValueError("progress must match recorded observations")
+    if any(row.observed_at > values["finished_at"] for row in rows):
+        # Clock rollback or provider drift. Do not leave the queue running or
+        # evaluate prices which the history view must discard.
+        conn.execute(
+            prices.update()
+            .where(
+                prices.c.run_id == run["id"],
+                prices.c.observed_at > values["finished_at"],
+            )
+            .values(complete=False)
+        )
+        values.update(status="failed", error="provider")
+        return
     has_price = any(row.status == "price" for row in rows)
     complete = (
         values["error"] is None
@@ -136,7 +170,7 @@ class Store(Observations):
                     .scalar_subquery()
                 )
                 query = query.add_columns(latest.label("latest_status"))
-            return _page(conn, query, limit, offset)
+            return _config_page(conn, query, tasks.c.spec, limit, offset)
 
     def update_task(self, task_id, spec: TaskSpec, version: int, now: datetime):
         with self.write() as conn:
@@ -202,14 +236,15 @@ class Store(Observations):
                 try:
                     task = _get(conn, tasks, key)
                     spec = TaskSpec.model_validate(task["spec"])
-                except (ValueError, RecursionError, OverflowError):
-                    logging.getLogger(__name__).warning("Paused invalid task %s", key)
-                else:
                     if spec.enabled:
-                        result.append(_enqueue(conn, task, now, "scheduled", spec))
                         next_run_at = utc(
                             now + timedelta(minutes=spec.interval_minutes)
                         )
+                        result.append(_enqueue(conn, task, now, "scheduled", spec))
+                except (ValueError, TypeError, RecursionError, OverflowError):
+                    logging.getLogger(__name__).warning(
+                        "Invalid task or queued run %s", key
+                    )
                 conn.execute(
                     tasks.update()
                     .where(tasks.c.id == key)
@@ -226,14 +261,24 @@ class Store(Observations):
         if task_id is not None:
             query = query.where(runs.c.task_id == task_id)
         with self.engine.connect() as conn:
-            return _page(conn, query, limit, offset)
+            return _config_page(conn, query, runs.c.snapshot, limit, offset)
 
     @contextmanager
     def worker_lock(self, now):
         """Hold for the entire worker lifetime. A previous owner's work cannot resume."""
         import fcntl
 
-        with self.path.with_name(self.path.name + ".worker.lock").open("a") as lock:
+        path = self.path.with_name(self.path.name + ".worker.lock")
+        flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags, 0o600), "r+b") as lock:
+            info = os.fstat(lock.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_uid != os.getuid()
+            ):
+                raise OSError("unsafe worker lock")
+            os.fchmod(lock.fileno(), 0o600)
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -306,7 +351,7 @@ class Store(Observations):
                     start, end = spec.run_dates(
                         datetime.fromisoformat(run["created_at"]), now
                     )
-                except (ValueError, RecursionError, OverflowError):
+                except (ValueError, TypeError, RecursionError, OverflowError):
                     conn.execute(
                         runs.update()
                         .where(runs.c.id == key)
@@ -373,17 +418,22 @@ class Store(Observations):
                 conn.execute(pending_evaluations.insert().values(run_id=run_id))
             return _get(conn, runs, run_id)
 
-    def unfinished_evaluations(self, *, task_id=None):
-        """Return the next batch, or just the head of one task's entire queue."""
-        query = (
-            select(pending_evaluations.c.run_id)
-            .join(runs)
-            # Inserted on finish by the single worker. UUIDs do not order ties.
-            .order_by(runs.c.finished_at, literal_column("pending_evaluations.rowid"))
-            .limit(20 if task_id is None else 1)
-        )
+    def unfinished_evaluations(self, *, task_id=None, deferred=()):
+        """Fair batch by queue depth, then insertion order, even on clock rollback."""
+        seq = literal_column("pending_evaluations.rowid")
+        query = select(pending_evaluations.c.run_id).join(runs)
         if task_id is not None:
-            query = query.where(runs.c.task_id == task_id)
+            query = query.where(runs.c.task_id == task_id).order_by(seq).limit(1)
+        else:
+            if deferred:
+                blocked = (
+                    select(runs.c.task_id)
+                    .where(runs.c.id.in_(deferred))
+                    .correlate(None)
+                )
+                query = query.where(runs.c.task_id.not_in(blocked))
+            depth = func.row_number().over(partition_by=runs.c.task_id, order_by=seq)
+            query = query.order_by(depth, seq).limit(20)
         with self.engine.connect() as conn:
             return list(conn.scalars(query))
 

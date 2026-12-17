@@ -62,6 +62,7 @@ def test_stable_low_and_relative_baseline(store, clean):
         assert retain_observations(store, CUTOFF) == 2
     (row,) = calendar_rows(store, key, DAY, DAY)
     assert (row["price_minor"], row["low_minor"]) == (4000, 10000)
+    assert not row["complete"]
     assert record(store, key, 5, 15000) == ["relative_drop"]
     assert record(store, key, 6, 9000) == ["history_low,relative_drop"]
 
@@ -88,3 +89,22 @@ def test_pending_protects_earlier_baseline(store):
     assert retain_observations(store, CUTOFF) == 0
     (event,) = evaluate_run(store, pending, CUTOFF, ["line"])
     assert event["rule"] == "history_low"
+
+
+@pytest.mark.parametrize("clean", [False, True])
+@pytest.mark.parametrize("rollback", [0, 1])
+def test_nonadvancing_export_cannot_lower_calendar_or_alert_baseline(
+    store, clean, rollback
+):
+    key = task(store, history_low=True)
+    record(store, key, 1, 10000)
+    record(store, key, 2, 5000, observed=START + timedelta(hours=1 - rollback))
+    if clean:
+        retain_observations(store, CUTOFF)
+    (prior,) = calendar_rows(store, key, DAY, DAY)
+    assert prior["low_minor"] == 10000
+    assert record(store, key, 3, 8000) == ["history_low"]
+    if clean:
+        retain_observations(store, CUTOFF)
+    (new,) = calendar_rows(store, key, DAY, DAY)
+    assert new["low_minor"] == 8000

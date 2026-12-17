@@ -6,24 +6,19 @@ import sqlite3
 from contextlib import closing
 
 
-_SCHEMA_SQL = (
-    "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index')"
-)
+_SCHEMA_SQL = "SELECT type, name, tbl_name, sql FROM sqlite_master"
 
 
 def _reference_schema(revision: str) -> set[tuple]:
     """Replay only known migrations in memory, never on the candidate file."""
     from alembic import command
     from alembic.config import Config
-    from alembic.script import ScriptDirectory
     from sqlalchemy import create_engine
     from sqlalchemy.pool import NullPool
 
-    from .database import MIGRATIONS
+    from .database import MIGRATIONS, _revisions
 
-    if revision not in {
-        rev.revision for rev in ScriptDirectory(str(MIGRATIONS)).walk_revisions()
-    }:
+    if revision not in _revisions(MIGRATIONS):
         raise ValueError("unsupported application revision")
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
@@ -54,10 +49,17 @@ def _validate_snapshot(db: sqlite3.Connection) -> None:
     # Compare the actual migration DDL, including inline keys, implicit
     # unique indexes and partial index predicates. Extra user tables are OK.
     expected = _reference_schema(revision)
-    required = {name for kind, name, _ in expected if kind == "table"}
+    required = {name for kind, name, _, _ in expected if kind == "table"}
     if tables.intersection(metadata.tables) != required - {"alembic_version"}:
         raise ValueError("application tables do not match revision")
-    if not expected.issubset(db.execute(_SCHEMA_SQL)):
+    # A trigger or extra unique index can change application writes. Reject
+    # executable extensions even on user tables, and allow independent data.
+    actual = {
+        row
+        for row in db.execute(_SCHEMA_SQL)
+        if row[2] in required or row[0] in ("trigger", "view")
+    }
+    if actual != expected:
         raise ValueError("application schema does not match revision")
 
 
@@ -148,10 +150,12 @@ def import_legacy(
 
     if confirm_single_source is not True:
         raise ValueError("independent confirmation of a single legacy source required")
-    data = _read_dict_strict(path, exact_decimal=True)
+    data = _read_dict_strict(path, exact_decimal=True, max_bytes=8_000_000)
     notified = data.get("notified")
     if not isinstance(notified, dict) or source not in ("Ct", "EzTravel"):
         raise ValueError("invalid legacy mapping or notified object")
+    if len(notified) > 10000:
+        raise ValueError("too many legacy entries")
     entries = []
     prefix = f"{origin}->{destination}|"
     for key, value in notified.items():
@@ -241,12 +245,14 @@ def retain_observations(store, before) -> int:
         "currency",
     )
     keys = (p.task_id, *(p[name] for name in dimensions))
-    order = (r.started_at, r.created_at, p.id)
+    order = RUN_SEQUENCE
     joined = price_observations.join(runs, r.id == p.run_id)
     # Pending runs need the history as of their own start, including any
     # older peaks and lows since superseded by newer collections.
-    pending_tasks = select(r.task_id).join(
-        pending_evaluations, pending_evaluations.c.run_id == r.id
+    pending_tasks = (
+        select(r.task_id)
+        .join(pending_evaluations, pending_evaluations.c.run_id == r.id)
+        .union(select(r.task_id).where(r.status.in_(("queued", "running"))))
     )
     candidates = (
         select(
@@ -257,7 +263,7 @@ def retain_observations(store, before) -> int:
             .label("latest"),
         )
         .select_from(joined)
-        .where(~r.status.in_(("queued", "running")), p.task_id.not_in(pending_tasks))
+        .where(p.task_id.not_in(pending_tasks))
         .cte()
     )
     last_alert = (

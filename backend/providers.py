@@ -32,7 +32,10 @@ class CalendarProvider:
         self.has_windows = calendar.has_windows
         self._spec = spec
         self._max_age = calendar.max_age
-        self._days = {r.date: r for r in calendar.query(criteria, start, end, now)}
+        self._days = {
+            r.date: r
+            for r in calendar.query(criteria, start, end, now, checkpoint=checkpoint)
+        }
         self._windows = set()
         self._priced = self._sold_out = 0
 

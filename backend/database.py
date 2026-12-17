@@ -3,8 +3,10 @@
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache
+import os
 from pathlib import Path
 import sqlite3
+import stat
 from typing import Iterator
 
 from alembic import command
@@ -31,13 +33,28 @@ def utc(value: datetime) -> str:
     return value.astimezone(UTC).isoformat()
 
 
-class Database:
-    def __init__(self, path: Path):
-        self.path = Path(path).absolute()
-        if self.path.is_symlink() or not self.path.is_file():
-            raise ValueError("expected migrated local SQLite file")
-        if self.path.parent.stat().st_mode & 0o077 or self.path.stat().st_mode & 0o077:
+@cache
+def _revisions(directory: Path):
+    return {item.revision for item in ScriptDirectory(str(directory)).walk_revisions()}
+
+
+def _private_file(path: Path):
+    if not path.is_file() or path.is_symlink():
+        raise ValueError("expected migrated local SQLite file")
+    for item in (path, path.parent):
+        info = item.lstat()
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+        ):
             raise PermissionError("database and its parent must be private")
+
+
+class Database:
+    def __init__(self, path: Path, *, _initializing=False):
+        self.path = Path(path).absolute()
+        _private_file(self.path)
         self.engine = create_engine(
             "sqlite://",
             poolclass=NullPool,
@@ -47,24 +64,48 @@ class Database:
             hide_parameters=True,
         )
         event.listen(self.engine, "connect", _foreign_keys)
+        if not _initializing:
+            with self.engine.connect() as conn:
+                names = set(
+                    conn.exec_driver_sql(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).scalars()
+                )
+                if (
+                    not {
+                        "alembic_version",
+                        "monitor_tasks",
+                        "runs",
+                        "price_observations",
+                    }
+                    <= names
+                ):
+                    raise ValueError("expected migrated application database")
+                versions = (
+                    conn.exec_driver_sql(
+                        "SELECT version_num FROM alembic_version LIMIT 2"
+                    )
+                    .scalars()
+                    .all()
+                )
+                if len(versions) != 1 or versions[0] not in _revisions(MIGRATIONS):
+                    raise ValueError("unsupported application revision")
 
     def schema_ready(self) -> bool:
         if not MIGRATIONS.is_dir():
             return False
         try:
+            _private_file(self.path)
             with self.engine.connect() as conn:
-                if (
-                    conn.exec_driver_sql(
-                        "SELECT version_num FROM alembic_version"
-                    ).scalar_one()
-                    != _head(MIGRATIONS)
-                ):
+                if conn.exec_driver_sql(
+                    "SELECT version_num FROM alembic_version"
+                ).scalar_one() != _head(MIGRATIONS):
                     return False
                 # Compile against the live schema without fetching application data.
                 for table in metadata.tables.values():
                     conn.execute(select(table).limit(0)).close()
             return True
-        except (SQLAlchemyError, CommandError, OSError):
+        except (SQLAlchemyError, CommandError, OSError, ValueError):
             return False
 
     @contextmanager
@@ -76,6 +117,7 @@ class Database:
 
 def _foreign_keys(connection, _record):
     connection.execute("PRAGMA foreign_keys=ON")
+    connection.execute("PRAGMA synchronous=FULL")
 
 
 def migrate(path: Path, revision: str = "head") -> None:
@@ -84,9 +126,10 @@ def migrate(path: Path, revision: str = "head") -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.parent.stat().st_mode & 0o077:
         raise PermissionError("database parent must be private")
-    if not path.exists():
+    new = not path.exists()
+    if new:
         path.touch(mode=0o600, exist_ok=False)
-    db = Database(path)
+    db = Database(path, _initializing=new)
     with db.engine.connect() as conn:
         if conn.exec_driver_sql("PRAGMA journal_mode=WAL").scalar_one() != "wal":
             raise RuntimeError("local WAL support required")
@@ -130,6 +173,8 @@ def _get(conn, table, key, version=_UNSET):
     row = conn.execute(query).mappings().first()
     if not row:
         raise NotFound("resource not found")
-    if version is not _UNSET and (type(version) is not int or version != row["version"]):
+    if version is not _UNSET and (
+        type(version) is not int or version != row["version"]
+    ):
         raise Conflict("stale task version")
     return dict(row)
