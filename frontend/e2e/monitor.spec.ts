@@ -1,0 +1,137 @@
+import { execFileSync } from "node:child_process";
+import { expect, test } from "@playwright/test";
+
+function tick(baseURL: string) {
+  execFileSync(
+    "python",
+    ["-m", "v3_tests.web_fixture", new URL(baseURL).port, "tick"],
+    { cwd: ".." },
+  );
+}
+
+test("authenticated monitor lifecycle with offline prices and delivery", async ({
+  page,
+  baseURL,
+}, info) => {
+  const failures: string[] = [];
+  page.on("pageerror", (e) => failures.push(e.message));
+  page.on("response", (r) => {
+    if (r.status() >= 400 && r.status() !== 401) failures.push(r.url());
+  });
+  await page.route("**/*", (route) => {
+    if (new URL(route.request().url()).origin === baseURL)
+      return route.continue();
+    failures.push("external request");
+    return route.abort();
+  });
+  const button = (name: string) =>
+    page.getByRole("button", { name, exact: true });
+  const fits = async () =>
+    expect(
+      await page.evaluate(
+        () => document.documentElement.scrollWidth <= innerWidth,
+      ),
+    ).toBe(true);
+  const capture = async (name: string) => {
+    await fits();
+    if (process.env.WEB_PREVIEWS)
+      await page.screenshot({
+        path:
+          process.env.WEB_PREVIEWS +
+          "/" +
+          info.project.name +
+          "-" +
+          name +
+          ".png",
+        fullPage: true,
+      });
+  };
+  await page.goto("/");
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
+  await page.getByLabel("管理密碼").fill("incorrect");
+  await button("登入").click();
+  await expect(page.getByRole("alert")).toBeVisible();
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await button("登入").click();
+  await button("新增任務").click();
+  await page.getByLabel("任務名稱").fill("大阪・冬季旅行");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("KIX");
+  await page.getByLabel("天數").fill("45");
+  await page.getByLabel("間隔（分鐘）").fill("1440");
+  await expect(page.getByLabel("啟用排程")).toBeChecked();
+  await capture("form");
+  await button("建立任務").click();
+  await expect(page).toHaveURL(/\/tasks\//);
+  await expect(page.locator("h1")).toHaveText(/TPE.*KIX/);
+  await button("立即執行").click();
+  await button("取消執行").click();
+  await expect(page.locator("article")).toContainText("已取消");
+  await button("立即執行").click();
+  await expect(button("取消執行")).toBeVisible();
+  tick(baseURL!);
+  await expect(page.locator("article")).toContainText("成功");
+  await page.reload();
+  const history = page.getByRole("table", { name: "票價歷史" });
+  await expect(history).toContainText("EzTravel");
+  await expect(history).toContainText("Ct");
+  await expect(
+    page.getByRole("button", { name: /^\d{4}-\d\d-\d\d/ }).first(),
+  ).toBeVisible();
+  await capture("overview");
+  await page.getByLabel("票價來源").selectOption("Ct");
+  await expect(history).not.toContainText("EzTravel");
+  await expect(history).toContainText("Ct");
+  await page.context().clearCookies();
+  await page.getByRole("link", { name: "通知設定" }).click();
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await button("登入").click();
+  await page.getByRole("link", { name: "監控總覽" }).click();
+  await button("編輯任務").click();
+  await page.getByLabel("任務名稱").fill("關西假期");
+  await button("儲存變更").click();
+  await expect(page.locator("article")).toContainText("關西假期");
+  await button("停用").click();
+  await button("確認停用").click();
+  await expect(button("啟用")).toBeVisible();
+  await page.getByRole("link", { name: "執行紀錄" }).click();
+  await expect(page.getByText("已取消").first()).toBeVisible();
+  await expect(page.getByText("成功", { exact: true }).first()).toBeVisible();
+  await fits();
+  await page.getByRole("link", { name: "通知設定" }).click();
+  await button("設定 LINE").click();
+  await page.getByLabel("LINE 存取權杖").fill("offline-test-token");
+  await page.getByLabel("LINE 使用者 ID").fill("offline-test-user");
+  await button("儲存設定").click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await button("測試 LINE").click();
+  await expect(page.getByText("測試待傳送")).toBeVisible();
+  tick(baseURL!);
+  await expect(page.getByText("測試已送達")).toBeVisible();
+  expect(
+    await (await page.request.get("/api/v1/channels")).text(),
+  ).not.toContain("offline-test");
+  await capture("notifications");
+
+  // A worker may exit after persisting "sending". A manual retry must
+  // remain reachable after reload, subject to the server-side cooldown.
+  await page.route("**/api/v1/channels", async (route) => {
+    const response = await route.fetch();
+    const channels = await response.json();
+    for (const channel of channels) {
+      if (channel.channel === "line") channel.test = "sending";
+    }
+    await route.fulfill({ response, json: channels });
+  });
+  await page.reload();
+  await expect(button("測試 LINE")).toBeEnabled();
+  await page.getByRole("link", { name: "監控總覽" }).click();
+  await button("編輯任務").click();
+  await button("刪除任務").click();
+  await button("確認刪除").click();
+  await expect(page.getByText("尚無監控任務")).toBeVisible();
+  await button("登出").click();
+  await expect(page.getByLabel("管理密碼")).toBeVisible();
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
+  expect(failures).toEqual([]);
+});

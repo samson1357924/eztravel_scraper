@@ -1,0 +1,341 @@
+"""Same-origin HTTP adapter. Startup opens existing state, never a worker."""
+
+import argparse
+from contextlib import asynccontextmanager
+from datetime import UTC, date, datetime
+import logging
+from pathlib import Path
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
+from fastapi.concurrency import run_in_threadpool
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from fastapi.security import APIKeyCookie
+from fastapi.staticfiles import StaticFiles
+from pydantic import BeforeValidator
+from starlette.exceptions import HTTPException
+
+from . import dto
+from .auth import Auth, AuthError, validate_bind
+from .calendar import iso_date
+from .channels import ChannelTestCooldown
+from .contracts import TaskSpec
+from .services import Conflict, MonitorService, NotFound
+
+PREFIX = "/api/v1"
+Limit = Annotated[int, Query(ge=1, le=500)]
+Offset = Annotated[int, Query(ge=0, le=2**63 - 1)]
+Day = Annotated[date, BeforeValidator(iso_date)]
+Filter = Annotated[str | None, Query(min_length=1, max_length=64)]
+ERRORS = {
+    code: {"model": dto.ErrorResponse}
+    for code in (400, 401, 403, 404, 405, 409, 411, 413, 415, 422, 429, 500, 503)
+}
+
+
+def _error(status: int, code: str, message: str):
+    return JSONResponse({"error": {"code": code, "message": message}}, status)
+
+
+def _http_error(status):
+    code, message = {
+        404: ("not_found", "找不到指定的資源。"),
+        405: ("method_not_allowed", "不支援此操作。"),
+        411: ("length_required", "請提供請求內容長度。"),
+        413: ("too_large", "請求內容過大。"),
+        415: ("content_type", "請使用 JSON。"),
+        422: ("invalid_input", "請檢查欄位、格式及日期範圍。"),
+    }.get(status, ("bad_request", "無法處理請求。"))
+    return _error(status, code, message)
+
+
+class AdminRoute(APIRoute):
+    """Authorize every management operation before FastAPI decodes its body."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Auth.require checks this before body parsing, outside FastAPI's
+        # dependency validation. Document the same requirement for clients.
+        if self.methods - {"GET", "HEAD"}:
+            self.openapi_extra = {
+                **(self.openapi_extra or {}),
+                "parameters": [
+                    {
+                        "in": "header",
+                        "name": "X-CSRF-Token",
+                        "required": True,
+                        "schema": {"type": "string"},
+                    }
+                ],
+            }
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def authorized(request):
+            request.state.csrf = await run_in_threadpool(
+                request.app.state.auth.require, request
+            )
+            return await handler(request)
+
+        return authorized
+
+
+class SPA(StaticFiles):
+    async def get_response(self, path, scope):
+        parts = Path(path).parts
+        if parts and (parts[0] == "api" or any(p.startswith(".") for p in parts)):
+            raise HTTPException(404)
+        if not parts or (parts[0] != "assets" and not Path(path).suffix):
+            path = "index.html"
+        return await super().get_response(path, scope)
+
+
+def _check_body(request):
+    # Same-origin browser JSON has a known length. Bound it before decoding
+    # (including unauthenticated login); no streaming uploads are accepted.
+    length = request.headers.get("content-length", "0")
+    if "transfer-encoding" in request.headers:
+        return _http_error(411)
+    if not length.isdecimal() or len(length) > 8 or int(length) > 65536:
+        return _http_error(413)
+    if (
+        int(length)
+        and request.headers.get("content-type", "").partition(";")[0].strip().lower()
+        != "application/json"
+    ):
+        return _http_error(415)
+
+
+async def _respond(request: Request, call_next):
+    try:
+        if request.url.path.startswith("/api/"):
+            error = _check_body(request)
+            if error:
+                return error
+        return await call_next(request)
+    except AuthError as exc:
+        return _error(exc.status_code, exc.code, exc.message)
+    except NotFound:
+        return _http_error(404)
+    except Conflict:
+        return _error(409, "conflict", "任務版本已變更或仍在執行，請重新整理。")
+    except ChannelTestCooldown:
+        return _error(429, "test_cooldown", "同一管道的測試通知需間隔至少一分鐘。")
+    except ValueError:
+        return _http_error(422)
+    except Exception as exc:
+        # Validation and database exceptions can contain request bodies or paths.
+        logging.getLogger(__name__).error("API failure (%s)", type(exc).__name__)
+        return _error(500, "internal", "服務發生錯誤。")
+
+
+def create_app(
+    data_dir: Path, *, public_origin: str | None = None, dist: Path | None = None
+) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app):
+        app.state.auth = Auth(data_dir, public_origin)
+        app.state.monitor = MonitorService(data_dir)
+        if dist is not None:
+            root = dist.resolve()
+            if (
+                data_dir.resolve().is_relative_to(root)
+                or root.is_relative_to(data_dir.resolve())
+                or not (root / "index.html").resolve().is_relative_to(root)
+                or not (root / "index.html").is_file()
+            ):
+                raise ValueError("請指定獨立且含 index.html 的前端建置目錄。")
+        yield
+
+    app = FastAPI(
+        title="ezTravel Monitor",
+        version="1.0.0",
+        lifespan=lifespan,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        redirect_slashes=False,
+    )
+
+    @app.middleware("http")
+    async def respond(request, call_next):
+        response = await _respond(request, call_next)
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Content-Security-Policy"] = (
+            "default-src 'self'; frame-ancestors 'none'; object-src 'none'; "
+            "base-uri 'none'; form-action 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data:"
+        )
+        return response
+
+    @app.exception_handler(HTTPException)
+    async def http_error(request, exc):
+        return _http_error(exc.status_code)
+
+    @app.exception_handler(RequestValidationError)
+    async def invalid(request, exc):
+        return _http_error(422)
+
+    @app.get("/healthz")
+    def alive() -> dto.OK:
+        return dto.OK(ok=True)
+
+    @app.post(PREFIX + "/login", responses=ERRORS)
+    def login(request: Request, response: Response, body: dto.Login) -> dto.Session:
+        csrf = request.app.state.auth.login(
+            request, response, body.password.get_secret_value()
+        )
+        return dto.Session(csrf=csrf)
+
+    cookie = APIKeyCookie(
+        name="__Host-eztravel_session" if public_origin else "eztravel_session",
+        auto_error=False,
+        description="HttpOnly session, bound to the configured origin.",
+    )
+    routes = APIRouter(
+        prefix=PREFIX,
+        route_class=AdminRoute,
+        dependencies=[Depends(cookie)],
+        responses=ERRORS,
+    )
+
+    def monitor(request: Request) -> MonitorService:
+        return request.app.state.monitor
+
+    Service = Annotated[MonitorService, Depends(monitor)]
+
+    @routes.get("/session")
+    def session(request: Request) -> dto.Session:
+        return dto.Session(csrf=request.state.csrf)
+
+    @routes.post("/logout")
+    def logout(request: Request, response: Response) -> dto.OK:
+        request.app.state.auth.logout(request, response)
+        return dto.OK(ok=True)
+
+    @routes.get("/health", response_model=dto.Health)
+    def health(service: Service):
+        return service.health()
+
+    @routes.get("/tasks", response_model=list[dto.TaskListItem])
+    def tasks(service: Service, limit: Limit = 50, offset: Offset = 0):
+        return service.list_tasks(limit, offset, include_latest=True)
+
+    @routes.get("/tasks/{id}", response_model=dto.Task)
+    def task(id: str, service: Service):
+        return service.get_task(id)
+
+    @routes.post("/tasks", response_model=dto.Task)
+    def create_task(spec: TaskSpec, service: Service):
+        return service.create_task(spec, datetime.now(UTC))
+
+    @routes.put("/tasks/{id}", response_model=dto.Task)
+    def update_task(id: str, body: dto.TaskUpdate, service: Service):
+        return service.update_task(id, body.spec, body.version, datetime.now(UTC))
+
+    @routes.delete("/tasks/{id}")
+    def delete_task(
+        id: str, version: Annotated[int, Query(gt=0)], service: Service
+    ) -> dto.OK:
+        service.delete_task(id, version)
+        return dto.OK(ok=True)
+
+    @routes.post("/tasks/{id}/runs", response_model=dto.Run)
+    def enqueue(id: str, service: Service):
+        return service.enqueue(id, datetime.now(UTC))
+
+    @routes.post("/runs/{id}/cancel", response_model=dto.Run)
+    def cancel(id: str, service: Service):
+        return service.cancel(id, datetime.now(UTC))
+
+    @routes.get("/runs", response_model=list[dto.Run])
+    def runs(
+        service: Service, task_id: Filter = None, limit: Limit = 50, offset: Offset = 0
+    ):
+        return service.list_runs(task_id, limit, offset)
+
+    @routes.get("/runs/{id}", response_model=dto.Run)
+    def run(id: str, service: Service):
+        return service.get_run(id)
+
+    @routes.get("/tasks/{id}/calendar", response_model=list[dto.CalendarRow])
+    def calendar(id: str, start: Day, end: Day, service: Service):
+        return service.calendar(id, start, end)
+
+    @routes.get("/tasks/{id}/prices", response_model=list[dto.Price])
+    def prices(
+        id: str,
+        service: Service,
+        start: Day | None = None,
+        end: Day | None = None,
+        source: dto.Source | None = None,
+        limit: Limit = 50,
+        offset: Offset = 0,
+    ):
+        return service.prices(id, start, end, source, limit, offset)
+
+    @routes.get("/events", response_model=list[dto.Event])
+    def events(
+        service: Service, task_id: Filter = None, limit: Limit = 50, offset: Offset = 0
+    ):
+        return service.list_events(task_id, limit, offset, include_deliveries=True)
+
+    @routes.get("/channels", response_model=list[dto.Channel])
+    def channels(service: Service):
+        return service.channels.summary()
+
+    @routes.put("/channels/{channel}")
+    def configure_channel(
+        channel: dto.ChannelName, body: dto.ChannelUpdate, service: Service
+    ) -> dto.OK:
+        values = None
+        if body.values is not None:
+            values = {k: v.get_secret_value() for k, v in body.values.items()}
+        service.channels.update(channel, body.enabled, values)
+        return dto.OK(ok=True)
+
+    @routes.post("/channels/{channel}/test")
+    def test_channel(channel: dto.ChannelName, service: Service) -> dto.OK:
+        service.channels.queue_test(channel)
+        return dto.OK(ok=True)
+
+    app.include_router(routes)
+    if dist is not None:
+        app.mount("/", SPA(directory=dist, check_dir=False))
+    return app
+
+
+def main(argv=None):
+    import uvicorn
+
+    parser = argparse.ArgumentParser(description="機票監控管理服務")
+    parser.add_argument("--data-dir", required=True, type=Path)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", default=8000, type=int)
+    parser.add_argument("--public-origin")
+    parser.add_argument(
+        "--container-loopback",
+        action="store_true",
+        help="僅供隔離容器內使用，主機只可發布至 127.0.0.1。",
+    )
+    parser.add_argument("--dist", type=Path)
+    args = parser.parse_args(argv)
+    try:
+        validate_bind(
+            args.host, args.public_origin, container_loopback=args.container_loopback
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    app = create_app(args.data_dir, public_origin=args.public_origin, dist=args.dist)
+    uvicorn.run(
+        app, host=args.host, port=args.port, proxy_headers=False, access_log=False
+    )
+
+
+if __name__ == "__main__":
+    main()

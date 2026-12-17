@@ -14,6 +14,7 @@ from .schema import monitor_tasks as tasks, runs, worker_state, pending_evaluati
 
 __all__ = ["Store", "Conflict", "NotFound", "migrate", "utc"]
 
+RUN_ORDER = (runs.c.created_at.desc(), runs.c.id)
 ACTIVE = ("queued", "running")
 FINAL = (
     "succeeded",
@@ -75,13 +76,22 @@ class Store(Observations):
         with self.engine.connect() as conn:
             return _get(conn, tasks, task_id)
 
-    def list_tasks(self, limit=50, offset=0):
+    def list_tasks(self, limit=50, offset=0, *, include_latest=False):
         with self.engine.connect() as conn:
             query = (
                 select(tasks)
                 .where(~tasks.c.deleted)
                 .order_by(tasks.c.created_at, tasks.c.id)
             )
+            if include_latest:
+                latest = (
+                    select(runs.c.status)
+                    .where(runs.c.task_id == tasks.c.id)
+                    .order_by(*RUN_ORDER)
+                    .limit(1)
+                    .scalar_subquery()
+                )
+                query = query.add_columns(latest.label("latest_status"))
             return _page(conn, query, limit, offset)
 
     def update_task(self, task_id, spec: TaskSpec, version: int, now: datetime):
@@ -153,7 +163,7 @@ class Store(Observations):
             return _get(conn, runs, run_id)
 
     def list_runs(self, task_id=None, limit=50, offset=0):
-        query = select(runs).order_by(runs.c.created_at.desc(), runs.c.id)
+        query = select(runs).order_by(*RUN_ORDER)
         if task_id is not None:
             query = query.where(runs.c.task_id == task_id)
         with self.engine.connect() as conn:

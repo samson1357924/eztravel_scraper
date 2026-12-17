@@ -1,0 +1,85 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { Link, useSearchParams } from "react-router-dom"
+import { type Run, api } from "./api"
+import { active, runLabel, stamp } from "./format"
+import { Feedback, Pager } from "./ui"
+
+const errors: Record<string, string> = {
+  budget: "已達請求上限", timeout: "執行逾時", rate_limited: "查詢頻率受限",
+  provider: "來源無法使用", config: "請檢查日期與來源設定", internal: "服務發生錯誤",
+}
+const triggers: Record<string, string> = { scheduled: "排程", manual: "手動", cli: "指令列" }
+
+export function useRuns(taskId?: string, offset = 0) {
+  return useQuery({
+    queryKey: ["runs", taskId, offset],
+    queryFn: () => api.runs(taskId, offset),
+    refetchInterval: query => query.state.data?.some(active) ? 3000 : 15000,
+  })
+}
+
+export function RunStatus({ run }: { run: Run }) {
+  return <span className={run.error || ["interrupted", "partial", "failed", "config_error"].includes(run.status) ? "warning" : "accent"}>
+    {runLabel(run)}{run.error && " · " + (errors[run.error] ?? run.error)}
+  </span>
+}
+
+export function CancelRun({ run }: { run: Run }) {
+  const client = useQueryClient()
+  const cancel = useMutation({
+    mutationFn: () => api.cancel(run.id),
+    onSuccess: () => client.invalidateQueries({queryKey: ["runs"]}),
+  })
+  if (!active(run)) return null
+  return <div>
+    <button disabled={run.cancel_requested || cancel.isPending} onClick={() => cancel.mutate()}>
+      {run.cancel_requested ? "取消中" : "取消執行"}
+    </button>
+    <Feedback error={cancel.error}/>
+  </div>
+}
+
+function RunItem({ run }: { run: Run }) {
+  const task = run.snapshot
+  return <li className="run">
+    <div className="space-y-1">
+      <Link to={"/tasks/" + run.task_id}>{task.origin} → {task.destination}&emsp;{task.name}</Link>
+      <p className="muted">{stamp(run.created_at, true)} · {triggers[run.trigger] ?? run.trigger}</p>
+      <details>
+        <summary>執行詳情</summary>
+        <div className="muted mt-2">
+          <p>任務 ID&emsp;{run.task_id}</p>
+          <p>執行 ID&emsp;{run.id}</p>
+          <p>開始&emsp;{stamp(run.started_at, true)}</p>
+          <p>結束&emsp;{stamp(run.finished_at, true)}</p>
+          <p>{task.mode === "detail" ? "明細票價" : "日曆參考價"} · {task.sources.join("、")}</p>
+          <Link to={"/runs?task=" + run.task_id}>此任務的紀錄</Link>
+        </div>
+      </details>
+    </div>
+    <RunStatus run={run}/>
+    <div>進度 {run.completed} / {run.planned}<p className="muted">{run.requests} 筆請求</p></div>
+    <CancelRun run={run}/>
+  </li>
+}
+
+export default function Runs() {
+  const [params, setParams] = useSearchParams()
+  const taskId = params.get("task") || undefined
+  const offset = Math.max(0, Number.parseInt(params.get("offset") || "0") || 0)
+  const runs = useRuns(taskId, offset)
+  return <section className="page">
+    <div className="row mb-6">
+      <h1>執行紀錄</h1>
+      {taskId && <Link to="/runs">查看所有任務</Link>}
+    </div>
+    <Feedback error={runs.error} pending={runs.isPending}/>
+    {runs.data?.length === 0 && <p className="empty">尚無執行紀錄</p>}
+    <ul className="lined">{runs.data?.map(run => <RunItem key={run.id} run={run}/>)}</ul>
+    <Pager offset={offset} count={runs.data?.length ?? 0} change={next => {
+      params.set("offset", String(next))
+      setParams(params)
+      window.scrollTo(0, 0)
+    }}/>
+  </section>
+}

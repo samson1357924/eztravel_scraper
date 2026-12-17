@@ -1,0 +1,176 @@
+import { type FormEvent, useState } from "react"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useNavigate } from "react-router-dom"
+import { api, type Task, type TaskListItem, type TaskSpec } from "./api"
+import { rules } from "./format"
+import { Modal, Feedback } from "./ui"
+
+type Props = { task?: Task, close: () => void }
+
+export function TaskAction({ task, close, remove = false, done }: Required<Props> & {
+  remove?: boolean, done?: () => void,
+}) {
+  const navigate = useNavigate()
+  const client = useQueryClient()
+  const enabled = task.spec.enabled
+  const action = remove ? "刪除" : enabled ? "停用" : "啟用"
+  const mutation = useMutation({
+    mutationFn: async () => {
+      if (remove) await api.deleteTask(task.id, task.version)
+      else await api.updateTask(task.id, { ...task.spec, enabled: !enabled }, task.version)
+    },
+    onSuccess: async () => {
+      if (remove) {
+        await client.cancelQueries({queryKey: ["tasks"]})
+        client.setQueriesData<TaskListItem[]>({queryKey: ["tasks","list"]}, list => list?.filter(item => item.id !== task.id))
+        client.removeQueries({queryKey: ["tasks",task.id]})
+        navigate("/", {replace:true})
+      }
+      await client.invalidateQueries({queryKey: remove ? ["tasks","list"] : ["tasks"]})
+      close()
+      done?.()
+    },
+  })
+  return <Modal title={action + "任務"} compact close={close}>
+    <p>確定要{action}「{task.spec.name}」嗎？</p>
+    <p className="muted mt-2">{remove
+      ? "刪除後無法復原。請先取消或完成此任務的執行。"
+      : enabled ? "停止後續排程，已排隊或執行中的工作仍會繼續。"
+        : "背景服務會在下一次檢查時啟動排程。"}</p>
+    <Feedback error={mutation.error}/>
+    <div className="actions">
+      <button onClick={close}>返回</button>
+      <button className={remove || enabled ? "danger" : "primary"} disabled={mutation.isPending}
+        onClick={() => mutation.mutate()}>確認{action}</button>
+    </div>
+  </Modal>
+}
+
+function Rules({ spec }: { spec?: TaskSpec }) {
+  return <fieldset className="fields">
+    <legend className="sr-only">通知條件</legend>
+    <label>目標價（元）<input name="target" type="number" min="0.01" max="21474836.47" step="0.01"
+      defaultValue={spec?.target_price_minor ? spec.target_price_minor / 100 : ""} placeholder="選填"/></label>
+    <label>最低降價（元）<input name="drop" type="number" min="0.01" max="21474836.47" step="0.01"
+      defaultValue={spec?.min_drop_minor ? spec.min_drop_minor / 100 : ""} placeholder="選填"/></label>
+    <label>降幅（%）<input name="percent" type="number" min="1" max="100" defaultValue={spec?.relative_drop_pct ?? ""} placeholder="選填"/></label>
+    <label>回升後再提醒（%）<input name="rearm" type="number" min="1" max="100" defaultValue={spec?.rearm_pct ?? ""} placeholder="選填"/></label>
+    <label>冷卻時間（分鐘）<input required name="cooldown" type="number" min="0" max="525600" defaultValue={spec?.cooldown_minutes ?? 0}/></label>
+    <div className="checks col-span-full">
+      <label><input type="checkbox" name="history" defaultChecked={spec?.history_low}/>歷史新低</label>
+      <label><input type="checkbox" name="lowest" defaultChecked={spec?.range_lowest}/>區間最低</label>
+      <label><input type="checkbox" name="summary" defaultChecked={spec?.daily_summary}/>每日摘要</label>
+      <label><input type="checkbox" name="first" defaultChecked={spec?.notify_first}/>首次符合也通知</label>
+    </div>
+  </fieldset>
+}
+
+export default function TaskEditor({ task, close }: Props) {
+  const spec = task?.spec
+  const [remove, setRemove] = useState(false)
+  const [message, setMessage] = useState("")
+  const [calendar, setCalendar] = useState(spec?.mode === "calendar")
+  const [sources, setSources] = useState<TaskSpec["sources"]>(calendar ? ["EzTravel"] : spec?.sources ?? ["Ct", "EzTravel"])
+  const [rolling, setRolling] = useState(!spec?.start_date)
+  const [days, setDays] = useState(spec?.rolling_days ?? 7)
+  const [start, setStart] = useState(spec?.start_date ?? "")
+  const [end, setEnd] = useState(spec?.end_date ?? "")
+  const [interval, setIntervalMinutes] = useState(spec?.interval_minutes ?? 60)
+  const { data: health } = useQuery({ queryKey: ["health"], queryFn: api.health })
+  const limit = calendar ? 366 : 62
+  const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
+  const valid = length >= 1 && length <= limit && (calendar || sources.length > 0)
+  const estimate = calendar ? 0 : length * sources.length
+  const daily = estimate * Math.ceil(1440 / Math.max(60, interval))
+  const navigate = useNavigate()
+  const client = useQueryClient()
+  const save = useMutation({
+    mutationFn: (data: TaskSpec) => task
+      ? api.updateTask(task.id, data, task.version)
+      : api.createTask(data),
+    onSuccess: async result => {
+      client.setQueryData(["tasks", result.id], result)
+      await client.invalidateQueries({queryKey: ["tasks"]})
+      navigate("/tasks/" + result.id)
+      close()
+    },
+  })
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    const field = (key: string) => String(form.get(key)).trim()
+    const amount = (key: string) => Math.round(Number(field(key)) * 100) || null
+    const origin = field("origin").toUpperCase()
+    const destination = field("destination").toUpperCase()
+    if (origin === destination) return setMessage("請輸入不同的出發地與目的地。")
+    if (!field("name")) return setMessage("請填寫任務名稱。")
+    if (!calendar && !sources.length) return setMessage("請選擇至少一個來源。")
+    if (!valid) return setMessage("請確認日期先後，區間最多 " + limit + " 天。")
+    try {
+      new Intl.DateTimeFormat("zh-TW", {timeZone: field("timezone")})
+    } catch {
+      return setMessage("請輸入有效時區，例如 Asia/Taipei。")
+    }
+    setMessage("")
+    save.mutate({
+      name: field("name"), origin, destination, timezone: field("timezone"),
+      mode: calendar ? "calendar" : "detail", sources: calendar ? ["EzTravel"] : sources,
+      start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
+      enabled: spec?.enabled ?? form.has("enabled"), interval_minutes: interval,
+      target_price_minor: amount("target"), min_drop_minor: amount("drop"),
+      relative_drop_pct: Number(field("percent")) || null, rearm_pct: Number(field("rearm")) || null,
+      cooldown_minutes: Number(field("cooldown")), history_low: form.has("history"),
+      range_lowest: form.has("lowest"), daily_summary: form.has("summary"), notify_first: form.has("first"),
+    })
+  }
+
+  return <Modal title={task ? "編輯任務" : "新增任務"} close={close}>
+    <form onSubmit={submit}>
+      <div className="fields">
+        <label className="col-span-full">任務名稱<input name="name" required maxLength={200} defaultValue={spec?.name}/></label>
+        <label>出發地<input name="origin" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} defaultValue={spec?.origin} placeholder="TPE"/></label>
+        <label>目的地<input name="destination" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} defaultValue={spec?.destination} placeholder="KIX"/></label>
+        <label>查詢模式<select value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
+          <option value="detail">明細票價</option><option value="calendar">日曆參考價</option>
+        </select></label>
+        <fieldset><legend>票價來源</legend>
+          <div className="checks">
+            {(["Ct", "EzTravel"] as const).map(source => <label key={source}>
+              <input type="checkbox" disabled={calendar} checked={calendar ? source === "EzTravel" : sources.includes(source)}
+                onChange={e => setSources(e.target.checked ? [...sources, source] : sources.filter(v => v !== source))}/>{source}
+            </label>)}
+          </div>
+        </fieldset>
+        <label>日期區間<select value={rolling ? "rolling" : "fixed"} onChange={e => setRolling(e.target.value === "rolling")}>
+          <option value="rolling">從今天起滾動</option><option value="fixed">固定日期</option>
+        </select></label>
+        {rolling ? <label>天數<input type="number" min={1} max={limit} required defaultValue={days} onChange={e => setDays(Number(e.target.value))}/></label>
+          : <>
+            <label>開始日期<input type="date" required value={start} onChange={e => setStart(e.target.value)}/></label>
+            <label>結束日期<input type="date" required min={start} value={end} onChange={e => setEnd(e.target.value)}/></label>
+          </>}
+        <label>時區<input required name="timezone" defaultValue={spec?.timezone ?? "Asia/Taipei"}/></label>
+        <label>間隔（分鐘）<input required type="number" min="60" max="525600" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
+        {!task && <label><input type="checkbox" name="enabled" defaultChecked/>啟用排程</label>}
+        <div className="muted col-span-full">
+          最多 {limit} 天。{calendar ? "僅讀取已匯入的日曆，不發出查價請求。" : valid && <>
+            估計每次最多 {estimate} 筆請求，每日約 {daily} 筆。
+            {health && <span className={daily > health.daily_limit ? "warning" : ""}>全站每日上限 {health.daily_limit} 筆。</span>}
+          </>}
+        </div>
+      </div>
+      <details className="conditions" onInvalidCapture={event => { event.currentTarget.open = true }}>
+        <summary>通知條件 <span className="muted">{spec ? "目前 · " + rules(spec) : "選填"}</span></summary>
+        <Rules spec={spec}/>
+      </details>
+      {message ? <p role="alert">{message}</p> : <Feedback error={save.error}/>}
+      <div className="actions">
+        {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending} onClick={() => setRemove(true)}>刪除任務</button>}
+        <button type="button" onClick={close}>取消</button>
+        <button className="primary" disabled={save.isPending}>{task ? "儲存變更" : "建立任務"}</button>
+      </div>
+    </form>
+    {remove && task && <TaskAction task={task} remove close={() => setRemove(false)} done={close}/>}
+  </Modal>
+}

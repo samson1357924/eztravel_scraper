@@ -1,0 +1,81 @@
+# 機票監控 API v1
+
+管理介面和 API 共用同一來源。瀏覽器透過 REST 輪詢 SQLite 中的任務、執行進度與觀測結果。重新整理頁面或重新啟動 API 都不會啟動爬蟲。只有獨立的 [Worker](worker.md) 會執行排程、查價及送出通知。
+
+## 本機啟動
+
+先在 Linux 依 [README](../README.md) 安裝 V3 依賴。在專案根目錄使用相同的非 root 帳號執行下列命令。已有資料時，請先[備份](maintenance.md)。首次設定密碼後，日常啟動可直接執行最後一行。
+
+```sh
+(cd frontend && npm ci && npm run build)
+python -m backend.cli --data-dir monitor-data init
+python -m backend.auth --data-dir monitor-data
+python -m backend.api --data-dir monitor-data --dist frontend/dist
+```
+
+開啟 [本機管理介面](http://127.0.0.1:8000)。在另一個終端機執行 `python -m backend.worker --data-dir monitor-data` 才會處理佇列。正式執行只需要前端建置產物，不需 Node.js。省略 `--dist` 可單獨啟動 API。靜態目錄只應放前端產物，必須與私有資料目錄分開。SPA 深層連結會載入首頁，未知的 `/api/` 路由會回傳 JSON 錯誤。
+
+預設監聽 127.0.0.1，可用 `--port` 變更連接埠。遠端請使用 HTTPS 反向代理，指定 `--public-origin https://monitor.example.com`，保留原始 Host 與 Origin，並隔離後端埠。容器發布、密碼重設及工作階段限制見[管理員登入](auth.md)。
+
+## 呼叫方式
+
+管理路徑的共同前綴為 `/api/v1`。下表省略前綴。唯一公開的存活檢查是根路徑 `GET /healthz`，回傳 `{"ok":true}`，不代表 Worker 正常運作。
+
+1. 以同源 `POST /login` 傳送 `{"password":"…"}`。瀏覽器保留 HttpOnly Cookie，應用程式只在記憶體保存回應中的 `csrf`。
+2. 後續同源要求一律攜帶 Cookie。重載頁面可透過 `GET /session` 取得目前的 `csrf`。除登入外，所有寫入操作都須帶 `X-CSRF-Token`。寫入時必須有符合來源的 Origin，瀏覽器會自動送出。
+3. 有內容的請求使用 `Content-Type: application/json`，上限 65,536 位元組，須有已知長度，不接受分塊傳輸。登出使用 `POST /logout`。
+
+例如在登入後的同源頁面，以下程式建立一個停用排程的日曆任務，然後讀取任務。此範例會寫入資料庫。
+
+```js
+const api = "/api/v1"
+const session = await fetch(api + "/session")
+if (!session.ok) throw new Error("請先登入")
+const { csrf } = await session.json()
+const result = await fetch(api + "/tasks", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf },
+  body: JSON.stringify({
+    name: "關西", origin: "TPE", destination: "KIX",
+    mode: "calendar", rolling_days: 30, enabled: false
+  })
+})
+if (!result.ok) throw new Error((await result.json()).error.message)
+const task = await result.json()
+const saved = await fetch(api + "/tasks/" + task.id)
+```
+
+## 資源
+
+| 方法與路徑 | 用途 |
+| --- | --- |
+| GET /health | Worker 心跳、排隊數、下次排程、最近成功與失敗、每日用量與冷卻狀態。用量無法讀取時可能為 null，詳情見[明細查詢](detail.md)。 |
+| GET /tasks、GET /tasks/{id} | 取得任務清單或指定任務，含設定 spec、版本 version 及下次執行時間。清單另有 latest_status，表示每個任務最近一次執行的狀態，尚未入隊為 null。 |
+| POST /tasks | 直接送出 TaskSpec。固定日期使用 start_date 和 end_date，滾動日期使用 rolling_days。明細最多 62 天，日曆最多 366 天。間隔至少 60 分鐘。 |
+| PUT /tasks/{id} | 以 `{"spec":{…},"version":1}` 取代完整設定。停用時將 spec.enabled 設為 false。已入隊的工作沿用原本的設定快照。 |
+| DELETE /tasks/{id}?version=1 | 以目前版本刪除任務。若仍在排隊或執行，須先取消並等待結束。 |
+| POST /tasks/{id}/runs | 手動入隊。若同一任務正在排隊或執行，回傳現有工作。停用排程也可手動入隊。 |
+| GET /runs、GET /runs/{id} | 清單可帶 task_id。單筆含狀態、completed、planned、requests 及錯誤代碼。 |
+| POST /runs/{id}/cancel | 取消排隊或要求執行中的工作在安全位置停止。請輪詢狀態確認結果。 |
+| GET /tasks/{id}/calendar | 必填 start、end，含首尾最多 366 天。依目前航線、模式與來源列出各日最新觀測。low_minor 只採計完整觀測。 |
+| GET /tasks/{id}/prices | 依目前航線、模式與來源篩選後再分頁。指定已移除的來源會得到空陣列。可選 start、end、source（Ct 或 EzTravel）。 |
+| GET /events | 依建立時間由新到舊列出提醒與各管道 deliveries。可帶 task_id。 |
+| GET /channels | 只提供管道名稱、是否已設定、是否啟用及測試狀態。 |
+| PUT /channels/{channel} | `{"enabled":false}` 保留原有憑證。新增或更換憑證需附完整 values 物件。 |
+| POST /channels/{channel}/test | 對已啟用的管道排入測試通知。成功僅代表已受理，請再讀取管道狀態。 |
+
+管道 values 各欄均為字串。line 需要 LINE_CHANNEL_ACCESS_TOKEN、LINE_USER_ID，telegram 需要 TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID，email 需要 GMAIL_USER、GMAIL_PASSWORD、TO_EMAIL。請勿將憑證放入網址。
+
+任務、執行、歷史觀測與事件清單回傳陣列，預設 `limit=50&offset=0`，limit 為 1 至 500。未指定的篩選條件請省略。日期使用 YYYY-MM-DD，時間戳使用 UTC，金額為新台幣的百分之一元。缺價不等於零元，[日曆](calendar.md)價格只供參考。
+
+錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘。
+
+## 契約與離線驗證
+
+[OpenAPI JSON](openapi.json) 列出欄位、列舉值及回應。變更後端契約後，在專案根目錄重新產生文件與 TypeScript 型別。測試需安裝 V3 測試依賴，使用臨時 SQLite 與虛構資料。
+
+```sh
+python -m scripts.export_openapi
+(cd frontend && npm run schema && npm run typecheck)
+python -m pytest v3_tests/test_api.py v3_tests/test_auth.py -q
+```

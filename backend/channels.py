@@ -19,6 +19,10 @@ FIELDS = {
 TEST_TEXT = "機票監控測試通知。收到這封訊息表示此管道可以送達。"
 
 
+class ChannelTestCooldown(ValueError):
+    """A recent test request prevents another delivery."""
+
+
 class Channels:
     def __init__(self, data_dir: Path):
         self.root = Path(data_dir)
@@ -133,7 +137,7 @@ class Channels:
             if row.get("requested") and now - datetime.fromisoformat(
                 row["requested"]
             ) < timedelta(minutes=1):
-                raise ValueError("test cooldown")
+                raise ChannelTestCooldown("test cooldown")
             row.update(test="pending", requested=now.isoformat())
             atomic_write_json(self.path, rows)
 

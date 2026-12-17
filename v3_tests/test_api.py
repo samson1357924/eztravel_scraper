@@ -1,0 +1,313 @@
+"""Exercise the HTTP boundary against a migrated temporary monitor, offline."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+import json
+
+from fastapi.testclient import TestClient
+import pytest
+
+from backend.api import create_app
+from backend.auth import set_password
+from backend.database import migrate
+
+BASE = "http://127.0.0.1:8000"
+API = "/api/v1"
+PASSWORD = "offline fixture password"
+SPEC = dict(name="關西", origin="TPE", destination="KIX", rolling_days=2)
+DAY = "2031-04-01"
+NOW = datetime(2031, 4, 1, tzinfo=UTC)
+
+
+@pytest.fixture
+def data(tmp_path):
+    root = tmp_path / "data"
+    migrate(root / "monitor.sqlite3")
+    set_password(root, PASSWORD)
+    return root
+
+
+def browser(data, **kwargs):
+    return TestClient(
+        create_app(data, **kwargs), base_url=BASE, headers={"Origin": BASE}
+    )
+
+
+def login(client):
+    response = client.post(API + "/login", json={"password": PASSWORD})
+    assert response.status_code == 200
+    assert "HttpOnly" in response.headers["set-cookie"]
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == client.get(API + "/session").json()
+    client.headers["X-CSRF-Token"] = response.json()["csrf"]
+
+
+@pytest.fixture
+def client(data):
+    with browser(data) as c:
+        login(c)
+        yield c
+
+
+def error(response, status):
+    assert response.status_code == status, response.text
+    assert response.json().keys() == {"error"}
+    assert response.json()["error"].keys() == {"code", "message"}
+
+
+def test_all_management_routes_require_session_and_csrf(data):
+    with browser(data) as c:
+        assert c.get("/healthz").json() == {"ok": True}
+        schema = c.app.openapi()
+        for authenticated in [False, True]:
+            if authenticated:
+                login(c)
+                del c.headers["X-CSRF-Token"]
+            for path, methods in schema["paths"].items():
+                if path in ("/healthz", API + "/login"):
+                    continue
+                for method, operation in methods.items():
+                    assert operation["security"]
+                    assert operation["responses"]["422"]["content"]["application/json"][
+                        "schema"
+                    ] == {"$ref": "#/components/schemas/ErrorResponse"}
+                    if authenticated and method == "get":
+                        continue
+                    # Invalid JSON would give 422 if parsed before authorization.
+                    url = path.format(id="missing", channel="line")
+                    error(
+                        c.request(method, url, json={}), 403 if authenticated else 401
+                    )
+
+
+def test_openapi_csrf_header_on_protected_mutations_only():
+    from pathlib import Path
+
+    for path, methods in create_app(Path(".")).openapi()["paths"].items():
+        for method, operation in methods.items():
+            required = method not in {"get", "head"} and path != API + "/login"
+            headers = [
+                param["required"]
+                for param in operation.get("parameters", [])
+                if param["in"] == "header" and param["name"] == "X-CSRF-Token"
+            ]
+            assert headers == ([True] if required else []), (method, path)
+
+
+def test_logout_and_invalid_input(client):
+    url = API + "/tasks"
+    error(client.post(url, headers={"origin": "https://other.test"}, json=SPEC), 403)
+    error(client.post(url, content="bad"), 415)
+    error(client.post(url, json={"name": "x" * 65536}), 413)
+    error(client.post(url, json=SPEC | {"rolling_days": 63}), 422)
+    error(client.post(url, json=SPEC | {"unknown": True}), 422)
+    for suffix in ("?limit=501", "?offset=-1", "?limit=0"):
+        error(client.get(url + suffix), 422)
+    assert client.get(url).json() == []
+    old = client.cookies["eztravel_session"]
+    assert client.post(API + "/logout").json() == {"ok": True}
+    client.cookies.set("eztravel_session", old)
+    error(client.get(url), 401)
+
+
+def test_concurrent_submission_restart_crud_and_cancellation(client, data):
+    url = API + "/tasks"
+    task = client.post(url, json=SPEC).json()
+    path = url + "/" + task["id"]
+    assert task == client.get(path).json()
+    assert client.get(url).json() == [task | {"latest_status": None}]
+    assert task["next_run_at"] and task["spec"]["enabled"]
+    assert client.get(url + "?offset=1").json() == []
+    with browser(data) as second, ThreadPoolExecutor(2) as pool:
+        login(second)
+        runs = list(pool.map(lambda c: c.post(path + "/runs").json(), [client, second]))
+        assert runs[0] == runs[1]
+    run = runs[0]
+    assert run["status"] == "queued"
+    assert client.get(API + "/health").json()["queue_depth"] == 1
+    error(client.delete(path + "?version=1"), 409)
+    change = {"spec": SPEC | {"enabled": False}, "version": 1}
+    update = client.put(path, json=change).json()
+    assert update["version"] == 2 and update["next_run_at"] is None
+    error(client.put(path, json=change), 409)
+    with browser(data) as restarted:
+        login(restarted)
+        assert restarted.get(path).json() == update
+        runs_url = API + "/runs"
+        assert restarted.get(runs_url + "?task_id=other").json() == []
+        assert restarted.get(runs_url + "?task_id=" + task["id"]).json() == [run]
+        run_url = runs_url + "/" + run["id"]
+        assert restarted.get(run_url).json() == run
+        assert restarted.post(run_url + "/cancel").json()["status"] == "cancelled"
+        error(restarted.delete(path + "?version=1"), 409)
+        assert restarted.delete(path + "?version=2").json() == {"ok": True}
+        error(restarted.get(path), 404)
+
+
+def test_task_latest_status_independent_of_global_run_page(client):
+    url = API + "/tasks"
+    quiet, busy = [
+        client.post(url, json=SPEC | {"name": name}).json()["id"]
+        for name in ("quiet", "busy")
+    ]
+    store = client.app.state.monitor
+    old = store.enqueue(quiet, NOW)
+    store.cancel(old["id"], NOW)
+    later = NOW.replace(minute=1)
+    for _ in range(51):
+        run = store.enqueue(busy, later)
+        store.cancel(run["id"], later)
+    store.enqueue(busy, NOW.replace(minute=2))
+    assert all(r["task_id"] == busy for r in client.get(API + "/runs").json())
+    assert {t["id"]: t["latest_status"] for t in client.get(url).json()} == {
+        quiet: "cancelled",
+        busy: "queued",
+    }
+
+
+def test_history_calendar_and_delivery_snapshots(client):
+    spec = dict(
+        name="春季", origin="TPE", destination="KIX", start_date=DAY, end_date=DAY
+    )
+    task = client.post(API + "/tasks", json=spec).json()
+    path = API + "/tasks/" + task["id"]
+    run = client.post(path + "/runs").json()
+    store = client.app.state.monitor
+    assert store.claim(NOW)["id"] == run["id"]
+    price = store.record_price(run["id"], NOW.date(), "Ct", NOW, "price", 123400)
+    store.record_price(
+        run["id"], NOW.date(), "EzTravel", NOW, "missing", complete=False
+    )
+    store.finish(run["id"], "partial", NOW)
+    store.queue_event(price["id"], ["target"], ["telegram", "email"], NOW)
+    calendar = path + f"/calendar?start={DAY}&end={DAY}"
+    rows = client.get(calendar).json()
+    assert [row["low_minor"] for row in rows] == [123400, None]
+    prices = path + "/prices"
+    assert client.get(prices + "?source=Ct").json()[0]["id"] == price["id"]
+    assert client.get(prices + "?start=2031-04-02").json() == []
+    assert len(client.get(prices + "?limit=1&offset=1").json()) == 1
+    error(client.get(prices + "?source=bad"), 422)
+    error(client.get(prices + "?start=20310401"), 422)
+    error(client.get(path + "/calendar?start=2031-04-01&end=2032-04-01"), 422)
+    events = API + "/events"
+    (event,) = client.get(events + "?task_id=" + task["id"]).json()
+    assert event["payload"]["price_minor"] == 123400
+    assert [d["channel"] for d in event["deliveries"]] == ["email", "telegram"]
+    store.record_delivery(event["deliveries"][0]["id"], "sent", NOW)
+    assert client.get(events).json()[0]["deliveries"][0]["status"] == "sent"
+    assert client.get(events + "?offset=1").json() == []
+    assert client.get(events + "?task_id=other").json() == []
+    client.put(
+        path, json={"spec": spec | {"origin": "KHH"}, "version": 1}
+    ).raise_for_status()
+    assert client.get(prices).json() == client.get(calendar).json() == []
+
+
+def test_source_edit_filters_history_before_pagination(client):
+    spec = dict(
+        name="來源", origin="TPE", destination="KIX", start_date=DAY, end_date=DAY
+    )
+    task = client.post(API + "/tasks", json=spec).json()
+    path = API + "/tasks/" + task["id"]
+    run = client.post(path + "/runs").json()
+    store = client.app.state.monitor
+    store.claim(NOW)
+    store.record_price(run["id"], NOW.date(), "Ct", NOW, "price", 10000)
+    later = NOW.replace(minute=1)
+    store.record_price(run["id"], NOW.date(), "EzTravel", later, "price", 20000)
+    store.finish(run["id"], "succeeded", later)
+    prices = path + "/prices?limit=1"
+    assert client.get(prices).json()[0]["source"] == "EzTravel"
+    client.put(
+        path, json={"spec": spec | {"sources": ["Ct"]}, "version": 1}
+    ).raise_for_status()
+    assert client.get(prices).json()[0]["source"] == "Ct"
+    assert client.get(prices + "&offset=1").json() == []
+    assert client.get(prices + "&source=EzTravel").json() == []
+
+
+def test_secrets_never_returned_or_logged(client, caplog, monkeypatch):
+    path = API + "/channels"
+    line = path + "/line"
+    values = {
+        "LINE_CHANNEL_ACCESS_TOKEN": "fixture-key",
+        "LINE_USER_ID": "fixture-recipient",
+    }
+    body = {"enabled": True, "values": values}
+    invalid = client.put(line, json=body | {"token": "fixture-key"})
+    error(invalid, 422)
+    assert client.put(line, json=body).json() == {"ok": True}
+    assert client.post(line + "/test").json() == {"ok": True}
+    view = client.get(path)
+    assert view.json()[0] == dict(
+        enabled=True, configured=True, channel="line", test="pending"
+    )
+    assert client.put(line, json={"enabled": False}).json() == {"ok": True}
+    error(client.post(line + "/test"), 422)
+    client.put(line, json={"enabled": True}).raise_for_status()
+    cooldown = client.post(line + "/test")
+    error(cooldown, 429)
+    assert cooldown.json()["error"]["code"] == "test_cooldown"
+
+    def fail():
+        raise OSError(str(values))
+
+    monkeypatch.setattr(client.app.state.monitor.channels, "summary", fail)
+    internal = client.get(path)
+    error(internal, 500)
+    for token in values.values():
+        assert token not in caplog.text + invalid.text + view.text + internal.text
+
+
+def test_budget_visibility(client, data):
+    state = data / ".scraper_state.json"
+    url = API + "/health"
+    assert client.get(url).json()["daily_used"] == 0
+    state.write_text(json.dumps({"rate_limit_until": 4102444800}))
+    health = client.get(url).json()
+    assert health["blocked"] and health["cooldown_until"] == "2100-01-01T00:00:00Z"
+    state.write_text("{")
+    assert client.get(url).json()["blocked"]
+
+
+def test_spa_never_masks_api_errors_or_serves_private_files(data, tmp_path):
+    dist = tmp_path / "dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text("SPA")
+    (dist / "assets" / "app.js").write_text("JS")
+    (dist / "leak.txt").symlink_to(data / "web-auth.sqlite3")
+    with browser(data, dist=dist) as c:
+        assert c.get("/").text == c.get("/tasks/example").text == "SPA"
+        assert c.get("/assets/app.js").text == "JS"
+        for url in [
+            "/api",
+            "/api/v2/tasks",
+            API + "/missing",
+            "/assets/missing.js",
+            "/leak.txt",
+        ]:
+            error(c.get(url), 404)
+        error(c.get(API + "/tasks"), 401)
+    (tmp_path / "index.html").write_text("unsafe")
+    with pytest.raises(ValueError), browser(data, dist=tmp_path):
+        pass
+
+
+def test_startup_bind_and_credentials(tmp_path, monkeypatch):
+    from backend.api import main
+    from backend.auth import AuthError
+
+    with pytest.raises(AuthError), browser(tmp_path):
+        pass
+    calls = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **options: calls.append(options))
+    args = ["--data-dir", str(tmp_path)]
+    main(args)
+    assert calls == [
+        dict(host="127.0.0.1", port=8000, proxy_headers=False, access_log=False)
+    ]
+    with pytest.raises(SystemExit):
+        main(args + ["--host", "0.0.0.0"])
+    main(args + ["--host", "0.0.0.0", "--container-loopback"])
+    assert calls[-1]["host"] == "0.0.0.0"

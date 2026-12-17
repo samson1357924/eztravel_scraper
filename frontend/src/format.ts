@@ -1,0 +1,73 @@
+import type { Run, TaskSpec } from "./api"
+
+const clock = new Intl.DateTimeFormat("zh-TW", {
+  month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+})
+const number = new Intl.NumberFormat("zh-TW", { maximumFractionDigits: 2 })
+
+export function stamp(value?: string | null, year = false) {
+  if (!value) return "—"
+  const date = new Date(value)
+  return (year ? date.getFullYear() + "/" : "") + clock.format(date)
+}
+
+export function money(value: number | null) {
+  return value == null ? "—" : number.format(value / 100)
+}
+
+export function firstDay(spec: TaskSpec) {
+  if (spec.start_date) return spec.start_date
+  // The server may know timezone names that the browser's Intl does not.
+  try {
+    return new Intl.DateTimeFormat("sv-SE", {timeZone: spec.timezone}).format(new Date())
+  } catch (error) {
+    if (error instanceof RangeError) return null
+    throw error
+  }
+}
+
+export function addDays(day: string, delta: number) {
+  const date = new Date(day)
+  date.setUTCDate(date.getUTCDate() + delta)
+  const year = date.getUTCFullYear()
+  return year >= 1 && year <= 9999 ? date.toISOString().slice(0,10) : null
+}
+
+export const status: Record<string, string> = {
+  queued: "排隊中", running: "執行中", succeeded: "成功", empty: "無票",
+  partial: "部分完成", failed: "失敗", cancelled: "已取消", interrupted: "中斷",
+  config_error: "設定錯誤", pending: "待傳送", sending: "傳送中", sent: "已送達",
+  retry: "等待重試", sold_out: "售完", blank: "空白", not_loaded: "未載入",
+  missing: "缺漏", error: "錯誤", stale: "過期", unknown: "未知",
+}
+
+export const channelNames: Record<string, string> = {
+  email: "Email", telegram: "Telegram", line: "LINE",
+}
+
+export function active(run?: Run) {
+  return run?.status === "running" || run?.status === "queued"
+}
+
+export function runLabel(run: Run) {
+  return active(run) && run.cancel_requested ? "取消中" : status[run.status]
+}
+
+export function rules(spec: TaskSpec) {
+  return [
+    spec.target_price_minor && "目標 TWD " + money(spec.target_price_minor),
+    spec.history_low && "歷史新低",
+    spec.min_drop_minor && "降價 TWD " + money(spec.min_drop_minor),
+    spec.relative_drop_pct && "降幅 " + spec.relative_drop_pct + "%",
+    spec.range_lowest && "區間最低",
+    spec.daily_summary && "每日摘要",
+  ].filter(Boolean).join("、") || "僅記錄票價"
+}
+
+export function intervalLabel(minutes:number) {
+  if (minutes === 1440) return "每天"
+  if (minutes % 1440 === 0) return "每 " + minutes / 1440 + " 天"
+  if (minutes === 60) return "每小時"
+  if (minutes % 60 === 0) return "每 " + minutes / 60 + " 小時"
+  return "每 " + minutes + " 分鐘"
+}

@@ -1,0 +1,129 @@
+import type { components } from "./schema";
+
+type Models = components["schemas"];
+type Session = Models["Session"];
+export type TaskSpec = Models["TaskSnapshot"];
+export type Task = Models["Task"];
+export type TaskListItem = Models["TaskListItem"];
+export type Run = Models["Run"];
+export type Price = Models["Price"];
+export type CalendarRow = Models["CalendarRow"];
+export type Channel = Models["Channel"];
+export type ChannelName = Channel["channel"];
+export type Delivery = Models["Delivery"];
+export type AlertEvent = Models["Event"];
+export type Health = Models["Health"];
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+let csrf = "";
+type Params = Record<string, string | number | undefined>;
+function query(path: string, params: Params) {
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") search.set(key, String(value));
+  }
+  return search.size ? path + "?" + search : path;
+}
+async function request<T>(
+  path: string,
+  method = "GET",
+  body?: unknown,
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (method !== "GET") {
+    headers["Content-Type"] = "application/json";
+    if (csrf && path !== "/login") headers["X-CSRF-Token"] = csrf;
+  }
+  const response = await fetch("/api/v1" + path, {
+    method,
+    credentials: "same-origin",
+    cache: "no-store",
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    if (response.status === 401 && path !== "/login" && path !== "/session") {
+      csrf = "";
+      window.dispatchEvent(new Event("session-expired"));
+    }
+    // Only display local messages, even when a proxy returns unexpected content.
+    const fallback: Record<number, string> = {
+      401: "請確認管理密碼",
+      403: "請重新登入",
+      404: "找不到這筆資料",
+      409: "任務已更新或仍在執行，請重新整理",
+      422: "請檢查欄位、格式及日期範圍",
+      429: path.endsWith("/test")
+        ? "測試通知每分鐘限一次，請稍後再試"
+        : "操作太頻繁，請稍後再試",
+    };
+    throw new ApiError(
+      response.status,
+      fallback[response.status] ?? "暫時無法完成操作，請稍後再試",
+    );
+  }
+  return response.json();
+}
+async function authenticate(password?: string) {
+  const session = await (password === undefined
+    ? request<Session>("/session")
+    : request<Session>("/login", "POST", { password }));
+  csrf = session.csrf;
+  return session;
+}
+const key = encodeURIComponent;
+export const api = {
+  session: () => authenticate(),
+  login: (password: string) => authenticate(password),
+  logout: async () => {
+    await request("/logout", "POST");
+    csrf = "";
+  },
+  health: () => request<Health>("/health"),
+  tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),
+  task: (id: string) => request<Task>("/tasks/" + key(id)),
+  createTask: (spec: TaskSpec) => request<Task>("/tasks", "POST", spec),
+  updateTask: (id: string, spec: TaskSpec, version: number) =>
+    request<Task>("/tasks/" + key(id), "PUT", { spec, version }),
+  deleteTask: (id: string, version: number) =>
+    request<{ ok: boolean }>(query("/tasks/" + key(id), { version }), "DELETE"),
+  enqueue: (id: string) => request<Run>("/tasks/" + key(id) + "/runs", "POST"),
+  runs: (task_id?: string, offset = 0) =>
+    request<Run[]>(query("/runs", { task_id, offset })),
+  cancel: (id: string) => request<Run>("/runs/" + key(id) + "/cancel", "POST"),
+  calendar: (id: string, start: string, end: string) =>
+    request<CalendarRow[]>(
+      query("/tasks/" + key(id) + "/calendar", { start, end }),
+    ),
+  prices: (
+    id: string,
+    start?: string,
+    end?: string,
+    source?: string,
+    offset = 0,
+  ) =>
+    request<Price[]>(
+      query("/tasks/" + key(id) + "/prices", { start, end, source, offset }),
+    ),
+  events: (task_id?: string, offset = 0) =>
+    request<AlertEvent[]>(query("/events", { task_id, offset })),
+  channels: () => request<Channel[]>("/channels"),
+  updateChannel: (
+    channel: ChannelName,
+    enabled: boolean,
+    values?: Record<string, string>,
+  ) =>
+    request<{ ok: boolean }>("/channels/" + channel, "PUT", {
+      enabled,
+      values,
+    }),
+  testChannel: (channel: ChannelName) =>
+    request<{ ok: boolean }>("/channels/" + channel + "/test", "POST"),
+};

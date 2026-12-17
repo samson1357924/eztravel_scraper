@@ -1,0 +1,191 @@
+"""Wire models. Explicit output fields keep local settings off the wire."""
+
+from datetime import date
+from typing import Annotated, Literal
+
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr
+
+from .contracts import TaskSpec
+
+ChannelName = Literal["line", "telegram", "email"]
+Source = Literal["Ct", "EzTravel"]
+Mode = Literal["detail", "calendar"]
+
+
+class Login(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    password: SecretStr = Field(max_length=256)
+
+
+class Session(BaseModel):
+    csrf: str
+
+
+class OK(BaseModel):
+    ok: Literal[True]
+
+
+class Error(BaseModel):
+    code: str
+    message: str
+
+
+class ErrorResponse(BaseModel):
+    error: Error
+
+
+class Health(BaseModel):
+    heartbeat_at: AwareDatetime | None
+    queue_depth: int
+    next_run_at: AwareDatetime | None
+    last_success_at: AwareDatetime | None
+    last_failure_at: AwareDatetime | None
+    daily_used: int | None
+    daily_limit: int
+    blocked: bool
+    cooldown_until: AwareDatetime | None
+
+
+class TaskUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    spec: TaskSpec
+    version: int = Field(strict=True, gt=0)
+
+
+class TaskSnapshot(TaskSpec):
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
+
+class Task(BaseModel):
+    id: str
+    version: int
+    spec: TaskSnapshot
+    next_run_at: AwareDatetime | None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    deleted: bool
+
+
+RunStatus = Literal[
+    "queued",
+    "running",
+    "succeeded",
+    "empty",
+    "partial",
+    "failed",
+    "cancelled",
+    "interrupted",
+    "config_error",
+]
+
+
+class TaskListItem(Task):
+    latest_status: RunStatus | None
+
+
+class Run(BaseModel):
+    id: str
+    task_id: str
+    task_version: int
+    snapshot: TaskSnapshot
+    trigger: Literal["manual", "scheduled", "cli"]
+    status: RunStatus
+    created_at: AwareDatetime
+    started_at: AwareDatetime | None
+    finished_at: AwareDatetime | None
+    cancel_requested: bool
+    completed: int
+    planned: int
+    requests: int
+    error: (
+        Literal["budget", "timeout", "rate_limited", "provider", "config", "internal"]
+        | None
+    )
+
+
+class Observation(BaseModel):
+    task_id: str
+    origin: str
+    destination: str
+    source: Source
+    mode: Mode
+    departure_date: date
+    observed_at: AwareDatetime
+    verified: bool
+    currency: Literal["TWD"]
+
+
+class Price(Observation):
+    id: str
+    run_id: str
+    status: Literal[
+        "price",
+        "sold_out",
+        "blank",
+        "not_loaded",
+        "missing",
+        "error",
+        "stale",
+        "unknown",
+    ]
+    complete: bool
+    price_minor: int | None
+
+
+class CalendarRow(Price):
+    low_minor: int | None
+
+
+class Delivery(BaseModel):
+    id: str
+    event_id: str
+    channel: ChannelName
+    status: Literal["pending", "sent", "failed", "retry"]
+    attempts: int
+    next_attempt_at: AwareDatetime | None
+    updated_at: AwareDatetime
+
+
+class EventPayload(Observation):
+    version: int
+    task_version: int
+    generation: int
+    price_minor: int
+    baseline_minor: int | None
+    summary_date: date | None = None
+    summary_count: int | None = None
+    reasons: list[
+        Literal[
+            "target",
+            "history_low",
+            "relative_drop",
+            "rearm",
+            "first",
+            "range_lowest",
+            "summary",
+        ]
+    ]
+
+
+class Event(BaseModel):
+    id: str
+    task_id: str
+    run_id: str
+    created_at: AwareDatetime
+    dedupe_key: str
+    rule: str
+    payload: EventPayload
+    deliveries: list[Delivery]
+
+
+class Channel(BaseModel):
+    channel: ChannelName
+    configured: bool
+    enabled: bool
+    test: Literal["pending", "sending", "sent", "failed"] | None
+
+
+class ChannelUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
+    values: dict[str, Annotated[SecretStr, Field(max_length=2048)]] | None = None

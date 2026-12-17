@@ -123,6 +123,7 @@ class Observations(Database):
         end=None,
         *,
         source=None,
+        allowed_sources=None,
         mode=None,
         currency=None,
         run_id=None,
@@ -137,6 +138,8 @@ class Observations(Database):
             .where(p.task_id == task_id)
             .order_by(p.observed_at.desc(), p.id)
         )
+        if allowed_sources is not None:
+            query = query.where(p.source.in_(allowed_sources))
         if start is not None:
             query = query.where(p.departure_date >= _day(start))
         if end is not None:
@@ -252,14 +255,29 @@ class Observations(Database):
             )
             return event
 
-    def list_events(self, task_id, limit=50, offset=0):
-        query = (
-            select(events)
-            .where(events.c.task_id == task_id)
-            .order_by(events.c.created_at.desc(), events.c.id)
-        )
+    def list_events(
+        self, task_id=None, limit=50, offset=0, *, include_deliveries=False
+    ):
+        query = select(events).order_by(events.c.created_at.desc(), events.c.id)
+        if task_id is not None:
+            query = query.where(events.c.task_id == task_id)
         with self.engine.connect() as conn:
-            return _page(conn, query, limit, offset)
+            if include_deliveries:
+                conn.exec_driver_sql("BEGIN")
+            page = _page(conn, query, limit, offset)
+            if page and include_deliveries:
+                # Paginate events first, then read their deliveries in one snapshot.
+                grouped = {event["id"]: [] for event in page}
+                rows = (
+                    select(deliveries)
+                    .where(deliveries.c.event_id.in_(list(grouped)))
+                    .order_by(deliveries.c.channel)
+                )
+                for row in conn.execute(rows).mappings():
+                    grouped[row["event_id"]].append(dict(row))
+                for event in page:
+                    event["deliveries"] = grouped[event["id"]]
+            return page
 
     def list_deliveries(self, event_id):
         query = (
