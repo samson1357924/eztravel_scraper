@@ -32,6 +32,8 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 if 'config' not in sys.modules:
     import conftest  # noqa: F401,E402
+from cli_fixture import child_root  # noqa: E402
+
 fake_config = sys.modules['config']
 
 import run_schedule  # noqa: E402
@@ -2170,7 +2172,7 @@ def _subprocess_interval(raw_value, env_updates):
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(tmp, 'config.py'), 'w', encoding='utf-8') as f:
             f.write(f"SCHEDULE_INTERVAL_MINUTES = {raw_value}\n")
-        env = {**os.environ, 'PYTHONPATH': ROOT,
+        env = {**os.environ, 'PYTHONPATH': child_root(),
                'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
                'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
         for _key, _value in env_updates.items():
@@ -2229,7 +2231,7 @@ def test_interval_minutes_broken_config_subprocess_fallback_60():
     tmp = tempfile.mkdtemp()
     with open(os.path.join(tmp, 'config.py'), 'w', encoding='utf-8') as f:
         f.write("raise RuntimeError('boom-secret-interval-value')\n")
-    env = {**os.environ, 'PYTHONPATH': ROOT,
+    env = {**os.environ, 'PYTHONPATH': child_root(),
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     r = subprocess.run([sys.executable, '-c',
@@ -2252,7 +2254,7 @@ def test_config_systemexit_plain_import_subprocess_scheduler_survives():
         tmp = tempfile.mkdtemp()
         with open(os.path.join(tmp, 'config.py'), 'w', encoding='utf-8') as f:
             f.write(config_text)
-        env = {**os.environ, 'PYTHONPATH': ROOT,
+        env = {**os.environ, 'PYTHONPATH': child_root(),
                'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
                'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
         r = subprocess.run([sys.executable, '-c',
@@ -2317,7 +2319,7 @@ if run_schedule.schedule.jobs:
         tmp = tempfile.mkdtemp()
         with open(os.path.join(tmp, 'config.py'), 'w', encoding='utf-8') as f:
             f.write(config_text)
-        env = {**os.environ, 'PYTHONPATH': ROOT,
+        env = {**os.environ, 'PYTHONPATH': child_root(),
                'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
                'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
         # 地板隔離：子行程 env 複本顯式移除 override，避免本機環境靜默改期望值（父環境不變）
@@ -2445,7 +2447,7 @@ print('SNAPSHOT_END', getattr(_cfg_after, 'END_DATE', None))
         script_path = os.path.join(tmp, 'run_main_reload.py')
         with open(script_path, 'w', encoding='utf-8') as f:
             f.write(script)
-        env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}",
+        env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root())),
                'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
                'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
         env.pop('EZTRAVEL_ALLOW_LONG_RANGE', None)
@@ -3528,7 +3530,7 @@ print('CALLS', len(captured))
     script_path = os.path.join(tmp, 'run_hot_reload.py')
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script)
-    env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}",
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root())),
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     env.pop('PYTHONDONTWRITEBYTECODE', None)
@@ -3589,7 +3591,7 @@ print('DONE')
     script_path = os.path.join(tmp, 'run_forged_mtime.py')
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script)
-    env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}",
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root())),
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     env.pop('PYTHONDONTWRITEBYTECODE', None)
@@ -3610,7 +3612,7 @@ def test_log_backup_permissions_chmod_0600_on_import_subprocess():
         with open(log_path + suffix, 'w', encoding='utf-8') as f:
             f.write('old log backup\n')
         os.chmod(log_path + suffix, 0o644)
-    env = {**os.environ, 'PYTHONPATH': ROOT,
+    env = {**os.environ, 'PYTHONPATH': child_root(),
            'SCHEDULER_LOG_PATH': log_path,
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     r = subprocess.run([sys.executable, '-c', "import run_schedule\nprint('imported')"],
@@ -3680,7 +3682,7 @@ print('SANITIZED', sanitize_util.sanitize('leaked ' + __TOKEN_B__ + ' end'))
     script_path = os.path.join(tmp, 'run_first_sight.py')
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script)
-    env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}",
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root())),
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     env.pop('PYTHONDONTWRITEBYTECODE', None)
@@ -3805,7 +3807,7 @@ print('DONE')
     script_path = os.path.join(tmp, 'run_atomic_failure.py')
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script)
-    env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}",
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root())),
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     env.pop('PYTHONDONTWRITEBYTECODE', None)
@@ -3921,7 +3923,7 @@ print('DONE')
     script_path = os.path.join(tmp, 'run_deleted_config.py')
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script)
-    env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}",
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root())),
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     env.pop('PYTHONDONTWRITEBYTECODE', None)
@@ -3989,7 +3991,7 @@ print('DONE')
     script_path = os.path.join(tmp, 'run_chmod000_config.py')
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script)
-    env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}",
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root())),
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     env.pop('PYTHONDONTWRITEBYTECODE', None)
@@ -4126,7 +4128,7 @@ print('DONE')
     script_path = os.path.join(tmp, 'run_chmod000_reload.py')
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script)
-    env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}",
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root())),
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     env.pop('PYTHONDONTWRITEBYTECODE', None)
@@ -4217,7 +4219,7 @@ print('DONE')
     script_path = os.path.join(tmp, 'run_fifo_config.py')
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script)
-    env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}",
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root())),
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     env.pop('PYTHONDONTWRITEBYTECODE', None)
@@ -4278,7 +4280,7 @@ print('DONE')
     script_path = os.path.join(tmp, 'run_mid_send_delete.py')
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script)
-    env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}",
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root())),
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     env.pop('PYTHONDONTWRITEBYTECODE', None)
@@ -9922,7 +9924,7 @@ def test_stop_reason_constants_parity_and_no_scraper_import():
             **os.environ,
             'SCHEDULER_LOG_PATH': os.path.join(tmp, 's.log'),
             'SCHEDULER_STATE_PATH': os.path.join(tmp, '.s.json'),
-            'PYTHONPATH': ROOT,
+            'PYTHONPATH': child_root(),
         }
         proc = subprocess.run(
             [

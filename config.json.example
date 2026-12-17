@@ -1,0 +1,10 @@
+{
+  "FROM_CITY": "TPE",
+  "TO_CITY": "KIX",
+  "START_DATE": "",
+  "END_DATE": "",
+  "TARGET_PRICE": 4500,
+  "RESOURCE_TYPES": ["Ct", "EzTravel"],
+  "REQUEST_DELAY_SECONDS": 0.7,
+  "SCHEDULE_INTERVAL_MINUTES": 1440
+}

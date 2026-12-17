@@ -73,7 +73,7 @@ _EXPECTED_README_INDIVIDUAL_COMMANDS = frozenset({
     'test_telegram_flow', 'test_conftest_network_guard',
     'test_doc_test_counts', 'test_check_lock', 'test_ci_compileall',
     'test_domain_models', 'test_settings_loader', 'test_notification_util',
-    'test_sanitize_util', 'test_price_rules',
+    'test_sanitize_util', 'test_price_rules', 'test_cli_settings',
 })
 _HISTORICAL_POLICIES = {
     ('README.md', 'changelog-v2.3', 'v23-historical-total-list'),
@@ -81,14 +81,14 @@ _HISTORICAL_POLICIES = {
 }
 _EXPECTED_CLAIM_OCCURRENCES = {
     ('README.md', 'test-section', 'test-section-total'): 1,
-    ('README.md', 'test-section', 'individual-command'): 13,
-    ('README.md', 'other', 'file-structure'): 15,
+    ('README.md', 'test-section', 'individual-command'): 14,
+    ('README.md', 'other', 'file-structure'): 16,
     ('README.md', 'changelog-unreleased', 'changelog-unreleased-total'): 1,
     ('README.md', 'changelog-v2.3', 'v23-historical-total-list'): 1,
     ('README.md', 'changelog-v2.2', 'replaced-by-current'): 1,
     ('README.md', 'changelog-v2.1', 'replaced-by-current'): 1,
     ('SKILL.md', 'test-section', 'test-section-total'): 1,
-    ('SKILL.md', 'test-section', 'individual-command'): 15,
+    ('SKILL.md', 'test-section', 'individual-command'): 16,
     ('SKILL.md', 'changelog-unreleased', 'changelog-unreleased-total'): 1,
     ('SKILL.md', 'changelog-v2.3', 'v23-historical-total'): 1,
     ('SKILL.md', 'changelog-v2.2', 'replaced-by-current'): 1,
@@ -456,7 +456,7 @@ def _check_claims(doc_name, claims, actual_total, actual_counts, complete_kinds=
 
 
 def _check_readme_individual_commands(claims):
-    """README 的 13 條精選單檔指令須唯一且恰為預期子集。"""
+    """README 的 14 條精選單檔指令須唯一且恰為預期子集。"""
     names = [
         name
         for claim in claims if claim['kind'] == 'individual'
@@ -497,7 +497,7 @@ def _assert_parser_contract():
     assert collection_env['PATH'] == 'preserved'
 
     # README 的命令清單故意不含大型 scraper／scheduler 檔案；不可只釘
-    # 13 行數量，否則複製另一條正確命令即可取代遺失的命令。
+    # 14 行數量，否則複製另一條正確命令即可取代遺失的命令。
     with open(os.path.join(ROOT, 'README.md'), 'r', encoding='utf-8') as fh:
         readme_lines = fh.read().splitlines()
     state_command = next(

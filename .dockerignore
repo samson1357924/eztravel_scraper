@@ -2,6 +2,7 @@
 **
 !requirements.lock.txt
 !requirements-v3.lock.txt
+!cli_policy.py
 !domain_models.py
 !notification_util.py
 !price_rules.py

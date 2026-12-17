@@ -12,14 +12,15 @@ from email.utils import parsedate_to_datetime
 
 import requests
 
+import cli_policy
 import notification_util
+import sanitize_util
 from sanitize_util import sanitize  # noqa: F401 （sanitize 為 scraper.sanitize 重匯出，測試直接存取）
 from sanitize_util import (
     sanitize_truncated,
     config_permission_warning,
     config_permission_blocked,
     config_version,
-    pin_loaded_config,
     get_config,
     one_line,
 )
@@ -74,18 +75,21 @@ try:
     # Never consult the process config (including via the diagnostic sanitizer).
     _detail_config = globals().get('_detail_config')
     if _detail_config is None:
-        import config
-        pin_loaded_config()
+        config = sanitize_util.startup_config(__file__)
     else:
         from functools import partial
         config = _detail_config
         sanitize_truncated = partial(sanitize_truncated, config=None)
 
+    _json_config = _detail_config is None and sanitize_util.using_json_config()
+    _config_name = 'config.json' if _json_config else 'config.py'
     # Basic field validation for critical settings
     # 注意：LINE/Gmail/Telegram 皆為選配管道，未設定即略過，不強制要求
     required_config = ['START_DATE', 'END_DATE', 'TARGET_PRICE']
 
     for field in required_config:
+        if _json_config and getattr(config, field) is None:
+            raise sanitize_util.JsonConfigError(f"config.json 缺少必要欄位: {field}")
         if not hasattr(config, field):
             raise AttributeError(f"config.py 缺少必要欄位: {field}")
 except ImportError:
@@ -95,27 +99,34 @@ except AttributeError as e:
     # 錯誤訊息經脫敏後顯示（欄位名訊息可存活於脫敏，保留可偵錯性）
     print(f"config.py 格式錯誤: {sanitize_truncated(e, 200)}")
     sys.exit(EXIT_CONFIG_ERROR)
-except SystemExit as e:
-    # config 頂層 sys.exit：比照一般載入失敗只印類別名並映射 EXIT_CONFIG_ERROR；
-    # 不印 e.code（可能為 sys.exit(字串) 夾帶的敏感值）。KeyboardInterrupt 不受影響
-    print(f"config.py 無法載入（{e.__class__.__name__}），請檢查格式後再試")
+except (Exception, SystemExit) as e:
+    if _detail_config is None and sanitize_util.config_source_changed():
+        print(sanitize_util.SOURCE_CHANGED_MESSAGE)
+    elif _detail_config is None and sanitize_util.using_json_config() and isinstance(e, sanitize_util.JsonConfigError):
+        print(e)
+    else:
+        # config.py 可拋任意例外（含 sys.exit），只印類別名避免夾帶敏感值。
+        print(f"config.py 無法載入（{e.__class__.__name__}），請檢查格式後再試")
     sys.exit(EXIT_CONFIG_ERROR)
-except Exception as e:
-    print(f"config.py 無法載入（{e.__class__.__name__}），請檢查格式後再試")
-    sys.exit(EXIT_CONFIG_ERROR)
+
+
+def _config_value_repr(value):
+    """舊版保留脫敏診斷，JSON 格式錯誤一律不回顯輸入值。"""
+    return '***' if _json_config else sanitize_truncated(_safe_repr(value), 120)
+
 
 _target_price_raw = config.TARGET_PRICE
 try:
     TARGET_PRICE = float(config.TARGET_PRICE)
 except (TypeError, ValueError, OverflowError):
-    print(f"config.py 格式錯誤: TARGET_PRICE 必須是數字（收到 {sanitize_truncated(_safe_repr(_target_price_raw), 120)}）")
+    print(f"{_config_name} 格式錯誤: TARGET_PRICE 必須是數字（收到 {_config_value_repr(_target_price_raw)}）")
     sys.exit(EXIT_CONFIG_ERROR)
 if not math.isfinite(TARGET_PRICE):
-    print(f"config.py 格式錯誤: TARGET_PRICE 必須是有限數字（收到 {sanitize_truncated(_safe_repr(_target_price_raw), 120)}）")
+    print(f"{_config_name} 格式錯誤: TARGET_PRICE 必須是有限數字（收到 {_config_value_repr(_target_price_raw)}）")
     sys.exit(EXIT_CONFIG_ERROR)
 if isinstance(_target_price_raw, bool) or TARGET_PRICE <= 0:
     # bool（True==1.0）或非正門檻幾乎永遠不會觸發；僅警告、不改值也不退出
-    print(f"警告：TARGET_PRICE 設定為 bool 或非正數（收到 {sanitize_truncated(_safe_repr(_target_price_raw), 120)}），門檻將幾乎永遠不會觸發，請確認 config.py 設定")
+    print(f"警告：TARGET_PRICE 設定為 bool 或非正數（收到 {_config_value_repr(_target_price_raw)}），門檻將幾乎永遠不會觸發，請確認 {_config_name} 設定")
 
 # 設定檔權限過寬時提醒（啟動時僅警告、不退出；實際發送時由 send_notification_text fail-closed 阻斷；與 run_schedule 對齊印至 stderr）
 if _detail_config is None and (_perm_warning := config_permission_warning()):
@@ -412,40 +423,19 @@ USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
 # 前端每次搜尋會同時查兩種資源（直營 / 聯營），任一單邊都會漏價，
 # 因此預設兩種都查並取全域最低價。
-_resource_types = getattr(config, 'RESOURCE_TYPES', ['Ct', 'EzTravel'])
-if not isinstance(_resource_types, (list, tuple)) or not _resource_types:
-    print(f"警告：RESOURCE_TYPES 必須是非空清單（收到 {sanitize_truncated(_safe_repr(_resource_types), 120)}），改用預設 ['Ct', 'EzTravel']")
-    _resource_types = ['Ct', 'EzTravel']
-_cleaned_resource_types = []
-_seen_resource_types = set()
-for _rt in _resource_types:
-    if not isinstance(_rt, str):
-        continue
-    try:
-        _rt_cleaned = _rt.strip()
-    except Exception:
-        continue
-    if not _rt_cleaned or not re.fullmatch(r'[A-Za-z]+', _rt_cleaned):
-        continue
-    if _rt_cleaned not in _seen_resource_types:
-        _seen_resource_types.add(_rt_cleaned)
-        _cleaned_resource_types.append(_rt_cleaned)
-if not _cleaned_resource_types:
-    print(f"警告：RESOURCE_TYPES 沒有合法項目（收到 {sanitize_truncated(_safe_repr(_resource_types), 120)}），改用預設 ['Ct', 'EzTravel']")
-    _cleaned_resource_types = ['Ct', 'EzTravel']
-# N3 白名單：維持既有 strip／格式（^[A-Za-z]+$）／保序去重順序後，僅允許
-# {'Ct', 'EzTravel'} 精確字串；格式合法但白名單外項目 → 比照格式錯誤路徑
-# exit 1（印不合法項目名稱本身，來源名稱非秘密）並零查詢。空清單／清洗後
-# 無合法項目已於上方退回預設（白名單內），不在此拒絕路徑。
-_invalid_resource_types = [_rt for _rt in _cleaned_resource_types if _rt not in {'Ct', 'EzTravel'}]
+_resource_types = getattr(config, 'RESOURCE_TYPES', cli_policy.DEFAULT_RESOURCE_TYPES)
+RESOURCE_TYPES, _resource_warning = cli_policy.normalize_resource_types(_resource_types)
+if _resource_warning:
+    print(f"警告：RESOURCE_TYPES {_resource_warning}（收到 {_config_value_repr(_resource_types)}），改用預設 {RESOURCE_TYPES}")
+# 白名單只在查詢前檢查，排程器估算逾時仍計入所有格式合法的來源。
+_invalid_resource_types = [name for name in RESOURCE_TYPES if name not in cli_policy.DEFAULT_RESOURCE_TYPES]
 if _invalid_resource_types:
-    print(f"config.py 格式錯誤: RESOURCE_TYPES 含不被允許的來源項目 {sanitize_truncated(_safe_repr(_invalid_resource_types), 120)}（僅允許 'Ct'、'EzTravel' 精確字串），已拒絕執行")
+    print(f"{_config_name} 格式錯誤: RESOURCE_TYPES 含不被允許的來源項目 {_config_value_repr(_invalid_resource_types)}（僅允許 'Ct'、'EzTravel' 精確字串），已拒絕執行")
     sys.exit(EXIT_CONFIG_ERROR)
-RESOURCE_TYPES = _cleaned_resource_types
 
 
 def _reject_city_code_format(config_name, value):
-    print(f"config.py 格式錯誤: {config_name} 格式不正確（收到 {sanitize_truncated(_safe_repr(value), 120)}，須為 3-4 碼大寫英文字母城市碼），已拒絕執行")
+    print(f"{_config_name} 格式錯誤: {config_name} 格式不正確（收到 {_config_value_repr(value)}，須為 3-4 碼大寫英文字母城市碼），已拒絕執行")
     sys.exit(EXIT_CONFIG_ERROR)
 
 
@@ -454,7 +444,7 @@ def _normalize_city_code(config_name, default):
     if value is None:
         return default
     if not isinstance(value, str):
-        print(f"config.py 型別錯誤: {config_name} 必須是字串（收到非字串值），已拒絕執行")
+        print(f"{_config_name} 型別錯誤: {config_name} 必須是字串（收到非字串值），已拒絕執行")
         sys.exit(EXIT_CONFIG_ERROR)
     normalized = value.strip()
     if normalized and not normalized.isascii():
@@ -469,21 +459,9 @@ if not re.fullmatch(r'[A-Z]{3,4}', FROM_CITY):
 if not re.fullmatch(r'[A-Z]{3,4}', TO_CITY):
     _reject_city_code_format('TO_CITY', TO_CITY)
 # 每個請求之間的禮貌性間隔（秒），避免連續轟炸 ezTravel
-# N3 地板（兩處同步）：下限 0.3 秒；僅 EZTRAVEL_ALLOW_SHORT_DELAY 精確 '1' 時
-# 維持原 0 下限。run_schedule._compute_job_timeout_seconds() 鏡像同一地板／
-# override 語意，改值須兩處同步。
-try:
-    _rd = float(getattr(config, 'REQUEST_DELAY_SECONDS', 0.7))
-    if not math.isfinite(_rd):
-        raise ValueError("not finite")
-    _delay_floor = 0.0 if os.environ.get('EZTRAVEL_ALLOW_SHORT_DELAY') == '1' else 0.3
-    REQUEST_DELAY = max(_delay_floor, _rd)
-    if REQUEST_DELAY > 60:
-        print(f"警告：REQUEST_DELAY_SECONDS（{REQUEST_DELAY}）超過上限，已改用 60 秒")
-        REQUEST_DELAY = 60.0
-except (TypeError, ValueError, OverflowError):
-    print("警告：REQUEST_DELAY_SECONDS 必須是有限數字，改用預設 0.7 秒")
-    REQUEST_DELAY = 0.7
+REQUEST_DELAY, _delay_warning = cli_policy.request_delay_seconds(config)
+if _delay_warning:
+    print(f"警告：{_delay_warning}")
 
 
 # 通知去重狀態檔（記錄已通知的航線→日期→價格），避免同一張便宜票在每次排程重複發送
@@ -1642,15 +1620,18 @@ def _run_scraper_core_body(start_date_str, end_date_str):
         start_date = datetime.strptime(str(start_date_str), '%Y-%m-%d')
         end_date = datetime.strptime(str(end_date_str), '%Y-%m-%d')
     except ValueError:
-        print(f"日期格式錯誤：START_DATE/END_DATE 必須是 YYYY-MM-DD（收到 '{sanitize_truncated(start_date_str, 200)}' ~ '{sanitize_truncated(end_date_str, 200)}'）")
+        if _json_config:
+            print("config.json 日期格式錯誤：START_DATE/END_DATE 必須是 YYYY-MM-DD")
+        else:
+            print(f"日期格式錯誤：START_DATE/END_DATE 必須是 YYYY-MM-DD（收到 '{sanitize_truncated(start_date_str, 200)}' ~ '{sanitize_truncated(end_date_str, 200)}'）")
         return [], EXIT_CONFIG_ERROR
 
     if end_date < start_date:
-        print(f"START_DATE ({sanitize_truncated(start_date_str, 200)}) 晚於 END_DATE ({sanitize_truncated(end_date_str, 200)})，請修改 config.py")
+        print(f"START_DATE ({sanitize_truncated(start_date_str, 200)}) 晚於 END_DATE ({sanitize_truncated(end_date_str, 200)})，請修改 {_config_name}")
         return [], EXIT_CONFIG_ERROR
 
     if end_date.date() < datetime.now().date():
-        print(f"END_DATE ({sanitize_truncated(end_date_str, 200)}) 已過期（所有日期皆為過去），ezTravel 對過去日期只會回 data:null。請更新 config.py")
+        print(f"END_DATE ({sanitize_truncated(end_date_str, 200)}) 已過期（所有日期皆為過去），ezTravel 對過去日期只會回 data:null。請更新 {_config_name}")
         return [], EXIT_CONFIG_ERROR
 
     today = datetime.now().date()

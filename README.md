@@ -13,7 +13,8 @@
 
 ## 🔐 安全與遷移
 
-憑證請妥善保管，勿提交 `config.py` 或將 token 貼到公開討論區；若懷疑外洩，立即撤銷並重新簽發。詳見 [SECURITY.md](SECURITY.md) 與 [MIGRATION.md](MIGRATION.md)。
+憑證請妥善保管，勿提交 `config.json`、`config.py` 或將 token 貼到公開討論區；若懷疑外洩，立即撤銷並重新簽發。詳見 [SECURITY.md](SECURITY.md) 與 [MIGRATION.md](MIGRATION.md)。
+- **勿在一般視窗網址列輸入 Telegram bot token**：查詢用 token 請依步驟 2 的 Python 流程，在程序內以 `getpass` 互動輸入（不回顯、不進子程序 argv、不入 history）；curl／無痕僅為較不建議的替代選項（curl 仍有 ps argv 殘餘，同機其他使用者執行期間可由 ps/proc 讀到完整 token URL，多用戶主機請留意），一般視窗禁止輸入含 token 的 URL。token 等同密碼，禁止貼到 issue／chat；疑似洩漏應向 @BotFather `/revoke` 輪換。
 
 ## 📌 簡介
 
@@ -68,6 +69,19 @@ pip install --require-hashes -r requirements.lock.txt
 > 上述指令假設 Unix shell（`source .venv/bin/activate`、`cp`）；Windows venv 啟用方式為 `.venv\Scripts\activate`。Windows 無 `fcntl`：fcntl 不可用時鎖退化為 no-op（鎖檔與 fd 仍建立），原子 replace 仍防 torn write，但跨行程 read-modify-write 互斥與跨行程 singleton 保證失效（排程器同行程守門仍在，見下方排程器生命週期），建議使用 Linux 或 WSL。原生 Windows 的 `st_mode` 慣例（通常帶 group/other 讀寫位）亦使 `config.py` 權限檢查恆阻斷通知（`chmod 600` 無效），請使用 WSL/Linux；WSL 下也請將 `config.py` 放在支援 POSIX 權限位元的檔案系統（非 DrvFs/NTFS 掛載權限語意例外情境）。
 
 ### 2. 建立設定檔
+
+建議使用 [config.json.example](config.json.example) 和[單航線設定指南](docs/cli-settings.md)。程式優先讀取同目錄的 `config.json`。舊版 `config.py` 可離線轉換。下文以 Python 格式表示的通知欄位，在 JSON 中請保留相同鍵名並使用雙引號。
+
+首次使用可在專案根目錄執行下列指令，再用文字編輯器填入未來日期、航線和門檻。預設範例是台北到大阪，票價上限為新台幣 4,500 元。日期留空不會執行查詢。
+
+```bash
+(umask 077 && set -C && cat config.json.example > config.json)
+```
+
+#### 相容舊版 Python 設定
+
+若需執行既有的 Python 設定，請先確認沒有 JSON，並只使用可信的本機檔案。以下僅供舊格式安裝。
+
 ```bash
 cp config.py.template config.py
 chmod 600 config.py
@@ -103,7 +117,7 @@ python3 run_schedule.py
 | code | 意義 |
 |---|---|
 | 0 | 正常完成（無便宜票或已通知）；含未達門檻的部分失敗輪，部分失敗告警本身不改此碼 |
-| 1 | 設定錯誤：`config.py` 無法載入、日期格式錯誤、範圍／單輪請求預算拒絕（在查詢前以此碼結束；跨輪累計的每日滾動預算拒絕改以 exit 7，見下表 7 與「每日請求預算」段） |
+| 1 | 設定錯誤：`config.json` 或 `config.py` 無法載入、日期格式錯誤、範圍／單輪請求預算拒絕（在查詢前以此碼結束；跨輪累計的每日滾動預算拒絕改以 exit 7，見下表 7 與「每日請求預算」段） |
 | 2 | 全部查詢失敗，告警已送達（或冷卻期內、先前已送達而略過）；排程器視為已通知，不重複發送 |
 | 3 | 全部查詢失敗，告警未能送出（所有已設定管道皆失敗，或時間取得例外時略過告警，本次不寫冷卻，下次再試） |
 | 4 | 便宜機票任一批未送達（`undelivered_items`＝送出失敗批件數＋超限跳過件數，>0 且無更高優先序 2/3 時），或已送達但任一批去重狀態寫入失敗（該批未落盤，下次執行再試；已送達批次仍標記，失敗批下次執行重發；通知送達統計行另加「已送達但去重寫入失敗 N 件」一段） |
@@ -461,7 +475,7 @@ pip install --require-hashes -r requirements-dev.lock.txt
 `pip-audit` 不裝入上述主環境。CI 使用 Python 3.12 的同一個 audit job，分別以 `pip-audit --strict -r` 掃描 CLI 與 V3 執行期、開發、V3 測試及稽核工具共五份 lock；結果僅涵蓋該平台適用的 dependency markers。測試不需 `config.py`（`tests/conftest.py` 提供共用假 config）；`test_ignore_rules.py` 只需 PATH 中有 git executable（不需 git checkout／.git，tarball/解壓副本亦可：在系統臨時目錄建一次性 repo 驗證）。網路守門是 defense-in-depth 而非 sandbox：pytest session 期間，`tests/conftest.py` 於 import 時即安裝守門（涵蓋 collection／import 期），於 pytest session 主行程涵蓋 socket 連線（`connect`／`connect_ex`／`sendto`／`sendmsg`）與 DNS 解析（`getaddrinfo`／`gethostbyname`／`gethostbyname_ex`／`gethostbyaddr`／`getnameinfo`），阻斷非 loopback／非 AF_UNIX 的連線與非 loopback 的解析，loopback 與 AF_UNIX 放行（loopback 名稱僅精確白名單；`getaddrinfo`／`gethostbyname`(_ex) 委派後驗證回傳 IP 為 loopback，`gethostbyaddr`／`getnameinfo` 為輸入端檢查）；proxy 環境變數清除僅在 pytest session 內（大小寫不拘，session 結束還原）；經補載 conftest 的直接執行路徑同樣自 import 起清除至 process 結束（與守門範圍一致；無 sessionfinish 還原）。經補載 conftest 的直接執行（`python tests/test_*.py` 的 run_all 路徑），主行程自 import 起受守門至 process 結束（此路徑無 sessionfinish 還原）。不涵蓋：conftest import 之前的窗口、安裝前已保存的舊函式參照、`subprocess` 子行程、ctypes／原生呼叫：
 
 ```bash
-python -m pytest tests              # 組合執行全部測試，共 2091 個（test_scraper 402 + test_request_ledger 111 + test_run_schedule 230 + test_state_util 46 + test_ignore_rules 7 + test_telegram_flow 6 + test_conftest_network_guard 18 + test_check_lock 57 + test_ci_compileall 4 + test_domain_models 254 + test_settings_loader 646 + test_notification_util 96 + test_sanitize_util 8 + test_price_rules 203 + test_doc_test_counts 3）
+python -m pytest tests              # 組合執行全部測試，共 2102 個（test_scraper 402 + test_request_ledger 111 + test_run_schedule 230 + test_state_util 46 + test_ignore_rules 7 + test_telegram_flow 6 + test_conftest_network_guard 18 + test_check_lock 57 + test_ci_compileall 4 + test_domain_models 254 + test_settings_loader 646 + test_notification_util 96 + test_sanitize_util 8 + test_price_rules 203 + test_cli_settings 11 + test_doc_test_counts 3）
 python tests/test_state_util.py     # 狀態檔工具測試（46 個）
 python tests/test_ignore_rules.py   # .gitignore 規則測試（7 個）
 python tests/test_telegram_flow.py  # Telegram 查詢流程測試（6 個）
@@ -470,6 +484,7 @@ python tests/test_doc_test_counts.py # 文件測試數守門 meta-test（3 個�
 python -m pytest tests/test_check_lock.py   # 需以 pytest 執行（該檔無 __main__ 入口；57 個）
 python tests/test_ci_compileall.py    # CI compileall 共用腳本測試（4 個）
 python -m pytest tests/test_domain_models.py   # 需以 pytest 執行（254 個；V3 提醒使用的領域模型）
+python -m pytest tests/test_cli_settings.py # JSON 與舊格式相容測試（11 個）
 python -m pytest tests/test_settings_loader.py # 需以 pytest 執行（646 個；設定載入與舊任務遷移）
 python -m pytest tests/test_price_rules.py   # 需以 pytest 執行（203 個；V3 價格規則引擎）
 python tests/test_notification_util.py # 共用通知 adapter 測試（96 個）
@@ -496,6 +511,8 @@ python tests/test_request_ledger.py   # 直接執行（該檔 __main__ 轉交 py
 ├── domain_models.py      # V3 提醒使用的領域模型
 ├── settings_loader.py    # 設定載入器與 AST 遷移工具
 ├── price_rules.py        # V3 提醒使用的純價格規則引擎
+├── cli_policy.py         # 單航線查價與排程的共同設定規則
+├── config.json.example   # 無通知憑證的單航線範例
 ├── config.py.template    # 設定範本（config.py 不入庫）
 ├── requirements.txt      # runtime 依賴套件（版本範圍）
 ├── requirements.lock.txt # runtime hash lock（uv universal 產生，CI 以此安裝；uv 0.13.5 產生，重產指令見下方「依賴 lock 重產」）
@@ -517,6 +534,7 @@ python tests/test_request_ledger.py   # 直接執行（該檔 __main__ 轉交 py
 ├── tests/test_check_lock.py # check_lock.py 單元測試（57 個）
 ├── tests/test_ci_compileall.py # scripts/compile_all.sh 測試（空白檔名／路徑、非 git cwd、空清單守衛；4 個）
 ├── tests/test_domain_models.py # 階段一領域模型驗證矩陣（254 個）
+├── tests/test_cli_settings.py # JSON 與舊格式相容測試（11 個）
 ├── tests/test_settings_loader.py # 階段一設定載入器測試（646 個）
 ├── tests/test_notification_util.py # 共用通知 adapter 單元測試（96 個）
 ├── tests/test_sanitize_util.py # 脫敏模組單元測試（8 個）
@@ -531,12 +549,12 @@ python tests/test_request_ledger.py   # 直接執行（該檔 __main__ 轉交 py
 
 ### 領域模型、設定載入器與價格規則
 
-V3 已將領域模型和規則引擎接入提醒流程，管理命令透過載入器提取舊設定。既有單航線 CLI 仍沿用原有的設定與比價流程。各模組以標準函式庫實作，API 與儲存層使用的 Pydantic 契約見 [API 文件](docs/api.md)。
+V3 已將領域模型和規則引擎接入提醒流程，管理命令透過載入器提取舊設定。單航線 CLI 使用 JSON 優先的設定流程，保留原有比價邏輯。各模組以標準函式庫實作，API 與儲存層使用的 Pydantic 契約見 [API 文件](docs/api.md)。
 
 - `domain_models.py`：frozen dataclasses——`SearchCriteria`（航線城市碼、日期範圍、艙等／人數）、`Money`（最小單位整數金額，由主要單位 `Decimal` 依幣別指數表換算）、`PriceObservation`（航線／日期的價格觀察，`observed_at` 須為 aware datetime）、`RunResult`（執行狀態與四類天數計數，含一致性不變量）、`TaskConfig`（單一監控任務設定）。
 - `settings_loader.py`：`load_settings(directory=None)` 優先序為同目錄 `config.json`（未知鍵／損壞 raise `SettingsError`、不回退），否則以 AST 字面量萃取 `config.py`（絕不 exec／import，非字面量指派的已知欄位列入 `Settings.skipped_fields`）；回傳欄位對照 `config.py.template` 全部 15 欄位的 `Settings` 快照，並以 `source`（`'json'`／`'py'`）標記來源。`convert_config_py_to_json` 可將 `config.py` 遷移為排序鍵、權限 0600 的 `config.json`（0600 僅 POSIX 保證；原生 Windows 權限由父目錄 ACL 決定，見下方權限說明），拒絕覆寫既有目標（`force=True` 除外）。⚠️ 注意：產生的 `config.json` 仍含有與 `config.py` 相同的機密欄位明文憑證（LINE／Gmail／Telegram token 等），雖已由 `.gitignore` 涵蓋且寫入權限 0600（POSIX；原生 Windows 不保證，見下方權限說明），仍絕不可提交／分享；若 `config.json` 損壞，`load_settings` 絕不回退至 `config.py`，須修復或移除該 JSON 才能復原。
-  - **型別專用快照**：`Settings` 僅做型別／下界檢查與預設補齊，不做現行主路徑的寬鬆正規化（數值字串經 `float()`／`int()` 轉換與截斷、夾限、`RESOURCE_TYPES` 空值退回預設／去重／strip／過濾、城市 strip／大寫、必填日期解析（含 2 月 30 日）與先後順序、`REQUEST_DELAY_SECONDS` 夾限 60、機密 strip／佔位符處理）；`TARGET_PRICE` 亦然——舊版的 0（或 ≤0／bool）僅警告、仍作門檻，`None` 經 `float()` 為致命設定錯誤，而載入器與領域模型以 `None` 表示未設定，主要單位→`Money` 換算屬 W8 接線（舊版以 float 直接比價），接線（W8）時必須在單一正規化出處套用；載入器刻意較嚴格（拒絕 str／bool 數值），寬鬆舊設定可能無法載入／遷移。接線時另須套用現行主路徑的日期義務：`END_DATE` 整體過去（早於今天）拒絕執行，`START_DATE` 在過去僅警告並裁切至今天（裁切後再驗日期範圍上限）。極小正 Decimal 下溢為 0.0 為已知界線，W8 應以原始 Decimal 驗證後轉 Money，不以 Decimal(str(snapshot)) 回推。
-  - **權限**：convert 寫出 0600（僅 POSIX 保證，`mkstemp`＋`fchmod`；原生 Windows 無 POSIX mode／`os.fchmod`，`mkstemp` mode bits 被忽略、權限由父目錄 ACL 決定，0600 不保證，需嚴格 0600 時請用 WSL/Linux，見 `config.py.template` 頭部原生 Windows 注意），但載入器不強制檔案 mode；手建 `config.json`（編輯器／`cp` 受 umask 影響）可能為 0644，接線前（W8）須將現行以 `config.py` 為對象的 `sanitize_util` 權限閘擴及 `config.json`。
+  - **驗證**。JSON 使用 `Settings` 的嚴格型別與數值下限，舊版可接受的數字字串可能無法轉換。單航線 CLI 仍檢查日期、來源、城市和查詢量，排程器與查價程式共用來源及延遲計算。
+  - **權限**。CLI 讀取 JSON 前會確認權限。轉換器在 POSIX 建立 0600 檔案，Windows 請使用 WSL 並確認實際檔案權限。
   - **遷移範圍不對稱（刻意）**：convert 只遷移已知欄位，未知 `config.py` 指派（含拼字錯誤的欄位名）會靜默捨棄，而 JSON 未知鍵會被拒絕——py 檔合法持有輔助變數，JSON 則無此需求。
   - **AST 殘餘（包括但不限於）**：掃描追蹤之外的間接形式以 AST 掃描仍無法完全偵測，包括未知／匯入函式引數、遞移 helper 呼叫（helper 內再呼叫他函式傳入參數）、helper 本體內別名（`y = x` 後改寫 `y`）、helper／lambda 參數預設值捕獲欄位（呼叫端未傳入參數時）、變數 tuple／dict 解包與 `for`／`with` 迭代、comprehension 來源、helper 內巢狀函式呼叫、星號目標清單元素存取（`_rest[0].append(...)`）、非字面量 `**` dict 解包身分、`getattr(FIELD, 'append')` 動態分派、經容器變數取得的函式呼叫；效能前沿：備援根增刪／屬性儲存與查閱交錯時，每次查閱須重算備援聯集（快取失效前沿），成本隨備援集大小成長。convert 前請人工檢視 `config.py`。
 - `price_rules.py`（V3）：純函式價格規則引擎——`WatchRule`（per-task frozen 設定：目標價整數最小單位門檻、歷史新低的絕對／百分比最小跌幅、相對跌價門檻、`baseline_window_days`、`range_lowest`、`cooldown_seconds`、`rearm_pct`；至少啟用一條子規則，`target_price_minor=0` 為合法永不觸發邊界，bool 混入與浮點／非有限百分比拒絕）、`AlertEvent`（命中事件快照：航線 criteria 與出發日、現價／比較價 Money、跌幅、`reasons`、`cooldown_until`、`booking_hint` 由 `evaluate_*` 恆填 `None`，呼叫端可選補入且呈現時須明示未保證可下單）、`evaluate_rule`／`evaluate_rules`（多規則命中同一觀測合併為一事件：`rule_id` 僅記錄首個命中規則、`cooldown_until` 取最大冷卻、disabled 跳過、歷史以 `history_key(observation)` 分桶絕不混比，回傳 `(criteria, currency, source, semantics)` tuple，不含 `task_id`；V3 另依任務與航線隔離歷史）、`is_in_cooldown`／`should_rearm`（無狀態純判定，V3 由持久化歷史與事件重建判斷狀態；合併事件冷卻應以 UTC 瞬間直接比對 `event.cooldown_until`）。語意釘選：首筆觀測僅建基準（目標價除外不觸發）、歷史新低為同出發日嚴格新低且絕對與百分比門檻皆給時須同時滿足、相對跌價基準為近 N×24 小時內最後一筆同日有效價（非 median）、區間最低跨同 criteria 不同出發日且平手不觸發、零價歷史與零價現價不參與／不觸發、`observed_at`／冷卻／近 N×24 小時窗口皆以 UTC 瞬間比較，不受 DST 回撥／跳時影響；V3 由 `backend.alerts` 讀取資料庫，呼叫純函式並記錄事件。實際啟用的規則和通知選項見[提醒與重試](docs/alerts.md)。
@@ -659,7 +677,7 @@ if __name__ == '__main__':
 
 ### [Unreleased] - 2026-12-16
 - **通知結果詳細化與標頭加固（#10 前置切片）**：新增 `scraper.send_notification_text_detailed` 完整 `NotificationResult` API，bool 相容包裝回傳 `.any_sent`；Email own 欄位單次快照並由快照派生送出值，header 拒絕 C0/C1/DEL 控制字元；`FROM_CITY`／`TO_CITY` 型別或格式錯誤改為 exit 1、零查詢。
-- **每日滾動請求預算（#6／D3）**：跨輪累計的自然日（`time.localtime` 本地日期，手動與排程須同 `TZ`）實際嘗試上限 800 次（常數 `DAILY_REQUEST_BUDGET=800`）；開輪預檢「已用 + 計劃 > 800」整輪 rc7 拒絕、零查詢，且每次查詢前鎖內呼叫 `record_attempt(..., budget=DAILY_REQUEST_BUDGET)` 原子閘門記帳——若跨午夜／時鐘變動致 `used + 1 > 800`，`BudgetExhausted` 不寫入不計次並潔淨停輪（保留已取得便宜票、維持 `2/3/4 > 7 > 8` 優先序，mid-round 停止歸因與 `ledger_record_failed` 分開呈現）；順序為鎖 5/6 > 日期錯誤 rc1 > Retry-After 冷卻 rc7 > 帳本讀取／無歷史回撥 fail-closed rc7 > 預算 rc7；帳本 `.request_ledger.json`（與狀態檔同目錄、僅 POSIX 保證 0600，schema `version=1` 含選填 `history` 最近 7 日／讀取至多 16 筆且 `key < date_local`，缺欄位與舊版相容、顯式 `null`／非法值視同損壞）跨日自動重置，CLI 提示已明確指示手動重置須先停止所有執行中爬蟲／排程器實例後再刪檔（保留 `.lock`／`.run.lock` 勿刪）；僅經 `O_NOFOLLOW`/`O_NONBLOCK` + `os.lstat` 確認為 symlink（`S_ISLNK`）或非一般非目錄檔（`ENXIO`/`EOPNOTSUPP`）或 JSON／schema 損壞／＞64KiB 時視同當日 0 警告自癒，未確認 `OSError`／`lstat` 失敗／權限／I/O／目錄／無效路徑錯則 fail-closed rc7 且不動原帳本；時鐘回撥至 `history` 內日期沿用並僅更新 `history[today]`（`date_local`/`used` 單調不倒退），回撥至無可驗證歷史日期則拋 `UnverifiableClockRollbackError` fail-closed（`EZTRAVEL_STOP_REASON=clock_rollback_unverifiable`、不重發額度亦不動帳本，並觸發排程器失敗通知）；無 `fcntl` 平台下 singleton 與 `state_lock` 皆為 no-op；排程器僅對 `daily_budget_exhausted` 與 `partial_failure_alert_delivered` 記 `INFO`、不發失敗通知且不消耗告警冷卻（後者表示爬蟲端已送達部分失敗告警），其餘 5 個 `EZTRAVEL_STOP_REASON` token（`ledger_read_failed`、`ledger_record_failed`、`clock_rollback_unverifiable`、`rate_limit_cooldown`、`rate_limited_stop`）與未帶／無效標記 rc=7 仍發失敗通知（詳見「每日請求預算」段）。 測試共 2091 個（test_scraper 402 + test_request_ledger 111 + test_run_schedule 230 + test_state_util 46 + test_price_rules 203 等）。
+- **每日滾動請求預算（#6／D3）**：跨輪累計的自然日（`time.localtime` 本地日期，手動與排程須同 `TZ`）實際嘗試上限 800 次（常數 `DAILY_REQUEST_BUDGET=800`）；開輪預檢「已用 + 計劃 > 800」整輪 rc7 拒絕、零查詢，且每次查詢前鎖內呼叫 `record_attempt(..., budget=DAILY_REQUEST_BUDGET)` 原子閘門記帳——若跨午夜／時鐘變動致 `used + 1 > 800`，`BudgetExhausted` 不寫入不計次並潔淨停輪（保留已取得便宜票、維持 `2/3/4 > 7 > 8` 優先序，mid-round 停止歸因與 `ledger_record_failed` 分開呈現）；順序為鎖 5/6 > 日期錯誤 rc1 > Retry-After 冷卻 rc7 > 帳本讀取／無歷史回撥 fail-closed rc7 > 預算 rc7；帳本 `.request_ledger.json`（與狀態檔同目錄、僅 POSIX 保證 0600，schema `version=1` 含選填 `history` 最近 7 日／讀取至多 16 筆且 `key < date_local`，缺欄位與舊版相容、顯式 `null`／非法值視同損壞）跨日自動重置，CLI 提示已明確指示手動重置須先停止所有執行中爬蟲／排程器實例後再刪檔（保留 `.lock`／`.run.lock` 勿刪）；僅經 `O_NOFOLLOW`/`O_NONBLOCK` + `os.lstat` 確認為 symlink（`S_ISLNK`）或非一般非目錄檔（`ENXIO`/`EOPNOTSUPP`）或 JSON／schema 損壞／＞64KiB 時視同當日 0 警告自癒，未確認 `OSError`／`lstat` 失敗／權限／I/O／目錄／無效路徑錯則 fail-closed rc7 且不動原帳本；時鐘回撥至 `history` 內日期沿用並僅更新 `history[today]`（`date_local`/`used` 單調不倒退），回撥至無可驗證歷史日期則拋 `UnverifiableClockRollbackError` fail-closed（`EZTRAVEL_STOP_REASON=clock_rollback_unverifiable`、不重發額度亦不動帳本，並觸發排程器失敗通知）；無 `fcntl` 平台下 singleton 與 `state_lock` 皆為 no-op；排程器僅對 `daily_budget_exhausted` 與 `partial_failure_alert_delivered` 記 `INFO`、不發失敗通知且不消耗告警冷卻（後者表示爬蟲端已送達部分失敗告警），其餘 5 個 `EZTRAVEL_STOP_REASON` token（`ledger_read_failed`、`ledger_record_failed`、`clock_rollback_unverifiable`、`rate_limit_cooldown`、`rate_limited_stop`）與未帶／無效標記 rc=7 仍發失敗通知（詳見「每日請求預算」段）。 測試共 2102 個（test_scraper 402 + test_request_ledger 111 + test_run_schedule 230 + test_state_util 46 + test_price_rules 203 等）。
 - **#3 階段一純規則引擎（尚未接線）**：新增 `price_rules.py`——`WatchRule`／`AlertEvent` frozen dataclasses 與 `evaluate_rule`／`evaluate_rules`／`is_in_cooldown`／`should_rearm` 純函式，支援目標價、歷史新低（同出發日）、相對前次有效價（近 N 天最後有效價基準，非 median）、區間最低等多規則合併；`scraper.py` 主路徑不 import 本模組（現行 `TARGET_PRICE` 門檻與 `notified` 去重不變），歷史由 W7 資料層提供、警報狀態持久化留待後續。
 - **程式化契約與執行鎖（破壞性變更）**：`run_scraper()` 改回 `(found, exit_code)` 元組（呼叫端須解包並依 code 分流，不再只回 found 清單），並經 `_run_scraper_core(..., lock_held=False)` 自行取得執行鎖（取鎖 5/6 優先於日期錯誤 1、1 優先於冷卻 7；日期/範圍驗證回 `([], 1)` 不再拋 `SystemExit`）；取鎖/釋鎖邏輯抽為共用 helper，釋放失敗僅印警告不遮蔽原例外或回傳值。並修復取鎖期間中斷時未移交 fd 清理、symlink 鎖檔防護、日期拒絕測試路徑隔離與部分失敗告警例外對齊等問題。
 - **Python 3.15 CI 支援（Refs #11）**：CI test job 測試矩陣新增 Python 3.15（3.10–3.15），README／SKILL／`requirements-dev.txt` 的版本宣稱同步更新；`tests/test_price_rules.py` 兩處 50000 位尾隨零 Decimal 改以 tuple 建構，避免純 Python `_pydecimal` 的 3.15 建置觸發 4300 位數上限；產品邏輯與 lock 檔案不變。
@@ -677,7 +695,7 @@ if __name__ == '__main__':
 - **測試**：V2.3 時點共 2051 個（`test_scraper` 381、`test_request_ledger` 111、`test_run_schedule` 222、`test_state_util` 46、`test_ignore_rules` 5、`test_telegram_flow` 6、`test_conftest_network_guard` 18、`test_check_lock` 57、`test_ci_compileall` 4、`test_domain_models` 254、`test_settings_loader` 646、`test_notification_util` 90、`test_sanitize_util` 8、`test_price_rules` 203）。
 
 ### [V2.2] - 2026-12-15
-- **測試**：組合 `python -m pytest tests` 修復可跑（共 162 個：`test_scraper` 112、`test_run_schedule` 43、`test_state_util` 7），單檔直接執行亦可；測試數自 V2.1 時點的 49 個成長至 162 個。（162 為 V2.2 時點數值，已由現行 2091 個取代，見上方「測試」。）- **脫敏加固**：`sanitize_util` 管線加固（含截斷邊界洩漏防護、URL 編碼變體與鍵值情境遮蔽）。
+- **測試**：組合 `python -m pytest tests` 修復可跑（共 162 個：`test_scraper` 112、`test_run_schedule` 43、`test_state_util` 7），單檔直接執行亦可；測試數自 V2.1 時點的 49 個成長至 162 個。（162 為 V2.2 時點數值，已由現行 2102 個取代，見上方「測試」。）- **脫敏加固**：`sanitize_util` 管線加固（含截斷邊界洩漏防護、URL 編碼變體與鍵值情境遮蔽）。
 - **狀態檔**：scraper／排程器狀態寫入改走 `state_util` 的 flock 讀-合併-寫與原子寫入，避免舊快照互覆。- **查詢與通知**：API 查詢改為 fail-closed（回應結構/價格解析異常不誤判成功）；通知憑證/格式驗證（LINE、Telegram token 與 user ID 形狀、佔位符視為未設定）。
 - **排程逾時與韌性**：單次逾時公式改為 `max(600, int(days × 有效資源數 × (30+有效延遲秒數)) + 300)`（`days` 夾於 62／400 天，與 400 天硬上限對齊；預設 31 天 2203s ≈ 37 分鐘、62 天 4106s ≈ 68 分鐘；此處 30s／2203／4106 數值已由現行 (60+delay) 公式取代，見上方排程器逾時說明）；排程器加固（singleton 鎖、啟動即執行、config 無法 import 時僅記 log 不發送失敗通知），只設定 Email 時排程器失敗通知不會送達（該路徑僅 LINE／Telegram；此點已由 V2.3 的共用 adapter 與排程器 Email 管道取代）。
 
@@ -690,7 +708,7 @@ if __name__ == '__main__':
 - **脫敏**：抽出唯一 `sanitize_util.py`（消除 scraper／排程器雙份實作的不一致風險）；config 無法 import 時退回**盡力而為**的樣式遮蔽（不保證涵蓋任意形狀，主要防線是 secrets.values 精確替換）；fail-safe 不變
 - **依賴**：LINE 改走 raw HTTPS（`/v2/bot/message/push`），移除 `line-bot-sdk`（requirements 僅 `requests`、`schedule`）
 - 舊版曾發生憑證誤提交事件，處理方式與遷移提醒見 [安全說明](SECURITY.md)。
-- **測試**：11（基線）→ 49 個離線測試為 V2.1 時點的數值（當時；V2.2 時點 162 個，見 V2.2）（非字串憑證、送達閘、62 天上限、sanitize 單一來源與 fallback、惡意 head.message、價格非有限值、scheduler 冷卻／送達閘／逾時推導…）（49／162 均為各時點數值，已由現行 2091 個取代，見上方「測試」。）- **排程逾時**：單次執行逾時依 config 日期範圍動態推導（天數 × 來源數 ×（30s 請求 + 間隔）+ 300s 緩衝，下限 600s，並夾於 62 天推導值，除非 `EZTRAVEL_ALLOW_LONG_RANGE=1` 放行 400 天）；31 天逾時 2203s ≈ 37 分鐘（實際執行約 2–4 分鐘），62 天逾時 4106s ≈ 68 分鐘，不會被截斷（此處數值已同步為現行公式；V2.1 當時緩衝為 +120 秒，現行公式見 V2.2）（註：30 秒公式與 2203／4106 已被現行 60 秒公式取代，見上方「排程逾時」。）
+- **測試**：11（基線）→ 49 個離線測試為 V2.1 時點的數值（當時；V2.2 時點 162 個，見 V2.2）（非字串憑證、送達閘、62 天上限、sanitize 單一來源與 fallback、惡意 head.message、價格非有限值、scheduler 冷卻／送達閘／逾時推導…）（49／162 均為各時點數值，已由現行 2102 個取代，見上方「測試」。）- **排程逾時**：單次執行逾時依 config 日期範圍動態推導（天數 × 來源數 ×（30s 請求 + 間隔）+ 300s 緩衝，下限 600s，並夾於 62 天推導值，除非 `EZTRAVEL_ALLOW_LONG_RANGE=1` 放行 400 天）；31 天逾時 2203s ≈ 37 分鐘（實際執行約 2–4 分鐘），62 天逾時 4106s ≈ 68 分鐘，不會被截斷（此處數值已同步為現行公式；V2.1 當時緩衝為 +120 秒，現行公式見 V2.2）（註：30 秒公式與 2203／4106 已被現行 60 秒公式取代，見上方「排程逾時」。）
 ### [V2] - 2026-11-17
 - **API 適配**：適配 ezTravel `/apiv2/flight/list` 新版封包（`head{clientID, transactionID, userAgent, appid}` 信封 + `appid/clientid/transactionid` headers + `resourceType: Ct|EzTravel` 雙來源合併取價），舊 payload 會收到 `400405 請求參數無效`
 - **不需 cookies**：API 不驗 cookies，移除舊的「F12 抓 credentials.py」流程（`credentials.py` 已完全棄用）

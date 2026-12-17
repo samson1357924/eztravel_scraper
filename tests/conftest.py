@@ -72,6 +72,11 @@ _now = datetime.now()
 FUTURE = (_now + timedelta(days=30)).strftime('%Y-%m-%d')
 FUTURE2 = (_now + timedelta(days=31)).strftime('%Y-%m-%d')
 
+# Even explicit production settings must not select a real config or ledger
+# during collection, direct offline test runs or their subprocesses.
+for _key in ('EZTRAVEL_REQUIRE_JSON', 'EZTRAVEL_REQUIRE_LEGACY', 'EZTRAVEL_DATA_DIR'):
+    os.environ.pop(_key, None)
+
 fake_config = types.ModuleType('config')
 fake_config.LINE_CHANNEL_ACCESS_TOKEN = ''
 fake_config.LINE_USER_ID = ''

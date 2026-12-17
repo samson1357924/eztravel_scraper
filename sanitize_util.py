@@ -43,7 +43,11 @@
    U+180E、U+FE00-U+FE0F、U+FEFF）以空白取代；保留 LF（\\n），因多行
    通知內文需要換行。
 
-config 無法 import 時（例如 config.py 語法錯誤），退回不依賴 config
+CLI 啟動時由 startup_config() 選擇腳本同目錄的 config.json 或舊版 config.py。
+選擇 JSON 後，脫敏、通知與熱重載均使用同一個來源；即使 JSON 不可讀也不執行
+Python 設定檔。驗證失敗時，僅脫敏允許退回上次成功的不可變快照。
+
+舊版 config 無法 import 時（例如 config.py 語法錯誤），退回不依賴 config
 內容的樣式遮蔽（第 2、4 層），確保脫敏自身不會因設定檔損毀而整個
 失效；import 失敗結果會以設定檔的 (path, st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns) 為鍵快取，
 檔案未變時不重複執行損毀的 config.py，檔案變更或無 spec 時才重試
@@ -135,6 +139,118 @@ _last_good_config_module = None
 CONFIG_MAX_BYTES = 1024 * 1024
 
 
+# JSON 一旦選定即固定來源，包括首次讀取失敗；快照和版本一併替換。
+REQUIRE_JSON_ENV = 'EZTRAVEL_REQUIRE_JSON'
+REQUIRE_LEGACY_ENV = 'EZTRAVEL_REQUIRE_LEGACY'
+_legacy_json_path = None
+_legacy_changed = False
+SOURCE_CHANGED_MESSAGE = 'config.json 來源與原設定不符或無法確認，請確認設定後重新啟動'
+_json_path = None
+_json_snapshot = (None, None)
+
+
+class JsonConfigError(ValueError):
+    """CLI 可安全顯示的 JSON 設定錯誤。"""
+
+
+def using_json_config():
+    return _json_path is not None
+
+
+def using_legacy_config():
+    return _legacy_json_path is not None
+
+
+def _json_present(path):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except (Exception, SystemExit):
+        # 斷鏈或無法確認是否存在時亦不能降級。
+        return True
+    return True
+
+
+def config_source_changed(*, child_reported=False):
+    """舊版 CLI 或子行程一旦發現 JSON 就停止讀取與發送，須重啟才能切換。"""
+    global _legacy_changed
+    if using_legacy_config() and (child_reported or _json_present(_legacy_json_path)):
+        _legacy_changed = True
+    return _legacy_changed
+
+
+def startup_config(script_file):
+    """CLI 入口優先採用腳本同目錄的 JSON。只有確定不存在時才 import 舊設定。"""
+    global _json_path, _legacy_json_path, _legacy_changed
+    if using_json_config():
+        return default_config()
+
+    require_json = os.environ.get(REQUIRE_JSON_ENV) == '1'
+    require_legacy = os.environ.get(REQUIRE_LEGACY_ENV) == '1'
+    module = sys.modules.get('config')
+    # 明確注入的記憶體模組（離線測試）不探查使用者的真實設定檔。
+    injected = (isinstance(module, types.ModuleType)
+                and not vars(module).get('__file__') and vars(module).get('__spec__') is None)
+    if not using_legacy_config() and (require_json or require_legacy or not injected):
+        path = os.path.join(os.path.dirname(os.path.realpath(script_file)), 'config.json')
+        if not require_legacy and (require_json or _json_present(path)):
+            _json_path = path
+            return default_config()
+        _legacy_json_path = path
+        _legacy_changed = require_legacy and require_json  # 互斥的子行程要求一律拒絕。
+
+    config = default_config()
+    pin_loaded_config()
+    if not injected:
+        print('警告：config.py 已棄用，請遷移至 config.json', file=sys.stderr)
+    return config
+
+
+def default_config():
+    """重新確認 JSON 快照；舊版沿用 import 快取，避免重複執行 config.py。"""
+    global _json_snapshot, _last_good_config_module
+    if not using_json_config():
+        if config_source_changed():
+            raise JsonConfigError(SOURCE_CHANGED_MESSAGE)
+        import config
+        return config
+
+    try:
+        # 過渡期舊版 CLI 仍可在沒有 settings_loader 的環境執行。
+        import settings_loader
+    except (Exception, SystemExit):
+        raise JsonConfigError('config.json 無法載入，請確認 settings_loader.py') from None
+    try:
+        version = settings_loader.private_json_version(_json_path)
+        previous, snapshot = _json_snapshot
+        if version != previous:
+            snapshot = settings_loader.load_private_json(_json_path, version)
+            _json_snapshot = (version, snapshot)
+            _last_good_config_module = snapshot
+        return snapshot
+    except settings_loader.SettingsError as exc:
+        # SettingsError 只含固定說明、欄位名稱與行欄位置。
+        message = str(exc)
+        if not message.startswith('config.json'):
+            message = f'config.json 格式錯誤：{message}'
+        raise JsonConfigError(message) from None
+    except (Exception, SystemExit):
+        raise JsonConfigError('config.json 無法載入，請確認格式與權限') from None
+
+
+def _json_permission_check(expected_version=None):
+    """每次送出前重查擁有者、權限、連結數和版本；不在閘門內切換快照。"""
+    try:
+        import settings_loader
+        live = settings_loader.private_json_version(_json_path)
+    except (Exception, SystemExit):
+        return True, '警告：config.json 無法確認檔案或權限，請檢查檔案並執行 chmod 600 config.json'
+    if live != config_version() or (expected_version is not None and live != expected_version):
+        return True, '警告：config.json 已變更或無法確認版本，請確認檔案後再試'
+    return False, None
+
+
 def _module_origin(module):
     """Resolve a module's file origin.
 
@@ -202,6 +318,8 @@ def _exec_config_snapshot(path, spec, install):
         key2 = (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns, st2.st_ctime_ns)
         if key1 != key2 or len(data) != st1.st_size:
             raise OSError('config changed during read')
+    if config_source_changed():
+        raise JsonConfigError(SOURCE_CHANGED_MESSAGE)
     code = compile(data, path, 'exec', flags=0, dont_inherit=True)
     if spec is not None:
         fresh = importlib.util.module_from_spec(spec)
@@ -242,6 +360,8 @@ def pin_loaded_config():
     global _config_ok_key, _config_reload_fail_key, _config_origin, _config_origin_module
     global _last_good_config_module
     try:
+        if using_json_config():
+            return
         module = sys.modules.get('config')
         if module is None:
             return
@@ -278,13 +398,17 @@ def _atomic_reload_config(module, key):
 
 
 def get_config():
-    """回傳目前 config 模組（檔案鍵變更或首次見到該鍵時 atomic reload），
+    """回傳目前 JSON 快照或舊版 config 模組（檔案鍵變更時重新載入），
     reload 失敗、已知真實檔案刪除／不可讀／stat 失敗或無法取得時回傳 None。
     config 頂層 SystemExit（含 sys.exit）視為載入失敗回 None、不逸出；
     KeyboardInterrupt 仍向上拋。"""
     global _config_ok_key, _config_reload_fail_key, _config_origin, _config_origin_module
     global _config_fail_key
     try:
+        if using_json_config():
+            return default_config()
+        if config_source_changed():
+            return None
         if 'config' not in sys.modules:
             return _load_config()
         module = sys.modules['config']
@@ -376,6 +500,8 @@ def _config_permission_check():
     向上拋。合規權限（如 0600）或完全無真實檔案路徑可查時放行。原生 Windows 的
     st_mode 慣例通常帶 group/other 位元，使此檢查恆阻斷通知（chmod 600 無效），
     須用 WSL/Linux。"""
+    if config_source_changed():
+        return True, f'警告：{SOURCE_CHANGED_MESSAGE}'
     try:
         module = sys.modules.get('config')
         origin = _module_origin(module)
@@ -421,11 +547,15 @@ def _config_permission_check():
 def config_version():
     """回傳目前已釘選/載入成功的真實 config 檔案版本鍵（stat key tuple），
     無真實檔案版本時回傳 None（例如 fake in-memory module 測試路徑）。"""
+    if using_json_config():
+        return _json_snapshot[0]
     return _config_ok_key
 
 
 def config_permission_warning():
-    """設定檔權限過寬（mode & 0o077）時回傳警告字串，否則 None。"""
+    """設定檔權限過寬或 JSON 來源無法確認時回傳警告字串，否則 None。"""
+    if using_json_config():
+        return _json_permission_check()[1]
     return _config_permission_check()[1]
 
 
@@ -437,6 +567,8 @@ def config_permission_blocked(expected_version=None):
     一致（且可即時確認）；版本不一致/無法確認（原子替換、輪替、刪除、不可讀、reload
     造成版本漂移）時 fail-closed 阻斷未開始的發送。與 config_permission_warning()
     共用同一權限解析，警告字串一致。"""
+    if using_json_config():
+        return _json_permission_check(expected_version)
     blocked, warning = _config_permission_check()
     if blocked:
         return blocked, warning
@@ -459,7 +591,9 @@ def _load_config():
     global _config_fail_key, _config_ok_key, _config_reload_fail_key
     global _config_origin, _config_origin_module
     try:
-        if 'config' in sys.modules:
+        if config_source_changed():
+            return None
+        if using_json_config() or 'config' in sys.modules:
             # 含 None（模擬 import 失敗）與 fake module：沿用 get_config 的成功路徑語意
             return get_config()
         try:

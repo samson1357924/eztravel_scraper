@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""階段一設定載入器：由 ``config.json`` 或 ``config.py`` 讀出 ``Settings``。
+"""由 ``config.json`` 或 ``config.py`` 讀出不可變的 ``Settings``。
 
-本模組（N5／#8 W6 階段一）為純新增、尚未接線：現行主路徑
-（``scraper.py``／``run_schedule.py``）不 import 本模組，仍以原生
-``import config`` 載入，CLI 行為不變；接線留待後續階段（W8）。
+CLI 經 ``sanitize_util.startup_config`` 選取來源。JSON 模式使用
+``private_json_version`` 與 ``load_private_json``，只接受目前使用者
+擁有、僅限本人讀寫的單一連結一般檔案，且不會退回 Python。舊版
+``config.py`` 的相容 import 僅存在於 CLI，遷移工具不執行原檔。
 
 刻意只用標準函式庫、不引入 Pydantic 等新依賴：避免 lock 檔案變更，
 且現行 runtime 依賴面維持不變；待 FastAPI 階段再評估遷移至 Pydantic
@@ -12,7 +13,7 @@
 載入優先序（``load_settings``）：同目錄 ``config.json`` 存在時一律
 解析 JSON（損壞不回退 config.py，避免讀到非預期設定）；否則以 AST
 萃取 ``config.py`` 頂層字面量指派，絕不 exec／import 原檔；兩者皆無
-時 raise ``SettingsError``。本載入器為接線前置嚴格邊界：數值下界
+時 raise ``SettingsError``。本載入器驗證數值下界
 ``TARGET_PRICE >= 0``／``REQUEST_DELAY_SECONDS >= 0``／
 ``SCHEDULE_INTERVAL_MINUTES >= 1``（見 ``_validate_and_normalize``）、
 設定檔以 fd 開啟、fstat 驗證為 regular file，並以
@@ -25,15 +26,13 @@
 順序、機密 strip／佔位符處理等）；``TARGET_PRICE`` 亦然——舊版
 的 0（或 ≤0／bool）僅警告、仍作門檻，``None`` 經 ``float()``
 為致命設定錯誤，而本載入器與領域模型以 ``None`` 表示未設定，
-主要單位→``Money`` 換算屬 W8 接線；接線（W8）時須在單一正規化
-出處套用，本載入器刻意較嚴格（拒絕 str／bool 數值），寬鬆的
-舊設定可能無法載入／遷移。權限面：本載入器不強制檔案 mode。
+CLI 另檢查必要欄位。本載入器刻意較嚴格（拒絕 str／bool 數值），
+寬鬆的舊設定可能無法載入／遷移。供遷移的 ``load_settings`` 不強制檔案 mode。
 遷移寫出權限在 POSIX 上保證 0600（``tempfile.mkstemp``＋
 ``os.fchmod``）；原生 Windows 無 POSIX mode 與 ``os.fchmod``，
 權限由父目錄 ACL 決定，0600 不保證（``mkstemp`` 的 POSIX mode
 bits 在 Windows 被忽略）；手建 ``config.json`` 可能為 0644。
-W8 接線前須將現行以 ``config.py`` 為對象的權限閘擴及
-``config.json``。
+CLI 使用 JSON 時請在支援 POSIX 權限的平台執行 ``chmod 600 config.json``。
 """
 
 import ast
@@ -56,6 +55,8 @@ __all__ = [
     'SETTINGS_FIELDS',
     'CONFIG_MAX_BYTES',
     'load_settings',
+    'private_json_version',
+    'load_private_json',
     'extract_config_literals',
     'convert_config_py_to_json',
 ]
@@ -118,14 +119,32 @@ class SettingsError(ValueError):
     """設定載入／遷移失敗（訊息只含欄位名與期望型別，不回顯值）。"""
 
 
-def _read_config_bytes(path, kind):
+def _private_version(path, st):
+    if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+            or not hasattr(os, 'geteuid') or st.st_uid != os.geteuid()
+            or stat.S_IMODE(st.st_mode) not in (0o400, 0o600)):
+        raise SettingsError('config.json 須為本人擁有的非連結一般檔案，請確認權限（chmod 600 config.json）')
+    if st.st_size > CONFIG_MAX_BYTES:
+        raise SettingsError('config.json 超過大小上限')
+    return (path, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def private_json_version(path):
+    """檢查 CLI 的 JSON 來源，回傳供檔案快照和通知閘門核對的版本鍵。"""
+    try:
+        return _private_version(path, os.lstat(path))
+    except OSError:
+        raise SettingsError('config.json 無法讀取') from None
+
+
+def _read_config_bytes(path, kind, *, expected_version=None):
     """以 fd 讀取設定檔原始位元組並封頂大小（``kind`` 為顯示用檔名）。
 
     以 ``O_RDONLY|O_CLOEXEC|O_NONBLOCK|O_BINARY`` 開啟（缺旗標者以
     0 補齊，保證不被 FIFO 開啟阻塞；``O_BINARY`` 在 Windows 避免
     CRLF 翻譯、POSIX 缺此旗標時以 0 補齊），``fstat`` 驗證為
-    regular file（symlink
-    指向 regular file 仍允許，裝置／FIFO／目錄拒絕），``st_size``
+    regular file（CLI 傳入 expected_version 時禁止連結，並於讀取前後
+    檢查權限和版本；遷移仍允許 symlink 指向 regular file），``st_size``
     超過 ``CONFIG_MAX_BYTES`` 先行拒絕；實際讀取再以總量
     ``CONFIG_MAX_BYTES + 1`` 封頂（關閉 stat 後 TOCTOU 增長窗口），
     任一超限 raise ``SettingsError(f'{kind} 超過大小上限')``。
@@ -142,10 +161,16 @@ def _read_config_bytes(path, kind):
         | getattr(os, 'O_CLOEXEC', 0)
         | getattr(os, 'O_NONBLOCK', 0)
     )
+    if expected_version is not None:
+        if not hasattr(os, 'O_NOFOLLOW'):
+            raise SettingsError('config.json 無法確認檔案安全性')
+        flags |= os.O_NOFOLLOW
     fd = None
     try:
         fd = os.open(path, flags)
         file_stat = os.fstat(fd)
+        if expected_version is not None and _private_version(path, file_stat) != expected_version:
+            raise SettingsError('config.json 讀取期間已變更')
         if not stat.S_ISREG(file_stat.st_mode):
             raise SettingsError(f'{kind} 無法讀取') from None
         if file_stat.st_size > CONFIG_MAX_BYTES:
@@ -163,6 +188,9 @@ def _read_config_bytes(path, kind):
             total += len(chunk)
             if total > CONFIG_MAX_BYTES:
                 raise SettingsError(f'{kind} 超過大小上限')
+        if expected_version is not None and (
+                total != file_stat.st_size or _private_version(path, os.fstat(fd)) != expected_version):
+            raise SettingsError('config.json 讀取期間已變更')
         return b''.join(chunks)
     except SettingsError:
         raise
@@ -178,14 +206,14 @@ def _read_config_bytes(path, kind):
                 pass
 
 
-def _read_config_text(path, kind):
+def _read_config_text(path, kind, *, expected_version=None):
     """讀取設定檔並以 ``utf-8-sig`` 解碼為文字（BOM 剝除）。
 
     位元組讀取／大小封頂見 ``_read_config_bytes``；解碼失敗
     （非 UTF-8 位元組、MemoryError 等）一律
     ``SettingsError(f'{kind} 無法讀取') from None``。
     """
-    raw = _read_config_bytes(path, kind)
+    raw = _read_config_bytes(path, kind, expected_version=expected_version)
     try:
         return raw.decode('utf-8-sig')
     except (UnicodeDecodeError, MemoryError):
@@ -262,7 +290,7 @@ def _validate_and_normalize(raw):
     binary float 語意（此 Decimal 精確、float 二進位近似的非對稱
     為刻意設計，見各數值欄位分支）。
 
-    本載入器為接線前置嚴格邊界（對齊領域模型 ``TaskConfig`` 下界）：
+    本載入器的驗證下界為（對齊領域模型 ``TaskConfig`` 下界）：
     ``TARGET_PRICE >= 0``、``REQUEST_DELAY_SECONDS >= 0``、
     ``SCHEDULE_INTERVAL_MINUTES >= 1``，違反同樣走 ``_fail`` 只列
     欄位名。所有字串（含 ``RESOURCE_TYPES`` 元素）另拒絕 lone
@@ -598,8 +626,19 @@ def _reject_json_constant(value):
     raise SettingsError('config.json 含非標準 JSON 常數')
 
 
-def _load_json_raw(path):
-    text = _read_config_text(path, 'config.json')
+def load_private_json(path, expected_version):
+    """只載入已確認權限的 JSON 快照，連同解析期間的檔案替換亦拒絕。"""
+    if expected_version is None:
+        raise SettingsError('config.json 無法確認版本')
+    raw = _load_json_raw(path, expected_version=expected_version)
+    settings = Settings(**raw, source='json')
+    if private_json_version(path) != expected_version:
+        raise SettingsError('config.json 讀取期間已變更')
+    return settings
+
+
+def _load_json_raw(path, *, expected_version=None):
+    text = _read_config_text(path, 'config.json', expected_version=expected_version)
     try:
         data = json.loads(
             text,

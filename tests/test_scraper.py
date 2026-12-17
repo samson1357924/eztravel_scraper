@@ -34,6 +34,8 @@ if _TESTS_DIR not in sys.path:
     sys.path.insert(0, _TESTS_DIR)
 if 'config' not in sys.modules:
     import conftest  # noqa: F401,E402
+from cli_fixture import child_root  # noqa: E402
+
 fake_config = sys.modules['config']
 
 import scraper  # noqa: E402
@@ -2176,7 +2178,7 @@ print('after_change', len(open(counter_path, encoding='utf-8').read().splitlines
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script.replace('__COUNTER_REPR__', repr(counter_path)))
     r = subprocess.run([sys.executable, script_path],
-                       cwd=tmp, env={**os.environ, 'PYTHONPATH': ROOT},
+                       cwd=tmp, env={**os.environ, 'PYTHONPATH': child_root()},
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     assert 'after3 1' in r.stdout
@@ -2471,7 +2473,7 @@ def test_config_nan_target_price_exits():
     with open(os.path.join(tmp, 'config.py'), 'w', encoding='utf-8') as f:
         f.write("TARGET_PRICE = float('nan')\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n")
     r = subprocess.run([sys.executable, '-c', 'import scraper'],
-                       cwd=tmp, env={**os.environ, 'PYTHONPATH': ROOT},
+                       cwd=tmp, env={**os.environ, 'PYTHONPATH': child_root()},
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 1
     assert 'TARGET_PRICE' in (r.stdout + r.stderr)
@@ -2522,7 +2524,7 @@ def test_target_price_bad_value_not_leaked():
     with open(os.path.join(tmp, 'config.py'), 'w', encoding='utf-8') as f:
         f.write("TARGET_PRICE = 'mysecret_target_value_xyz'\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n")
     r = subprocess.run([sys.executable, '-c', 'import scraper'],
-                       cwd=tmp, env={**os.environ, 'PYTHONPATH': ROOT},
+                       cwd=tmp, env={**os.environ, 'PYTHONPATH': child_root()},
                        capture_output=True, text=True, timeout=30)
     out = r.stdout + r.stderr
     assert r.returncode == 1
@@ -3089,7 +3091,7 @@ def _subprocess_import_scraper(config_text, script, env_overrides=None):
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(tmp, 'config.py'), 'w', encoding='utf-8') as f:
             f.write(config_text)
-        env = {**os.environ, 'PYTHONPATH': ROOT}
+        env = {**os.environ, 'PYTHONPATH': child_root()}
         for _key, _value in (env_overrides or {}).items():
             if _value is None:
                 env.pop(_key, None)
@@ -4342,7 +4344,7 @@ print('SANITIZED', sanitize_util.sanitize('leaked ' + __TOKEN_B__ + ' end'))
     script = (script.replace('__TOKEN_A__', repr(token_a))
                     .replace('__TOKEN_B_CFG__', repr(cfg_text(token_b)))
                     .replace('__TOKEN_B__', repr(token_b)))
-    _env = {**os.environ, 'PYTHONPATH': ROOT}
+    _env = {**os.environ, 'PYTHONPATH': child_root()}
     _env.pop('PYTHONDONTWRITEBYTECODE', None)
     _env.pop('PYTHONPYCACHEPREFIX', None)
     r = subprocess.run([sys.executable, '-c', script], cwd=tmp,
@@ -6261,7 +6263,7 @@ print('DONE')
     script_path = os.path.join(tmp, 'run_systemexit_reload.py')
     with open(script_path, 'w', encoding='utf-8') as f:
         f.write(script)
-    env = {**os.environ, 'PYTHONPATH': f"{tmp}:{ROOT}"}
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((tmp, child_root()))}
     env.pop('PYTHONDONTWRITEBYTECODE', None)
     env.pop('PYTHONPYCACHEPREFIX', None)
     r = subprocess.run([sys.executable, script_path], cwd=tmp, env=env,
@@ -6373,7 +6375,7 @@ def test_scraper_permission_warning_on_stderr_subprocess():
         f.write("TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n")
     os.chmod(cfg_path, 0o644)
     r = subprocess.run([sys.executable, '-c', 'import scraper\nprint("imported-ok")'],
-                       cwd=tmp, env={**os.environ, 'PYTHONPATH': ROOT},
+                       cwd=tmp, env={**os.environ, 'PYTHONPATH': child_root()},
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     assert 'imported-ok' in r.stdout

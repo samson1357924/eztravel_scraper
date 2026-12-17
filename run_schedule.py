@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 
 import schedule
 
+import cli_policy
 import notification_util
 import sanitize_util
 from sanitize_util import sanitize_truncated, config_permission_warning
@@ -32,26 +33,9 @@ def _interval_floor_minutes():
     return 1 if os.environ.get('EZTRAVEL_ALLOW_SHORT_INTERVAL') == '1' else 5
 
 
-def _delay_floor_seconds():
-    """N3 地板：0.3 秒；僅 EZTRAVEL_ALLOW_SHORT_DELAY 精確 '1' 時放寬為 0。
-    PR #29 hot-reload 合併時，快照 timeout 推導須呼叫本 helper（勿恢復舊硬編 0.0）。"""
-    return 0.0 if os.environ.get('EZTRAVEL_ALLOW_SHORT_DELAY') == '1' else 0.3
-
-
-def _normalize_request_delay_seconds(raw, default=0.7):
-    """鏡像 scraper 的 REQUEST_DELAY 有效化（兩處同步）：非數字/非有限→default，套 N3 地板，>60 夾 60。
-    scraper.py 正規化區與本模組 timeout 推導共用此語意；PR #29 合併時快照 timeout 路徑也須沿用。"""
-    try:
-        delay = float(raw)
-        delay = delay if math.isfinite(delay) else default
-    except (TypeError, ValueError, OverflowError):
-        delay = default
-    return min(60.0, max(_delay_floor_seconds(), delay))
-
-
 def _validate_schedule_interval(raw):
     """驗證排程間隔（分鐘）：bool 拋 TypeError（先於 int）、max(_interval_floor_minutes(), int(raw))、datetime+timedelta 預驗證溢位；成功回傳 interval。
-    本函式不吞任何例外（含 KeyboardInterrupt），由呼叫端決定 fallback：啟動端失敗回退 60 分鐘、
+    本函式不吞任何例外（含 KeyboardInterrupt），由呼叫端決定 fallback：啟動端僅舊版 config.py 失敗回退 60 分鐘、
     熱重排端（_interval_from_snapshot）失敗轉為 None 維持目前間隔。"""
     if isinstance(raw, bool):
         raise TypeError('SCHEDULE_INTERVAL_MINUTES 不接受 bool 值')
@@ -60,19 +44,26 @@ def _validate_schedule_interval(raw):
     return interval
 
 
+EXIT_CONFIG_ERROR = 1
 INTERVAL_MINUTES = 60
 try:
-    import config
-    sanitize_util.pin_loaded_config()
+    config = sanitize_util.startup_config(__file__)
     INTERVAL_MINUTES = _validate_schedule_interval(getattr(config, 'SCHEDULE_INTERVAL_MINUTES', 60))
-except SystemExit as e:
-    # config 頂層 sys.exit：比照其他載入失敗只印類別名警告並以預設值繼續
-    # （不印 e.code，避免 sys.exit(字串) 的敏感值進 stderr）；KeyboardInterrupt 不受影響
+except (Exception, SystemExit) as e:
+    if sanitize_util.config_source_changed():
+        print(sanitize_util.SOURCE_CHANGED_MESSAGE, file=sys.stderr)
+        sys.exit(EXIT_CONFIG_ERROR)
+    if sanitize_util.using_json_config():
+        if isinstance(e, sanitize_util.JsonConfigError):
+            print(e, file=sys.stderr)
+        else:
+            print("config.json 格式錯誤: SCHEDULE_INTERVAL_MINUTES 超出可排程範圍", file=sys.stderr)
+        sys.exit(EXIT_CONFIG_ERROR)
+    # 舊版 config.py 載入錯誤（含 sys.exit）沿用預設值，只印類別名以免外洩敏感資訊。
     print(f"警告：讀取 config.py 的 SCHEDULE_INTERVAL_MINUTES 失敗（{e.__class__.__name__}），改用預設 {INTERVAL_MINUTES} 分鐘",
           file=sys.stderr)
-except Exception as e:
-    print(f"警告：讀取 config.py 的 SCHEDULE_INTERVAL_MINUTES 失敗（{e.__class__.__name__}），改用預設 {INTERVAL_MINUTES} 分鐘",
-          file=sys.stderr)
+
+_config_name = 'config.json' if sanitize_util.using_json_config() else 'config.py'
 
 # 設定檔權限過寬時提醒（啟動時僅警告、不退出；實際發送時由 notify_failure fail-closed 阻斷）
 if _perm_warning := config_permission_warning():
@@ -148,7 +139,6 @@ NOTIFY_HTTP_DETAIL_ENV_VAR = 'EZTRAVEL_NOTIFY_HTTP_DETAIL'
 
 # scraper CLI exit codes 鏡像：must mirror scraper.py（scheduler 不得 import scraper），改值須兩處同步。
 EXIT_OK = 0
-EXIT_CONFIG_ERROR = 1
 EXIT_TOTAL_FAILURE_ALERTED = 2
 EXIT_TOTAL_FAILURE_UNALERTED = 3
 EXIT_CHEAP_UNDELIVERED = 4
@@ -179,13 +169,13 @@ def _extract_stop_reason(stderr_text):
     return last_reason
 
 
-_CONFIG_SNAPSHOT_UNSET = object()  # 區分「未傳快照」（走原 import config 路徑）與「傳入 None」（快照失敗）
+_CONFIG_SNAPSHOT_UNSET = object()  # 區分「未傳快照」（讀取啟動時選定的來源）與「傳入 None」（快照失敗）
 
 
 def _compute_job_timeout_seconds_with_status(config_snapshot=_CONFIG_SNAPSHOT_UNSET):
     """依 config 計算單次執行的逾時上限：max(600, int(days_capped × 資源數 ×（60s 請求預算 + 有效間隔）) + 300 + ceil(days_capped/20) × per_batch_budget + per_batch_budget)。
     請求預算 60 = 2×scraper.API_TIMEOUT（30）：requests timeout 分別作用於 connect/read 階段。
-    有效間隔／來源數須鏡像 scraper 的實際有效值（見下方邏輯）；+300s base buffer 保留，涵蓋查詢結束後的基本通知餘裕。
+    有效間隔／來源數與 scraper 共用 cli_policy；+300s base buffer 保留，涵蓋查詢結束後的基本通知餘裕。
     + 一次健康告警（部分失敗/落盤失敗等）預算 per_batch_budget（未啟用任何管道時 per_batch_budget 為 0，不加無謂時間）。
     Notify budget = ceil(days/20) batches × per_batch_budget（已啟用管道才計入）：
     LINE 20（2×10s connect/read）、Telegram 20（2×10s connect/read）、Email 120（4 stages × 30s SMTP：connect/starttls/login/send）。
@@ -198,7 +188,7 @@ def _compute_job_timeout_seconds_with_status(config_snapshot=_CONFIG_SNAPSHOT_UN
     此公式是估算與強制終止上限，非 wall-clock 保證：requests timeouts are per-phase（connect/read 分別計時），
     且通知字元上限可讓實際批數多於 ceil(days/20)（20 筆/批假設），實際耗時可能超出估算。config 或日期無法解析時退回 600。
     快照語意（N2 熱重載）：傳入 config_snapshot 時以該快照純推導（不經 import config，利於測試）；
-    未傳參數時維持原「import config」路徑（啟動常數 JOB_TIMEOUT_SECONDS 與既有呼叫相容）；
+    未傳參數時讀取啟動時選定的來源（啟動常數 JOB_TIMEOUT_SECONDS 與既有呼叫相容）；
     傳入 None 時本純函式仍退回 600（相容既有直接呼叫，警告由取快照的呼叫端負責，本函式不記 log）；
     但 _resolve_job_timeout_seconds 於快照失敗時不呼叫本函式，改沿用 last-good 逾時（見該函式）。
     成功旗標（F2）：回傳 (seconds, ok)——合法推導（含合法算出 600）ok=True；日期解析失敗、反向日期
@@ -208,7 +198,7 @@ def _compute_job_timeout_seconds_with_status(config_snapshot=_CONFIG_SNAPSHOT_UN
     對外相容包裝 _compute_job_timeout_seconds 僅回傳 seconds（行為不變）。"""
     try:
         if config_snapshot is _CONFIG_SNAPSHOT_UNSET:
-            import config
+            config = sanitize_util.default_config()
         elif config_snapshot is None:
             return 600, False
         else:
@@ -220,38 +210,10 @@ def _compute_job_timeout_seconds_with_status(config_snapshot=_CONFIG_SNAPSHOT_UN
             # 使 _resolve 沿用 last-good 而不被污染；同日（end == start）仍為合法 1 天推導。
             return 600, False
         days = max((end - start).days + 1, 1)
-        resource_types = getattr(config, 'RESOURCE_TYPES', ['Ct', 'EzTravel'])
-        # 鏡像 scraper 的 RESOURCE_TYPES 有效化：非清單／空清單 → 預設 2 種；
-        # 僅保留 str 項目、strip 後符合 ^[A-Za-z]+$ 者、保序去重；無合法項目 → 預設 2 種
-        # （scraper 另以 N3 白名單拒絕非 Ct/EzTravel 項目並 exit 1；此處仍依格式
-        # 有效化計數，逾時估算為保守高估，子行程會即刻以 exit 1 結束）
-        n_rt = 2
-        if isinstance(resource_types, (list, tuple)) and resource_types:
-            _cleaned = []
-            _seen = set()
-            for _rt in resource_types:
-                if not isinstance(_rt, str):
-                    continue
-                try:
-                    _rt_cleaned = _rt.strip()
-                except Exception:
-                    continue
-                if not _rt_cleaned or not re.fullmatch(r'[A-Za-z]+', _rt_cleaned):
-                    continue
-                if _rt_cleaned not in _seen:
-                    _seen.add(_rt_cleaned)
-                    _cleaned.append(_rt_cleaned)
-            if _cleaned:
-                n_rt = len(_cleaned)
-        # 鏡像 scraper 的 REQUEST_DELAY 有效化（兩處同步）：非數字／非有限值 → 0.7，
-        # N3 地板 0.3（僅 EZTRAVEL_ALLOW_SHORT_DELAY 精確 '1' 時維持原 0 下限），超過 60 → 60。
-        # getattr 亦納入欄位級保護：屬性讀取拋 TypeError/ValueError/OverflowError 時僅 delay 回退 0.7，
-        # 不得讓外層退回整輪 600 秒 timeout（與 base/scraper 一致）。共用 helper：_normalize_request_delay_seconds()。
-        try:
-            _delay_raw = getattr(config, 'REQUEST_DELAY_SECONDS', 0.7)
-        except (TypeError, ValueError, OverflowError):
-            _delay_raw = 0.7
-        delay = _normalize_request_delay_seconds(_delay_raw)
+        raw_types = getattr(config, 'RESOURCE_TYPES', cli_policy.DEFAULT_RESOURCE_TYPES)
+        resource_types, _ = cli_policy.normalize_resource_types(raw_types)
+        n_rt = len(resource_types)
+        delay, _ = cli_policy.request_delay_seconds(config)
         override = os.environ.get('EZTRAVEL_ALLOW_LONG_RANGE') == '1'
         days = min(days, 400 if override else 62)  # 與 scraper 的 62 天上限（override 時 400 天硬上限）對齊
         # Notify budget：與 scraper／adapter 共用存在性＋佔位符語意（不做格式驗證）；
@@ -318,11 +280,11 @@ def _resolve_job_timeout_seconds():
     except BaseException:
         snapshot = None
     if snapshot is None:
-        _safe_warn(f"無法取得 config.py 快照，本次執行逾時沿用上一次成功推導值 {_LAST_GOOD_JOB_TIMEOUT_SECONDS} 秒")
+        _safe_warn(f"無法取得 {_config_name} 快照，本次執行逾時沿用上一次成功推導值 {_LAST_GOOD_JOB_TIMEOUT_SECONDS} 秒")
         return _LAST_GOOD_JOB_TIMEOUT_SECONDS
     timeout_seconds, ok = _compute_job_timeout_seconds_with_status(snapshot)
     if not ok:
-        _safe_warn(f"無法依 config.py 快照推導本次逾時，本次執行逾時沿用上一次成功推導值 {_LAST_GOOD_JOB_TIMEOUT_SECONDS} 秒")
+        _safe_warn(f"無法依 {_config_name} 快照推導本次逾時，本次執行逾時沿用上一次成功推導值 {_LAST_GOOD_JOB_TIMEOUT_SECONDS} 秒")
         return _LAST_GOOD_JOB_TIMEOUT_SECONDS
     _LAST_GOOD_JOB_TIMEOUT_SECONDS = timeout_seconds
     return timeout_seconds
@@ -515,13 +477,13 @@ def _maybe_reschedule(current_interval, scheduled_job=None, *, scheduler=None, j
     if snapshot is None:
         _warn_reschedule_suppressed(
             'snapshot',
-            f"無法取得 config.py 快照，維持目前排程間隔 {current_interval} 分鐘不重排（持續失敗期間不再重複警告）")
+            f"無法取得 {_config_name} 快照，維持目前排程間隔 {current_interval} 分鐘不重排（持續失敗期間不再重複警告）")
         return current_interval, scheduled_job
     new_interval = _interval_from_snapshot(snapshot)
     if new_interval is None:
         _warn_reschedule_suppressed(
             'invalid',
-            f"無法取得 config.py 快照間隔值，維持目前排程間隔 {current_interval} 分鐘不重排（持續失敗期間不再重複警告）")
+            f"無法取得 {_config_name} 快照間隔值，維持目前排程間隔 {current_interval} 分鐘不重排（持續失敗期間不再重複警告）")
         return current_interval, scheduled_job
     # cleanup 已成功（本函式最先執行且未拋錯）且已取得合法間隔：此時才重置警告抑制狀態，
     # 並置於同間隔早退之前（快照恢復成功不再重複警告，下次失敗可重新警告）。
@@ -759,7 +721,7 @@ def notify_failure(job_name, detail):
             event_sink=_event_sink)
 
         if result.config_unavailable and not _perm_blocked:
-            logger.error('無法讀取 config.py，警報管道可能已癱瘓，請人工檢查排程 log')
+            logger.error(f'無法讀取 {_config_name}，警報管道可能已癱瘓，請人工檢查排程 log')
             return
 
         if result.any_sent:
@@ -800,6 +762,9 @@ def _log_and_notify_system_error(job_name, exc):
 def run_script(script_name, job_name, timeout_seconds=None):
     # timeout_seconds 未傳時於啟動前以 _resolve_job_timeout_seconds 以快照重算；
     # job() 會在執行前重算並傳入。本次值在此固定，執行中 config 變更不追溯至本輪。
+    if sanitize_util.config_source_changed():
+        logger.error(sanitize_util.SOURCE_CHANGED_MESSAGE)
+        return EXIT_CONFIG_ERROR
     if timeout_seconds is None:
         timeout_seconds = _resolve_job_timeout_seconds()
     logger.info(f"⏳ 正在執行：{job_name}...")
@@ -809,6 +774,13 @@ def run_script(script_name, job_name, timeout_seconds=None):
         # send_notification_text 平時以 masked_body 印脫敏摘要供互動診斷，但
         # 其 stdout 在此被擷取並脫敏寫入 schedule_log.log，未知伺服器片段會
         # 存活於已知憑證遮蔽之外而落盤；設定此變數使其只印 HTTP 狀態碼。
+        child_env = {**os.environ, NOTIFY_HTTP_DETAIL_ENV_VAR: notification_util.HTTP_ERROR_DETAIL_STATUS}
+        if sanitize_util.using_json_config():
+            # 設定檔在排程期間被移除，子程序也不得改為執行 config.py。
+            child_env[sanitize_util.REQUIRE_JSON_ENV] = '1'
+        elif sanitize_util.using_legacy_config():
+            # 父程序檢查後才出現 JSON 時，子程序拒絕切換來源。
+            child_env[sanitize_util.REQUIRE_LEGACY_ENV] = '1'
         result = subprocess.run(
             [sys.executable, script_name],
             capture_output=True,
@@ -816,9 +788,15 @@ def run_script(script_name, job_name, timeout_seconds=None):
             encoding='utf-8',
             errors='replace',
             timeout=timeout_seconds,
-            env={**os.environ,
-                 NOTIFY_HTTP_DETAIL_ENV_VAR: notification_util.HTTP_ERROR_DETAIL_STATUS},
+            env=child_env,
         )
+
+        # 子程序啟動時才發現來源變更，也不能使用舊收件者發送失敗通知。
+        child_reported = (result.returncode == EXIT_CONFIG_ERROR
+                          and sanitize_util.SOURCE_CHANGED_MESSAGE in (result.stdout or '').splitlines())
+        if sanitize_util.config_source_changed(child_reported=child_reported):
+            logger.error(sanitize_util.SOURCE_CHANGED_MESSAGE)
+            return EXIT_CONFIG_ERROR
 
         finish_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
@@ -1100,6 +1078,9 @@ def main():
             # 跳過本輪 dispatch；KeyboardInterrupt 直接優雅退出（含 _warn 內 logger.error 拋 KI
             # 時於下方呼叫處攔截、比照既有 log+exit 模式轉 sys.exit(0)，不以 traceback 退出）。
             try:
+                if sanitize_util.config_source_changed():
+                    logger.error(sanitize_util.SOURCE_CHANGED_MESSAGE)
+                    return EXIT_CONFIG_ERROR
                 current_interval, scheduled_job = _maybe_reschedule(current_interval, scheduled_job)
             except KeyboardInterrupt:
                 logger.info("排程已停止（使用者中斷）")
