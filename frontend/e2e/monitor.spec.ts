@@ -100,6 +100,17 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   await fits();
   await page.getByRole("link", { name: "通知設定" }).click();
   await button("設定 LINE").click();
+  // On failed submission, forget both secrets but keep the operator's choice.
+  await page.route("**/api/v1/channels/line", route => route.abort(), { times: 1 });
+  const enabled = page.getByLabel("啟用通知");
+  await enabled.uncheck();
+  await page.getByLabel("LINE 存取權杖").fill("temporary-test-value");
+  await page.getByLabel("LINE 使用者 ID").fill("temporary-test-id");
+  await button("儲存設定").click();
+  await expect(page.getByLabel("LINE 存取權杖")).toHaveValue("");
+  await expect(page.getByLabel("LINE 使用者 ID")).toHaveValue("");
+  await expect(enabled).not.toBeChecked();
+  await enabled.check();
   await page.getByLabel("LINE 存取權杖").fill("offline-test-token");
   await page.getByLabel("LINE 使用者 ID").fill("offline-test-user");
   await button("儲存設定").click();

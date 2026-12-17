@@ -25,7 +25,7 @@ function ChannelSettings({ item }: { item: Channel }) {
       if (action === "test") return api.testChannel(channel)
       if (action === "toggle") return api.updateChannel(channel, !enabled)
       const form = new FormData(action)
-      action.reset()
+      action.querySelectorAll<HTMLInputElement>('input[type="password"]').forEach(input => { input.value = "" })
       const values = Object.fromEntries(Object.keys(fields[channel]).map(key => [key, String(form.get(key)).trim()]))
       return api.updateChannel(channel, form.has("enabled"), values)
     },
