@@ -137,6 +137,7 @@ jobs:
           python -m scripts.export_openapi
           cd frontend
           npm ci
+          npm audit
           npm run schema
           git diff --exit-code -- ../docs/openapi.json src/schema.d.ts
           npm run lint

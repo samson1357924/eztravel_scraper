@@ -1,0 +1,85 @@
+"""Read-only PR check for maintainers. Run from a trusted checkout with gh."""
+
+import argparse
+import json
+import subprocess
+import sys
+
+REQUIRED = {"audit", "monitor", "docker-smoke"} | {
+    f"test (3.{minor})" for minor in range(10, 16)
+}
+
+
+def api(path):
+    return json.loads(
+        subprocess.check_output(
+            ["gh", "api", "repos/{owner}/{repo}/" + path], timeout=30
+        )
+    )
+
+
+def check(number, fetch=api):
+    if number < 1:
+        raise ValueError("invalid PR number")
+    endpoint = f"pulls/{number}"
+    pr = fetch(endpoint)
+    head, base = pr["head"]["sha"], pr["base"]["sha"]
+    if pr["state"] != "open":
+        raise ValueError("PR is not open")
+    runs = (
+        f"actions/workflows/ci.yml/runs?event=pull_request&head_sha={head}&per_page=100"
+    )
+
+    def latest():
+        data = fetch(runs)
+        if data["total_count"] != len(data["workflow_runs"]):
+            raise ValueError("incomplete workflow list")
+        matches = [
+            r
+            for r in data["workflow_runs"]
+            if r["event"] == "pull_request"
+            and r["head_sha"] == head
+            and r["path"] == ".github/workflows/ci.yml"
+            and any(
+                p["number"] == number and p["base"]["sha"] == base
+                for p in r["pull_requests"]
+            )
+        ]
+        run = max(matches, key=lambda r: r["run_number"], default=None)
+        if not run or run["status"] != "completed" or run["conclusion"] != "success":
+            raise ValueError("missing or unsuccessful current pull_request run")
+        return run["id"], run["run_attempt"]
+
+    run_id, attempt = latest()
+    data = fetch(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    jobs = data["jobs"]
+    if (
+        len(jobs) != data["total_count"]
+        or not REQUIRED.issubset({j["name"] for j in jobs})
+        or any(
+            j["status"] != "completed"
+            or j["conclusion"] != "success"
+            or j["head_sha"] != head
+            for j in jobs
+        )
+    ):
+        raise ValueError("missing, skipped or unsuccessful jobs")
+    current = fetch(endpoint)
+    if (
+        current["state"] != "open"
+        or current["head"]["sha"] != head
+        or current["base"]["sha"] != base
+        or latest() != (run_id, attempt)
+    ):
+        raise ValueError("PR or workflow changed during check")
+    return head, base, run_id, attempt
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("number", type=int)
+    try:
+        sha, base, run, attempt = check(parser.parse_args().number)
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        sys.exit("Unable to verify all required CI jobs for the current PR and base.")
+    print(f"CI passed for {sha} against {base} (run {run}, attempt {attempt})")

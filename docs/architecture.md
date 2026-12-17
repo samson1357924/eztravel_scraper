@@ -33,3 +33,11 @@
 在 repo 根目錄執行 `python3 scripts/check_tracked_files.py`。此檢查只讀 Git 索引中的檔名，可找出已追蹤的常見設定、資料庫、舊憑證檔及 Python 編譯產物。它無法偵測其他檔案內的秘密或證明歷史憑證已撤銷。
 
 擁有者應核對舊憑證、備份、封存 tag 和既有 checkout，確認涉及的服務已撤銷或輪換憑證，並限制舊副本存取。在 GitHub 功能及權限允許時，啟用 secret scanning、push protection，並設定主分支規則要求 CI 通過。請勿將原值、截圖或含密碼的報錯貼到 issue。
+
+### 合併前核對 CI
+
+從可信任的維護者 checkout 執行 `python3 scripts/check_pr_ci.py 123`，以實際 PR 編號取代 123。需安裝 gh 並有讀取該遠端 PR 和 Actions 的權限。指令只讀取狀態，不重跑 CI，也不合併。請勿在有憑證的環境執行外部 PR 提供的腳本。
+
+檢查同一 PR、head 與 base 提交對應的最新 pull_request 工作流程，要求該次嘗試的工作皆成功，包括 `test (3.10)` 至 `test (3.15)` 六項、`audit`、`monitor` 與 `docker-smoke`。若只重跑部分工作、清單不完整、分支已移動或無法確認 PR 關聯，指令會以非零結束。請先查明原因，避免不必要的 Actions 用量。舊分支可能尚未包含完整工作集合。
+
+有管理權限且方案支援時，請在主分支規則要求以上九項檢查、限制繞過並要求分支為最新。維護者仍須核對 workflow 變更、審查結果、草稿狀態與合併當下的版本。本機檢查無法阻止其他人直接推送或合併。
