@@ -25,6 +25,9 @@ class TaskSpec(BaseModel):
         default=None, gt=0, le=2147483647, strict=True
     )
     history_low: bool = Field(default=False, strict=True)
+    range_lowest: bool = Field(default=False, strict=True)
+    daily_summary: bool = Field(default=False, strict=True)
+    min_drop_minor: int | None = Field(default=None, gt=0, le=2147483647, strict=True)
     relative_drop_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
     rearm_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
     cooldown_minutes: int = Field(default=0, ge=0, le=525600, strict=True)
@@ -113,3 +116,12 @@ class TaskSpec(BaseModel):
                 raise ValueError("date range exceeds supported dates") from exc
         assert self.start_date is not None and self.end_date is not None
         return self.start_date, self.end_date
+
+    def run_dates(
+        self, created_at: datetime, started_at: datetime
+    ) -> tuple[date, date]:
+        """Freeze the requested window at enqueue and skip expired days at claim."""
+        start, end = self.dates(created_at)
+        if started_at.utcoffset() is None:
+            raise ValueError("started_at must be timezone-aware")
+        return max(start, started_at.astimezone(ZoneInfo(self.timezone)).date()), end

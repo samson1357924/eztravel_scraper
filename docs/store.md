@@ -1,6 +1,6 @@
 # Monitor Store（目前範圍）
 
-本文件描述目前 `backend/` 已實作的本機 SQLite repository。它提供任務與執行佇列、價格觀測、通知事件及日曆匯出查詢的資料層；目前沒有 HTTP/FastAPI 路由或自動啟動的 scraper worker。下一個 PR 再由 worker 消費佇列並呼叫既有 scraper。
+本文件描述目前 `backend/` 已實作的本機 SQLite repository。它提供任務與執行佇列、價格觀測、通知事件及日曆匯出查詢的資料層；[Worker](worker.md) 由獨立程序消費佇列。
 
 ## Schema 與資料語意
 
@@ -12,6 +12,7 @@ Alembic migrations 管理 schema；部署時明確執行 `backend.database.migra
 | `runs` | 任務設定快照、觸發來源、狀態、時間、進度、請求數與錯誤碼；同一任務最多一筆 queued/running，整個 store 限單一 running run。 |
 | `price_observations` | run/task、航線、來源、模式、出發日、觀測時間、結果狀態、完整/驗證旗標、幣別與價格。唯一鍵為 run、來源、出發日。 |
 | `notification_events` / `deliveries` | 去重鍵唯一的事件，以及每事件每管道一筆投遞狀態、嘗試次數與下次重試時間。 |
+| `pending_evaluations` | 完成執行但尚未處理完價格規則的 run ID，Worker 重啟後接續處理。 |
 | `worker_state` | 單一 worker heartbeat。 |
 | `legacy_baselines` | 明確映射匯入的舊通知價格基線，不是觀測歷史。 |
 
@@ -30,4 +31,4 @@ Alembic migrations 管理 schema；部署時明確執行 `backend.database.migra
 
 ## 邊界與後續
 
-目前只有單機、本機檔案系統及單 worker 的設計；不可把 SQLite 放在一般網路共享檔案系統供多主機使用。Store 建立佇列並提供 claim/lock 原語，但不會自行執行 scraper、排程循環或通知外送，也不保證外部通知 exactly-once。Calendar 匯出快取是獨立檔案型查詢元件，不等同 `price_observations` 歷史。HTTP API、React WebUI 契約、worker 消費流程、重試/故障恢復整合與端到端 API 尚待後續 PR；下一個 PR 才串接 worker。
+目前只有單機、本機檔案系統及單 worker 的設計；不可把 SQLite 放在一般網路共享檔案系統供多主機使用。Store 建立佇列並提供 claim/lock 原語，但不會自行執行 scraper、排程循環或通知外送，也不保證外部通知 exactly-once。Calendar 匯出快取是獨立檔案型查詢元件，不等同 `price_observations` 歷史。

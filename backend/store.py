@@ -10,7 +10,7 @@ from sqlalchemy.dialects.sqlite import insert
 from .contracts import TaskSpec
 from .database import migrate, utc, Conflict, NotFound, _get, _page
 from .observations import Observations
-from .schema import monitor_tasks as tasks, runs, worker_state
+from .schema import monitor_tasks as tasks, runs, worker_state, pending_evaluations
 
 __all__ = ["Store", "Conflict", "NotFound", "migrate", "utc"]
 
@@ -24,7 +24,7 @@ FINAL = (
     "interrupted",
     "config_error",
 )
-ERROR_CODES = ("timeout", "rate_limited", "provider", "config", "internal")
+ERROR_CODES = ("budget", "timeout", "rate_limited", "provider", "config", "internal")
 
 
 def _enqueue(conn, task, now, trigger):
@@ -224,10 +224,14 @@ class Store(Observations):
             )
             if key is None:
                 return None
+            run = _get(conn, runs, key)
+            spec = TaskSpec.model_validate(run["snapshot"])
+            start, end = spec.run_dates(datetime.fromisoformat(run["created_at"]), now)
+            planned = max(0, (end - start).days + 1) * len(spec.sources)
             conn.execute(
                 runs.update()
                 .where(runs.c.id == key)
-                .values(status="running", started_at=utc(now))
+                .values(status="running", started_at=utc(now), planned=planned)
             )
             return _get(conn, runs, key)
 
@@ -274,4 +278,24 @@ class Store(Observations):
             if "status" in values and run["cancel_requested"]:
                 values["status"] = "cancelled"
             conn.execute(runs.update().where(runs.c.id == run_id).values(**values))
+            if values.get("status") in ("succeeded", "partial"):
+                conn.execute(pending_evaluations.insert().values(run_id=run_id))
             return _get(conn, runs, run_id)
+
+    def unfinished_evaluations(self):
+        query = (
+            select(pending_evaluations.c.run_id)
+            .join(runs)
+            .order_by(runs.c.finished_at, runs.c.id)
+            .limit(20)
+        )
+        with self.engine.connect() as conn:
+            return list(conn.scalars(query))
+
+    def evaluation_complete(self, run_id):
+        with self.write() as conn:
+            conn.execute(
+                pending_evaluations.delete().where(
+                    pending_evaluations.c.run_id == run_id
+                )
+            )

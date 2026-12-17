@@ -70,8 +70,16 @@ def _emit_stop_reason(reason):
 
 
 try:
-    import config
-    pin_loaded_config()
+    # The V3 adapter executes a private module with a credential-free snapshot.
+    # Never consult the process config (including via the diagnostic sanitizer).
+    _detail_config = globals().get('_detail_config')
+    if _detail_config is None:
+        import config
+        pin_loaded_config()
+    else:
+        from functools import partial
+        config = _detail_config
+        sanitize_truncated = partial(sanitize_truncated, config=None)
 
     # Basic field validation for critical settings
     # 注意：LINE/Gmail/Telegram 皆為選配管道，未設定即略過，不強制要求
@@ -110,7 +118,7 @@ if isinstance(_target_price_raw, bool) or TARGET_PRICE <= 0:
     print(f"警告：TARGET_PRICE 設定為 bool 或非正數（收到 {sanitize_truncated(_safe_repr(_target_price_raw), 120)}），門檻將幾乎永遠不會觸發，請確認 config.py 設定")
 
 # 設定檔權限過寬時提醒（啟動時僅警告、不退出；實際發送時由 send_notification_text fail-closed 阻斷；與 run_schedule 對齊印至 stderr）
-if _perm_warning := config_permission_warning():
+if _detail_config is None and (_perm_warning := config_permission_warning()):
     print(_perm_warning, file=sys.stderr)
 
 # === ezTravel API 設定 ===
@@ -479,7 +487,18 @@ except (TypeError, ValueError, OverflowError):
 
 
 # 通知去重狀態檔（記錄已通知的航線→日期→價格），避免同一張便宜票在每次排程重複發送
-STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.scraper_state.json')
+_data_dir = os.path.dirname(os.path.abspath(__file__))
+if _detail_config is None and 'EZTRAVEL_DATA_DIR' in os.environ:
+    _data_dir = os.environ['EZTRAVEL_DATA_DIR']
+    try:
+        _private = (os.path.isabs(_data_dir) and os.path.isdir(_data_dir)
+                    and not os.path.islink(_data_dir) and not os.stat(_data_dir).st_mode & 0o077)
+    except OSError:
+        _private = False
+    if not _private:
+        print("EZTRAVEL_DATA_DIR 必須為既有的私有目錄絕對路徑（0700）", file=sys.stderr)
+        sys.exit(EXIT_CONFIG_ERROR)
+STATE_FILE = os.path.join(_data_dir, '.scraper_state.json')
 # 每日滾動請求預算帳本（#6/D3，與 request_ledger 模組同源，語意詳見該模組 docstring）：
 # 自然日窗口以 time.localtime 本地日期為準、每日上限 800 次實際嘗試。帳本預設與
 # STATE_FILE 同目錄的 .request_ledger.json；REQUEST_LEDGER_FILE 非 None 時改用該

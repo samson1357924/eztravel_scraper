@@ -1,0 +1,390 @@
+"""Evaluate persisted prices and drain the outbox under the worker's process lock."""
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select
+
+from domain_models import PriceObservation, SearchCriteria
+from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
+
+from .contracts import TaskSpec
+from .database import utc
+from .observations import CHANNELS
+from .schema import (
+    deliveries,
+    legacy_baselines,
+    notification_events as events,
+    price_observations as prices,
+    runs,
+)
+
+
+def _rule(spec, task_id):
+    if not any(
+        (
+            spec.target_price_minor,
+            spec.history_low,
+            spec.relative_drop_pct,
+            spec.min_drop_minor,
+        )
+    ):
+        return None
+    absolute = spec.min_drop_minor
+    return WatchRule(
+        task_id,
+        target_price_minor=spec.target_price_minor,
+        history_low_min_drop_minor=(absolute or 0) if spec.history_low else None,
+        relative_drop_minor=absolute
+        if spec.relative_drop_pct or not spec.history_low
+        else None,
+        relative_drop_pct=spec.relative_drop_pct,
+        cooldown_seconds=spec.cooldown_minutes * 60,
+    )
+
+
+@dataclass
+class _Series:
+    last: PriceObservation | None = None
+    low: PriceObservation | None = None
+    peak: int = 0
+    alert: dict | None = None
+    legacy: int | None = None
+    seen: set[int] = field(default_factory=set)
+
+    def add(self, obs):
+        self.last = obs
+        if self.low is None or obs.amount_minor < self.low.amount_minor:
+            self.low = obs
+        if self.alert and utc(obs.observed_at) > self.alert["observed_at"]:
+            self.peak = max(self.peak, obs.amount_minor)
+
+
+def _history(conn, run, criteria, spec, today):
+    """Only the low, latest and post-alert high are needed per series."""
+    task_id = run["task_id"]
+    start, end = criteria.start_date.isoformat(), criteria.end_date.isoformat()
+    series = defaultdict(_Series)
+    e = events.c
+    summarized = (
+        set(
+            conn.scalars(
+                select(e.payload["source"].as_string()).where(
+                    e.task_id == task_id, e.payload["summary_date"].as_string() == today
+                )
+            )
+        )
+        if spec.daily_summary
+        else set()
+    )
+    payloads = (
+        select(e.payload)
+        .where(
+            e.task_id == task_id,
+            e.rule != "summary",
+            e.payload["departure_date"].as_string().between(start, end),
+            e.payload["mode"].as_string() == spec.mode,
+            e.payload["currency"].as_string() == "TWD",
+            e.payload["origin"].as_string() == spec.origin,
+            e.payload["destination"].as_string() == spec.destination,
+        )
+        .order_by(e.created_at.desc())
+    )
+    for payload in conn.scalars(payloads):
+        state = series[payload["source"], payload["departure_date"]]
+        if state.alert is None:
+            state.alert = payload
+        if payload["generation"] == state.alert["generation"]:
+            state.seen.add(payload["price_minor"])
+
+    if spec.mode == "detail":
+        b = legacy_baselines.c
+        baseline = select(legacy_baselines).where(
+            b.task_id == task_id,
+            b.origin == spec.origin,
+            b.destination == spec.destination,
+            b.departure_date.between(start, end),
+        )
+        for row in conn.execute(baseline):
+            series[row.source, row.departure_date].legacy = row.price_minor
+
+    p, r = prices.c, runs.c
+    query = (
+        select(prices)
+        .join(runs, p.run_id == r.id)
+        .where(
+            p.task_id == task_id,
+            p.run_id != run["id"],
+            p.origin == spec.origin,
+            p.destination == spec.destination,
+            p.mode == spec.mode,
+            p.currency == "TWD",
+            p.source.in_(spec.sources),
+            p.departure_date.between(start, end),
+            p.complete,
+            p.status == "price",
+            p.observed_at <= r.finished_at,
+            r.status.in_(("succeeded", "partial")),
+            ~r.cancel_requested,
+            r.finished_at <= run["started_at"],
+        )
+        .order_by(r.started_at, r.created_at, p.id)
+    )
+    for row in conn.execute(query).mappings():
+        state = series[row["source"], row["departure_date"]]
+        if not state.last or row["observed_at"] > utc(state.last.observed_at):
+            state.add(_observation(row, criteria))
+    return series, summarized
+
+
+def _observation(row, criteria):
+    return PriceObservation(
+        criteria,
+        date.fromisoformat(row["departure_date"]),
+        datetime.fromisoformat(row["observed_at"]),
+        row["price_minor"],
+        row["currency"],
+        row["source"],
+        row["mode"],
+        row["verified"],
+    )
+
+
+def _match(spec, rule, current, state, is_lowest):
+    """Return reasons, comparison amount and re-arm generation."""
+    alert = state.alert
+    generation = alert["generation"] if alert else 0
+    skip = (set(), None, generation)
+    if not state.last and not spec.notify_first:
+        return skip
+    if alert and is_in_cooldown(
+        datetime.fromisoformat(alert["observed_at"]),
+        current.observed_at,
+        spec.cooldown_minutes * 60,
+    ):
+        return skip
+
+    # The range minimum describes this run, so evaluate it outside the
+    # historical rule engine, which compares against previous runs.
+    history = [obs for obs in (state.low, state.last) if obs]
+    hit = evaluate_rule(rule, history, current) if rule else None
+    reasons = set(hit.reasons) if hit else set()
+    if spec.range_lowest and is_lowest:
+        reasons.add("range_lowest")
+    amount = current.amount_minor
+    if "target_price" in reasons:
+        reasons.remove("target_price")
+        if (not state.legacy or amount < state.legacy) and (
+            not alert or amount <= alert["price_minor"]
+        ):
+            reasons.add("target")
+    if not reasons:
+        return skip
+    if amount in state.seen:
+        if (
+            amount != alert["price_minor"]
+            or not spec.rearm_pct
+            or not should_rearm(amount, state.peak, spec.rearm_pct)
+        ):
+            return skip
+        generation += 1
+        reasons.add("rearm")
+    if not state.last:
+        reasons.add("first")
+    if hit and hit.comparison_money:
+        baseline = hit.comparison_money.amount_minor
+    elif "target" in reasons:
+        baseline = spec.target_price_minor
+    else:
+        baseline = state.last.amount_minor if state.last else None
+    return reasons, baseline, generation
+
+
+def evaluate_run(store, run_id, now, channels):
+    """Queue a complete price once across matching rules. No notification I/O."""
+    channels = set(channels)
+    if not channels <= CHANNELS:
+        raise ValueError("invalid channels")
+    run = store.get_run(run_id)
+    if (
+        not channels
+        or run["cancel_requested"]
+        or run["status"] not in ("succeeded", "partial")
+    ):
+        return []
+    spec = TaskSpec.model_validate(run["snapshot"])
+    rule = _rule(spec, run["task_id"])
+    if not rule and not spec.daily_summary and not spec.range_lowest:
+        return []
+    start, end = spec.run_dates(
+        datetime.fromisoformat(run["created_at"]),
+        datetime.fromisoformat(run["started_at"]),
+    )
+    if end < start:
+        return []
+    criteria = SearchCriteria(spec.origin, spec.destination, start, end, cabin="Any")
+    today = (
+        datetime.fromisoformat(run["finished_at"])
+        .astimezone(ZoneInfo(spec.timezone))
+        .date()
+    )
+    with store.engine.connect() as conn:
+        series, summarized = _history(conn, run, criteria, spec, today.isoformat())
+    # A run has at most 366 calendar or 124 detail rows.
+    rows = store.list_prices(run["task_id"], start, end, run_id=run_id, limit=500)
+    cutoff = min(utc(now), run["finished_at"])
+    queued = []
+    for source in spec.sources:
+        source_rows = [r for r in rows if r["source"] == source]
+        valid = [
+            row
+            for row in source_rows
+            if row["complete"]
+            and row["status"] == "price"
+            and row["currency"] == "TWD"
+            and row["observed_at"] <= cutoff
+            and (
+                not (prior := series[source, row["departure_date"]].last)
+                or row["observed_at"] >= utc(prior.observed_at)
+            )
+        ]
+        if not valid:
+            continue
+        lowest = min(valid, key=lambda r: (r["price_minor"], r["departure_date"]))
+        sold_out = sum(
+            r["complete"] and r["status"] == "sold_out" and r["observed_at"] <= cutoff
+            for r in source_rows
+        )
+        covered = len(valid) + sold_out == criteria.day_count
+        for row in valid:
+            current = _observation(row, criteria)
+            state = series[source, row["departure_date"]]
+            if state.last and current.observed_at == state.last.observed_at:
+                # Repeated calendar exports can still supply a new day's summary.
+                reasons, baseline, generation = set(), None, 0
+            elif state.alert and row["observed_at"] <= state.alert["observed_at"]:
+                continue  # Re-evaluation
+            else:
+                reasons, baseline, generation = _match(
+                    spec, rule, current, state, covered and row is lowest
+                )
+            if (
+                spec.daily_summary
+                and source not in summarized
+                and row is lowest
+                and (state.last or spec.notify_first)
+            ):
+                reasons.add("summary")
+            if reasons:
+                event = store.queue_event(
+                    row["id"],
+                    reasons,
+                    channels,
+                    now,
+                    baseline_minor=baseline,
+                    generation=generation,
+                    summary_date=today if "summary" in reasons else None,
+                    summary_count=len(valid) if "summary" in reasons else None,
+                )
+                if event["run_id"] == run_id:
+                    queued.append(event)
+    return queued
+
+
+_LABELS = {
+    "first": "首次觀測",
+    "history_low": "歷史新低",
+    "target": "達目標價",
+    "relative_drop": "較前次跌價",
+    "range_lowest": "本輪區間最低",
+    "rearm": "回升後再跌",
+    "summary": "每日摘要",
+}
+
+
+def _money(amount):
+    return f"TWD {amount // 100:,}.{amount % 100:02d}"
+
+
+def format_alert(payload):
+    """Only structured fields are rendered. Never interpolate settings or errors."""
+    origin, destination = payload["origin"], payload["destination"]
+    day = date.fromisoformat(payload["departure_date"])
+    reasons = payload["reasons"]
+    amount = payload["price_minor"]
+    mode = "日曆參考價" if payload["mode"] == "calendar" else "明細價"
+    lines = [
+        f"{origin} → {destination}　{day.isoformat()} 出發",
+        "、".join(_LABELS[r] for r in reasons),
+        f"{payload['source']} {mode}　{_money(amount)}",
+    ]
+    if payload.get("summary_count"):
+        lines.append(
+            f"{payload['summary_date']} 本輪有價 {payload['summary_count']} 日中最低"
+        )
+    baseline = payload["baseline_minor"]
+    if baseline:
+        label = next(
+            (
+                name
+                for reason, name in (
+                    ("history_low", "同日歷史低價"),
+                    ("relative_drop", "前次有效價"),
+                    ("target", "目標價"),
+                )
+                if reason in reasons
+            ),
+            "前次有效價",
+        )
+        delta = abs(baseline - amount)
+        direction = (
+            "高出" if amount > baseline else "低於" if amount < baseline else "差額"
+        )
+        lines.append(
+            f"{label} {_money(baseline)}，{direction} {_money(delta)}（{Decimal(delta * 100) / baseline:.2f}%）"
+        )
+    lines.extend(
+        (
+            f"觀測時間 {payload['observed_at']}",
+            "票價未保證可下單，請以訂購頁為準。"
+            if payload["verified"]
+            else "尚未驗證，票價未保證可下單，請以訂購頁為準。",
+            f"https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/"
+            f"?outbounddate={day.strftime('%d%%2F%m%%2F%Y')}",
+        )
+    )
+    return "\n".join(lines)
+
+
+_RETRIES = (timedelta(minutes=1), timedelta(minutes=5))
+
+
+def deliver_due(store, now, sender, limit=50):
+    """One bounded batch from the single worker. Never hold a DB lock over I/O."""
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("expected limit 1..500")
+    d = deliveries.c
+    query = (
+        select(deliveries, events.c.payload)
+        .join(events, d.event_id == events.c.id)
+        .where(d.status.in_(("pending", "retry")), d.next_attempt_at <= utc(now))
+        .order_by(d.next_attempt_at, d.id)
+        .limit(limit)
+    )
+    with store.engine.connect() as conn:
+        due = conn.execute(query).mappings().all()
+    results = []
+    for row in due:
+        try:
+            sent = sender(row["channel"], format_alert(row["payload"])) is True
+        except Exception:
+            sent = False  # Provider exceptions can contain credentials
+        retry = None
+        if not sent and row["attempts"] < len(_RETRIES):
+            retry = now + _RETRIES[row["attempts"]]
+        status = "sent" if sent else "retry" if retry else "failed"
+        results.append(store.record_delivery(row["id"], status, now, retry_at=retry))
+    return results

@@ -32,6 +32,8 @@ python -m pip install --require-hashes -r requirements.lock.txt -r requirements-
 python -m backend.maintenance migrate monitor-data/monitor.sqlite3
 ```
 
+完成初始化後，使用 [Worker 與 CLI](docs/worker.md) 管理任務，並參閱[價格規則與通知](docs/alerts.md)。V3 預設只讀離線日曆。啟用明細前，請先確認取得服務方許可並依[共用請求上限](docs/detail.md)讓所有程序使用同一份帳本與鎖檔。
+
 [任務、佇列與觀測資料](docs/store.md)按來源保存所有有效觀測，包括高於門檻的票價。資料庫中的 TWD 金額為新台幣百分之一元整數。查詢日曆會依任務目前航線和來源分開列出最近一次查詢狀態及完整資料的歷史低價。失敗與缺漏不填零，也不以舊價格冒充現價。日曆模式只讀取[獲准匯出的雙月資料](docs/calendar.md)，不連線推測未公開的日曆端點。
 
 開發環境另安裝 `python -m pip install --require-hashes -r requirements-dev.lock.txt`，以 `python -m pytest v3_tests -q` 驗證資料層與日曆。本機預設 `python -m pytest` 保留 CLI 測試集，CI 會分別執行兩組。重新產生 V3 依賴鎖的命令位於 `requirements-v3.lock.txt` 開頭，更新後須在乾淨環境以 `python scripts/check_lock.py --manifest requirements-v3.txt --lock requirements-v3.lock.txt` 驗證。

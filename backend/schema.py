@@ -132,3 +132,9 @@ legacy_baselines = Table(
     Column("imported_at", Text, nullable=False),
     CheckConstraint("typeof(price_minor) = 'integer' AND price_minor > 0"),
 )
+
+pending_evaluations = Table(
+    "pending_evaluations",
+    metadata,
+    Column("run_id", ForeignKey("runs.id"), primary_key=True),
+)

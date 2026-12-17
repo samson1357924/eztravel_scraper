@@ -177,3 +177,5 @@ desktop.ini
 *.sqlite3.bak*
 *.db.backup*
 *.db.bak*
+channels.json*
+.worker-alert.json

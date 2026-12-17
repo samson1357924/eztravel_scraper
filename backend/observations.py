@@ -157,7 +157,16 @@ class Observations(Database):
             return _page(conn, query, limit, offset)
 
     def queue_event(
-        self, observation_id, rules, channels, now, *, baseline_minor=None, generation=0
+        self,
+        observation_id,
+        rules,
+        channels,
+        now,
+        *,
+        baseline_minor=None,
+        generation=0,
+        summary_date=None,
+        summary_count=None,
     ):
         """One event per price and re-arm generation, with one row per channel."""
         rules, channels = set(rules), set(channels)
@@ -167,6 +176,11 @@ class Observations(Database):
             raise ValueError("invalid comparison price")
         if type(generation) is not int or generation < 0:
             raise ValueError("invalid rearm generation")
+        summary = {}
+        if summary_date is not None or summary_count is not None:
+            if "summary" not in rules or not _positive(summary_count):
+                raise ValueError("invalid summary")
+            summary = dict(summary_date=_day(summary_date), summary_count=summary_count)
         stamp = utc(now)
         with self.write() as conn:
             row = _get(conn, prices, observation_id)
@@ -189,7 +203,14 @@ class Observations(Database):
                 )
             }
             dimensions.update(generation=generation, version=1)
-            key = sha256(json.dumps(dimensions, sort_keys=True).encode()).hexdigest()
+            identity = dimensions
+            if rules == {"summary"} and summary:
+                identity = dict(
+                    task_id=row["task_id"],
+                    source=row["source"],
+                    summary_date=summary["summary_date"],
+                )
+            key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
             old = (
                 conn.execute(select(events).where(events.c.dedupe_key == key))
                 .mappings()
@@ -206,6 +227,7 @@ class Observations(Database):
                 created_at=stamp,
                 payload=dict(
                     **dimensions,
+                    **summary,
                     reasons=sorted(rules),
                     observed_at=row["observed_at"],
                     verified=row["verified"],

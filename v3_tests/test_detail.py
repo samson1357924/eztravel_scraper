@@ -1,0 +1,280 @@
+"""Exercise the real detail parser and ledger with offline HTTP responses."""
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import runpy
+import sys
+import time
+from unittest.mock import Mock
+
+import pytest
+import requests
+
+from backend.contracts import TaskSpec
+from backend import detail
+from backend.detail import DetailProvider, StopQuery
+import request_ledger
+import sanitize_util
+import state_util
+
+NOW = datetime(2030, 1, 1, tzinfo=timezone.utc)
+DAY = NOW.date()
+TASK = TaskSpec(name="A", origin="SPK", destination="TPE", rolling_days=2)
+STATE = ".scraper_state.json"
+
+
+def response(routings=None, *, status=200, retry="300"):
+    return Mock(
+        status_code=status,
+        headers={"Retry-After": retry},
+        text="",
+        json=Mock(return_value={"head": {"code": 0}, "data": {"routings": routings}}),
+    )
+
+
+@pytest.fixture
+def post(monkeypatch):
+    post = Mock(return_value=response())
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(detail.time, "sleep", Mock())
+    return post
+
+
+def test_off_by_default_and_exclusive_lock(tmp_path, post):
+    with DetailProvider(tmp_path) as provider:
+        assert state_util.try_acquire_lock(tmp_path / STATE) is None
+        with pytest.raises(StopQuery, match="config"):
+            provider.fetch(TASK, DAY, "Ct", NOW)
+        with pytest.raises(StopQuery, match="provider"), DetailProvider(tmp_path):
+            pytest.fail("acquired the same lock twice")
+    with DetailProvider(tmp_path, allow_live=True) as live:
+        with pytest.raises(StopQuery, match="config"):
+            live.fetch(TASK, DAY, "Other", NOW)
+        with pytest.raises(StopQuery, match="config"):
+            live.fetch(TASK.model_copy(update={"mode": "calendar"}), DAY, "Ct", NOW)
+    with pytest.raises(StopQuery, match="provider"):
+        live.fetch(TASK, DAY, "Ct", NOW)
+    post.assert_not_called()
+    assert not (tmp_path / request_ledger.LEDGER_FILENAME).exists()
+
+
+def test_no_config_even_during_diagnostics(tmp_path, post, monkeypatch):
+    monkeypatch.setitem(sys.modules, "config", None)
+    monkeypatch.setenv("EZTRAVEL_DATA_DIR", "invalid")
+    monkeypatch.setattr(sanitize_util, "get_config", lambda: pytest.fail("config read"))
+    post.side_effect = requests.Timeout("hidden")
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert row["status"] == "error"
+    assert "hidden" not in str(row)
+    assert sys.modules["config"] is None
+
+
+@pytest.mark.parametrize(
+    "routings,status,price,complete",
+    [
+        (None, "sold_out", None, True),
+        ([{"prices": []}, {}], "error", None, False),
+        (
+            [{"prices": [{"price": "NT$4,012.13"}, {"price": 5000}]}],
+            "price",
+            401213,
+            True,
+        ),
+        ([{}, {"prices": [{"price": 20}, {"price": "invalid"}]}], "price", 2000, False),
+        ([{"prices": [{"price": 100, "currency": "USD"}]}], "error", None, False),
+        ([{"prices": [{"price": "12.345"}]}], "error", None, False),
+    ],
+)
+def test_legacy_parser(tmp_path, post, routings, status, price, complete):
+    post.return_value = response(routings)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        assert provider.fetch(TASK, DAY, "Ct", NOW) == dict(
+            status=status,
+            price_minor=price,
+            complete=complete,
+            verified=False,
+            observed_at=NOW,
+            requests=1,
+        )
+    assert post.call_count == 1
+
+
+def test_cache_scope_expiry_and_pacing(tmp_path, post):
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        original = provider.fetch(TASK, DAY, "Ct", NOW)
+    overlap = TASK.model_copy(update={"name": "B"})
+    later = NOW + timedelta(seconds=20)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        assert provider.fetch(overlap, DAY, "Ct", later) == dict(original, requests=0)
+        provider.fetch(overlap, DAY, "EzTravel", later)
+        provider.fetch(overlap.model_copy(update={"origin": "NRT"}), DAY, "Ct", later)
+        provider.fetch(overlap, DAY, "Ct", NOW + detail.CACHE_TTL)
+    payloads = [call.kwargs["json"]["data"] for call in post.call_args_list]
+    assert [(p["fromCityCode"], p["resourceType"]) for p in payloads] == [
+        ("SPK", "Ct"),
+        ("SPK", "EzTravel"),
+        ("NRT", "Ct"),
+        ("SPK", "Ct"),
+    ]
+    assert detail.time.sleep.call_count == 3
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 4
+
+
+def test_reject_redirect(tmp_path, post):
+    post.return_value = response(status=302)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        assert provider.fetch(TASK, DAY, "Ct", NOW)["status"] == "error"
+    assert post.call_count == 1
+    assert post.call_args.kwargs["allow_redirects"] is False
+
+
+@pytest.mark.parametrize(
+    "status,retry,block",
+    [
+        (401, "0", True),
+        (403, "5", True),
+        (429, "7200", False),
+        (503, "bad", False),
+        (429, "9999999999", True),
+    ],
+)
+def test_durable_stop(tmp_path, post, status, retry, block):
+    path = tmp_path / STATE
+    path.write_text('{"notified":{"existing":7}}')
+    post.return_value = response(status=status, retry=retry)
+    for count in (1, 0):
+        with DetailProvider(tmp_path, allow_live=True) as provider:
+            with pytest.raises(StopQuery, match="rate_limited") as stop:
+                provider.fetch(TASK, DAY, "Ct", NOW)
+            assert stop.value.requests == count
+            with pytest.raises(StopQuery, match="rate_limited") as stop:
+                provider.fetch(TASK, DAY, "EzTravel", NOW)
+            assert stop.value.requests == 0
+    assert post.call_count == 1
+    post.return_value.json.assert_not_called()
+    state = json.loads(path.read_text())
+    assert state["notified"] == {"existing": 7}
+    assert ("request_blocked" in state) is block
+    if not block:
+        assert state["rate_limit_until"] - state["rate_limit_issued_at"] == (
+            7200 if retry == "7200" else 300
+        )
+        assert state["rate_limit_extended"] is (retry == "7200")
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+
+def test_cli_shares_lock_budget_cooldown(tmp_path, post, monkeypatch):
+    path = Path(detail.__file__).resolve().parents[1] / "scraper.py"
+    monkeypatch.setenv("EZTRAVEL_DATA_DIR", str(tmp_path))
+    cli = runpy.run_path(str(path))
+    assert cli["STATE_FILE"] == str(tmp_path / STATE)
+    ledger = cli["_request_ledger_path"]()
+    monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", 1)
+    request_ledger.record_attempt(ledger)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        assert cli["_acquire_run_lock"]() == (None, cli["EXIT_SKIPPED_ALREADY_RUNNING"])
+        with pytest.raises(StopQuery, match="budget") as stop:
+            provider.fetch(TASK, DAY, "Ct", NOW)
+        assert stop.value.requests == 0
+    (tmp_path / STATE).write_text(json.dumps({"rate_limit_until": time.time() + 300}))
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        with pytest.raises(StopQuery, match="rate_limited"):
+            provider.fetch(TASK, DAY, "Ct", NOW)
+    post.assert_not_called()
+    monkeypatch.setenv("EZTRAVEL_DATA_DIR", "relative")
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(str(path))
+    assert exc.value.code == cli["EXIT_CONFIG_ERROR"]
+
+
+def test_cooldown_expiry_and_failed_budget_write(tmp_path, post, monkeypatch):
+    path = tmp_path / STATE
+    path.write_text(json.dumps({"rate_limit_until": time.time() - 1}))
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        assert provider.fetch(TASK, DAY, "Ct", NOW)["status"] == "sold_out"
+    monkeypatch.setattr(
+        request_ledger, "record_attempt", Mock(side_effect=OSError("hidden"))
+    )
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        with pytest.raises(StopQuery, match="provider") as stop:
+            provider.fetch(TASK, DAY, "EzTravel", NOW)
+        assert stop.value.requests == 0
+    assert post.call_count == 1
+
+
+def test_bad_cache_does_not_supply_a_fare(tmp_path, post):
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.fetch(TASK, DAY, "Ct", NOW)
+    path = tmp_path / ".scraper_state.json.detail"
+    cache = json.loads(path.read_text())
+    entry = next(iter(cache["entries"].values()))
+    entry.update(status="price", price_minor=True, verified=True)
+    path.write_text(json.dumps(cache))
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        with pytest.raises(StopQuery, match="provider"):
+            provider.fetch(TASK, DAY, "Ct", NOW)
+    assert post.call_count == 1
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_failed_cooldown_write_blocks_worker_and_cli(
+    tmp_path, post, monkeypatch, status
+):
+    path = tmp_path / STATE
+    path.write_text('{"notified":{"existing":7}}')
+    write = state_util.atomic_write_json
+
+    def fail_cooldown(target, data, **kwargs):
+        if Path(target) == path and "rate_limit_until" in data:
+            raise OSError("disk full")
+        return write(target, data, **kwargs)
+
+    post.return_value = response(status=status)
+    with monkeypatch.context() as patch:
+        patch.setattr(state_util, "atomic_write_json", fail_cooldown)
+        with DetailProvider(tmp_path, allow_live=True) as provider:
+            with pytest.raises(StopQuery, match="provider") as exc:
+                provider.fetch(TASK, DAY, "Ct", NOW)
+            assert exc.value.requests == 1
+    assert json.loads(path.read_text()) == {
+        "notified": {"existing": 7},
+        "request_blocked": "detail_in_flight",
+    }
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        with pytest.raises(StopQuery, match="rate_limited") as exc:
+            provider.fetch(TASK, DAY, "EzTravel", NOW)
+        assert exc.value.requests == 0
+    monkeypatch.setenv("EZTRAVEL_DATA_DIR", str(tmp_path))
+    cli = runpy.run_path(str(Path(detail.__file__).resolve().parents[1] / "scraper.py"))
+    tomorrow = (datetime.now() + timedelta(days=1)).date().isoformat()
+    assert cli["_run_scraper_core"](tomorrow, tomorrow) == (
+        [],
+        cli["EXIT_RATE_LIMITED_INCOMPLETE"],
+    )
+    assert post.call_count == 1
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+
+def test_guard_write_failure_no_attempt(tmp_path, post, monkeypatch):
+    monkeypatch.setattr(state_util, "atomic_write_json", Mock(side_effect=OSError()))
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        with pytest.raises(StopQuery, match="provider") as exc:
+            provider.fetch(TASK, DAY, "Ct", NOW)
+        assert exc.value.requests == 0
+    post.assert_not_called()
+    assert not (tmp_path / request_ledger.LEDGER_FILENAME).exists()
+
+
+def test_interrupted_query_keeps_guard(tmp_path, post):
+    post.side_effect = KeyboardInterrupt
+    with (
+        pytest.raises(KeyboardInterrupt),
+        DetailProvider(tmp_path, allow_live=True) as provider,
+    ):
+        provider.fetch(TASK, DAY, "Ct", NOW)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        with pytest.raises(StopQuery, match="rate_limited"):
+            provider.fetch(TASK, DAY, "Ct", NOW)
+    assert post.call_count == 1
