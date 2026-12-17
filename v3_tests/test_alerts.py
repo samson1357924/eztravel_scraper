@@ -640,3 +640,74 @@ def test_downgrade_rejects_pending_or_retry(store, retry):
         config.attributes["connection"] = conn
         command.downgrade(config, "0004")
     assert store.schema_ready()
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_manual_recipient_change_rejects_old_delivery_only(
+    store, tmp_path, monkeypatch, retry
+):
+    from types import SimpleNamespace
+    from backend.channels import Channels
+    from backend.schema import deliveries
+
+    settings = Channels(tmp_path)
+    line = dict(LINE_CHANNEL_ACCESS_TOKEN="private-token", LINE_USER_ID="original-user")
+    telegram = dict(TELEGRAM_BOT_TOKEN="private-bot", TELEGRAM_CHAT_ID="unchanged")
+    settings.update("line", True, line)
+    settings.update("telegram", True, telegram)
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 460000, channels=settings.enabled_revisions())
+    calls = []
+
+    def capture(provider, text, *, subject, send_gate):
+        assert send_gate()
+        calls.append(vars(provider()))
+        return SimpleNamespace(line="failed", telegram="sent")
+
+    monkeypatch.setattr("backend.channels.send_notification", capture)
+    if retry:
+        deliver_due(store, NOW, settings)
+        assert store.list_deliveries(event["id"])[0]["status"] == "retry"
+    rows = settings._read()
+    with store.engine.connect() as conn:
+        saved = str(conn.execute(deliveries.select()).all())
+    for row in rows.values():
+        assert row["revision"] not in saved
+        assert all(v not in saved for v in row["values"].values())
+        assert row["binding"] not in str(store.list_events(include_deliveries=True))
+    rows["line"]["values"]["LINE_USER_ID"] = "new-user"
+    settings.path.write_text(json.dumps(rows))
+    deliver_due(Store(store.path), NOW + MINUTE, Channels(tmp_path))
+    assert [r["status"] for r in store.list_deliveries(event["id"])] == [
+        "failed",
+        "sent",
+    ]
+    assert calls.count(telegram) == 1
+    assert [v for v in calls if v != telegram] == ([line] if retry else [])
+
+
+def test_legacy_revision_cannot_authorize_a_send(store, tmp_path, monkeypatch):
+    from backend.channels import Channels
+
+    settings = Channels(tmp_path)
+    previous = "a" * 32
+    line = dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="old-user")
+    settings._write(
+        {"line": dict(enabled=True, values=line, revision=previous, test="pending")}
+    )
+    assert settings.enabled() == ["line"]
+    assert settings.summary()[0]["test"] is None
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 460000, channels={"line": previous})
+    monkeypatch.setattr(
+        "backend.channels.send_notification",
+        lambda *args, **kw: pytest.fail("legacy request sent"),
+    )
+    (result,) = deliver_due(store, NOW, settings)
+    assert result["status"] == "failed"
+    settings.send_tests()
+    assert settings.summary()[0]["test"] is None
+    assert settings._read()["line"]["revision"] != previous
+    assert settings.enabled_revisions()["line"] != previous
+    settings.queue_test("line")
+    assert settings.summary()[0]["test"] == "pending"

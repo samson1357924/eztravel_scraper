@@ -253,8 +253,66 @@ def test_reject_ambiguous_or_hardlinked_recipient_settings(tmp_path, monkeypatch
     alias.hardlink_to(settings.path)
     assert not settings.send("line", "test")
     alias.unlink()
-    settings.path.write_text(raw.replace('"LINE_USER_ID":', '"LINE_USER_ID":"other","LINE_USER_ID":'))
+    settings.path.write_text(
+        raw.replace('"LINE_USER_ID":', '"LINE_USER_ID":"other","LINE_USER_ID":')
+    )
     with pytest.raises(ValueError, match="invalid channel file"):
         settings.summary()
     assert not settings.send("line", "test")
     post.assert_not_called()
+
+
+@pytest.mark.parametrize("field", list(LINE))
+def test_manual_change_blocks_test_and_warning_until_replaced(
+    tmp_path, monkeypatch, field
+):
+    from datetime import UTC, datetime
+    import json
+
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    settings.queue_test("line")
+    rows = settings._read()
+    rows["line"]["values"][field] = "replacement"
+    settings.path.write_text(json.dumps(rows))
+    sent = []
+
+    def capture(provider, text, *, subject, send_gate):
+        assert send_gate()
+        sent.append(vars(provider()))
+        return SimpleNamespace(line="sent")
+
+    monkeypatch.setattr("backend.channels.send_notification", capture)
+    Channels(tmp_path).send_tests()
+    assert settings._read()["line"]["test"] == "failed"
+    with pytest.raises(ValueError):
+        settings.queue_test("line")
+    run = dict(id="abc", status="failed", error="provider", completed=0, planned=2)
+    settings.warn_failure(run, datetime.now(UTC))
+    assert not sent
+    replacement = rows["line"]["values"]
+    settings.update("line", True, replacement)
+    assert settings.send_bound(
+        "line", "new", revision=settings.enabled_revisions()["line"]
+    )
+    assert sent == [replacement]
+
+
+def test_manual_change_at_send_gate_blocks_delivery(tmp_path, monkeypatch):
+    from backend.channels import RecipientChanged
+
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+
+    def change(provider, text, *, subject, send_gate):
+        rows = settings._read()
+        rows["line"]["values"]["LINE_USER_ID"] = "replacement"
+        settings._write(rows)
+        assert not send_gate()
+        return SimpleNamespace(line="disabled")
+
+    monkeypatch.setattr("backend.channels.send_notification", change)
+    with pytest.raises(RecipientChanged):
+        settings.send_bound(
+            "line", "old", revision=settings.enabled_revisions()["line"]
+        )

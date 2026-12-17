@@ -1,13 +1,14 @@
 """Write-only local notification settings and worker-owned test delivery."""
 
 from datetime import UTC, datetime, timedelta
+import hmac
 import json
 import os
 import re
 from pathlib import Path
+from secrets import token_hex
 import stat
 from types import SimpleNamespace
-from uuid import uuid4
 
 from notification_util import channel_configured, send_notification
 from state_util import _object_pairs_no_duplicates, atomic_write_json, state_lock
@@ -29,8 +30,30 @@ class ConfigUnavailable(Exception):
     """The worker could not verify a recipient before attempting delivery."""
 
 
-def _revision(value):
+def _legacy_revision(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
+def _bound(value):
+    return (
+        isinstance(value, str) and re.fullmatch(r"v1:[0-9a-f]{64}", value) is not None
+    )
+
+
+def _binding(channel, row):
+    # Only the tag leaves the private file. Older revisions were copied into
+    # SQLite, so they must never serve as keys for new deliveries.
+    data = json.dumps([channel, row["values"]], sort_keys=True, separators=(",", ":"))
+    tag = hmac.digest(bytes.fromhex(row["revision"]), data.encode(), "sha256")
+    return "v1:" + tag.hex()
+
+
+def _rotate(channel, row):
+    # A 32-byte key cannot be mistaken for an old 16-byte public revision.
+    row["revision"] = token_hex(32)
+    row["binding"] = _binding(channel, row)
+    row.pop("test", None)
+    row.pop("test_binding", None)
 
 
 class ChannelTestCooldown(ValueError):
@@ -68,7 +91,9 @@ class Channels:
             if len(data) > MAX_CHANNEL_BYTES:
                 raise ValueError("invalid channel file")
             try:
-                rows = json.loads(data.decode("utf-8"), object_pairs_hook=_object_pairs_no_duplicates)
+                rows = json.loads(
+                    data.decode("utf-8"), object_pairs_hook=_object_pairs_no_duplicates
+                )
             except (ValueError, RecursionError):
                 raise ValueError("invalid channel file") from None
             if not isinstance(rows, dict) or rows.keys() - FIELDS.keys():
@@ -87,18 +112,21 @@ class Channels:
         if not self.marker.exists():
             self.marker.touch(mode=0o600, exist_ok=False)
 
+    def _legacy(self, channel, row):
+        return (
+            isinstance(row, dict)
+            and "binding" not in row
+            and ("revision" not in row or _legacy_revision(row["revision"]))
+            and type(row.get("enabled")) is bool
+            and self._valid_values(channel, row.get("values"))
+        )
+
     def _upgrade(self, rows):
         """Called under state_lock. Never bind an already queued test or delivery."""
         changed = False
         for channel, row in rows.items():
-            if (
-                isinstance(row, dict)
-                and "revision" not in row
-                and type(row.get("enabled")) is bool
-                and self._valid_values(channel, row.get("values"))
-            ):
-                row["revision"] = uuid4().hex
-                row.pop("test", None)
+            if self._legacy(channel, row):
+                _rotate(channel, row)
                 changed = True
         if changed:
             self._write(rows)
@@ -115,20 +143,29 @@ class Channels:
             and channel_configured(SimpleNamespace(**values), channel)
         )
 
-    def _configured(self, channel, row):
-        return (
+    def _current_binding(self, channel, row):
+        if (
             isinstance(row, dict)
-            and _revision(row.get("revision"))
+            and isinstance(row.get("revision"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", row["revision"])
+            and _bound(row.get("binding"))
             and self._valid_values(channel, row.get("values"))
-        )
+        ):
+            return _binding(channel, row)
+        return None
+
+    def _configured(self, channel, row):
+        current = self._current_binding(channel, row)
+        return current is not None and hmac.compare_digest(row["binding"], current)
 
     def summary(self):
         rows = self._read()
         result = []
         for channel in FIELDS:
             row = rows.get(channel, {})
-            ready = self._configured(channel, row)
-            status = row.get("test") if ready else None
+            bound = self._configured(channel, row)
+            ready = bound or self._legacy(channel, row)
+            status = row.get("test") if bound else None
             result.append(
                 dict(
                     channel=channel,
@@ -161,14 +198,14 @@ class Channels:
             if (
                 not isinstance(row, dict)
                 or row.get("enabled") is not True
-                or not _revision(row.get("revision"))
+                or not _bound(row.get("binding"))
             ):
                 if warnings:
                     continue
                 raise ConfigUnavailable
             # A temporarily broken channel with a known revision gets its own
             # pending delivery. Healthy destinations need not wait for repairs.
-            enabled[channel] = row["revision"]
+            enabled[channel] = row["binding"]
         return enabled
 
     def enabled(self):
@@ -188,7 +225,8 @@ class Channels:
                 if not self._valid_values(channel, values):
                     raise ValueError("invalid notification fields")
                 old = rows.get(channel)
-                rows[channel] = dict(values=values, revision=uuid4().hex)
+                rows[channel] = dict(values=values)
+                _rotate(channel, rows[channel])
                 if isinstance(old, dict) and "requested" in old:
                     rows[channel]["requested"] = old["requested"]
             row = rows.get(channel)
@@ -196,7 +234,7 @@ class Channels:
                 raise ValueError("channel is not configured")
             if values is None and row.get("enabled") is not enabled:
                 # A disabled channel revokes pending deliveries even if re-enabled.
-                row["revision"] = uuid4().hex
+                _rotate(channel, row)
             row["enabled"] = enabled
             if not enabled:
                 row.pop("test", None)
@@ -212,7 +250,10 @@ class Channels:
             row = rows.get(channel)
             if not self._configured(channel, row) or row.get("enabled") is not True:
                 raise ValueError("channel disabled")
-            if row.get("test") == "pending":
+            if (
+                row.get("test") == "pending"
+                and row.get("test_binding") == row["binding"]
+            ):
                 return
             if "requested" in row:
                 value = row["requested"]
@@ -223,7 +264,9 @@ class Channels:
                     raise ValueError("invalid test timestamp")
                 if now - requested < timedelta(minutes=1):
                     raise ChannelTestCooldown("test cooldown")
-            row.update(test="pending", requested=now.isoformat())
+            row.update(
+                test="pending", test_binding=row["binding"], requested=now.isoformat()
+            )
             self._write(rows)
 
     def _recipient(self, channel, revision):
@@ -235,16 +278,19 @@ class Channels:
             raise ConfigUnavailable
         if row.get("enabled") is False or (
             revision is not None
-            and _revision(row.get("revision"))
-            and row["revision"] != revision
+            and _bound(row.get("binding"))
+            and row["binding"] != revision
         ):
             raise RecipientChanged
-        if row.get("enabled") is not True or not self._configured(channel, row):
+        current = self._current_binding(channel, row)
+        if row.get("enabled") is not True or current is None:
             raise ConfigUnavailable
+        if not hmac.compare_digest(row["binding"], current):
+            raise RecipientChanged
         return row
 
     def send_bound(self, channel, text, *, revision):
-        if not _revision(revision):
+        if not _bound(revision):
             raise RecipientChanged
         self._recipient(channel, revision)
         return self.send(channel, text, revision=revision)
@@ -257,9 +303,7 @@ class Channels:
             # failures. Preserve a local pre-send failure for the durable outbox.
             nonlocal blocked
             try:
-                current = self._recipient(channel, row["revision"])
-                if current["values"] != row["values"]:
-                    raise RecipientChanged
+                self._recipient(channel, row["binding"])
             except (ConfigUnavailable, RecipientChanged) as exc:
                 blocked = exc
                 return False
@@ -295,16 +339,22 @@ class Channels:
                     continue
                 with state_lock(self.path):
                     rows = self._read()
+                    self._upgrade(rows)
                     row = rows.get(channel, {})
+                    if row.get("test") != "pending":
+                        continue
+                    binding = row.pop("test_binding", None)
                     if (
                         not self._configured(channel, row)
                         or row.get("enabled") is not True
-                        or row.get("test") != "pending"
+                        or binding != row["binding"]
                     ):
+                        row["test"] = "failed"
+                        self._write(rows)
                         continue
                     row["test"] = "sending"
                     self._write(rows)
-                ok = self._send_once(channel, TEST_TEXT, row["revision"])
+                ok = self._send_once(channel, TEST_TEXT, binding)
                 with state_lock(self.path):
                     rows = self._read()
                     if rows.get(channel) == row:
