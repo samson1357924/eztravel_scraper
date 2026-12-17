@@ -182,7 +182,10 @@ def test_cli_shares_lock_budget_cooldown(tmp_path, post, monkeypatch):
     monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", 1)
     request_ledger.record_attempt(ledger)
     with DetailProvider(tmp_path, allow_live=True) as provider:
-        assert scraper._acquire_run_lock() == (None, scraper.EXIT_SKIPPED_ALREADY_RUNNING)
+        assert scraper._acquire_run_lock() == (
+            None,
+            scraper.EXIT_SKIPPED_ALREADY_RUNNING,
+        )
         with pytest.raises(StopQuery, match="budget") as stop:
             provider.fetch(TASK, DAY, "Ct", NOW)
         assert stop.value.requests == 0
@@ -295,7 +298,11 @@ def test_interrupted_query_keeps_guard(tmp_path, post):
         {"rate_limit_issued_at": 1},
         {"rate_limit_extended": True},
         {"rate_limit_until": 1, "rate_limit_extended": False},
-        {"rate_limit_until": 2, "rate_limit_issued_at": 1, "rate_limit_extended": "false"},
+        {
+            "rate_limit_until": 2,
+            "rate_limit_issued_at": 1,
+            "rate_limit_extended": "false",
+        },
         {"rate_limit_until": 2, "rate_limit_issued_at": 1, "rate_limit_extended": True},
         {"rate_limit_until": 7201, "rate_limit_issued_at": 1},
         {"rate_limit_until": 1, "rate_limit_issued_at": 2},
@@ -339,3 +346,34 @@ def test_failed_response_cache_write_preserves_guard_after_restart(
             provider.fetch(TASK, DAY, "Ct", NOW)
         assert exc.value.requests == 0
     assert post.call_count == 1
+
+
+def test_guard_directory_sync_failure_blocks_http(tmp_path, post, monkeypatch):
+    import os
+    import stat
+
+    sync = os.fsync
+
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("sync failed")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_directory)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        with pytest.raises(StopQuery, match="provider"):
+            provider.fetch(TASK, DAY, "Ct", NOW)
+    post.assert_not_called()
+    assert not (tmp_path / request_ledger.LEDGER_FILENAME).exists()
+    assert (
+        json.loads((tmp_path / STATE).read_text())["request_blocked"]
+        == "detail_in_flight"
+    )
+
+
+def test_detail_price_is_exact_under_low_precision(tmp_path, post):
+    from decimal import localcontext
+
+    post.return_value = response([{"prices": [{"price": "NT$4,012.13"}]}])
+    with localcontext(prec=2), DetailProvider(tmp_path, allow_live=True) as provider:
+        assert provider.fetch(TASK, DAY, "Ct", NOW)["price_minor"] == 401213

@@ -16,10 +16,22 @@ import time
 from sqlalchemy.exc import OperationalError
 
 from .calendar import ExportCache, OfflineCalendar
-from .channels import Channels
+from .channels import Channels, ConfigUnavailable
 from .contracts import TaskSpec
 from .providers import CalendarProvider, Provider
 from .store import Conflict, NotFound, Store
+
+
+STORAGE_ERRORS = (OSError, sqlite3.OperationalError, OperationalError)
+DATA_ERRORS = (
+    Conflict,
+    NotFound,
+    ValueError,
+    TypeError,
+    LookupError,
+    RecursionError,
+    OverflowError,
+)
 
 
 def clock():
@@ -43,6 +55,9 @@ class Worker:
         self.store = Store(self.data_dir / "monitor.sqlite3")
         self.now, self.timeout = now, timeout
         self.stop = threading.Event()
+        self._deferred = {}
+        self._pending_result = {}
+        self._interrupted = None
         self._exports = ExportCache()
         if provider_factory is None:
             from .detail import DetailProvider
@@ -62,12 +77,17 @@ class Worker:
                 yield provider
             return
 
+        next_check = time.monotonic() + 5
+
         def checkpoint(index):
-            if time.monotonic() >= deadline:
+            nonlocal next_check
+            current = time.monotonic()
+            if current >= deadline:
                 raise TimeoutError()
             if self.stop.is_set():
                 raise InterruptedError()
-            if index % 64 == 0:
+            if index % 64 == 0 or current >= next_check:
+                next_check = current + 5
                 self._heartbeat()
                 if self.store.get_run(run_id)["cancel_requested"]:
                     raise InterruptedError()
@@ -196,18 +216,17 @@ class Worker:
             if self.store.unfinished_evaluations(task_id=run["task_id"]) != [run_id]:
                 return
             self._evaluate(run)
-        except (
-            OSError,
-            sqlite3.OperationalError,
-            OperationalError,
-            ValueError,
-            RecursionError,
-        ):
-            if not getattr(self, "_evaluation_deferred", False):
-                _log("evaluation_deferred", run_id=run_id)
-            self._evaluation_deferred = True
-        else:
-            self._evaluation_deferred = False
+        except (ConfigUnavailable, *STORAGE_ERRORS) as exc:
+            _log(
+                "evaluation_deferred",
+                run_id=run_id,
+                error="settings" if isinstance(exc, ConfigUnavailable) else "storage",
+            )
+        except DATA_ERRORS:
+            # Do not erase a conflicting intent or try it every poll. Only this
+            # task waits for repair; its successor must not overtake it.
+            self._deferred[run_id] = time.monotonic() + 300
+            _log("evaluation_deferred", run_id=run_id, error="data")
 
     def _evaluate(self, run):
         from .alerts import evaluate_run
@@ -215,11 +234,14 @@ class Worker:
         run_id = run["id"]
         try:
             self.store.get_task(run["task_id"])
-            channels = (
-                self.channels.enabled_revisions()
-                if isinstance(self.channels, Channels)
-                else self.channels.enabled()
-            )
+            try:
+                channels = (
+                    self.channels.enabled_revisions()
+                    if isinstance(self.channels, Channels)
+                    else self.channels.enabled()
+                )
+            except (OSError, ValueError, RecursionError):
+                raise ConfigUnavailable from None
             evaluate_run(self.store, run_id, self.now(), channels)
         except (NotFound, Conflict):
             # Deletion can race evaluation, including event insertion. Only discard
@@ -244,22 +266,47 @@ class Worker:
         from .alerts import DeliveryReadError, deliver_due
 
         self._heartbeat()
-        for run_id in self.store.unfinished_evaluations():
+        try:
+            current = time.monotonic()
+            self._deferred = {
+                rid: until for rid, until in self._deferred.items() if until > current
+            }
+            pending = self.store.unfinished_evaluations(deferred=list(self._deferred))
+        except STORAGE_ERRORS:
+            _log("evaluation_read_error")
+            pending = ()
+        for run_id in pending:
             if self.stop.is_set():
                 return None
             self.evaluate(run_id)
-        self.store.enqueue_due(self.now())
+        try:
+            self.store.enqueue_due(self.now())
+        except STORAGE_ERRORS:
+            _log("schedule_error")
         try:
             self.channels.send_tests()
         except (OSError, ValueError, RecursionError):
             _log("channel_test_error")
         if self.stop.is_set():
             return None
-        run = self.store.claim(self._heartbeat())
+        run = None
+        try:
+            if self._interrupted:
+                if self.store.get_run(self._interrupted)["status"] == "running":
+                    self.store.finish(self._interrupted, "interrupted", self.now())
+                self._interrupted = None
+            run = self.store.claim(self._heartbeat())
+        except STORAGE_ERRORS:
+            _log("claim_error")
         finished = None
         if run:
             _log("run_started", run_id=run["id"])
-            finished = self.run_one(run)
+            try:
+                finished = self.run_one(run)
+            except STORAGE_ERRORS:
+                self._interrupted = run["id"]
+                _log("run_storage_error", run_id=run["id"])
+                return None
             _log(
                 "run_finished",
                 run_id=run["id"],
@@ -272,7 +319,7 @@ class Worker:
             if finished and finished["status"] in ("failed", "config_error"):
                 try:
                     self.channels.warn_failure(finished, self.now())
-                except (OSError, ValueError, RecursionError):
+                except (OSError, ValueError, RecursionError, ConfigUnavailable):
                     _log("worker_warning_error")
             sender = (
                 self.channels
@@ -280,6 +327,14 @@ class Worker:
                 else self.channels.send
             )
             try:
+                if self._pending_result:
+                    # Retry the local commit, not the provider. Keep at most one
+                    # in memory; a crash before commit can still duplicate a send.
+                    try:
+                        self.store.record_delivery(**self._pending_result)
+                    except (Conflict, NotFound):
+                        _log("delivery_conflict")
+                    self._pending_result.clear()
                 deliveries = deliver_due(
                     self.store,
                     self._heartbeat(),
@@ -287,9 +342,17 @@ class Worker:
                     limit=5,
                     clock=self.now,
                     heartbeat=self._heartbeat,
+                    pending_result=self._pending_result,
                 )
             except DeliveryReadError:
                 _log("delivery_read_error")
+                return finished
+            except STORAGE_ERRORS + DATA_ERRORS:
+                _log(
+                    "delivery_result_pending"
+                    if self._pending_result
+                    else "delivery_error"
+                )
                 return finished
             if deliveries:
                 statuses = [row["status"] for row in deliveries]
@@ -324,7 +387,14 @@ def main(argv=None):
         worker.serve(args.once)
     except Exception as exc:
         locked = isinstance(exc, Conflict) and exc.args == ("worker already running",)
-        _log("worker_failed", error="worker already running" if locked else "internal")
+        category = (
+            "storage"
+            if isinstance(exc, STORAGE_ERRORS)
+            else "data"
+            if isinstance(exc, DATA_ERRORS)
+            else "internal"
+        )
+        _log("worker_failed", error="worker already running" if locked else category)
         return 1
     return 0
 

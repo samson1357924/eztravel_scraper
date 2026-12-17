@@ -4,16 +4,17 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import json
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import literal_column, select
+from sqlalchemy import Text, literal_column, select
 from sqlalchemy.exc import OperationalError
 
 from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
-from .channels import Channels, RecipientChanged
+from .channels import Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import utc
 from .history import stable_price
@@ -138,7 +139,7 @@ def _history(conn, run, criteria, spec, today):
             stable_price(),
             r.finished_at <= run["started_at"],
         )
-        .order_by(r.started_at, r.created_at, run_order)
+        .order_by(run_order)
     )
     for row in conn.execute(query).mappings():
         state = series[row["source"], row["departure_date"]]
@@ -373,7 +374,9 @@ class DeliveryReadError(Exception):
     """No send has started. The worker can safely retry on its next tick."""
 
 
-def deliver_due(store, now, sender, limit=50, *, clock=None, heartbeat=None):
+def deliver_due(
+    store, now, sender, limit=50, *, clock=None, heartbeat=None, pending_result=None
+):
     """One bounded batch from the single worker. Never hold a DB lock over I/O."""
     if type(limit) is not int or not 1 <= limit <= 500:
         raise ValueError("expected limit 1..500")
@@ -383,7 +386,7 @@ def deliver_due(store, now, sender, limit=50, *, clock=None, heartbeat=None):
         sender = owner
     d = deliveries.c
     query = (
-        select(deliveries, events.c.payload)
+        select(deliveries, events.c.payload.cast(Text).label("payload"))
         .join(events, d.event_id == events.c.id)
         .where(d.status.in_(("pending", "retry")), d.next_attempt_at <= utc(now))
         .order_by(d.next_attempt_at, d.id)
@@ -398,26 +401,38 @@ def deliver_due(store, now, sender, limit=50, *, clock=None, heartbeat=None):
     for row in due:
         permanent = False
         try:
-            args = (row["channel"], format_alert(row["payload"]))
+            args = (row["channel"], format_alert(json.loads(row["payload"])))
             if isinstance(sender, Channels):
                 sent = (
                     sender.send_bound(*args, revision=row["channel_revision"]) is True
                 )
             else:
                 sent = sender(*args) is True
+        except ConfigUnavailable:
+            store.defer_delivery(row["id"], now, now + _RETRIES[0])
+            continue
         except RecipientChanged:
             sent = False
             permanent = True
         except Exception:
             sent = False  # Provider exceptions can contain credentials
-        finished = max(now, clock()) if clock else now
+        try:
+            finished = max(now, clock()) if clock else now
+        except Exception:
+            # Never discard a known provider result because the clock failed.
+            finished = now
         retry = None
         if not sent and not permanent and row["attempts"] < len(_RETRIES):
             retry = finished + _RETRIES[row["attempts"]]
         status = "sent" if sent else "retry" if retry else "failed"
-        results.append(
-            store.record_delivery(row["id"], status, finished, retry_at=retry)
+        outcome = dict(
+            delivery_id=row["id"], status=status, now=finished, retry_at=retry
         )
+        if pending_result is not None:
+            pending_result.update(outcome)
+        results.append(store.record_delivery(**outcome))
+        if pending_result is not None:
+            pending_result.clear()
         if heartbeat:
             heartbeat()
     return results

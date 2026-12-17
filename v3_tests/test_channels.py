@@ -184,3 +184,58 @@ def test_warning_uses_recipient_snapshot(tmp_path, monkeypatch):
     )
     run = dict(id="abc", status="failed", error="provider", completed=0, planned=2)
     settings.warn_failure(run, datetime.now(UTC))
+
+
+def test_upgrade_missing_revisions_and_ignore_disabled_damage(tmp_path):
+    from backend.store import migrate
+
+    db = tmp_path / "monitor.sqlite3"
+    migrate(db, "0004")
+    settings = Channels(tmp_path)
+    settings._write(
+        {
+            "line": dict(enabled=True, values=LINE),
+            "telegram": dict(
+                enabled=True,
+                values=dict(TELEGRAM_BOT_TOKEN="fake", TELEGRAM_CHAT_ID="chat"),
+                test="pending",
+            ),
+            "email": dict(enabled=False),
+        }
+    )
+    migrate(db)
+    settings.update("line", True, LINE)
+    revisions = settings.enabled_revisions()
+    assert set(revisions) == {"line", "telegram"}
+    assert settings.summary()[1]["test"] is None
+    settings.queue_test("telegram")
+    assert settings.summary()[1]["test"] == "pending"
+    settings.update("line", False)
+    settings.update("telegram", False)
+    assert not settings.enabled_revisions()
+
+
+def test_warning_retries_failed_cooldown_update(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from state_util import atomic_write_json
+
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    writes = 0
+    calls = []
+
+    def fail_second(path, data):
+        nonlocal writes
+        writes += 1
+        if writes == 2:
+            raise OSError("unavailable")
+        atomic_write_json(path, data)
+
+    monkeypatch.setattr("backend.channels.atomic_write_json", fail_second)
+    monkeypatch.setattr(settings, "send", lambda *args, revision: calls.append(args))
+    run = dict(id="abc", status="failed", error="provider", completed=0, planned=2)
+    for minutes in (0, 4, 5):
+        settings.warn_failure(
+            run, datetime(2028, 1, 1, tzinfo=UTC) + timedelta(minutes=minutes)
+        )
+    assert len(calls) == 2

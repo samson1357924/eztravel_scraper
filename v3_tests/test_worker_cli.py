@@ -80,3 +80,18 @@ def test_cli_events_pagination_validation(tmp_path, capsys):
         == 0
     )
     assert capsys.readouterr().out.rstrip().endswith("[]")
+
+
+def test_cli_rejects_invalid_boundaries_and_disabled_channel(tmp_path):
+    from backend.cli import main
+
+    args = ["--data-dir", str(tmp_path)]
+    assert main(args + ["init"]) == 0
+    for option, value in [
+        ("--limit", "501"),
+        ("--offset", str(2**63)),
+        ("--task-id", ""),
+        ("--task-id", "x" * 65),
+    ]:
+        assert main(args + ["events", option, value]) == 1
+    assert main(args + ["test-channel", "line"]) == 1

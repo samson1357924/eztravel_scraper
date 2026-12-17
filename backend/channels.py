@@ -25,6 +25,14 @@ class RecipientChanged(Exception):
     """A queued delivery no longer has a matching destination."""
 
 
+class ConfigUnavailable(Exception):
+    """The worker could not verify a recipient before attempting delivery."""
+
+
+def _revision(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
+
+
 class ChannelTestCooldown(ValueError):
     """A recent test request prevents another delivery."""
 
@@ -33,6 +41,7 @@ class Channels:
     def __init__(self, data_dir: Path):
         self.root = Path(data_dir)
         self.path = self.root / "channels.json"
+        self.marker = self.root / "channels.json.configured"
 
     def _read(self):
         directory = self.root.lstat()
@@ -67,20 +76,46 @@ class Channels:
         if len(data) > MAX_CHANNEL_BYTES:
             raise ValueError("invalid channel file")
         atomic_write_json(self.path, rows)
+        self._mark_configured()
+
+    def _mark_configured(self):
+        # Distinguish a missing settings file from a fresh installation.
+        if not self.marker.exists():
+            self.marker.touch(mode=0o600, exist_ok=False)
+
+    def _upgrade(self, rows):
+        """Called under state_lock. Never bind an already queued test or delivery."""
+        changed = False
+        for channel, row in rows.items():
+            if (
+                isinstance(row, dict)
+                and "revision" not in row
+                and type(row.get("enabled")) is bool
+                and self._valid_values(channel, row.get("values"))
+            ):
+                row["revision"] = uuid4().hex
+                row.pop("test", None)
+                changed = True
+        if changed:
+            self._write(rows)
 
     @staticmethod
-    def _configured(channel, row):
-        if not isinstance(row, dict):
-            return False
-        values = row.get("values")
-        revision = row.get("revision")
+    def _valid_values(channel, values):
         return (
-            isinstance(revision, str)
-            and re.fullmatch(r"[0-9a-f]{32}", revision) is not None
-            and isinstance(values, dict)
+            isinstance(values, dict)
             and values.keys() == set(FIELDS[channel])
-            and all(type(v) is str for v in values.values())
+            and all(
+                type(v) is str and len(v) <= 2048 and v.isprintable()
+                for v in values.values()
+            )
             and channel_configured(SimpleNamespace(**values), channel)
+        )
+
+    def _configured(self, channel, row):
+        return (
+            isinstance(row, dict)
+            and _revision(row.get("revision"))
+            and self._valid_values(channel, row.get("values"))
         )
 
     def summary(self):
@@ -102,21 +137,34 @@ class Channels:
             )
         return result
 
-    def enabled_revisions(self):
+    def enabled_revisions(self, *, warnings=False):
         rows = self._read()
+        if not rows and self.marker.exists():
+            raise ConfigUnavailable
+        if rows:
+            with state_lock(self.path):
+                rows = self._read()
+                if not rows:
+                    raise ConfigUnavailable
+                self._upgrade(rows)
+                self._mark_configured()
         enabled = {}
-        invalid = False
         for channel, row in rows.items():
-            if (
-                not self._configured(channel, row)
-                or type(row.get("enabled")) is not bool
-            ):
-                invalid = True
+            if isinstance(row, dict) and row.get("enabled") is False:
                 continue
-            if row["enabled"]:
-                enabled[channel] = row["revision"]
-        if invalid and not enabled:
-            raise ValueError("invalid channel configuration")
+            if warnings and not self._configured(channel, row):
+                continue
+            if (
+                not isinstance(row, dict)
+                or row.get("enabled") is not True
+                or not _revision(row.get("revision"))
+            ):
+                if warnings:
+                    continue
+                raise ConfigUnavailable
+            # A temporarily broken channel with a known revision gets its own
+            # pending delivery. Healthy destinations need not wait for repairs.
+            enabled[channel] = row["revision"]
         return enabled
 
     def enabled(self):
@@ -131,18 +179,9 @@ class Channels:
             raise ValueError("invalid channel")
         with state_lock(self.path):
             rows = self._read()
+            self._upgrade(rows)
             if values is not None:
-                if (
-                    not isinstance(values, dict)
-                    or values.keys() != set(FIELDS[channel])
-                    or not all(
-                        type(v) is str
-                        and v.strip()
-                        and len(v) <= 2048
-                        and v.isprintable()
-                        for v in values.values()
-                    )
-                ):
+                if not self._valid_values(channel, values):
                     raise ValueError("invalid notification fields")
                 old = rows.get(channel)
                 rows[channel] = dict(values=values, revision=uuid4().hex)
@@ -165,6 +204,7 @@ class Channels:
         now = datetime.now(UTC)
         with state_lock(self.path):
             rows = self._read()
+            self._upgrade(rows)
             row = rows.get(channel)
             if not self._configured(channel, row) or row.get("enabled") is not True:
                 raise ValueError("channel disabled")
@@ -182,40 +222,66 @@ class Channels:
             row.update(test="pending", requested=now.isoformat())
             self._write(rows)
 
-    def send_bound(self, channel, text, *, revision):
-        row = self._read().get(channel)
-        if not self._configured(channel, row) or row["revision"] != revision:
+    def _recipient(self, channel, revision):
+        try:
+            row = self._read().get(channel)
+        except (OSError, ValueError, RecursionError):
+            raise ConfigUnavailable from None
+        if not isinstance(row, dict):
+            raise ConfigUnavailable
+        if row.get("enabled") is False or (
+            revision is not None
+            and _revision(row.get("revision"))
+            and row["revision"] != revision
+        ):
             raise RecipientChanged
+        if row.get("enabled") is not True or not self._configured(channel, row):
+            raise ConfigUnavailable
+        return row
+
+    def send_bound(self, channel, text, *, revision):
+        if not _revision(revision):
+            raise RecipientChanged
+        self._recipient(channel, revision)
         return self.send(channel, text, revision=revision)
 
     def send(self, channel, text, *, revision=None):
-        try:
-            row = self._read().get(channel)
-            if (
-                not self._configured(channel, row)
-                or row.get("enabled") is not True
-                or (revision is not None and row["revision"] != revision)
-            ):
+        blocked = None
+
+        def gate():
+            # notification_util intentionally converts gate exceptions to provider
+            # failures. Preserve a local pre-send failure for the durable outbox.
+            nonlocal blocked
+            try:
+                current = self._recipient(channel, row["revision"])
+                if current["values"] != row["values"]:
+                    raise RecipientChanged
+            except (ConfigUnavailable, RecipientChanged) as exc:
+                blocked = exc
                 return False
+            return True
+
+        try:
+            row = self._recipient(channel, revision)
             cfg = SimpleNamespace(**row["values"])
             result = send_notification(
-                lambda: cfg,
-                text,
-                subject="機票監控",
-                send_gate=lambda: self._still_enabled(channel, row),
+                lambda: cfg, text, subject="機票監控", send_gate=gate
             )
+            if blocked:
+                raise blocked
             return getattr(result, channel) == "sent"
+        except (ConfigUnavailable, RecipientChanged):
+            if revision is not None:
+                raise
+            return False
         except Exception:
             return False
 
-    def _still_enabled(self, channel, snapshot):
-        current = self._read().get(channel)
-        return (
-            isinstance(current, dict)
-            and current.get("enabled") is True
-            and current.get("revision") == snapshot.get("revision")
-            and current.get("values") == snapshot.get("values")
-        )
+    def _send_once(self, channel, text, revision):
+        try:
+            return self.send(channel, text, revision=revision)
+        except (ConfigUnavailable, RecipientChanged):
+            return False
 
     def send_tests(self):
         """Claim before I/O. An interrupted test needs a fresh explicit request."""
@@ -234,7 +300,7 @@ class Channels:
                         continue
                     row["test"] = "sending"
                     self._write(rows)
-                ok = self.send(channel, TEST_TEXT, revision=row["revision"])
+                ok = self._send_once(channel, TEST_TEXT, row["revision"])
                 with state_lock(self.path):
                     rows = self._read()
                     if rows.get(channel) == row:
@@ -267,13 +333,18 @@ class Channels:
             f"機票監控執行失敗（{run['id']}）。"
             f"已完成 {run['completed']} / {run['planned']}，請檢查執行紀錄及服務存取權限。"
         )
-        channels = self.enabled_revisions()
+        channels = self.enabled_revisions(warnings=True)
         if channels:
             # Reserve before sending so a failed write or crash cannot flood recipients.
             atomic_write_json(path, {"sent": now.isoformat()})
             delivered = [
-                self.send(channel, text, revision=revision)
+                self._send_once(channel, text, revision)
                 for channel, revision in channels.items()
             ]
             if not any(delivered):
-                atomic_write_json(path, {"sent": now.isoformat(), "failed": True})
+                failure = {"sent": now.isoformat(), "failed": True}
+                try:
+                    atomic_write_json(path, failure)
+                except OSError:
+                    # One retry. A persistent error leaves the conservative reservation.
+                    atomic_write_json(path, failure)

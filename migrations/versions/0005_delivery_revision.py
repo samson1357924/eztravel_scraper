@@ -12,4 +12,15 @@ def upgrade():
 
 
 def downgrade():
+    pending = (
+        op.get_bind()
+        .execute(
+            sa.text(
+                "SELECT 1 FROM deliveries WHERE status IN ('pending', 'retry') LIMIT 1"
+            )
+        )
+        .first()
+    )
+    if pending:
+        raise RuntimeError("cannot remove recipient binding with pending deliveries")
     op.drop_column("deliveries", "channel_revision")

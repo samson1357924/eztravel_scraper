@@ -1,7 +1,6 @@
 """One worker round of strictly serialized, opt-in ezTravel detail queries."""
 
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
 import os
 import math
 from pathlib import Path
@@ -13,6 +12,7 @@ import scraper
 import state_util
 
 from .contracts import TaskSpec
+from .maintenance import legacy_price_minor
 
 CACHE_TTL = timedelta(minutes=15)
 MIN_DELAY_SECONDS = 1.0
@@ -55,7 +55,7 @@ def _reserve_request(path):
         state = _read(path)
         _check_cooldown(state)
         state["request_blocked"] = _IN_FLIGHT
-        state_util.atomic_write_json(path, state, indent=1)
+        state_util.atomic_write_json(path, state, indent=1, require_dir_sync=True)
 
 
 def _finish_request(path, **fields):
@@ -64,7 +64,9 @@ def _finish_request(path, **fields):
         state = state_util._read_dict_strict(path)
         if state.pop("request_blocked", None) != _IN_FLIGHT:
             raise OSError("request guard changed")
-        state_util.atomic_write_json(path, state | fields, indent=1)
+        state_util.atomic_write_json(
+            path, state | fields, indent=1, require_dir_sync=True
+        )
 
 
 def _save_cooldown(path, error):
@@ -114,10 +116,9 @@ def _observation(result, now):
     ok, price, _ = result
     amount = None
     if ok and price is not None:
-        minor = Decimal(str(price)) * 100
-        if 0 < minor < 2**63 and minor == minor.to_integral_value():
-            amount = int(minor)
-        else:
+        try:
+            amount = legacy_price_minor(price, 2**63 - 1)
+        except ValueError:
             ok = False
     return dict(
         status="error" if not ok else "sold_out" if amount is None else "price",
@@ -228,7 +229,9 @@ class DetailProvider:
         row = _observation(result, now)
         entries[key] = dict(row, observed_at=now.isoformat())
         state_util.atomic_write_json(
-            self._cache, dict(last_response_at=time.time(), entries=entries)
+            self._cache,
+            dict(last_response_at=time.time(), entries=entries),
+            require_dir_sync=True,
         )
         _finish_request(self._state)
         return dict(row, requests=1)

@@ -95,3 +95,66 @@ def test_closed_log_stream_does_not_abort_worker(tmp_path, monkeypatch):
     stream.close()
     monkeypatch.setattr("backend.worker.sys.stderr", stream)
     worker.serve(once=True)
+
+
+def test_unavailable_queue_operations_are_isolated(tmp_path, monkeypatch, capsys):
+    import sqlite3
+
+    migrate(tmp_path / "monitor.sqlite3")
+    worker = Worker(tmp_path, channels=Mock())
+    with monkeypatch.context() as patch:
+        for name in ("unfinished_evaluations", "enqueue_due", "claim"):
+            patch.setattr(
+                worker.store, name, Mock(side_effect=sqlite3.OperationalError("secret"))
+            )
+        worker.tick()
+    worker.tick()
+    assert [row["event"] for row in records(capsys)] == [
+        "evaluation_read_error",
+        "schedule_error",
+        "claim_error",
+    ]
+
+
+def test_run_finished_even_if_evaluation_deferred(tmp_path, monkeypatch, capsys):
+    from contextlib import nullcontext
+
+    migrate(tmp_path / "monitor.sqlite3")
+    provider = Mock()
+    now = clock()
+    provider.fetch.return_value = dict(
+        status="price",
+        price_minor=30000,
+        complete=True,
+        verified=False,
+        observed_at=now,
+        requests=0,
+    )
+    worker = Worker(
+        tmp_path,
+        provider_factory=lambda *a, **k: nullcontext(provider),
+        channels=Mock(),
+        now=lambda: now,
+    )
+    worker.channels.enabled.return_value = ["line"]
+    spec = TaskSpec(
+        name="secret trip",
+        origin="TPE",
+        destination="NRT",
+        rolling_days=1,
+        sources=["Ct"],
+    )
+    task = worker.store.create_task(spec, now)
+    run = worker.store.enqueue(task["id"], now)
+    monkeypatch.setattr(
+        "backend.alerts.evaluate_run", Mock(side_effect=KeyError("secret"))
+    )
+    worker.tick()
+    assert worker.store.unfinished_evaluations() == [run["id"]]
+    events = records(capsys)
+    assert [row["event"] for row in events] == [
+        "run_started",
+        "evaluation_deferred",
+        "run_finished",
+    ]
+    assert events[-1]["status"] == "succeeded"

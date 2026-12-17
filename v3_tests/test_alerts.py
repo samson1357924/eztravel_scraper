@@ -484,3 +484,159 @@ def test_deferred_evaluation_excludes_later_runs_when_clocks_tie(store, tmp_path
     (event,) = store.list_events(key)
     assert event["run_id"] == first
     assert event["payload"]["price_minor"] == 400000
+
+
+@pytest.mark.parametrize("failure", ["missing", "permission", "gate"])
+def test_no_provider_attempt_without_settings(store, tmp_path, monkeypatch, failure):
+    from backend.channels import Channels
+    from types import SimpleNamespace
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="fake")
+    )
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000, channels=settings.enabled_revisions())
+    good = settings.path.read_bytes()
+    calls = []
+
+    def send(provider, text, *, subject, send_gate):
+        if failure == "gate":
+            settings.path.unlink()
+        if send_gate():
+            calls.append(text)
+            return SimpleNamespace(line="sent")
+        return SimpleNamespace(line="disabled")
+
+    monkeypatch.setattr("backend.channels.send_notification", send)
+    for i in range(4):
+        if failure == "missing":
+            settings.path.unlink(missing_ok=True)
+        if failure == "permission":
+            settings.path.chmod(0o644)
+        assert not deliver_due(store, NOW + i * MINUTE, Channels(tmp_path))
+        (row,) = store.list_deliveries(event["id"])
+        assert (row["status"], row["attempts"]) == ("pending", 0)
+        settings.path.write_bytes(good)
+        settings.path.chmod(0o600)
+    assert not calls
+    failure = None
+    (row,) = deliver_due(Store(store.path), NOW + 4 * MINUTE, Channels(tmp_path))
+    assert row["status"] == "sent" and row["attempts"] == len(calls) == 1
+
+
+def test_damage_defers_only_unavailable_channel(store, tmp_path, monkeypatch):
+    from backend.worker import Worker
+    from unittest.mock import Mock
+
+    now = NOW
+    worker = Worker(tmp_path, now=lambda: now)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: None)
+    settings = worker.channels
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="fake")
+    )
+    settings.update(
+        "telegram", True, dict(TELEGRAM_BOT_TOKEN="fake", TELEGRAM_CHAT_ID="fake")
+    )
+    original = settings._read()
+    broken = settings._read()
+    broken["line"]["values"] = {}
+    settings._write(broken)
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 400000, channels=[])
+    send = Mock(return_value=True)
+    monkeypatch.setattr(settings, "send", send)
+    worker.tick()
+    (event,) = store.list_events()
+    assert [
+        (r["channel"], r["status"], r["attempts"])
+        for r in store.list_deliveries(event["id"])
+    ] == [("line", "pending", 0), ("telegram", "sent", 1)]
+    settings._write(original)
+    now += MINUTE
+    worker.tick()
+    assert [call.args[0] for call in send.call_args_list] == ["telegram", "line"]
+    assert len(store.list_events()) == 1
+
+
+def test_blocked_task_does_not_starve_recovery(store, tmp_path, monkeypatch, capsys):
+    from backend.worker import Worker
+    from backend.store import Conflict
+    from unittest.mock import Mock
+
+    channels = Mock()
+    channels.enabled.return_value = ["line"]
+    channels.send.return_value = True
+    worker = Worker(tmp_path, channels=channels, now=lambda: NOW + 30 * HOUR)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: None)
+    bad = task(store, notify_first=True, target_price_minor=500000)
+    healthy = task(store, notify_first=True, target_price_minor=500000)
+    for i in range(22):
+        collect(store, bad, i, 400000, channels=[])
+    collect(store, healthy, 23, 400000, channels=[])
+    collect(store, healthy, 24, 300000, channels=[])
+    first = store.unfinished_evaluations(task_id=bad)[0]
+
+    def evaluate(store, run_id, *args):
+        if run_id == first:
+            raise Conflict("secret")
+        return evaluate_run(store, run_id, *args)
+
+    monkeypatch.setattr("backend.alerts.evaluate_run", evaluate)
+    worker.tick()
+    assert not store.unfinished_evaluations(task_id=healthy)
+    assert store.unfinished_evaluations(task_id=bad) == [first]
+    assert channels.send.call_count == len(store.list_events(healthy)) == 2
+    log = capsys.readouterr().err
+    assert "evaluation_deferred" in log and "secret" not in log
+
+
+def test_clock_rollback_does_not_reorder_pending(store):
+    key = task(store)
+    collect(store, key, 1, 300000, channels=[])
+    first = store.unfinished_evaluations()
+    collect(store, key, 0, 400000, channels=[])
+    assert store.unfinished_evaluations(task_id=key) == first
+
+
+def test_busy_after_delivery_retries_only_local_write(store, tmp_path, monkeypatch):
+    from backend.worker import Worker
+    from unittest.mock import Mock
+    import sqlite3
+
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000)
+    adapter = Mock()
+    adapter.enabled.return_value = ["line"]
+    adapter.send.return_value = True
+    worker = Worker(tmp_path, channels=adapter, now=lambda: NOW)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            worker.store,
+            "record_delivery",
+            Mock(side_effect=sqlite3.OperationalError("busy")),
+        )
+        worker.tick()
+    worker.tick()
+    adapter.send.assert_called_once()
+    assert store.list_deliveries(event["id"])[0]["status"] == "sent"
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_downgrade_rejects_pending_or_retry(store, retry):
+    from alembic import command
+    from alembic.config import Config
+    from backend.database import MIGRATIONS
+
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 400000, channels={"line": "a" * 32})
+    if retry:
+        deliver_due(store, NOW, lambda *args: False)
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS))
+    with pytest.raises(RuntimeError, match="recipient binding"), store.write() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0004")
+    assert store.schema_ready()
