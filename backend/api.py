@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.security import APIKeyCookie
 from fastapi.staticfiles import StaticFiles
-from pydantic import BeforeValidator
+from pydantic import BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
 from . import dto
@@ -132,6 +132,10 @@ async def _respond(request: Request, call_next):
         return _error(500, "internal", "服務發生錯誤。")
 
 
+class Readiness(BaseModel):
+    ok: bool
+
+
 def create_app(
     data_dir: Path, *, public_origin: str | None = None, dist: Path | None = None
 ) -> FastAPI:
@@ -184,6 +188,14 @@ def create_app(
     @app.get("/healthz")
     def alive() -> dto.OK:
         return dto.OK(ok=True)
+
+    @app.get("/readyz", responses={503: {"model": Readiness}})
+    def ready(request: Request, response: Response) -> Readiness:
+        state = request.app.state
+        ok = state.monitor.schema_ready() and state.auth.ready()
+        if not ok:
+            response.status_code = 503
+        return Readiness(ok=ok)
 
     @app.post(PREFIX + "/login", responses=ERRORS)
     def login(request: Request, response: Response, body: dto.Login) -> dto.Session:

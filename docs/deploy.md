@@ -15,7 +15,9 @@ docker compose up -d --wait
 
 Compose 的一次性 `migrate` 服務完成後才會啟動 web 與 worker；不要同時從其他程序執行 migration。資料位於本機 named volume，容器以 UID/GID 10001 執行。預設只在 `127.0.0.1:${MONITOR_PORT:-8000}` 發布 Web，開啟 `http://127.0.0.1:8000`；變更 `MONITOR_PORT` 時網址也要改。不要把主機連接埠改成對外監聽。日常重啟不要再次設定密碼，因為這會撤銷所有登入工作階段。
 
-以 `docker compose ps` 及 `docker compose logs --tail=100 web worker` 檢查服務；`curl -f http://127.0.0.1:8000/healthz` 只檢查 Web 存活，不代表 worker 正常。登入介面查看 worker 心跳、佇列及最近結果。排程和通知設定見 [worker](worker.md)；登入及權限見 [auth](auth.md)。日誌可能含操作資訊，請限制存取。離線 Compose 驗證可執行 `python3 scripts/smoke_compose.py`，需要 Docker 和 Compose v2。
+用 `docker compose ps` 查看服務健康狀態。Compose 以 `/readyz` 確認 Web 可讀取監控及登入資料庫，另以心跳檢查 Worker。若 `curl -f http://127.0.0.1:8000/healthz` 成功但 `/readyz` 回傳 503，請先核對遷移版本、管理員初始化與檔案權限。登入後可查看 Worker 心跳、佇列及最近結果。
+
+以 `docker compose logs --tail=100 web worker` 查看日誌。日誌可能含操作資訊，請限制存取。詳見 [Worker 與通知](worker.md)和[登入及權限](auth.md)。離線 Compose 驗證可執行 `python3 scripts/smoke_compose.py`，需要 Docker 和 Compose v2。
 
 ### 匯入日曆與查價限制
 
@@ -62,4 +64,4 @@ docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --wait
 
 以下範例假設專案置於 `/opt/eztravel`，建立專用非 root `eztravel` 帳號及 0700 的 `/var/lib/eztravel`，由該帳號擁有。以 Python 3.12 建立 `/opt/eztravel/.venv` 並在專案根目錄啟用該虛擬環境，執行 `python -m pip install --require-hashes -r requirements.lock.txt -r requirements-v3.lock.txt`，並在建置環境的 `frontend/` 下以 Node 24 執行 `npm ci` 和 `npm run build`，將 `frontend/dist` 放到該路徑。依本機環境調整 [systemd 範例](../deploy/systemd/)，再複製到 `/etc/systemd/system/` 並執行 `systemctl daemon-reload`。
 
-先用服務帳號執行 `python -m backend.auth --data-dir /var/lib/eztravel` 設定密碼。啟用 `eztravel-web.service` 和 `eztravel-worker.service`；兩者依賴同一個 oneshot migration 服務。升級時先停止兩個服務，備份後停止 `eztravel-migrate.service`，再啟動服務以重新執行 migration。維持單一 worker。以 `systemctl status`、`journalctl -u eztravel-web -u eztravel-worker` 及 `/healthz` 檢查；遠端使用 HTTPS 時需修改 Web 的啟動參數為實際 `--public-origin`，由本機代理轉送並限制入口。
+先用服務帳號執行 `python -m backend.auth --data-dir /var/lib/eztravel` 設定密碼。啟用 `eztravel-web.service` 和 `eztravel-worker.service`；兩者依賴同一個 oneshot migration 服務。升級時先停止兩個服務，備份後停止 `eztravel-migrate.service`，再啟動服務以重新執行 migration。維持單一 worker。以 `systemctl status`、`journalctl -u eztravel-web -u eztravel-worker` 及 [API 存活與就緒檢查](api.md)檢查服務；遠端使用 HTTPS 時需修改 Web 的啟動參數為實際 `--public-origin`，由本機代理轉送並限制入口。

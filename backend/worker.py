@@ -3,19 +3,30 @@
 import argparse
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import signal
+import sys
 import threading
 import time
 
 from .calendar import Criteria, OfflineCalendar
 from .contracts import TaskSpec
-from .store import Store
+from .store import Conflict, Store
 
 
 def clock():
     return datetime.now(timezone.utc)
+
+
+def _log(event, **fields):
+    """Only pass generated IDs, counters and fixed codes, never payloads."""
+    record = {"time": clock().isoformat(), "event": event, **fields}
+    try:
+        print(json.dumps(record), file=sys.stderr, flush=True)
+    except OSError:
+        pass  # A broken log stream must not interrupt a run.
 
 
 class Worker:
@@ -183,20 +194,43 @@ class Worker:
         if self.stop.is_set():
             return None
         run = self.store.claim(self.now())
-        finished = self.run_one(run) if run else None
+        finished = None
+        if run:
+            _log("run_started", run_id=run["id"])
+            finished = self.run_one(run)
+            _log(
+                "run_finished",
+                run_id=run["id"],
+                status=finished["status"],
+                error=finished["error"],
+                completed=finished["completed"],
+                requests=finished["requests"],
+            )
         if not self.stop.is_set():
             if finished and finished["status"] in ("failed", "config_error"):
                 self.channels.warn_failure(finished, self.now())
-            deliver_due(self.store, self.now(), self.channels.send, limit=5)
+            deliveries = deliver_due(
+                self.store, self.now(), self.channels.send, limit=5
+            )
+            if deliveries:
+                statuses = [row["status"] for row in deliveries]
+                _log(
+                    "deliveries",
+                    sent=statuses.count("sent"),
+                    retry=statuses.count("retry"),
+                    failed=statuses.count("failed"),
+                )
         return finished
 
     def serve(self, once=False, poll=5):
         with self.store.worker_lock(self.now()):
+            _log("worker_started")
             while not self.stop.is_set():
                 self.tick()
                 if once:
                     break
                 self.stop.wait(poll)
+        _log("worker_stopped")
 
 
 def main(argv=None):
@@ -204,10 +238,15 @@ def main(argv=None):
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
-    worker = Worker(args.data_dir)
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: worker.stop.set())
-    worker.serve(args.once)
+    try:
+        worker = Worker(args.data_dir)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: worker.stop.set())
+        worker.serve(args.once)
+    except Exception as exc:
+        locked = isinstance(exc, Conflict) and exc.args == ("worker already running",)
+        _log("worker_failed", error="worker already running" if locked else "internal")
+        return 1
     return 0
 
 

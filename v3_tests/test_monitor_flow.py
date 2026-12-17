@@ -10,7 +10,9 @@ from backend.store import Store, migrate
 from backend.worker import Worker
 
 
-def test_restarts_preserve_threshold_crossing_and_delivery(tmp_path, monkeypatch):
+def test_restarts_preserve_threshold_crossing_and_delivery(
+    tmp_path, monkeypatch, capsys
+):
     monkeypatch.delenv("EZTRAVEL_ALLOW_LIVE", raising=False)
     path = tmp_path / "monitor.sqlite3"
     migrate(path)
@@ -62,6 +64,29 @@ def test_restarts_preserve_threshold_crossing_and_delivery(tmp_path, monkeypatch
     assert len(events) == len(sent) == 1
     assert events[0]["payload"]["price_minor"] == 480000
     assert store.list_deliveries(events[0]["id"])[0]["status"] == "sent"
+
+    from backend.cli import main
+
+    args = [
+        "--data-dir",
+        str(tmp_path),
+        "events",
+        "--task-id",
+        task["id"],
+        "--limit",
+        "1",
+    ]
+    assert main(args) == 0
+    output = capsys.readouterr().out
+    assert "synthetic" not in output and "fake-recipient" not in output
+    page = json.loads(output)
+    assert len(page) == 1 and page[0]["id"] == events[0]["id"]
+    assert page[0]["task_id"] == task["id"]
+    assert page[0]["deliveries"][0]["status"] == "sent"
+    assert main(args + ["--offset", "1"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert main(["--data-dir", str(tmp_path), "events", "--task-id", "other"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
 
 
 def test_finished_run_recovers_alert_without_refetch(tmp_path, monkeypatch):

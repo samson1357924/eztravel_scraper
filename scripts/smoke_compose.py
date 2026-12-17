@@ -59,6 +59,7 @@ def check_http(port, password, compose):
             conn.close()
 
     assert json.loads(request("/healthz")) == {"ok": True}
+    assert json.loads(request("/readyz")) == {"ok": True}
     index = request("/").decode()
     assert request("/tasks/example").decode() == index
     bundle = re.search(r'src="(/assets/[^"]+\.js)"', index)
@@ -69,6 +70,21 @@ def check_http(port, password, compose):
     assert "error" in json.loads(request("/api/v1/tasks", 401))
     session = json.loads(request("/api/v1/login", body={"password": password}))
     assert session["csrf"] and json.loads(request("/api/v1/tasks")) == []
+    # CLI reads the same store and masked channel state as the authenticated API.
+    for name in ("events", "channels"):
+        result = compose(
+            "exec",
+            "-T",
+            "worker",
+            "python",
+            "-m",
+            "backend.cli",
+            "--data-dir",
+            "/data",
+            name,
+            capture_output=True,
+        )
+        assert json.loads(result.stdout) == json.loads(request(f"/api/v1/{name}"))
     headers["X-CSRF-Token"] = session["csrf"]
     spec = {
         "name": "Compose persistence smoke",

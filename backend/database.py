@@ -2,16 +2,27 @@
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 import sqlite3
 from typing import Iterator
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
+from alembic.util import CommandError
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import Connection, create_engine, event, select
 from sqlalchemy.pool import NullPool
 
-from .schema import monitor_tasks as tasks
+from .schema import metadata, monitor_tasks as tasks
+
+MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
+
+
+@cache
+def _head(directory: Path):
+    return ScriptDirectory(str(directory)).get_current_head()
 
 
 def utc(value: datetime) -> str:
@@ -36,6 +47,25 @@ class Database:
             hide_parameters=True,
         )
         event.listen(self.engine, "connect", _foreign_keys)
+
+    def schema_ready(self) -> bool:
+        if not MIGRATIONS.is_dir():
+            return False
+        try:
+            with self.engine.connect() as conn:
+                if (
+                    conn.exec_driver_sql(
+                        "SELECT version_num FROM alembic_version"
+                    ).scalar_one()
+                    != _head(MIGRATIONS)
+                ):
+                    return False
+                # Compile against the live schema without fetching application data.
+                for table in metadata.tables.values():
+                    conn.execute(select(table).limit(0)).close()
+            return True
+        except (SQLAlchemyError, CommandError, OSError):
+            return False
 
     @contextmanager
     def write(self) -> Iterator[Connection]:
@@ -63,7 +93,7 @@ def migrate(path: Path, revision: str = "head") -> None:
     config = Config()
     config.set_main_option(
         "script_location",
-        str(Path(__file__).resolve().parents[1] / "migrations").replace("%", "%%"),
+        str(MIGRATIONS).replace("%", "%%"),
     )
     with db.write() as conn:
         config.attributes["connection"] = conn

@@ -63,6 +63,13 @@ def main(argv=None):
         p = sub.add_parser(name)
         p.add_argument("id")
     sub.add_parser("status")
+    p = sub.add_parser("events")
+    p.add_argument("--task-id")
+    p.add_argument("--limit", type=int, default=50)
+    p.add_argument("--offset", type=int, default=0)
+    sub.add_parser("channels")
+    p = sub.add_parser("test-channel")
+    p.add_argument("channel", choices=("line", "telegram", "email"))
     p = sub.add_parser("add")
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--json", type=Path)
@@ -73,10 +80,32 @@ def main(argv=None):
         if args.command == "init":
             migrate(path)
             result = {"initialized": True}
+        elif args.command in ("channels", "test-channel"):
+            from .channels import Channels
+
+            channels = Channels(args.data_dir)
+            if args.command == "channels":
+                result = channels.summary()
+            else:
+                channels.queue_test(args.channel)
+                result = {"ok": True}
         else:
             store = Store(path)
             now = datetime.now(timezone.utc)
-            if args.command == "add":
+            if args.command == "events":
+                from .dto import Event
+
+                if not 1 <= args.limit <= 500 or not 0 <= args.offset <= 2**63 - 1:
+                    raise ValueError("invalid pagination")
+                if args.task_id is not None and not 1 <= len(args.task_id) <= 64:
+                    raise ValueError("invalid task id")
+                result = [
+                    Event.model_validate(row).model_dump(mode="json")
+                    for row in store.list_events(
+                        args.task_id, args.limit, args.offset, include_deliveries=True
+                    )
+                ]
+            elif args.command == "add":
                 spec = (
                     legacy_spec(args.legacy)
                     if args.legacy

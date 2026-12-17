@@ -136,6 +136,19 @@ class Auth:
             if not db.execute("SELECT 1 FROM admin").fetchone():
                 raise AuthError(503, "not_configured", "請先設定管理員密碼。")
 
+    def ready(self) -> bool:
+        try:
+            with _database(self.data_dir) as db:
+                db.execute("SELECT digest, origin, expires FROM sessions LIMIT 0")
+                db.execute("SELECT occurred FROM failures LIMIT 0")
+                rows = db.execute(
+                    "SELECT typeof(salt), length(salt), typeof(digest), length(digest) "
+                    "FROM admin LIMIT 2"
+                ).fetchall()
+                return rows == [("blob", 16, "blob", 32)]
+        except AuthError:
+            return False
+
     def _origin(self, request: Request) -> str:
         hosts = request.headers.getlist("host")
         host = hosts[0].lower() if len(hosts) == 1 else ""

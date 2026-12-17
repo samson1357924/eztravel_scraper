@@ -19,7 +19,12 @@ python -m backend.api --data-dir monitor-data --dist frontend/dist
 
 ## 呼叫方式
 
-管理路徑的共同前綴為 `/api/v1`。下表省略前綴。唯一公開的存活檢查是根路徑 `GET /healthz`，回傳 `{"ok":true}`，不代表 Worker 正常運作。
+管理路徑的共同前綴為 `/api/v1`。下表省略前綴。根路徑另有兩個無須登入的檢查。
+
+- `GET /healthz` 確認 Web 程序能回應，回傳 `{"ok":true}`。
+- `GET /readyz` 檢查監控資料庫的遷移版本、必要表格和欄位，以及登入資料庫與管理員設定。就緒時回傳 HTTP 200 與 `{"ok":true}`，檢查失敗時回傳 HTTP 503 與 `{"ok":false}`。公開回應不含故障細節。
+
+兩項檢查都不會查票或要求 Worker 在線。登入後可透過 `GET /api/v1/health` 查看 Worker 狀態。
 
 1. 以同源 `POST /login` 傳送 `{"password":"…"}`。瀏覽器保留 HttpOnly Cookie，應用程式只在記憶體保存回應中的 `csrf`。
 2. 後續同源要求一律攜帶 Cookie。重載頁面可透過 `GET /session` 取得目前的 `csrf`。除登入外，所有寫入操作都須帶 `X-CSRF-Token`。寫入時必須有符合來源的 Origin，瀏覽器會自動送出。

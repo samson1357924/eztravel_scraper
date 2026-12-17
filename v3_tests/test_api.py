@@ -3,6 +3,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 import json
+import sqlite3
+from contextlib import closing
 
 from fastapi.testclient import TestClient
 import pytest
@@ -55,6 +57,52 @@ def error(response, status):
     assert response.json()["error"].keys() == {"code", "message"}
 
 
+@pytest.mark.parametrize(
+    "filename, damage",
+    [
+        (
+            "monitor.sqlite3",
+            "UPDATE alembic_version SET version_num = 'obsolete_revision'",
+        ),
+        ("monitor.sqlite3", "DROP TABLE monitor_tasks"),
+        ("web-auth.sqlite3", "DELETE FROM admin"),
+        ("web-auth.sqlite3", "INSERT INTO admin SELECT * FROM admin"),
+        ("web-auth.sqlite3", "UPDATE admin SET salt = zeroblob(15)"),
+        ("web-auth.sqlite3", "UPDATE admin SET digest = zeroblob(31)"),
+        ("web-auth.sqlite3", "UPDATE admin SET salt = hex(zeroblob(8))"),
+        ("web-auth.sqlite3", "UPDATE admin SET digest = hex(zeroblob(16))"),
+        ("web-auth.sqlite3", "DROP TABLE sessions"),
+        ("monitor.sqlite3", None),
+        ("web-auth.sqlite3", None),
+    ],
+)
+def test_readiness_rechecks_local_state(data, filename, damage):
+    with browser(data) as c:
+        ready = c.get("/readyz")
+        assert ready.status_code == 200
+        assert ready.json() == {"ok": True}
+        path = data / filename
+        if damage:
+            with closing(sqlite3.connect(path)) as db, db:
+                db.execute(damage)
+        else:
+            path.unlink()
+        failed = c.get("/readyz")
+        assert failed.status_code == 503
+        assert failed.json() == {"ok": False}
+        assert c.get("/healthz").json() == {"ok": True}
+        if not damage:
+            assert not path.exists()
+
+
+def test_readiness_missing_migrations(data, monkeypatch):
+    with browser(data) as c:
+        monkeypatch.setattr("backend.database.MIGRATIONS", data / "missing")
+        failed = c.get("/readyz")
+        assert failed.status_code == 503
+        assert failed.json() == {"ok": False}
+
+
 def test_all_management_routes_require_session_and_csrf(data):
     with browser(data) as c:
         assert c.get("/healthz").json() == {"ok": True}
@@ -64,7 +112,7 @@ def test_all_management_routes_require_session_and_csrf(data):
                 login(c)
                 del c.headers["X-CSRF-Token"]
             for path, methods in schema["paths"].items():
-                if path in ("/healthz", API + "/login"):
+                if path in ("/healthz", "/readyz", API + "/login"):
                     continue
                 for method, operation in methods.items():
                     assert operation["security"]

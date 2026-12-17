@@ -21,8 +21,26 @@ python -m backend.worker --data-dir monitor-data
 - `cancel RUN_ID` 取消排隊或請求執行中的工作在下一個安全位置停止。
 - `add --legacy config.py` 用 AST 讀取字面量，不執行設定檔。只映射城市、日期、來源、頻率及門檻，台幣元轉為分。請先確認沒有動態計算或執行期修改。任務間隔至少 60 分鐘。通知憑證須另設。
 
+## 查看通知與測試投遞
+
+CLI 與 WebUI 使用同一份[提醒規則](alerts.md)、事件和通知設定。請先透過 WebUI 設定管道，勿將憑證放在命令列。
+
+- `channels` 只列出管道名稱、是否已設定、是否啟用與最近測試狀態。
+- `events` 列出事件和各管道的投遞結果。可加 `--task-id TASK_ID` 篩選任務，以 `--limit 50 --offset 0` 分頁，每頁可取 1 至 500 筆。查詢不會發送通知。
+- `test-channel email` 要求 Worker 向已啟用的管道**發送實際測試通知**。可將 `email` 換成 `line` 或 `telegram`。命令成功表示已排入，請稍後以 `channels` 查看結果。即使明細查價停用，Worker 仍會處理通知。
+
+在 Compose 環境可用 `docker compose exec -T worker python -m backend.cli --data-dir /data channels` 查看管道。
+
+## 執行與復原
+
 Worker 可加 `--once` 執行一次輪詢，最多處理一筆工作。常駐時每輪輪詢會合併錯過的排程。每次啟動持有本機檔鎖，前次未結束的 running 工作轉為 interrupted，保留已存觀測，不自動重跑。預設每份工作限時 300 秒，等待中的外部操作會先返回，停止訊號與取消在查詢邊界生效。
 
 價格收集結束後，成功與部分成功的工作會在同一交易登記待判斷狀態，當機重啟後可接續判斷。外部服務已收到通知但本機尚未寫入時崩潰，仍可能重送。詳見[提醒與重試](alerts.md)。
 
 通知設定存於私有的 `channels.json`，與 SQLite 備份分離。每個管道只回傳是否設定、是否啟用及測試狀態。測試請求只由 Worker 送出，間隔至少一分鐘，若程序在送出時中斷，須重新要求測試。執行失敗與設定錯誤會通知已啟用管道，任一成功後所有任務共用六小時冷卻。預算不足不觸發這類通知。
+
+## Worker 日誌
+
+常駐服務和 `--once` 會將 JSON 事件逐行寫到標準錯誤。啟動、正常停止與異常退出分別記為 `worker_started`、`worker_stopped` 與 `worker_failed`。沒有工作的輪詢不會逐次記錄。
+
+`run_started` 與 `run_finished` 可用 `run_id` 對照，結束時另列執行狀態、錯誤代碼、完成筆數及請求次數。`deliveries` 統計本批票價提醒的成功、待重試及失敗數。這些事件不記錄任務名稱、收件者、憑證、通知內容或供應商回應。要查看單筆投遞，請用 `events`。

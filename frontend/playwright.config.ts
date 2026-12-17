@@ -32,7 +32,7 @@ export default defineConfig({
   ],
   webServer: [desktop, mobile].map((baseURL) => ({
     command: "cd .. && python -m v3_tests.web_fixture " + new URL(baseURL).port,
-    url: baseURL + "/healthz",
+    url: baseURL + "/readyz",
     gracefulShutdown: { signal: "SIGTERM" as const, timeout: 5000 },
   })),
 });
