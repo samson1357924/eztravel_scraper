@@ -421,7 +421,7 @@ def _retry_after_cooldown_info(raw, now):
         return _default_result()
     if not _text:
         return _default_result()
-    if len(_text) > 256 and not re.fullmatch(r'\+?[0-9]+', _text):
+    if len(_text) > 256 and not re.fullmatch(r'[+-]?[0-9]+', _text):
         return _default_result()  # 過長的非數字字串拒絕，不截斷後再解析
     _neg_match = re.fullmatch(r'-([0-9]+)', _text)
     if _neg_match is not None:
@@ -1510,6 +1510,10 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                     parse_failed += 1
                     continue
                 if _is_currency:
+                    # Explicit domestic metadata conflicts with a foreign amount.
+                    if any(isinstance(price_info.get(k), str) and price_info.get(k).strip()
+                           for k in ('currency', 'currencyCode')):
+                        unknown_currency += 1
                     currency_excluded += 1
                     continue
             parse_failed += 1
@@ -2308,6 +2312,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
                         print(f"部分失敗告警送出例外（{e.__class__.__name__}），視為未送出")
                         _partial_alert_sent = False
                     if _partial_alert_sent:
+                        _partial_alert_delivered_this_run = True
                         _delivered_at = None
                         try:
                             _delivered_at = _valid_partial_failure_alert_ts(time.time())
@@ -2324,7 +2329,6 @@ def _run_scraper_core_body(start_date_str, end_date_str):
                             }
                             _alert_persist_attempted = True
                             if _save_streak(_persist_payload, '告警送達後歸零與冷卻'):
-                                _partial_alert_delivered_this_run = True
                                 print("部分失敗告警已送達，連續部分失敗計數歸零")
                             else:
                                 print("部分失敗告警已送達，但冷卻／計數未落盤，下輪可能重複告警")
@@ -2345,7 +2349,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
         # 限流停輪、帳本 record fail-closed 停輪與每日預算達上限停輪同為 exit 7 語意，仍服從 2/3/4 > 7 優先序
         exit_code = EXIT_RATE_LIMITED_INCOMPLETE
         if stopped or ledger_stopped:
-            # 已送達且已寫入冷卻的部分失敗告警含停輪原因，避免排程器再次發送。
+            # 已送達的部分失敗告警含停輪原因，避免排程器再次發送。
             reason = STOP_REASON_RATE_LIMITED_STOP if stopped else ledger_stop_token
             _emit_stop_reason(STOP_REASON_PARTIAL_ALERT_DELIVERED if _partial_alert_delivered_this_run else reason)
         elif budget_stopped:

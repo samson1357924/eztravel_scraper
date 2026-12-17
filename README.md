@@ -1,5 +1,8 @@
 # ✈️ 易遊網機票監控爬蟲 (eztravel_scraper)
 
+> **回滾前先停機。** 舊版可能忽略 HTTP 401、`request_blocked` 與超過一小時的延長冷卻。存在停查標記、期限未滿或無法驗證狀態時，禁止降版查詢。停止所有排程、CLI 和 worker，備份狀態及當日帳本，確認存取許可、冷卻結束及狀態相容後才能恢復。不可刪檔重置限制。已送達的部分失敗告警即使冷卻寫入失敗，本輪也不重送同一停輪通知，後續輪次仍可能重送。
+
+
 > 自動化監控易遊網 (ezTravel) 單程機票價格，支援 LINE Messaging API、Telegram、Email 多管道通知。
 
 [![Python Version](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/)

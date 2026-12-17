@@ -9296,6 +9296,9 @@ def test_query_one_resource_dual_currency_keys_any_foreign_skips():
         {'price': 100, 'currency': None, 'currencyCode': 'USD'},
     ):
         assert _query_entries_tuple([_entry, _fallback]) == (True, 4500.0, None), _entry
+    conflict = _query_entries_tuple([{'price': 'USD 100', 'currency': 'TWD'}, _fallback])
+    assert conflict == (True, 4500.0, None)
+    assert scraper._CAUSE_CURRENCY in conflict.causes
     # 對照：兩鍵皆 TWD 同義形（NT / NTD$）維持取價
     assert _query_entries_tuple([
         {'price': 100, 'currency': 'NT', 'currencyCode': 'NTD$'},
@@ -9476,6 +9479,7 @@ def test_retry_after_cooldown_info_and_exception_verified_fields():
     assert _parse('9' * 300, _int_now) == 365 * 86400
     assert _parse(-0.0, _int_now) == 0  # float -0.0 量值為零 → 0（非負非零無效）
     assert _parse(-120, _int_now) == 300  # int 負非零 → 預設（非夾 0）
+    assert scraper._retry_after_cooldown_info('-' + '0' * 5000, _int_now)['seconds'] == 0
     _long_info = scraper._retry_after_cooldown_info('9' * 300, _int_now)
     assert _long_info['seconds'] == 365 * 86400 and _long_info['clamped'] is True, _long_info
     assert _long_info['deadline'] == _int_now + 365 * 86400, _long_info
@@ -13523,7 +13527,7 @@ def test_ledger_all_failed_mixed_currency_and_ledger_record_attribution():
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def test_rate_limit_partial_alert_marker_requires_delivery_and_persistence():
+def test_rate_limit_partial_alert_marker_tracks_delivery_even_if_persistence_fails():
     from unittest.mock import patch
 
     now = 1_700_000_000.0
@@ -13548,10 +13552,10 @@ def test_rate_limit_partial_alert_marker_requires_delivery_and_persistence():
         assert state['rate_limit_until'] == now + 120
         if delivered and persisted:
             assert state['last_partial_failure_alert'] == now
-            expected = scraper.STOP_REASON_PARTIAL_ALERT_DELIVERED
         else:
             assert 'last_partial_failure_alert' not in state
-            expected = scraper.STOP_REASON_RATE_LIMITED_STOP
+        expected = (scraper.STOP_REASON_PARTIAL_ALERT_DELIVERED if delivered
+                    else scraper.STOP_REASON_RATE_LIMITED_STOP)
         assert err.getvalue().splitlines() == [scraper.STOP_REASON_PREFIX + expected]
 
 
