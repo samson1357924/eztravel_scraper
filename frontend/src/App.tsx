@@ -69,9 +69,10 @@ function Worker() {
 }
 
 function Workspace({ signOut }: { signOut: () => void }) {
-  const logout = useMutation({mutationFn: api.logout, onSuccess: signOut})
+  const logout = useMutation({mutationFn: api.logout, onSuccess: current => { if (current) signOut() }})
   const task = useMatch("/tasks/:id")
   return <>
+    <a className="skip-link" href="#main-content">跳至主要內容</a>
     <header className="masthead">
       <div className="frame">
         <Link to="/"><Brand/></Link>
@@ -88,7 +89,7 @@ function Workspace({ signOut }: { signOut: () => void }) {
         </div>
       </div>
     </header>
-    <main className="frame">
+    <main id="main-content" className="frame" tabIndex={-1}>
       <Feedback error={logout.error}/>
       <Routes>
         <Route index element={<Dashboard/>}/>

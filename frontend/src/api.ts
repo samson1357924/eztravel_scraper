@@ -23,6 +23,7 @@ export class ApiError extends Error {
   }
 }
 let csrf = "";
+let sessionGeneration = 0;
 type Params = Record<string, string | number | undefined>;
 function query(path: string, params: Params) {
   const search = new URLSearchParams();
@@ -36,6 +37,7 @@ async function request<T>(
   method = "GET",
   body?: unknown,
 ): Promise<T> {
+  const generation = sessionGeneration;
   const headers: Record<string, string> = {};
   if (method !== "GET") {
     headers["Content-Type"] = "application/json";
@@ -49,8 +51,9 @@ async function request<T>(
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
-    if ((response.status === 401 || response.status === 403) && path !== "/login" && path !== "/session") {
+    if ((response.status === 401 || response.status === 403) && path !== "/login" && path !== "/session" && generation === sessionGeneration) {
       csrf = "";
+      sessionGeneration++;
       window.dispatchEvent(new Event("session-expired"));
     }
     // Only display local messages, even when a proxy returns unexpected content.
@@ -76,6 +79,7 @@ async function authenticate(password?: string) {
     ? request<Session>("/session")
     : request<Session>("/login", "POST", { password }));
   csrf = session.csrf;
+  sessionGeneration++;
   return session;
 }
 const key = encodeURIComponent;
@@ -83,8 +87,14 @@ export const api = {
   session: () => authenticate(),
   login: (password: string) => authenticate(password),
   logout: async () => {
+    const generation = sessionGeneration;
     await request("/logout", "POST");
-    csrf = "";
+    if (generation === sessionGeneration) {
+      csrf = "";
+      sessionGeneration++;
+      return true;
+    }
+    return false;
   },
   health: () => request<Health>("/health"),
   tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),

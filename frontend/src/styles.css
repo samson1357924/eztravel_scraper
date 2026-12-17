@@ -77,6 +77,8 @@
 }
 
 .row { display: flex; align-items: center; justify-content: space-between; }
+.skip-link { position: fixed; top: .5rem; left: .5rem; z-index: 100; padding: .5rem 1rem; background: var(--paper); transform: translateY(-200%); }
+.skip-link:focus { transform: translateY(0); }
 .muted,.notes,.calendar-info { color: var(--secondary); font-size: .875rem; }
 .warning { color: var(--warning); }
 .accent { color: var(--accent); font-weight: 600; }

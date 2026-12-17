@@ -57,3 +57,23 @@ test("never exposes a rejected payload and expires a stale session", async () =>
     expect.objectContaining({ type: "session-expired" }),
   );
 });
+
+test("a delayed rejection from an old session cannot expire a newer login", async () => {
+  const dispatchEvent = vi.fn();
+  vi.stubGlobal("window", { dispatchEvent });
+  let rejectOld!: (response: Response) => void;
+  vi.stubGlobal("fetch", vi.fn((url: string) => {
+    if (url.endsWith("/health")) return new Promise<Response>(resolve => { rejectOld = resolve });
+    return Promise.resolve(Response.json({ csrf: "new-token" }));
+  }));
+  await api.session();
+  const oldRequest = api.health();
+  await api.login("test");
+  rejectOld(Response.json({}, { status: 401 }));
+  await expect(oldRequest).rejects.toMatchObject({ status: 401 });
+  expect(dispatchEvent).not.toHaveBeenCalled();
+  await api.logout();
+  expect(fetch).toHaveBeenLastCalledWith("/api/v1/logout", expect.objectContaining({
+    headers: expect.objectContaining({ "X-CSRF-Token": "new-token" }),
+  }));
+});

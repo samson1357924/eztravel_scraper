@@ -176,3 +176,29 @@ test("a rejected logout clears the workspace and permits a fresh login", async (
   await expect(password).toBeVisible();
   expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
 });
+
+test("a second tab login makes the first tab recover from its stale session", async ({ page, context }) => {
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", { name: "登入" }).click();
+  await expect(page.getByRole("button", { name: "登出" })).toBeVisible();
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("link", { name: "跳至主要內容" })).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator("#main-content")).toBeFocused();
+
+  const second = await context.newPage();
+  await second.goto("/");
+  await expect(second.getByRole("button", { name: "登出" })).toBeVisible();
+  await second.getByRole("button", { name: "登出" }).click();
+  await expect(second.getByLabel("管理密碼")).toBeVisible();
+  await second.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await second.getByRole("button", { name: "登入" }).click();
+  await expect(second.getByRole("button", { name: "登出" })).toBeVisible();
+
+  await page.getByRole("button", { name: "登出" }).click();
+  await expect(page.getByLabel("管理密碼")).toBeVisible();
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", { name: "登入" }).click();
+  await expect(page.getByRole("button", { name: "登出" })).toBeVisible();
+});
