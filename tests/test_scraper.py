@@ -4556,7 +4556,8 @@ def test_query_one_resource_routing_get_exception_is_malformed():
 def _main_exit_case(query_result, send_result, seed_last_alert=False, save_result=None,
                     seed_notified=None, seed_state=None, start_date=None, end_date=None,
                     fixed_time=None, lock_oserror=False, from_city=None, state_snapshot_out=None,
-                    shared_state_path=None, reuse_state_path=None, stdout_out=None, save_calls_out=None, save_raises=False,
+                    shared_state_path=None, reuse_state_path=None, stdout_out=None, stderr_out=None,
+                    save_calls_out=None, save_raises=False,
                     time_raises=False, clock_box=None):
     """以 main() 跑單一情境，回傳 (code, sends, queries, state)。
 
@@ -4706,9 +4707,14 @@ def _main_exit_case(query_result, send_result, seed_last_alert=False, save_resul
     elif save_result is not None and not save_raises:
         scraper.save_state = lambda state: save_result
     _stdout_buf = io.StringIO()
+    _stderr_buf = io.StringIO()
     try:
         with contextlib.redirect_stdout(_stdout_buf):
-            code = scraper.main()
+            if stderr_out is None:
+                code = scraper.main()
+            else:
+                with contextlib.redirect_stderr(_stderr_buf):
+                    code = scraper.main()
     finally:
         scraper.query_one_resource = real_query
         scraper.send_notification_text = real_send
@@ -4742,6 +4748,8 @@ def _main_exit_case(query_result, send_result, seed_last_alert=False, save_resul
         })
     if stdout_out is not None:
         stdout_out.append(_stdout_buf.getvalue())
+    if stderr_out is not None:
+        stderr_out.append(_stderr_buf.getvalue())
     return code, sends, queries, state
 
 
@@ -7945,6 +7953,83 @@ def test_unauthorized_stops_before_body_and_requires_manual_reset():
     assert result['first_state']['request_blocked'] == 'http_403'
     assert '已停用查詢' in result['sends'][0]
     assert '停用未寫入' not in result['stdout']
+
+
+def test_stop_state_persistence_retries_transient_write_failure_once_for_all_statuses():
+    from unittest.mock import patch
+
+    now = 1_700_000_000.0
+    real_save = scraper.save_state
+    for status in (401, 403, 429, 503):
+        attempts = []
+        stderr = io.StringIO()
+
+        def fail_once(payload):
+            attempts.append(copy.deepcopy(payload))
+            if len(attempts) == 1:
+                return False
+            return real_save(payload)
+
+        with patch.object(scraper, 'save_state', side_effect=fail_once), \
+                contextlib.redirect_stderr(stderr):
+            result = _main_http_case(
+                {'Retry-After': '3600'}, fixed_time=now, status_code=status,
+                suppress_failure_alert=False, send_result=False)
+
+        assert len(attempts) == 2, (status, len(attempts))
+        assert attempts[0] == attempts[1]
+        assert result['first_posts'] == 1  # retry the local save, never the HTTP request
+        assert result['second_posts'] == 0  # the successfully persisted stop prevents a later request
+        assert result['first_code'] == 3  # existing unalerted-total-failure priority remains intact
+        assert scraper.STOP_REASON_PREFIX + 'cooldown_state_persist_failed' not in stderr.getvalue()
+
+
+def test_stop_state_persistent_write_failure_signals_for_all_statuses():
+    from unittest.mock import patch
+
+    now = 1_700_000_000.0
+    for status in (401, 403, 429, 503):
+        attempts = []
+        stderr = io.StringIO()
+
+        def always_fail(payload):
+            attempts.append(copy.deepcopy(payload))
+            return False
+
+        with patch.object(scraper, 'save_state', side_effect=always_fail), \
+                contextlib.redirect_stderr(stderr):
+            result = _main_http_case(
+                {'Retry-After': '3600'}, fixed_time=now, status_code=status,
+                suppress_failure_alert=False, send_result=False)
+
+        assert len(attempts) == 2, (status, len(attempts))
+        assert attempts[0] == attempts[1]
+        assert result['first_posts'] == 1  # failed local retries never repeat the HTTP query
+        assert result['first_code'] == 3  # signal does not replace existing result precedence
+        assert stderr.getvalue().splitlines().count(
+            scraper.STOP_REASON_PREFIX + 'cooldown_state_persist_failed') == 1
+
+
+def test_stop_state_persistence_failure_emits_signal_without_overriding_exit_priority():
+    stop = scraper._RateLimitedError('limited', 429, None)
+    cases = (
+        (2, stop, True, 1),
+        (3, stop, False, 1),
+        (4, [(True, 3999.0, None), stop], False, 1),
+        (7, [(True, 9999.0, None), stop], True, 0),
+    )
+    for expected_code, query_result, send_result, expected_sends in cases:
+        stderr = []
+        save_calls = []
+        code, sends, _queries, _state = _main_exit_case(
+            query_result, send_result, save_result=False,
+            stderr_out=stderr, save_calls_out=save_calls)
+
+        assert code == expected_code
+        assert scraper.STOP_REASON_PREFIX + 'cooldown_state_persist_failed' in stderr[0]
+        assert len(save_calls) >= 2  # the failed cooldown save receives exactly one retry
+        assert save_calls[0] == save_calls[1]
+        assert len(sends) == expected_sends
 
 
 def test_extended_retry_after_stops_until_exact_deadline():

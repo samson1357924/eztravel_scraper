@@ -156,6 +156,10 @@ STOP_REASON_LEDGER_RECORD_FAILED = 'ledger_record_failed'
 STOP_REASON_RATE_LIMIT_COOLDOWN = 'rate_limit_cooldown'
 STOP_REASON_RATE_LIMITED_STOP = 'rate_limited_stop'
 STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE = 'clock_rollback_unverifiable'
+STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED = 'cooldown_state_persist_failed'
+
+# Process-local safety latch: a failed cooldown persistence stops this scheduler instance only.
+_SAFETY_STOPPED = False
 
 
 def _extract_stop_reason(stderr_text):
@@ -169,7 +173,26 @@ def _extract_stop_reason(stderr_text):
     return last_reason
 
 
-_CONFIG_SNAPSHOT_UNSET = object()  # 區分「未傳快照」（讀取啟動時選定的來源）與「傳入 None」（快照失敗）
+def _latch_cooldown_persistence_failure(stderr):
+    """辨識安全停止訊號；逾時輸出可為 bytes，但原始 stderr 不會寫入日誌。"""
+    global _SAFETY_STOPPED
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode('utf-8', errors='replace')
+    if not isinstance(stderr, str):
+        return
+
+    signal = f"{STOP_REASON_PREFIX}{STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED}"
+    if signal not in stderr.splitlines():
+        return
+
+    _SAFETY_STOPPED = True
+    logger.error(
+        "冷卻狀態連續兩次無法寫入，已暫停本行程後續爬蟲執行；"
+        "此暫停不會跨排程器重啟保留，須人工介入確認狀態檔後再重啟"
+    )
+
+
+_CONFIG_SNAPSHOT_UNSET = object()  # 未傳快照時讀取啟動時選定的來源，None 表示快照失敗
 
 
 def _compute_job_timeout_seconds_with_status(config_snapshot=_CONFIG_SNAPSHOT_UNSET):
@@ -760,6 +783,10 @@ def _log_and_notify_system_error(job_name, exc):
 
 # --- 通用執行函式 ---
 def run_script(script_name, job_name, timeout_seconds=None):
+    global _SAFETY_STOPPED
+    if _SAFETY_STOPPED:
+        return
+
     # timeout_seconds 未傳時於啟動前以 _resolve_job_timeout_seconds 以快照重算；
     # job() 會在執行前重算並傳入。本次值在此固定，執行中 config 變更不追溯至本輪。
     if sanitize_util.config_source_changed():
@@ -791,6 +818,7 @@ def run_script(script_name, job_name, timeout_seconds=None):
             env=child_env,
         )
 
+        _latch_cooldown_persistence_failure(getattr(result, "stderr", None))
         # 子程序啟動時才發現來源變更，也不能使用舊收件者發送失敗通知。
         child_reported = (result.returncode == EXIT_CONFIG_ERROR
                           and sanitize_util.SOURCE_CHANGED_MESSAGE in (result.stdout or '').splitlines())
@@ -883,7 +911,8 @@ def run_script(script_name, job_name, timeout_seconds=None):
             except BaseException as e:
                 logger.error(f"通知失敗: {e.__class__.__name__}")
 
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
+        _latch_cooldown_persistence_failure(getattr(exc, 'stderr', None))
         logger.error(f"❌ {job_name} 執行逾時（超過 {timeout_seconds} 秒），已強制終止")
         try:
             notify_failure(job_name, f"執行逾時（超過 {timeout_seconds} 秒）已強制終止")
@@ -1041,6 +1070,10 @@ def main():
         except Exception as e:
             logger.error(f"啟動時執行任務失敗: {e.__class__.__name__}（繼續進入排程迴圈）")
 
+        # Startup safety stop is process-local: do not register a recurring scraper job.
+        if _SAFETY_STOPPED:
+            return 0
+
         current_interval = INTERVAL_MINUTES
         known_jobs = list(schedule.jobs)
         try:
@@ -1103,6 +1136,8 @@ def main():
                     schedule.run_pending()
                 else:
                     _dispatch_committed_job_if_due(scheduled_job)
+                if _SAFETY_STOPPED:
+                    break
                 time.sleep(1)
             except KeyboardInterrupt:
                 logger.info("排程已停止（使用者中斷）")

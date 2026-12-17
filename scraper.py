@@ -60,6 +60,7 @@ STOP_REASON_RATE_LIMIT_COOLDOWN = 'rate_limit_cooldown'
 STOP_REASON_RATE_LIMITED_STOP = 'rate_limited_stop'
 STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE = 'clock_rollback_unverifiable'
 STOP_REASON_PARTIAL_ALERT_DELIVERED = 'partial_failure_alert_delivered'  # 子程序已送達同故障告警，排程器不重複通知
+STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED = 'cooldown_state_persist_failed'
 
 
 def _emit_stop_reason(reason):
@@ -1947,8 +1948,8 @@ def _run_scraper_core_body(start_date_str, end_date_str):
         # 限流停輪：把 Retry-After 換算的冷卻寫入狀態檔（rate_limit_until epoch 秒）
         # 以便下一輪（含重啟後）在查詢前檢查、冷卻內零查詢；落盤在告警/便宜票通知
         # 流程之前執行，且 merge 整對候選取捨（見 _merge），後續 notified／告警存檔不會吞欄位
-        # 或以舊快照降低。落盤失敗僅警告（save_state 已印警告），不改變本輪 exit code，
-        # 但下輪將無法得知冷卻、可能立即重試。
+        # 或以舊快照降低。落盤失敗重試一次；兩次皆失敗時發出排程器安全停止訊號，
+        # 不改變本輪 exit code 優先序。
         # 分級 fallback（絕不重解析 stop_retry_after 顯示字串——其已脫敏且截斷 50 字）：
         # 1) deadline 有限 → 直接使用；2) deadline 缺失但已驗證 seconds 存在 →
         #    base（issued_at 有限時用之，否則單次取樣 now）+seconds，clamped 沿用
@@ -2015,10 +2016,12 @@ def _run_scraper_core_body(start_date_str, end_date_str):
                 if _rate_limit_until_new > _rate_limit_issued_at_new + LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS:
                     _state_to_save['rate_limit_extended'] = True
         _saved = save_state(_state_to_save)
+        if not _saved:
+            _saved = save_state(_state_to_save)
+        if not _saved:
+            _emit_stop_reason(STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED)
         if 'request_blocked' in _state_to_save:
-            # 僅補寫本機停用狀態一次。通知與摘要須區分本輪停查及跨輪停用。
-            if not _saved:
-                _saved = save_state(_state_to_save)
+            # 通知與摘要須區分本輪停查及跨輪停用。
             if _saved:
                 stop_retry_after = f"{stop_retry_after or '無'}，已停用查詢，須人工確認"
                 print(f"HTTP {stop_status} 查詢已停用，請確認存取權限及冷卻期限後再停機解除 request_blocked。")

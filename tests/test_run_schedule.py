@@ -703,6 +703,280 @@ def test_run_script_success_and_failure():
         run_schedule.notify_failure = real_notify
 
 
+def test_run_script_recognizes_persistence_signal_independent_of_exit_code():
+    import logging
+    from unittest.mock import patch
+
+    real_run = run_schedule.subprocess.run
+    real_notify = run_schedule.notify_failure
+    prior_safety_stop = getattr(run_schedule, '_SAFETY_STOPPED', False)
+    records = []
+    notifications = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = Capture(level=logging.INFO)
+    logger = run_schedule.logger
+    saved_level = logger.level
+    try:
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        run_schedule.notify_failure = lambda *a, **k: notifications.append((a, k))
+        for returncode in (2, 3, 4, 7, 8):
+            records.clear()
+            notifications.clear()
+            run_schedule._SAFETY_STOPPED = False
+            stderr = run_schedule.STOP_REASON_PREFIX + 'cooldown_state_persist_failed'
+            if returncode == 7:
+                # Existing stop markers may be emitted later; they must not hide the safety signal.
+                stderr += '\n' + run_schedule.STOP_REASON_PREFIX + run_schedule.STOP_REASON_RATE_LIMITED_STOP
+            with patch.object(run_schedule.subprocess, 'run', return_value=type('Result', (), {
+                    'returncode': returncode,
+                    'stdout': '',
+                    'stderr': stderr,
+            })()):
+                run_schedule.run_script(run_schedule.SCRAPER_PATH, '任務')
+
+            assert run_schedule._SAFETY_STOPPED is True, returncode
+            assert sum('須人工介入' in record for record in records) == 1, returncode
+            expected_notifications = 0 if returncode == run_schedule.EXIT_TOTAL_FAILURE_ALERTED else 1
+            assert len(notifications) == expected_notifications, returncode
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(saved_level)
+        run_schedule.subprocess.run = real_run
+        run_schedule.notify_failure = real_notify
+        run_schedule._SAFETY_STOPPED = prior_safety_stop
+
+
+def test_run_script_timeout_persistence_signal_handles_bytes_and_text_without_logging_stderr():
+    import logging
+    from unittest.mock import patch
+
+    real_notify = run_schedule.notify_failure
+    prior_safety_stop = getattr(run_schedule, '_SAFETY_STOPPED', False)
+    records = []
+    notifications = []
+
+    class Capture(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    handler = Capture(level=logging.INFO)
+    logger = run_schedule.logger
+    saved_level = logger.level
+    raw_output = 'secret child output'
+    signal = run_schedule.STOP_REASON_PREFIX + run_schedule.STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED
+    try:
+        logger.setLevel(logging.INFO)
+        logger.addHandler(handler)
+        run_schedule.notify_failure = lambda *a, **k: notifications.append((a, k))
+        for stderr in (f'{raw_output}\n{signal}', f'{raw_output}\n{signal}'.encode('utf-8')):
+            records.clear()
+            notifications.clear()
+            run_schedule._SAFETY_STOPPED = False
+            timeout = subprocess.TimeoutExpired(cmd='scraper', timeout=10, stderr=stderr)
+            with patch.object(run_schedule.subprocess, 'run', side_effect=timeout):
+                run_schedule.run_script(run_schedule.SCRAPER_PATH, '任務', timeout_seconds=10)
+
+            assert run_schedule._SAFETY_STOPPED is True
+            assert sum('須人工介入' in record for record in records) == 1
+            assert any('執行逾時' in record for record in records)
+            assert raw_output not in '\n'.join(records)
+            assert notifications == [(('任務', '執行逾時（超過 10 秒）已強制終止'), {})]
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(saved_level)
+        run_schedule.notify_failure = real_notify
+        run_schedule._SAFETY_STOPPED = prior_safety_stop
+
+
+def test_main_skips_scheduled_registration_when_startup_sets_safety_stop():
+    from unittest.mock import patch
+
+    prior_safety_stop = getattr(run_schedule, '_SAFETY_STOPPED', False)
+    prior_state_path = run_schedule.STATE_PATH
+    prior_lock_fd = run_schedule._RUN_LOCK_FD
+    real_jobs = list(run_schedule.schedule.jobs)
+    state_path = os.path.join(_TMPDIR, 'cooldown-safety-startup.json')
+    result = type('Result', (), {
+        'returncode': 3,
+        'stdout': '',
+        'stderr': run_schedule.STOP_REASON_PREFIX + 'cooldown_state_persist_failed',
+    })()
+    try:
+        run_schedule._SAFETY_STOPPED = False
+        run_schedule._RUN_LOCK_FD = None
+        run_schedule.STATE_PATH = state_path
+        run_schedule.schedule.jobs[:] = []
+        with patch.object(run_schedule.subprocess, 'run', return_value=result), \
+                patch.object(run_schedule.schedule, 'every', side_effect=AssertionError('must not register')) as every:
+            code = run_schedule.main()
+
+        assert code == 0
+        every.assert_not_called()
+        assert run_schedule._SAFETY_STOPPED is True
+    finally:
+        run_schedule.schedule.jobs[:] = real_jobs
+        run_schedule.STATE_PATH = prior_state_path
+        run_schedule._RUN_LOCK_FD = prior_lock_fd
+        run_schedule._SAFETY_STOPPED = prior_safety_stop
+
+
+def test_main_skips_scheduled_registration_after_startup_timeout_signal():
+    from unittest.mock import patch
+
+    prior_safety_stop = getattr(run_schedule, '_SAFETY_STOPPED', False)
+    prior_state_path = run_schedule.STATE_PATH
+    prior_lock_fd = run_schedule._RUN_LOCK_FD
+    real_jobs = list(run_schedule.schedule.jobs)
+    real_notify = run_schedule.notify_failure
+    state_path = os.path.join(_TMPDIR, 'cooldown-safety-startup-timeout.json')
+    child_calls = []
+    signal = run_schedule.STOP_REASON_PREFIX + run_schedule.STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED
+
+    def timeout_child(*_a, **_k):
+        child_calls.append(True)
+        raise subprocess.TimeoutExpired(cmd='scraper', timeout=10, stderr=signal.encode('utf-8'))
+
+    try:
+        run_schedule._SAFETY_STOPPED = False
+        run_schedule._RUN_LOCK_FD = None
+        run_schedule.STATE_PATH = state_path
+        run_schedule.schedule.jobs[:] = []
+        run_schedule.notify_failure = lambda *_a, **_k: None
+        with patch.object(run_schedule.subprocess, 'run', side_effect=timeout_child), \
+                patch.object(run_schedule.schedule, 'every', side_effect=AssertionError('must not register')) as every:
+            code = run_schedule.main()
+
+        assert code == 0
+        every.assert_not_called()
+        assert child_calls == [True]
+        assert run_schedule._SAFETY_STOPPED is True
+    finally:
+        run_schedule.schedule.jobs[:] = real_jobs
+        run_schedule.STATE_PATH = prior_state_path
+        run_schedule._RUN_LOCK_FD = prior_lock_fd
+        run_schedule.notify_failure = real_notify
+        run_schedule._SAFETY_STOPPED = prior_safety_stop
+
+
+def test_main_stops_loop_after_later_scheduled_persistence_signal():
+    from unittest.mock import patch
+
+    prior_safety_stop = getattr(run_schedule, '_SAFETY_STOPPED', False)
+    prior_state_path = run_schedule.STATE_PATH
+    prior_lock_fd = run_schedule._RUN_LOCK_FD
+    real_jobs = list(run_schedule.schedule.jobs)
+    real_sleep = run_schedule.time.sleep
+    real_run_pending = run_schedule.schedule.run_pending
+    state_path = os.path.join(_TMPDIR, 'cooldown-safety-later.json')
+    pending_calls = []
+    child_calls = []
+    child_results = [
+        type('StartupResult', (), {'returncode': 0, 'stdout': '', 'stderr': ''})(),
+        type('SafetyResult', (), {
+            'returncode': 8,
+            'stdout': '',
+            'stderr': run_schedule.STOP_REASON_PREFIX + 'cooldown_state_persist_failed',
+        })(),
+    ]
+
+    def run_child(*_a, **_k):
+        child_calls.append(True)
+        return child_results.pop(0)
+
+    def run_pending_once_then_interrupt():
+        pending_calls.append(True)
+        if len(pending_calls) == 1:
+            run_schedule.schedule.jobs[0].job_func()
+            return
+        raise KeyboardInterrupt
+
+    try:
+        run_schedule._SAFETY_STOPPED = False
+        run_schedule._RUN_LOCK_FD = None
+        run_schedule.STATE_PATH = state_path
+        run_schedule.schedule.jobs[:] = []
+        run_schedule.time.sleep = lambda _seconds: None
+        run_schedule.schedule.run_pending = run_pending_once_then_interrupt
+        with patch.object(run_schedule.subprocess, 'run', side_effect=run_child):
+            try:
+                code = run_schedule.main()
+            except SystemExit as exc:
+                code = exc.code
+
+        assert code == 0
+        assert len(pending_calls) == 1
+        assert len(child_calls) == 2  # startup + the one scheduled run; no later scraper subprocess
+    finally:
+        run_schedule.schedule.jobs[:] = real_jobs
+        run_schedule.time.sleep = real_sleep
+        run_schedule.schedule.run_pending = real_run_pending
+        run_schedule.STATE_PATH = prior_state_path
+        run_schedule._RUN_LOCK_FD = prior_lock_fd
+        run_schedule._SAFETY_STOPPED = prior_safety_stop
+
+
+def test_main_stops_after_later_scheduled_timeout_signal_without_another_scraper_run():
+    from unittest.mock import patch
+
+    prior_safety_stop = getattr(run_schedule, '_SAFETY_STOPPED', False)
+    prior_state_path = run_schedule.STATE_PATH
+    prior_lock_fd = run_schedule._RUN_LOCK_FD
+    real_jobs = list(run_schedule.schedule.jobs)
+    real_sleep = run_schedule.time.sleep
+    real_run_pending = run_schedule.schedule.run_pending
+    real_notify = run_schedule.notify_failure
+    state_path = os.path.join(_TMPDIR, 'cooldown-safety-later-timeout.json')
+    pending_calls = []
+    child_calls = []
+    signal = run_schedule.STOP_REASON_PREFIX + run_schedule.STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED
+
+    def run_child(*_a, **_k):
+        child_calls.append(True)
+        if len(child_calls) == 1:
+            return type('StartupResult', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+        if len(child_calls) == 2:
+            raise subprocess.TimeoutExpired(cmd='scraper', timeout=10, stderr=f'{signal}\n'.encode('utf-8'))
+        return type('UnexpectedResult', (), {'returncode': 0, 'stdout': '', 'stderr': ''})()
+
+    def run_pending_twice_if_not_stopped():
+        pending_calls.append(True)
+        run_schedule.schedule.jobs[0].job_func()
+        if len(pending_calls) == 2:
+            raise KeyboardInterrupt
+
+    try:
+        run_schedule._SAFETY_STOPPED = False
+        run_schedule._RUN_LOCK_FD = None
+        run_schedule.STATE_PATH = state_path
+        run_schedule.schedule.jobs[:] = []
+        run_schedule.time.sleep = lambda _seconds: None
+        run_schedule.schedule.run_pending = run_pending_twice_if_not_stopped
+        run_schedule.notify_failure = lambda *_a, **_k: None
+        with patch.object(run_schedule.subprocess, 'run', side_effect=run_child):
+            try:
+                code = run_schedule.main()
+            except SystemExit as exc:
+                code = exc.code
+
+        assert code == 0
+        assert len(pending_calls) == 1
+        assert len(child_calls) == 2
+        assert run_schedule._SAFETY_STOPPED is True
+    finally:
+        run_schedule.schedule.jobs[:] = real_jobs
+        run_schedule.time.sleep = real_sleep
+        run_schedule.schedule.run_pending = real_run_pending
+        run_schedule.STATE_PATH = prior_state_path
+        run_schedule._RUN_LOCK_FD = prior_lock_fd
+        run_schedule.notify_failure = real_notify
+        run_schedule._SAFETY_STOPPED = prior_safety_stop
+
+
 def test_run_script_sets_notify_detail_downgrade_env():
     # FIX3：run_script 啟動 scraper 子程序時環境須含通知降級變數='status'
     # （子程序 stdout 會經脫敏寫入 schedule_log.log），且父行程既有環境變數
@@ -9901,9 +10175,11 @@ def test_stop_reason_constants_parity_and_no_scraper_import():
         'STOP_REASON_RATE_LIMIT_COOLDOWN',
         'STOP_REASON_RATE_LIMITED_STOP',
         'STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE',
+        'STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED',
         'STOP_REASON_PARTIAL_ALERT_DELIVERED',
     ):
         assert getattr(run_schedule, name) == getattr(scraper, name), name
+    assert run_schedule.STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED == 'cooldown_state_persist_failed'
     assert run_schedule.STOP_REASON_PARTIAL_ALERT_DELIVERED == 'partial_failure_alert_delivered'
     assert scraper.STOP_REASON_PARTIAL_ALERT_DELIVERED == 'partial_failure_alert_delivered'
 
