@@ -220,7 +220,7 @@ def retain_observations(store, before) -> int:
     from sqlalchemy import case, func, select
 
     from backend.database import utc
-    from backend.history import stable_price
+    from backend.history import RUN_SEQUENCE, stable_price
     from backend.schema import (
         notification_events,
         pending_evaluations,
@@ -253,7 +253,7 @@ def retain_observations(store, before) -> int:
             p.id,
             p.observed_at,
             func.row_number()
-            .over(partition_by=keys, order_by=[col.desc() for col in order])
+            .over(partition_by=keys, order_by=RUN_SEQUENCE.desc())
             .label("latest"),
         )
         .select_from(joined)

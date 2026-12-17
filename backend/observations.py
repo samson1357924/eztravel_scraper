@@ -198,7 +198,12 @@ class Observations(Database):
             if row["status"] != "price" or not row["complete"]:
                 raise Conflict("expected complete price")
             run = _get(conn, runs, row["run_id"])
-            if run["cancel_requested"] or run["status"] not in ("succeeded", "partial"):
+            if (
+                run["cancel_requested"]
+                or run["status"] not in ("succeeded", "partial")
+                or not run["finished_at"]
+                or row["observed_at"] > min(stamp, run["finished_at"])
+            ):
                 raise Conflict("run not eligible for notification")
             dimensions = {
                 k: row[k]

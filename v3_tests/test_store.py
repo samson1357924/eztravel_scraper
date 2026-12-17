@@ -355,3 +355,91 @@ def test_deleted_task_pending_evaluation_is_discarded(store, tmp_path):
     worker.evaluate(rid)
     assert rid not in store.unfinished_evaluations()
     assert store.list_events(task["id"]) == []
+
+
+@pytest.mark.parametrize("outcome", ["partial", "failed", "interrupted", "cancelled"])
+def test_calendar_marks_uncollected_days_without_fabricating_observations(
+    store, outcome
+):
+    from backend.history import calendar_rows
+
+    key = store.create_task(SPEC, NOW)["id"]
+    first = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    tomorrow = DAY + timedelta(days=1)
+    for day in (DAY, tomorrow):
+        for source in SPEC.sources:
+            store.record_price(first, day, source, NOW, "price", 500)
+    store.finish(first, "succeeded", NOW, completed=4)
+
+    # One day expired before claim. The first date must keep its original price.
+    later = NOW + timedelta(days=1)
+    second = store.enqueue(key, LATER)["id"]
+    assert store.claim(later)["planned"] == 2
+    if outcome == "partial":
+        store.record_price(second, tomorrow, "Ct", later, "sold_out")
+        store.finish(second, outcome, later, completed=1)
+    elif outcome == "failed":
+        store.finish(second, outcome, later)
+    else:
+        if outcome == "cancelled":
+            store.cancel(second, later)
+        with store.worker_lock(later):
+            assert store.get_run(second)["status"] == outcome
+
+    rows = calendar_rows(store, key, DAY, tomorrow)
+    assert [row["price_minor"] for row in rows] == [500, 500, None, None]
+    assert [row["low_minor"] for row in rows] == [500] * 4
+    assert [row["run_id"] for row in rows] == [first, first, second, second]
+    assert rows[2]["status"] == ("sold_out" if outcome == "partial" else "missing")
+    assert rows[3]["status"] == "missing" and not rows[3]["complete"]
+    assert len(store.list_prices(key, run_id=second)) == int(outcome == "partial")
+
+
+def test_invalid_json_does_not_block_other_tasks_or_repair(store):
+    bad = store.create_task(SPEC, NOW)["id"]
+    queued = store.enqueue(bad, NOW)["id"]
+    good = store.create_task(SPEC, LATER)["id"]
+    invalid = "{"
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET spec=? WHERE id=?", (invalid, bad)
+        )
+        conn.exec_driver_sql("UPDATE runs SET snapshot=? WHERE id=?", (invalid, queued))
+    assert [r["task_id"] for r in store.enqueue_due(LATER)] == [good]
+    assert store.claim(LATER)["task_id"] == good
+    assert store.update_task(bad, SPEC, 1, LATER)["next_run_at"] == utc(LATER)
+
+
+@pytest.mark.parametrize("finished,queued", [(NOW, LATER), (LATER, NOW)])
+def test_event_cannot_use_a_future_price(store, finished, queued):
+    key = store.create_task(SPEC, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    obs = store.record_price(rid, DAY, "Ct", LATER, "price", 450)
+    store.finish(rid, "partial", finished, completed=1)
+    with pytest.raises(Conflict):
+        store.queue_event(obs["id"], ["target"], ["line"], queued)
+    assert store.list_events(key) == []
+
+
+def test_latest_run_breaks_timestamp_ties_in_insertion_order(store, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.history import calendar_rows
+
+    key = store.create_task(SPEC, NOW)["id"]
+    runs = iter(["a", "b"])
+    prices = iter(["z", "a"])
+    monkeypatch.setattr("backend.store.uuid4", lambda: SimpleNamespace(hex=next(runs)))
+    monkeypatch.setattr(
+        "backend.observations.uuid4", lambda: SimpleNamespace(hex=next(prices))
+    )
+    for amount in (400, 500):
+        rid = store.enqueue(key, NOW)["id"]
+        store.claim(NOW)
+        store.record_price(rid, DAY, "Ct", NOW, "price", amount)
+        store.finish(rid, "partial", NOW, completed=1)
+    assert store.list_runs(key)[0]["id"] == "b"
+    (row,) = calendar_rows(store, key, DAY, DAY)
+    assert (row["run_id"], row["price_minor"], row["low_minor"]) == ("b", 500, 400)

@@ -1,9 +1,10 @@
 """Read models for the calendar. Never fall back to an old price on errors."""
 
-from datetime import date
+from datetime import date, datetime
 
-from sqlalchemy import and_, case, func, select
+from sqlalchemy import Text, and_, case, func, literal_column, select
 
+from backend.contracts import TaskSpec
 from backend.database import Database
 from backend.schema import monitor_tasks, price_observations, runs
 
@@ -21,6 +22,66 @@ def stable_price():
     )
 
 
+# A task has at most one active run. Its insertion order also breaks ties
+# between runs with identical timestamps, unlike random observation IDs.
+RUN_SEQUENCE = literal_column("runs.rowid")
+
+
+def _mask_uncollected(conn, task_id, rows):
+    """Hide obsolete values without adding synthetic observations to price history."""
+    remaining = {row["id"]: row for row in rows}
+    sequence = {key: row.pop("sequence") for key, row in remaining.items()}
+    r = runs.c
+    incomplete = (
+        select(
+            RUN_SEQUENCE.label("sequence"),
+            r.id,
+            r.created_at,
+            r.started_at,
+            r.finished_at,
+            r.snapshot.cast(Text).label("snapshot"),
+        )
+        .where(
+            r.task_id == task_id,
+            RUN_SEQUENCE > min(sequence.values()),
+            r.finished_at.is_not(None),
+            r.completed < r.planned,
+        )
+        .order_by(RUN_SEQUENCE.desc())
+    )
+    for run in conn.execute(incomplete):
+        try:
+            spec = TaskSpec.model_validate_json(run.snapshot)
+            start, end = spec.run_dates(
+                datetime.fromisoformat(run.created_at),
+                datetime.fromisoformat(run.started_at or run.created_at),
+            )
+        except (ValueError, OverflowError):
+            continue  # A corrupt legacy snapshot cannot identify a window.
+        for key, row in list(remaining.items()):
+            if sequence[key] >= run.sequence:
+                del remaining[key]
+            elif (
+                row["origin"] == spec.origin
+                and row["destination"] == spec.destination
+                and row["mode"] == spec.mode
+                and row["source"] in spec.sources
+                and start.isoformat() <= row["departure_date"] <= end.isoformat()
+            ):
+                row.update(
+                    id=f"missing:{run.id}:{row['source']}:{row['departure_date']}",
+                    run_id=run.id,
+                    observed_at=run.finished_at,
+                    status="missing",
+                    complete=False,
+                    verified=False,
+                    price_minor=None,
+                )
+                del remaining[key]
+        if not remaining:
+            break
+
+
 def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[dict]:
     """Return at most one year of daily rows, separated by source and currency.
 
@@ -35,7 +96,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
     valid = case((stable_price(), p.price_minor))
     rank = func.row_number().over(
         partition_by=keys,
-        order_by=(r.started_at.desc(), r.created_at.desc(), p.id.desc()),
+        order_by=RUN_SEQUENCE.desc(),
     )
     # A task may have been repurposed. Resolve the current route and sources
     # in this same SQL statement, even if an editor updates it concurrently.
@@ -43,6 +104,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
     rows = (
         select(
             price_observations,
+            RUN_SEQUENCE.label("sequence"),
             func.min(valid).over(partition_by=keys).label("low_minor"),
             rank.label("position"),
         )
@@ -65,4 +127,8 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
         .order_by(rows.c.departure_date, rows.c.source, rows.c.currency)
     )
     with db.engine.connect() as conn:
-        return [dict(row) for row in conn.execute(query).mappings()]
+        conn.exec_driver_sql("BEGIN")
+        result = [dict(row) for row in conn.execute(query).mappings()]
+        if result:
+            _mask_uncollected(conn, task_id, result)
+        return result

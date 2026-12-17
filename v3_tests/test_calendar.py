@@ -448,3 +448,30 @@ def test_scan_conflicts_only_at_latest_observation(
     else:
         assert calendar.scan(*args, lambda _: None) == 0
         assert calendar.query(*args)[0].price_minor == 300
+
+
+def test_interrupted_scan_never_exposes_a_partial_window(tmp_path):
+    now = datetime(2028, 1, 1, tzinfo=timezone.utc)
+    criteria = Criteria(origin="TPE", destination="NRT")
+    calendar = OfflineCalendar(tmp_path, timedelta(days=1))
+    for name in ("a.json", "b.json"):
+        (tmp_path / name).write_text(
+            json.dumps(
+                dict(
+                    criteria=criteria.model_dump(),
+                    first_month="2028-01-01",
+                    observed_at=now.isoformat(),
+                    currency="TWD",
+                    verified=True,
+                    days=[],
+                )
+            )
+        )
+
+    def interrupt(index):
+        if calendar._exports._entries:
+            raise InterruptedError()
+
+    with pytest.raises(InterruptedError):
+        calendar.scan(criteria, now.date(), now.date(), now, interrupt)
+    assert not calendar.has_windows

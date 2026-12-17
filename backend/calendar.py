@@ -205,6 +205,7 @@ class OfflineCalendar:
     def scan(self, criteria, start, end, now, checkpoint):
         """Build just the overlapping windows, returning the number of unusable files."""
         self._cache.clear()
+        windows = {}
         conflicts = set()
         skipped = 0
         with self._directory() as directory:
@@ -232,11 +233,11 @@ class OfflineCalendar:
                     and export.first_month <= end
                     and advance_month(export.first_month, 2) > start
                 ):
-                    self._retain(export, conflicts)
+                    self._retain(windows, export, conflicts)
             self._check_directory(os.fstat(directory))
         if conflicts:
-            self._cache.clear()
             raise ValueError("conflicting exports at the latest observation time")
+        self._cache = windows
         return skipped
 
     @property
@@ -250,7 +251,7 @@ class OfflineCalendar:
             raise ValueError("expected a JSON filename in the private directory")
         with self._directory() as directory:
             export = self._read(directory, filename, now, cache)
-        return self._retain(export)
+        return self._retain(self._cache, export)
 
     def _read(self, directory, filename, now, cache):
         if stat.S_ISLNK(
@@ -268,11 +269,12 @@ class OfflineCalendar:
             )
         return export
 
-    def _retain(self, export, conflicts=None):
+    @staticmethod
+    def _retain(windows, export, conflicts=None):
         key = (export.criteria, export.first_month)
-        previous = self._cache.get(key)
+        previous = windows.get(key)
         if previous is None or export.observed_at > previous.observed_at:
-            self._cache[key] = export
+            windows[key] = export
             if conflicts is not None:
                 conflicts.discard(key)
         elif export.observed_at == previous.observed_at and export != previous:
@@ -283,8 +285,8 @@ class OfflineCalendar:
             # A later file may supersede both versions during a directory scan.
             conflicts.add(key)
         elif export == previous:
-            self._cache[key] = export
-        return self._cache[key]
+            windows[key] = export
+        return windows[key]
 
     def query(
         self, criteria: Criteria, start: date, end: date, now: datetime

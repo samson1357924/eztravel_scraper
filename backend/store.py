@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import logging
 from uuid import uuid4
 
-from sqlalchemy import func, literal_column, select
+from sqlalchemy import case, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
@@ -16,7 +16,7 @@ from .schema import monitor_tasks as tasks, runs, worker_state, pending_evaluati
 
 __all__ = ["Store", "Conflict", "NotFound", "migrate", "utc"]
 
-RUN_ORDER = (runs.c.created_at.desc(), runs.c.id)
+RUN_ORDER = (runs.c.created_at.desc(), literal_column("runs.rowid").desc())
 ACTIVE = ("queued", "running")
 FINAL = (
     "succeeded",
@@ -81,6 +81,24 @@ def _validate_result(conn, run, values):
         raise ValueError("status inconsistent with observation coverage")
 
 
+def _editable_task(conn, task_id, version):
+    # Replacing a corrupt legacy specification must not decode its old JSON.
+    task = (
+        conn.execute(
+            select(tasks.c.version, tasks.c.next_run_at).where(
+                tasks.c.id == task_id, ~tasks.c.deleted
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if not task:
+        raise NotFound("resource not found")
+    if type(version) is not int or version != task["version"]:
+        raise Conflict("stale task version")
+    return task
+
+
 class Store(Observations):
     def create_task(self, spec: TaskSpec, now: datetime):
         spec = TaskSpec.model_validate(spec)
@@ -122,7 +140,7 @@ class Store(Observations):
 
     def update_task(self, task_id, spec: TaskSpec, version: int, now: datetime):
         with self.write() as conn:
-            task = _get(conn, tasks, task_id, version)
+            task = _editable_task(conn, task_id, version)
             spec = TaskSpec.model_validate(spec)
             due = task["next_run_at"] or utc(now)
             conn.execute(
@@ -139,7 +157,7 @@ class Store(Observations):
 
     def delete_task(self, task_id, version: int):
         with self.write() as conn:
-            _get(conn, tasks, task_id, version)
+            _editable_task(conn, task_id, version)
             if conn.scalar(
                 select(runs.c.id).where(
                     runs.c.task_id == task_id, runs.c.status.in_(ACTIVE)
@@ -180,7 +198,7 @@ class Store(Observations):
                 try:
                     task = _get(conn, tasks, key)
                     spec = TaskSpec.model_validate(task["spec"])
-                except ValueError:
+                except (ValueError, RecursionError, OverflowError):
                     logging.getLogger(__name__).warning("Paused invalid task %s", key)
                 else:
                     if spec.enabled:
@@ -220,7 +238,12 @@ class Store(Observations):
                 conn.execute(
                     runs.update()
                     .where(runs.c.status == "running")
-                    .values(status="interrupted", finished_at=utc(now))
+                    .values(
+                        status=case(
+                            (runs.c.cancel_requested, "cancelled"), else_="interrupted"
+                        ),
+                        finished_at=utc(now),
+                    )
                 )
             self.heartbeat(now)
             yield self
@@ -279,7 +302,7 @@ class Store(Observations):
                     start, end = spec.run_dates(
                         datetime.fromisoformat(run["created_at"]), now
                     )
-                except ValueError:
+                except (ValueError, RecursionError, OverflowError):
                     conn.execute(
                         runs.update()
                         .where(runs.c.id == key)
