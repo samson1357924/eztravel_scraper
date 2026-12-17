@@ -7,11 +7,15 @@ import json
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import sys
 import threading
 import time
 
+from sqlalchemy.exc import OperationalError
+
 from .calendar import Criteria, ExportCache, OfflineCalendar
+from .channels import Channels
 from .contracts import TaskSpec
 from .store import Conflict, NotFound, Store
 
@@ -43,8 +47,6 @@ class Worker:
 
             provider_factory = DetailProvider
         if channels is None:
-            from .channels import Channels
-
             channels = Channels(self.data_dir)
         self.provider_factory, self.channels = provider_factory, channels
 
@@ -77,23 +79,23 @@ class Worker:
                 calendar = OfflineCalendar(
                     directory, timedelta(days=7), exports=self._exports
                 )
-                for index, path in enumerate(sorted(directory.glob("*.json"))):
+
+                def checkpoint(index):
                     if time.monotonic() >= deadline:
                         raise TimeoutError()
+                    if self.stop.is_set():
+                        raise InterruptedError()
                     if index % 64 == 0:
                         self.store.heartbeat(self.now())
-                        if (
-                            self.stop.is_set()
-                            or self.store.get_run(run_id)["cancel_requested"]
-                        ):
-                            return self.store.finish(
-                                run_id, "cancelled", self.now(), completed=0, requests=0
-                            )
-                    # Keep the same sorted prefix warm even when a scan exceeds capacity.
-                    calendar.import_file(
-                        path.name, self.now(), cache=index < self._exports.capacity
-                    )
+                        if self.store.get_run(run_id)["cancel_requested"]:
+                            raise InterruptedError()
+
                 criteria = Criteria(origin=spec.origin, destination=spec.destination)
+                skipped = calendar.scan(criteria, start, end, self.now(), checkpoint)
+                if skipped:
+                    _log("calendar_exports_skipped", run_id=run_id, count=skipped)
+                    if not calendar.has_windows:
+                        raise ValueError("no usable calendar exports")
                 days = {
                     r.date: r for r in calendar.query(criteria, start, end, self.now())
                 }
@@ -193,12 +195,37 @@ class Worker:
         return finished
 
     def evaluate(self, run_id):
+        try:
+            run = self.store.get_run(run_id)
+            # A freshly finished run may be outside the recovery batch.
+            if self.store.unfinished_evaluations(task_id=run["task_id"]) != [run_id]:
+                return
+            self._evaluate(run)
+        except (
+            OSError,
+            sqlite3.OperationalError,
+            OperationalError,
+            ValueError,
+            RecursionError,
+        ):
+            if not getattr(self, "_evaluation_deferred", False):
+                _log("evaluation_deferred", run_id=run_id)
+            self._evaluation_deferred = True
+        else:
+            self._evaluation_deferred = False
+
+    def _evaluate(self, run):
         from .alerts import evaluate_run
 
-        run = self.store.get_run(run_id)
+        run_id = run["id"]
         try:
             self.store.get_task(run["task_id"])
-            evaluate_run(self.store, run_id, self.now(), self.channels.enabled())
+            channels = (
+                self.channels.enabled_revisions()
+                if isinstance(self.channels, Channels)
+                else self.channels.enabled()
+            )
+            evaluate_run(self.store, run_id, self.now(), channels)
         except (NotFound, Conflict):
             # Deletion can race evaluation, including event insertion. Only discard
             # the evaluation if the task is actually gone; preserve other errors.
@@ -210,19 +237,30 @@ class Worker:
                 raise
         self.store.evaluation_complete(run_id)
 
-    def tick(self):
-        from .alerts import deliver_due
+    def _heartbeat(self):
+        now = self.now()
+        try:
+            self.store.heartbeat(now)
+        except (OSError, sqlite3.OperationalError, OperationalError):
+            _log("heartbeat_error")
+        return now
 
-        self.store.heartbeat(self.now())
+    def tick(self):
+        from .alerts import DeliveryReadError, deliver_due
+
+        self._heartbeat()
         for run_id in self.store.unfinished_evaluations():
             if self.stop.is_set():
                 return None
             self.evaluate(run_id)
         self.store.enqueue_due(self.now())
-        self.channels.send_tests()
+        try:
+            self.channels.send_tests()
+        except (OSError, ValueError, RecursionError):
+            _log("channel_test_error")
         if self.stop.is_set():
             return None
-        run = self.store.claim(self.now())
+        run = self.store.claim(self._heartbeat())
         finished = None
         if run:
             _log("run_started", run_id=run["id"])
@@ -237,10 +275,27 @@ class Worker:
             )
         if not self.stop.is_set():
             if finished and finished["status"] in ("failed", "config_error"):
-                self.channels.warn_failure(finished, self.now())
-            deliveries = deliver_due(
-                self.store, self.now(), self.channels.send, limit=5
+                try:
+                    self.channels.warn_failure(finished, self.now())
+                except (OSError, ValueError, RecursionError):
+                    _log("worker_warning_error")
+            sender = (
+                self.channels
+                if isinstance(self.channels, Channels)
+                else self.channels.send
             )
+            try:
+                deliveries = deliver_due(
+                    self.store,
+                    self._heartbeat(),
+                    sender,
+                    limit=5,
+                    clock=self.now,
+                    heartbeat=self._heartbeat,
+                )
+            except DeliveryReadError:
+                _log("delivery_read_error")
+                return finished
             if deliveries:
                 statuses = [row["status"] for row in deliveries]
                 _log(

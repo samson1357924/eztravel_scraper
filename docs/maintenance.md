@@ -10,14 +10,21 @@ API、Worker 和本機管理命令都使用資料目錄下的 `monitor.sqlite3`�
 
 舊版遷移前確認 fresh clone 不含真憑證或 pyc，檢查舊備份與分支，確認歷史憑證已撤銷或輪換；不要公開憑證。可用時啟用 secret scanning 與 push protection。舊 GUI 不適合作為遠端管理介面。舊通知狀態僅代表送達基線，不是完整價格歷史；航線無法確認時不得匯入。
 
-以 Python 3.12 安裝 V3 依賴後執行下列命令（目的目錄須為使用者私有 0700，目的檔須不存在）：
+首次建立空資料庫時，以 Python 3.12 安裝 V3 依賴，再執行下列命令。
 
 ```sh
 python -m backend.maintenance migrate /private/data/monitor.sqlite3
+```
+
+升級既有資料庫前，先停止 API 和 Worker，保存舊版映像與資料，再建立升級前備份並演練還原（目的目錄須為私有 0700，目的檔須不存在）。
+
+```sh
 python -m backend.maintenance backup /private/data/monitor.sqlite3 /private/data/backup.sqlite
 python -m backend.maintenance restore /private/data/backup.sqlite /private/data/restored.sqlite
-python -m backend.maintenance retain /private/data/monitor.sqlite3 --before 2026-01-01T00:00:00+00:00
+python -m backend.maintenance migrate /private/data/restored.sqlite
 ```
+
+核對還原副本及資料後，才對原資料庫執行 migrate。若顯示備份已發布但目錄持久性未確認，目標檔案可能已存在。請核對並演練還原後，另選新路徑重新備份。
 
 ## 匯入舊版通知基線
 
@@ -35,6 +42,18 @@ python -m backend.maintenance import-legacy /private/data/monitor.sqlite3 /priva
 
 清理會保留各序列的最後結果、有效低價、最近有效價、提醒後的回升高點及維持觀測順序所需的資料。最近七天、執行中工作和仍待評估通知的任務也受到保護。執行紀錄、通知事件、投遞及舊基線不刪除。此操作會刪除其他舊價格歷史，請先備份。
 
+完成備份並核對保留日期後，才執行清理。例如要清理 2026 年以前且不屬於上述保護範圍的資料，可執行下列命令。
+
+```sh
+python -m backend.maintenance retain /private/data/monitor.sqlite3 --before 2026-01-01T00:00:00+00:00
+```
+
 ## 升級至 0004
 
 本版會將未經單一來源確認的舊基線標為未確認，並把舊版缺少下次投遞時間的 `retry` 紀錄標為 `failed`。由於這些紀錄無法證明是否已送達，升級時不會自行補送。請在通知紀錄中核對結果。
+
+降版無法復原 0004 將 `retry` 轉為 `failed` 的資料。需要原狀時使用升級前備份和舊版映像還原。
+
+## 升級至 0005
+
+新增每筆投遞的收件設定版本。先核對排隊中的通知，參閱[收件設定變更](alerts.md)。既有未綁定版本的投遞到期後會記為失敗，避免誤寄。

@@ -1,6 +1,7 @@
 """Offline calendar exports. This module never fetches flight details or performs HTTP."""
 
 from collections import OrderedDict
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import os
@@ -187,37 +188,101 @@ class OfflineCalendar:
                 "private directory must be owned by the user and inaccessible to group/others"
             )
 
+    scan_limit = 4096
+
+    @contextmanager
+    def _directory(self):
+        self._check_directory(self.private_dir.lstat())
+        directory = os.open(
+            self.private_dir, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+        )
+        try:
+            self._check_directory(os.fstat(directory))
+            yield directory
+        finally:
+            os.close(directory)
+
+    def scan(self, criteria, start, end, now, checkpoint):
+        """Build just the overlapping windows, returning the number of unusable files."""
+        self._cache.clear()
+        conflicts = set()
+        skipped = 0
+        with self._directory() as directory:
+            names = []
+            checkpoint(0)
+            with os.scandir(directory) as entries:
+                for index, entry in enumerate(entries, 1):
+                    checkpoint(index)
+                    if index > self.scan_limit:
+                        raise ValueError("calendar directory exceeds scan limit")
+                    if entry.name.endswith(".json"):
+                        names.append(entry.name)
+            for index, name in enumerate(sorted(names)):
+                checkpoint(index)
+                self._check_directory(os.fstat(directory))
+                try:
+                    export = self._read(
+                        directory, name, now, index < self._exports.capacity
+                    )
+                except (OSError, ValueError, OverflowError):
+                    skipped += 1
+                    continue
+                if (
+                    export.criteria == criteria
+                    and export.first_month <= end
+                    and advance_month(export.first_month, 2) > start
+                ):
+                    self._retain(export, conflicts)
+            self._check_directory(os.fstat(directory))
+        if conflicts:
+            self._cache.clear()
+            raise ValueError("conflicting exports at the latest observation time")
+        return skipped
+
+    @property
+    def has_windows(self):
+        return bool(self._cache)
+
     def import_file(
         self, filename: str, now: datetime | None = None, *, cache: bool = True
     ) -> Export:
         if Path(filename).name != filename or not filename.endswith(".json"):
             raise ValueError("expected a JSON filename in the private directory")
-        path = self.private_dir / filename
-        if path.is_symlink() or path.resolve().parent != self.private_dir:
+        with self._directory() as directory:
+            export = self._read(directory, filename, now, cache)
+        return self._retain(export)
+
+    def _read(self, directory, filename, now, cache):
+        if stat.S_ISLNK(
+            os.stat(filename, dir_fd=directory, follow_symlinks=False).st_mode
+        ):
             raise ValueError("file must be inside the private directory")
-        flags = os.O_RDONLY | os.O_NOFOLLOW
-        directory = os.open(self.private_dir, flags | os.O_DIRECTORY)
-        try:
-            self._check_directory(os.fstat(directory))
-            fd = os.open(filename, flags | os.O_NONBLOCK, dir_fd=directory)
-            with os.fdopen(fd, "rb") as stream:
-                export = self._exports.read(stream, cache=cache)
-        finally:
-            os.close(directory)
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        fd = os.open(filename, flags, dir_fd=directory)
+        with os.fdopen(fd, "rb") as stream:
+            export = self._exports.read(stream, cache=cache)
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None or now.utcoffset() is None or export.observed_at > now:
             raise ValueError(
                 "now must be aware and observation must not be in the future"
             )
+        return export
+
+    def _retain(self, export, conflicts=None):
         key = (export.criteria, export.first_month)
         previous = self._cache.get(key)
-        if (
-            previous is not None
-            and export.observed_at == previous.observed_at
-            and export != previous
-        ):
-            raise ValueError("conflicting export data for the same observation time")
-        if previous is None or export.observed_at >= previous.observed_at:
+        if previous is None or export.observed_at > previous.observed_at:
+            self._cache[key] = export
+            if conflicts is not None:
+                conflicts.discard(key)
+        elif export.observed_at == previous.observed_at and export != previous:
+            if conflicts is None:
+                raise ValueError(
+                    "conflicting export data for the same observation time"
+                )
+            # A later file may supersede both versions during a directory scan.
+            conflicts.add(key)
+        elif export == previous:
             self._cache[key] = export
         return self._cache[key]
 

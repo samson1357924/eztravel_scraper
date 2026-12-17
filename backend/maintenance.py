@@ -68,6 +68,10 @@ def _check_destination(path: Path) -> None:
             raise FileExistsError(candidate)
 
 
+class BackupPublishedDurabilityUnknown(OSError):
+    """The validated backup exists, but directory durability is unconfirmed."""
+
+
 def backup_database(source: Path, destination: Path) -> None:
     """Publish a validated SQLite snapshot including committed WAL pages."""
     from tempfile import TemporaryDirectory
@@ -92,11 +96,16 @@ def backup_database(source: Path, destination: Path) -> None:
         os.link(snapshot, destination)
         if os.name != "posix":
             return
-        directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+            directory = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError as exc:
+            raise BackupPublishedDurabilityUnknown(
+                f"backup published at {destination}; directory durability unconfirmed"
+            ) from exc
 
 
 def restore_database(backup: Path, destination: Path) -> None:

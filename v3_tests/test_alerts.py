@@ -18,7 +18,7 @@ MINUTE = timedelta(minutes=1)
 
 @pytest.fixture
 def store(tmp_path):
-    path = tmp_path / "db"
+    path = tmp_path / "monitor.sqlite3"
     migrate(path)
     return Store(path)
 
@@ -317,3 +317,152 @@ def test_unverified_legacy_price_cannot_suppress_target(tmp_path):
     with store.engine.connect() as conn:
         row = conn.execute(legacy_baselines.select()).one()
         assert row.source_confirmed and row.price_minor == 480000
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_worker_blocks_unbound_and_rotated(store, tmp_path, monkeypatch, legacy):
+    from backend.worker import Worker
+
+    worker = Worker(tmp_path, now=lambda: NOW)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: None)
+    settings = worker.channels
+    values = dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="original")
+    settings.update("line", True, values)
+    channels = ["line"] if legacy else settings.enabled_revisions()
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 460000, channels=channels)
+    settings.update("line", True, {**values, "LINE_USER_ID": "other"})
+    monkeypatch.setattr(
+        "backend.channels.send_notification",
+        lambda *a, **kw: pytest.fail("wrong recipient"),
+    )
+    worker.tick()
+    (row,) = store.list_deliveries(event["id"])
+    assert row["status"] == "failed"
+    assert "channel_revision" not in str(store.list_events(include_deliveries=True))
+
+
+def test_worker_recovers_evaluation_and_retries_after_completion(
+    store, tmp_path, monkeypatch
+):
+    from backend.worker import Worker
+
+    now = NOW
+    worker = Worker(tmp_path, now=lambda: now)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: None)
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 460000, channels=[])
+    settings = worker.channels
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="original")
+    )
+    data = settings.path.read_bytes()
+    settings.path.write_bytes(b"{")
+    worker.tick()
+    assert store.unfinished_evaluations()
+    settings.path.write_bytes(data)
+    calls = []
+
+    def slow(channel, text, *, revision):
+        nonlocal now
+        calls.append(revision)
+        now += 2 * MINUTE
+        return False
+
+    monkeypatch.setattr(settings, "send", slow)
+    worker.tick()
+    worker.tick()
+    assert calls == [settings.enabled_revisions()["line"]]
+    assert not store.unfinished_evaluations()
+    now += MINUTE
+    worker.tick()
+    assert len(calls) == 2
+
+
+def test_heartbeat_failure_after_send_cannot_requeue(store, tmp_path, monkeypatch):
+    from backend.worker import Worker
+    from unittest.mock import Mock
+
+    adapter = Mock()
+    adapter.enabled.return_value = ["line"]
+    adapter.send.return_value = True
+    worker = Worker(tmp_path, channels=adapter, now=lambda: NOW)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: None)
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 460000)
+
+    def heartbeat(now):
+        if adapter.send.called:
+            assert store.list_deliveries(event["id"])[0]["status"] == "sent"
+            raise OSError("unavailable")
+
+    monkeypatch.setattr(worker.store, "heartbeat", heartbeat)
+    worker.tick()
+    worker.tick()
+    adapter.send.assert_called_once()
+
+
+def test_delivery_busy_scope(store, monkeypatch):
+    import sqlite3
+    from unittest.mock import Mock
+    from backend.alerts import DeliveryReadError
+
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 460000)
+    send = Mock(return_value=True)
+    busy = Mock(side_effect=sqlite3.OperationalError("busy"))
+    with monkeypatch.context() as patch:
+        patch.setattr(store.engine, "connect", busy)
+        with pytest.raises(DeliveryReadError):
+            deliver_due(store, NOW, send)
+    send.assert_not_called()
+    monkeypatch.setattr(store, "record_delivery", busy)
+    with pytest.raises(sqlite3.OperationalError):
+        deliver_due(store, NOW, send)
+    send.assert_called_once()
+
+
+def test_deferred_run_precedes_new_price(store, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from backend.worker import Worker
+
+    adapter = Mock()
+    adapter.enabled.side_effect = [OSError("temporary"), ["line"], ["line"]]
+    adapter.send.return_value = True
+    worker = Worker(tmp_path, channels=adapter, now=lambda: NOW + HOUR)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: None)
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 400000, channels=[])
+    (first,) = store.unfinished_evaluations()
+    worker.evaluate(first)
+    collect(store, key, 1, 450000, channels=[])
+    _, second = store.unfinished_evaluations()
+    worker.evaluate(second)
+    assert not store.list_events()
+    assert store.unfinished_evaluations() == [first, second]
+    worker.tick()
+    assert not store.unfinished_evaluations()
+    assert any(event["run_id"] == first for event in store.list_events())
+
+
+def test_pending_ties_and_task_head_beyond_batch(store, tmp_path):
+    from unittest.mock import Mock
+    from backend.worker import Worker
+
+    adapter = Mock()
+    adapter.enabled.return_value = []
+    worker = Worker(tmp_path, channels=adapter, now=lambda: NOW)
+    key = task(store)
+    ids = []
+    for _ in range(22):
+        rid = store.enqueue(key, NOW)["id"]
+        store.claim(NOW)
+        store.record_price(rid, DAY, "Ct", NOW, "price", 450)
+        store.finish(rid, "partial", NOW, completed=1)
+        ids.append(rid)
+    assert store.unfinished_evaluations() == ids[:20]
+    for rid in ids[:20]:
+        store.evaluation_complete(rid)
+    worker.evaluate(ids[-1])
+    adapter.enabled.assert_not_called()
+    assert store.unfinished_evaluations() == ids[-2:]

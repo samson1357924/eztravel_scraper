@@ -76,7 +76,7 @@ def test_overlapping_tasks_reuse_export_offline(tmp_path, monkeypatch):
         assert len(store.list_prices(task["id"], limit=100)) == 60
 
 
-def test_file_changes_and_route_isolation(tmp_path, monkeypatch):
+def test_file_changes_and_route_isolation(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("EZTRAVEL_ALLOW_LIVE", raising=False)
     now = datetime(2028, 1, 1, tzinfo=UTC)
     migrate(tmp_path / "monitor.sqlite3")
@@ -141,3 +141,21 @@ def test_file_changes_and_route_isolation(tmp_path, monkeypatch):
     assert invalid["status"] == "failed" and rows == []
     path.unlink()
     assert run()[1][0]["status"] == "missing"
+
+    write(60000)
+    (directory / "a-secret.json").write_text("secret payload")
+    write(70000, observed=now + timedelta(days=1), target=directory / "z-secret.json")
+    (directory / "secret-link.json").symlink_to(path)
+    (directory / "secret-unreadable.json").mkdir()
+    valid, rows = run()
+    assert valid["status"] == "succeeded"
+    assert rows[0]["price_minor"] == 60000
+    logs = capsys.readouterr().err
+    assert "secret" not in logs and str(directory) not in logs
+    assert dict(event="calendar_exports_skipped", run_id=valid["id"], count=4) in [
+        {key: value for key, value in json.loads(line).items() if key != "time"}
+        for line in logs.splitlines()
+    ]
+    write(80000, destination="NRT")
+    invalid, rows = run()
+    assert invalid["status"] == "failed" and rows == []

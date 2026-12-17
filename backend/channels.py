@@ -3,6 +3,7 @@
 from datetime import UTC, datetime, timedelta
 import json
 import os
+import re
 from pathlib import Path
 import stat
 from types import SimpleNamespace
@@ -11,12 +12,17 @@ from uuid import uuid4
 from notification_util import channel_configured, send_notification
 from state_util import atomic_write_json, state_lock
 
+MAX_CHANNEL_BYTES = 262144
 FIELDS = {
     "line": ("LINE_CHANNEL_ACCESS_TOKEN", "LINE_USER_ID"),
     "telegram": ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"),
     "email": ("GMAIL_USER", "GMAIL_PASSWORD", "TO_EMAIL"),
 }
 TEST_TEXT = "機票監控測試通知。收到這封訊息表示此管道可以送達。"
+
+
+class RecipientChanged(Exception):
+    """A queued delivery no longer has a matching destination."""
 
 
 class ChannelTestCooldown(ValueError):
@@ -48,13 +54,19 @@ class Channels:
                 or info.st_mode & 0o077
             ):
                 raise PermissionError("private channel file required")
-            data = stream.read(262145)
-            if len(data) > 262144:
+            data = stream.read(MAX_CHANNEL_BYTES + 1)
+            if len(data) > MAX_CHANNEL_BYTES:
                 raise ValueError("invalid channel file")
             rows = json.loads(data)
             if not isinstance(rows, dict) or rows.keys() - FIELDS.keys():
                 raise ValueError("invalid channel file")
             return rows
+
+    def _write(self, rows):
+        data = json.dumps(rows, ensure_ascii=False).encode("utf-8")
+        if len(data) > MAX_CHANNEL_BYTES:
+            raise ValueError("invalid channel file")
+        atomic_write_json(self.path, rows)
 
     @staticmethod
     def _configured(channel, row):
@@ -87,6 +99,29 @@ class Channels:
             )
         return result
 
+    def enabled_revisions(self):
+        rows = self._read()
+        enabled = {}
+        invalid = False
+        for channel, row in rows.items():
+            if (
+                not self._configured(channel, row)
+                or type(row.get("enabled")) is not bool
+            ):
+                invalid = True
+                continue
+            revision = row.get("revision")
+            if not isinstance(revision, str) or not re.fullmatch(
+                r"[0-9a-f]{32}", revision
+            ):
+                invalid = True
+                continue
+            if row["enabled"]:
+                enabled[channel] = revision
+        if invalid and not enabled:
+            raise ValueError("invalid channel configuration")
+        return enabled
+
     def enabled(self):
         try:
             return [item["channel"] for item in self.summary() if item["enabled"]]
@@ -105,7 +140,8 @@ class Channels:
                     or values.keys() != set(FIELDS[channel])
                     or not all(
                         type(v) is str
-                        and 0 < len(v.strip()) <= 2048
+                        and v.strip()
+                        and len(v) <= 2048
                         and v.isprintable()
                         for v in values.values()
                     )
@@ -121,7 +157,7 @@ class Channels:
             row["enabled"] = enabled
             if not enabled:
                 row.pop("test", None)
-            atomic_write_json(self.path, rows)
+            self._write(rows)
 
     def queue_test(self, channel):
         if channel not in FIELDS:
@@ -139,7 +175,12 @@ class Channels:
             ) < timedelta(minutes=1):
                 raise ChannelTestCooldown("test cooldown")
             row.update(test="pending", requested=now.isoformat())
-            atomic_write_json(self.path, rows)
+            self._write(rows)
+
+    def send_bound(self, channel, text, *, revision):
+        if not revision or self._read().get(channel, {}).get("revision") != revision:
+            raise RecipientChanged
+        return self.send(channel, text, revision=revision)
 
     def send(self, channel, text, *, revision=None):
         try:
@@ -182,14 +223,14 @@ class Channels:
                     if row.get("test") != "pending":
                         continue
                     row["test"] = "sending"
-                    atomic_write_json(self.path, rows)
+                    self._write(rows)
                 ok = self.send(channel, TEST_TEXT, revision=row["revision"])
                 with state_lock(self.path):
                     rows = self._read()
                     if rows.get(channel) == row:
                         rows[channel]["test"] = "sent" if ok else "failed"
-                        atomic_write_json(self.path, rows)
-            except (OSError, ValueError, KeyError, AttributeError):
+                        self._write(rows)
+            except (OSError, ValueError, KeyError, AttributeError, RecursionError):
                 continue
 
     def warn_failure(self, run, now):
@@ -199,8 +240,14 @@ class Channels:
         path = self.root / ".worker-alert.json"
         try:
             with path.open(encoding="utf-8") as stream:
-                previous = datetime.fromisoformat(json.load(stream)["sent"])
-            if now - previous < timedelta(hours=6):
+                state = json.load(stream)
+            previous = datetime.fromisoformat(state["sent"])
+            cooldown = (
+                timedelta(minutes=5)
+                if state.get("failed") is True
+                else timedelta(hours=6)
+            )
+            if now - previous < cooldown:
                 return
         except FileNotFoundError:
             pass
@@ -210,6 +257,10 @@ class Channels:
             f"機票監控執行失敗（{run['id']}）。"
             f"已完成 {run['completed']} / {run['planned']}，請檢查執行紀錄及服務存取權限。"
         )
-        delivered = [self.send(channel, text) for channel in self.enabled()]
-        if any(delivered):
+        channels = self.enabled()
+        if channels:
+            # Reserve before sending so a failed write or crash cannot flood recipients.
             atomic_write_json(path, {"sent": now.isoformat()})
+            delivered = [self.send(channel, text) for channel in channels]
+            if not any(delivered):
+                atomic_write_json(path, {"sent": now.isoformat(), "failed": True})

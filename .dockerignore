@@ -34,6 +34,7 @@
 !migrations/versions/0002_notifications.py
 !migrations/versions/0003_pending_evaluations.py
 !migrations/versions/0004_confirm_legacy_source.py
+!migrations/versions/0005_delivery_revision.py
 !deploy/worker_health.py
 !frontend/package.json
 !frontend/package-lock.json

@@ -127,7 +127,8 @@ def test_calendar_first_run(tmp_path, cache):
         assert prices == []
 
 
-def test_cancel_before_calendar_import(tmp_path, monkeypatch):
+@pytest.mark.parametrize("during_scan", [False, True])
+def test_cancel_before_calendar_import(tmp_path, monkeypatch, during_scan):
     from backend.calendar import Export
 
     migrate(tmp_path / "monitor.sqlite3")
@@ -141,7 +142,21 @@ def test_cancel_before_calendar_import(tmp_path, monkeypatch):
     task = worker.store.create_task(spec, NOW)
     worker.store.enqueue(task["id"], NOW)
     run = worker.store.claim(NOW)
-    worker.store.cancel(run["id"], NOW)
+    if during_scan:
+        for i in range(70):
+            (directory / str(i)).touch()
+        heartbeat = worker.store.heartbeat
+        checks = []
+
+        def cancel_on_second_check(now):
+            heartbeat(now)
+            checks.append(now)
+            if len(checks) == 2:
+                worker.store.cancel(run["id"], NOW)
+
+        monkeypatch.setattr(worker.store, "heartbeat", cancel_on_second_check)
+    else:
+        worker.store.cancel(run["id"], NOW)
 
     def forbidden(*args, **kwargs):
         pytest.fail("cancelled run parsed an export")

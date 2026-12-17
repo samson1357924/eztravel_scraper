@@ -59,3 +59,28 @@ def test_service_errors(tmp_path, capsys, monkeypatch):
     failure = records(capsys)[-1]
     assert failure["event"] == "worker_failed"
     assert failure["error"] == "internal"
+
+
+def test_channel_io_failure_does_not_stop_worker(tmp_path, monkeypatch, capsys):
+    directory = tmp_path / "private"
+    migrate(directory / "monitor.sqlite3")
+    worker = Worker(directory, provider_factory=Mock(side_effect=RuntimeError()))
+    worker.channels.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="fake")
+    )
+    monkeypatch.setattr(
+        worker.channels, "send_tests", Mock(side_effect=OSError("secret"))
+    )
+    monkeypatch.setattr(
+        "backend.channels.atomic_write_json", Mock(side_effect=OSError("secret"))
+    )
+    send = Mock()
+    monkeypatch.setattr(worker.channels, "send", send)
+    spec = TaskSpec(name="trip", origin="TPE", destination="NRT", rolling_days=1)
+    task = worker.store.create_task(spec, clock())
+    worker.store.enqueue(task["id"], clock())
+    assert worker.tick()["status"] == "failed"
+    worker.tick()
+    send.assert_not_called()
+    events = [r["event"] for r in records(capsys)]
+    assert "worker_warning_error" in events and "channel_test_error" in events

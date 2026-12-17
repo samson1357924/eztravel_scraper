@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import logging
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
@@ -346,13 +346,17 @@ class Store(Observations):
                 conn.execute(pending_evaluations.insert().values(run_id=run_id))
             return _get(conn, runs, run_id)
 
-    def unfinished_evaluations(self):
+    def unfinished_evaluations(self, *, task_id=None):
+        """Return the next batch, or just the head of one task's entire queue."""
         query = (
             select(pending_evaluations.c.run_id)
             .join(runs)
-            .order_by(runs.c.finished_at, runs.c.id)
-            .limit(20)
+            # Inserted on finish by the single worker. UUIDs do not order ties.
+            .order_by(runs.c.finished_at, literal_column("pending_evaluations.rowid"))
+            .limit(20 if task_id is None else 1)
         )
+        if task_id is not None:
+            query = query.where(runs.c.task_id == task_id)
         with self.engine.connect() as conn:
             return list(conn.scalars(query))
 

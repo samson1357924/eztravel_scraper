@@ -7,7 +7,7 @@ from backend import maintenance
 from backend.database import Database, migrate
 
 
-@pytest.mark.parametrize("revision", ["0001", "0002", "0003", "0004"])
+@pytest.mark.parametrize("revision", ["0001", "0002", "0003", "0004", "0005"])
 def test_restore_then_upgrade(tmp_path, revision):
     source, copy = tmp_path / "source", tmp_path / "copy"
     migrate(source, revision)
@@ -89,3 +89,26 @@ def test_concurrent_publication(tmp_path, monkeypatch):
         "source-shm",
         "copy",
     }
+
+
+def test_directory_sync_failure_reports_published_backup(tmp_path, monkeypatch):
+    source, copy = tmp_path / "source", tmp_path / "copy"
+    migrate(source)
+    fsync = maintenance.os.fsync
+    calls = 0
+
+    def fail_directory(fd):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("directory sync failed")
+        fsync(fd)
+
+    monkeypatch.setattr(maintenance.os, "fsync", fail_directory)
+    with pytest.raises(maintenance.BackupPublishedDurabilityUnknown, match="published"):
+        maintenance.backup_database(source, copy)
+    assert copy.exists()
+    with closing(sqlite3.connect(copy)) as db:
+        maintenance._validate_snapshot(db)
+    with pytest.raises(FileExistsError):
+        maintenance.backup_database(source, copy)

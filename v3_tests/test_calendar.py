@@ -377,3 +377,74 @@ def test_older_same_month_export_does_not_replace_newer(tmp_path):
         ].price_minor
         == 222
     )
+
+
+def test_scan_bounds_and_filters_windows(tmp_path, monkeypatch):
+    now = datetime(2028, 1, 1, tzinfo=timezone.utc)
+    calendar = OfflineCalendar(tmp_path, timedelta(days=1))
+    criteria = Criteria(origin="TPE", destination="NRT")
+    for name, destination, month in [
+        ("first", "NRT", "2027-12-01"),
+        ("other", "KIX", "2028-01-01"),
+        ("later", "NRT", "2028-02-01"),
+    ]:
+        (tmp_path / f"{name}.json").write_text(
+            json.dumps(
+                dict(
+                    criteria=dict(origin="TPE", destination=destination),
+                    first_month=month,
+                    observed_at=now.isoformat(),
+                    currency="TWD",
+                    verified=True,
+                    days=[],
+                )
+            )
+        )
+    checks = []
+    args = criteria, now.date(), now.date(), now, checks.append
+    assert calendar.scan(*args) == 0
+    assert list(calendar._cache) == [(criteria, date(2027, 12, 1))]
+    monkeypatch.setattr(calendar, "scan_limit", 3)
+    (tmp_path / "temporary").touch()
+    checks.clear()
+    with pytest.raises(ValueError, match="scan limit"):
+        calendar.scan(*args)
+    assert checks == [0, 1, 2, 3, 4]
+    assert not calendar.has_windows
+
+
+@pytest.mark.parametrize("newest_first", [True, False])
+@pytest.mark.parametrize("latest_conflict", [True, False])
+def test_scan_conflicts_only_at_latest_observation(
+    tmp_path, newest_first, latest_conflict
+):
+    now = datetime(2028, 1, 1, tzinfo=timezone.utc)
+    calendar = OfflineCalendar(tmp_path, timedelta(days=1))
+    criteria = Criteria(origin="TPE", destination="NRT")
+    older = now - timedelta(hours=1)
+    versions = [(older, 100), (older, 200), (now, 300)]
+    if latest_conflict:
+        versions.extend([(now, 400), (now, 300)])
+    if newest_first:
+        versions.reverse()
+    for index, (observed, price) in enumerate(versions):
+        (tmp_path / f"{index}.json").write_text(
+            json.dumps(
+                dict(
+                    criteria=criteria.model_dump(),
+                    first_month="2028-01-01",
+                    observed_at=observed.isoformat(),
+                    currency="TWD",
+                    verified=True,
+                    days=[dict(date="2028-01-01", status="price", price_minor=price)],
+                )
+            )
+        )
+    args = criteria, now.date(), now.date(), now
+    if latest_conflict:
+        with pytest.raises(ValueError, match="conflicting"):
+            calendar.scan(*args, lambda _: None)
+        assert not calendar.has_windows
+    else:
+        assert calendar.scan(*args, lambda _: None) == 0
+        assert calendar.query(*args)[0].price_minor == 300

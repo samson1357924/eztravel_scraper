@@ -82,3 +82,25 @@ def test_worker_failure_alert_cooldown_persists(tmp_path, monkeypatch):
     assert len(sent) == 1
     settings.warn_failure(run, now + timedelta(hours=6))
     assert len(sent) == 2
+
+
+def test_oversize_padding_does_not_break_settings(tmp_path):
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    with pytest.raises(ValueError):
+        settings.update("line", True, {**LINE, "LINE_USER_ID": "x" + " " * 262144})
+    assert settings.enabled() == ["line"]
+
+
+def test_failed_warning_has_shorter_cooldown(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2028, 1, 1, tzinfo=UTC)
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    calls = []
+    monkeypatch.setattr(settings, "send", lambda *args: calls.append(args))
+    run = dict(id="abc", status="failed", error="provider", completed=0, planned=2)
+    for minutes in (0, 1, 4, 5):
+        settings.warn_failure(run, now + timedelta(minutes=minutes))
+    assert len(calls) == 2

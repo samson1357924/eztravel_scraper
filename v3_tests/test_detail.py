@@ -278,3 +278,49 @@ def test_interrupted_query_keeps_guard(tmp_path, post):
         with pytest.raises(StopQuery, match="rate_limited"):
             provider.fetch(TASK, DAY, "Ct", NOW)
     assert post.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        {"rate_limit_until": float("nan")},
+        {"rate_limit_until": float("inf")},
+        {"rate_limit_issued_at": 1},
+        {"rate_limit_until": 1, "rate_limit_issued_at": 2},
+    ],
+)
+def test_invalid_cooldown_blocks_requests(tmp_path, post, state):
+    (tmp_path / STATE).write_text(json.dumps(state))
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        with pytest.raises(StopQuery, match="rate_limited|provider") as exc:
+            provider.fetch(TASK, DAY, "Ct", NOW)
+        assert exc.value.requests == 0
+    post.assert_not_called()
+
+
+def test_failed_response_cache_write_preserves_guard_after_restart(
+    tmp_path, post, monkeypatch
+):
+    write = state_util.atomic_write_json
+    cache_path = tmp_path / ".scraper_state.json.detail"
+
+    def fail_cache(target, data, **kwargs):
+        if Path(target) == cache_path:
+            raise OSError("disk full")
+        return write(target, data, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(state_util, "atomic_write_json", fail_cache)
+        with DetailProvider(tmp_path, allow_live=True) as provider:
+            with pytest.raises(StopQuery, match="provider") as exc:
+                provider.fetch(TASK, DAY, "Ct", NOW)
+            assert exc.value.requests == 1
+    assert (
+        json.loads((tmp_path / STATE).read_text())["request_blocked"]
+        == "detail_in_flight"
+    )
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        with pytest.raises(StopQuery, match="rate_limited") as exc:
+            provider.fetch(TASK, DAY, "Ct", NOW)
+        assert exc.value.requests == 0
+    assert post.call_count == 1

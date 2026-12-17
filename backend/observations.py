@@ -49,6 +49,9 @@ def _day(value):
     return value.isoformat()
 
 
+_PUBLIC_DELIVERY = [col for col in deliveries.c if col.name != "channel_revision"]
+
+
 class Observations(Database):
     def record_price(
         self,
@@ -176,6 +179,7 @@ class Observations(Database):
         summary_count=None,
     ):
         """One event per price and re-arm generation, with one row per channel."""
+        revisions = channels if isinstance(channels, dict) else {}
         rules, channels = set(rules), set(channels)
         if not rules or not rules <= RULES or not channels or not channels <= CHANNELS:
             raise ValueError("invalid rules or channels")
@@ -233,14 +237,16 @@ class Observations(Database):
                 task_version=run["task_version"],
             )
             if old:
-                existing_channels = set(
+                existing_channels = dict(
                     conn.execute(
-                        select(deliveries.c.channel).where(
-                            deliveries.c.event_id == old["id"]
-                        )
-                    ).scalars()
+                        select(
+                            deliveries.c.channel, deliveries.c.channel_revision
+                        ).where(deliveries.c.event_id == old["id"])
+                    ).all()
                 )
-                if old["payload"] != payload or existing_channels != channels:
+                if old["payload"] != payload or existing_channels != {
+                    ch: revisions.get(ch) for ch in channels
+                }:
                     raise Conflict("event intent differs from existing event")
                 return dict(old)
             _get(conn, tasks, row["task_id"])
@@ -261,6 +267,7 @@ class Observations(Database):
                         id=uuid4().hex,
                         event_id=event["id"],
                         channel=ch,
+                        channel_revision=revisions.get(ch),
                         status="pending",
                         updated_at=stamp,
                         next_attempt_at=stamp,
@@ -284,7 +291,7 @@ class Observations(Database):
                 # Paginate events first, then read their deliveries in one snapshot.
                 grouped = {event["id"]: [] for event in page}
                 rows = (
-                    select(deliveries)
+                    select(*_PUBLIC_DELIVERY)
                     .where(deliveries.c.event_id.in_(list(grouped)))
                     .order_by(deliveries.c.channel)
                 )
@@ -296,7 +303,7 @@ class Observations(Database):
 
     def list_deliveries(self, event_id):
         query = (
-            select(deliveries)
+            select(*_PUBLIC_DELIVERY)
             .where(deliveries.c.event_id == event_id)
             .order_by(deliveries.c.channel)
         )
@@ -332,4 +339,6 @@ class Observations(Database):
                     next_attempt_at=retry,
                 )
             )
-            return _get(conn, deliveries, delivery_id)
+            result = dict(_get(conn, deliveries, delivery_id))
+            result.pop("channel_revision")
+            return result

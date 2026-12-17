@@ -11,7 +11,7 @@ Alembic migrations 管理 schema；部署時明確執行 `backend.database.migra
 | `monitor_tasks` | 版本化的 `TaskSpec` JSON、排程時間、啟停與軟刪除。 |
 | `runs` | 任務設定快照、觸發來源、狀態、時間、進度、請求數與錯誤碼；同一任務最多一筆 queued/running，整個 store 限單一 running run。 |
 | `price_observations` | run/task、航線、來源、模式、出發日、觀測時間、結果狀態、完整/驗證旗標、幣別與價格。唯一鍵為 run、來源、出發日。 |
-| `notification_events` / `deliveries` | 去重鍵唯一的事件，以及每事件每管道一筆投遞狀態、嘗試次數與下次重試時間。 |
+| `notification_events` / `deliveries` | 去重鍵唯一的事件，以及每事件每管道一筆投遞狀態、嘗試次數、下次重試時間及內部收件設定版本。 |
 | `pending_evaluations` | 完成執行但尚未處理完價格規則的 run ID，Worker 重啟後接續處理。 |
 | `worker_state` | 單一 worker heartbeat。 |
 | `legacy_baselines` | 舊通知價格基線。只有經確認為單一來源的資料才用來抑制相同來源的目標價提醒。 |

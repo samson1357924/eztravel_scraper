@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from importlib.util import module_from_spec, spec_from_file_location
 import os
+import math
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -57,11 +58,22 @@ def _read(path):
 def _check_cooldown(state):
     if "request_blocked" in state:
         raise StopQuery("rate_limited")
+    if "rate_limit_issued_at" in state and "rate_limit_until" not in state:
+        raise StopQuery("rate_limited")
     for field in ("rate_limit_until", "rate_limit_issued_at"):
         if field in state:
             value = state[field]
-            if type(value) not in (float, int) or value > time.time():
+            if (
+                type(value) not in (float, int)
+                or not math.isfinite(value)
+                or value > time.time()
+            ):
                 raise StopQuery("rate_limited")
+    if (
+        "rate_limit_issued_at" in state
+        and state["rate_limit_until"] < state["rate_limit_issued_at"]
+    ):
+        raise StopQuery("rate_limited")
 
 
 def _reserve_request(path):
@@ -216,7 +228,10 @@ class DetailProvider:
             self._client = _client(spec)
             self._spec = spec
         client = self._client
-        remaining = cache.get("last_response_at", 0) + MIN_DELAY_SECONDS - time.time()
+        last_response = cache.get("last_response_at", 0)
+        if type(last_response) not in (int, float) or not math.isfinite(last_response):
+            raise StopQuery("rate_limited")
+        remaining = last_response + MIN_DELAY_SECONDS - time.time()
         if remaining > MIN_DELAY_SECONDS:
             raise StopQuery("rate_limited")  # local clock rolled back
         if remaining > 0:
@@ -242,10 +257,10 @@ class DetailProvider:
             _save_cooldown(self._state, client, exc)
             raise StopQuery("rate_limited", 1) from None
 
-        _finish_request(self._state)
         row = _observation(result, now)
         entries[key] = dict(row, observed_at=now.isoformat())
         state_util.atomic_write_json(
             self._cache, dict(last_response_at=time.time(), entries=entries)
         )
+        _finish_request(self._state)
         return dict(row, requests=1)

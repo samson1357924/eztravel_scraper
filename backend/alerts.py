@@ -4,13 +4,16 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import sqlite3
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
+from .channels import Channels, RecipientChanged
 from .contracts import TaskSpec
 from .database import utc
 from .history import stable_price
@@ -203,8 +206,8 @@ def _match(spec, rule, current, state, is_lowest):
 
 def evaluate_run(store, run_id, now, channels):
     """Queue a complete price once across matching rules. No notification I/O."""
-    channels = set(channels)
-    if not channels <= CHANNELS:
+    channels = channels if isinstance(channels, dict) else set(channels)
+    if not set(channels) <= CHANNELS:
         raise ValueError("invalid channels")
     run = store.get_run(run_id)
     if (
@@ -360,10 +363,18 @@ def format_alert(payload):
 _RETRIES = (timedelta(minutes=1), timedelta(minutes=5))
 
 
-def deliver_due(store, now, sender, limit=50):
+class DeliveryReadError(Exception):
+    """No send has started. The worker can safely retry on its next tick."""
+
+
+def deliver_due(store, now, sender, limit=50, *, clock=None, heartbeat=None):
     """One bounded batch from the single worker. Never hold a DB lock over I/O."""
     if type(limit) is not int or not 1 <= limit <= 500:
         raise ValueError("expected limit 1..500")
+    # Older callers pass the bound send method instead of the channel adapter.
+    owner = getattr(sender, "__self__", None)
+    if isinstance(owner, Channels):
+        sender = owner
     d = deliveries.c
     query = (
         select(deliveries, events.c.payload)
@@ -372,17 +383,35 @@ def deliver_due(store, now, sender, limit=50):
         .order_by(d.next_attempt_at, d.id)
         .limit(limit)
     )
-    with store.engine.connect() as conn:
-        due = conn.execute(query).mappings().all()
+    try:
+        with store.engine.connect() as conn:
+            due = conn.execute(query).mappings().all()
+    except (OSError, sqlite3.OperationalError, OperationalError) as exc:
+        raise DeliveryReadError from exc
     results = []
     for row in due:
+        permanent = False
         try:
-            sent = sender(row["channel"], format_alert(row["payload"])) is True
+            args = (row["channel"], format_alert(row["payload"]))
+            if isinstance(sender, Channels):
+                sent = (
+                    sender.send_bound(*args, revision=row["channel_revision"]) is True
+                )
+            else:
+                sent = sender(*args) is True
+        except RecipientChanged:
+            sent = False
+            permanent = True
         except Exception:
             sent = False  # Provider exceptions can contain credentials
+        finished = max(now, clock()) if clock else now
         retry = None
-        if not sent and row["attempts"] < len(_RETRIES):
-            retry = now + _RETRIES[row["attempts"]]
+        if not sent and not permanent and row["attempts"] < len(_RETRIES):
+            retry = finished + _RETRIES[row["attempts"]]
         status = "sent" if sent else "retry" if retry else "failed"
-        results.append(store.record_delivery(row["id"], status, now, retry_at=retry))
+        results.append(
+            store.record_delivery(row["id"], status, finished, retry_at=retry)
+        )
+        if heartbeat:
+            heartbeat()
     return results
