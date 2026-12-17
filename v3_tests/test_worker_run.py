@@ -125,3 +125,28 @@ def test_calendar_first_run(tmp_path, cache):
     else:
         assert result["error"] == "internal"
         assert prices == []
+
+
+def test_cancel_before_calendar_import(tmp_path, monkeypatch):
+    from backend.calendar import Export
+
+    migrate(tmp_path / "monitor.sqlite3")
+    directory = tmp_path / "calendar"
+    directory.mkdir(mode=0o700)
+    (directory / "first.json").write_text("{}")
+    worker = Worker(tmp_path, channels=Channels(), now=lambda: NOW)
+    spec = TaskSpec(
+        name="trip", origin="TPE", destination="NRT", mode="calendar", rolling_days=1
+    )
+    task = worker.store.create_task(spec, NOW)
+    worker.store.enqueue(task["id"], NOW)
+    run = worker.store.claim(NOW)
+    worker.store.cancel(run["id"], NOW)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("cancelled run parsed an export")
+
+    monkeypatch.setattr(Export, "model_validate_json", forbidden)
+    result = worker.run_one(run)
+    assert result["status"] == "cancelled"
+    assert result["completed"] == result["requests"] == 0

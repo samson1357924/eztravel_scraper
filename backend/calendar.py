@@ -1,5 +1,6 @@
 """Offline calendar exports. This module never fetches flight details or performs HTTP."""
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 import os
@@ -121,22 +122,61 @@ class Result:
     semantic: str = "calendar_reference"
 
 
+def _identity(info: os.stat_result):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+class ExportCache:
+    """Keep parsed immutable exports only. Each scan builds its own active windows."""
+
+    capacity = 128
+
+    def __init__(self):
+        self._entries: OrderedDict[tuple[int, ...], Export] = OrderedDict()
+
+    def read(self, stream, *, cache: bool) -> Export:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 2_000_000:
+            raise ValueError("export must be a regular file under 2 MB")
+        key = _identity(info)
+        if cache and key in self._entries:
+            self._entries.move_to_end(key)
+            return self._entries[key]
+
+        data = stream.read(2_000_001)
+        if len(data) != info.st_size or _identity(os.fstat(stream.fileno())) != key:
+            raise ValueError("export changed during read")
+        export = Export.model_validate_json(data)
+        if not cache:
+            return export
+        self._entries[key] = export
+        if len(self._entries) > self.capacity:
+            self._entries.popitem(last=False)
+        return export
+
+
 class OfflineCalendar:
     """Import only explicitly named JSON files directly inside a private directory."""
 
-    def __init__(self, private_dir: Path, max_age: timedelta):
+    def __init__(
+        self,
+        private_dir: Path,
+        max_age: timedelta,
+        *,
+        exports: ExportCache | None = None,
+    ):
         if max_age <= timedelta(0):
             raise ValueError("max_age must be positive")
         directory = Path(private_dir)
         if directory.is_symlink():
             raise ValueError("private directory must not be a symlink")
         self.private_dir = directory.resolve()
-        self._check_directory()
+        self._check_directory(self.private_dir.lstat())
         self.max_age = max_age
+        self._exports = exports if exports is not None else ExportCache()
         self._cache: dict[tuple[Criteria, date], Export] = {}
 
-    def _check_directory(self):
-        info = self.private_dir.stat()
+    def _check_directory(self, info):
         if (
             not stat.S_ISDIR(info.st_mode)
             or info.st_uid != os.getuid()
@@ -146,23 +186,23 @@ class OfflineCalendar:
                 "private directory must be owned by the user and inaccessible to group/others"
             )
 
-    def import_file(self, filename: str, now: datetime | None = None) -> Export:
+    def import_file(
+        self, filename: str, now: datetime | None = None, *, cache: bool = True
+    ) -> Export:
         if Path(filename).name != filename or not filename.endswith(".json"):
             raise ValueError("expected a JSON filename in the private directory")
-        self._check_directory()
         path = self.private_dir / filename
         if path.is_symlink() or path.resolve().parent != self.private_dir:
             raise ValueError("file must be inside the private directory")
-        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags)
-        with os.fdopen(fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_size > 2_000_000:
-                raise ValueError("export must be a regular file under 2 MB")
-            data = stream.read(2_000_001)
-            if len(data) > 2_000_000:
-                raise ValueError("export exceeds 2 MB")
-        export = Export.model_validate_json(data)
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        directory = os.open(self.private_dir, flags | os.O_DIRECTORY)
+        try:
+            self._check_directory(os.fstat(directory))
+            fd = os.open(filename, flags | os.O_NONBLOCK, dir_fd=directory)
+            with os.fdopen(fd, "rb") as stream:
+                export = self._exports.read(stream, cache=cache)
+        finally:
+            os.close(directory)
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None or now.utcoffset() is None or export.observed_at > now:
             raise ValueError(

@@ -167,3 +167,98 @@ def test_private_directory_and_special_files(tmp_path):
     with pytest.raises(ValueError):
         provider.import_file("large.json")
     tmp_path.chmod(0o700)
+
+
+@pytest.mark.parametrize("change", ["clock", "public", "symlink", "eviction"])
+def test_warm_export_cache(tmp_path, change):
+    from backend.calendar import ExportCache
+
+    directory = tmp_path / "calendar"
+    directory.mkdir(mode=0o700)
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    payload = json.dumps(
+        dict(
+            criteria={"origin": "TPE", "destination": "NRT"},
+            first_month="2027-01-01",
+            observed_at=now.isoformat(),
+            currency="TWD",
+            verified=True,
+            days=[],
+        )
+    )
+    (directory / "first.json").write_text(payload)
+    cache = ExportCache()
+    age = timedelta(days=1)
+    first = OfflineCalendar(directory, age, exports=cache).import_file(
+        "first.json", now
+    )
+    calendar = OfflineCalendar(directory, age, exports=cache)
+    assert calendar.import_file("first.json", now) is first
+
+    if change == "clock":
+        with pytest.raises(ValueError, match="future"):
+            calendar.import_file("first.json", now - timedelta(seconds=1))
+    elif change == "public":
+        directory.chmod(0o755)
+        with pytest.raises(ValueError, match="private directory"):
+            calendar.import_file("first.json", now)
+    elif change == "symlink":
+        target = directory.rename(tmp_path / "original")
+        directory.symlink_to(target)
+        with pytest.raises(ValueError):
+            calendar.import_file("first.json", now)
+    else:
+        for i in range(128):
+            path = directory / f"{i}.json"
+            path.write_text(payload)
+            calendar.import_file(path.name, now)
+        assert calendar.import_file("first.json", now) is not first
+
+
+def test_worker_scan_larger_than_cache(tmp_path, monkeypatch):
+    from backend.calendar import Export
+    from backend.contracts import TaskSpec
+    from backend.store import migrate
+    from backend.worker import Worker
+
+    now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    migrate(tmp_path / "monitor.sqlite3")
+    directory = tmp_path / "calendar"
+    directory.mkdir(mode=0o700)
+    payload = json.dumps(
+        dict(
+            criteria={"origin": "TPE", "destination": "NRT"},
+            first_month="2027-01-01",
+            observed_at=now.isoformat(),
+            currency="TWD",
+            verified=True,
+            days=[],
+        )
+    )
+    for i in range(129):
+        (directory / f"{i:03}.json").write_text(payload)
+
+    validate = Export.model_validate_json
+    parses = 0
+
+    def count(data):
+        nonlocal parses
+        parses += 1
+        return validate(data)
+
+    monkeypatch.setattr(Export, "model_validate_json", count)
+    worker = Worker(tmp_path, now=lambda: now, channels=object())
+    for i, expected in enumerate((129, 130)):
+        spec = TaskSpec(
+            name=f"scan-{i}",
+            origin="TPE",
+            destination="NRT",
+            mode="calendar",
+            rolling_days=1,
+        )
+        task = worker.store.create_task(spec, now)
+        worker.store.enqueue(task["id"], now)
+        result = worker.run_one(worker.store.claim(now))
+        assert result["completed"] == 1
+        assert parses == expected
+        assert len(worker._exports._entries) == 128

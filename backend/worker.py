@@ -11,7 +11,7 @@ import sys
 import threading
 import time
 
-from .calendar import Criteria, OfflineCalendar
+from .calendar import Criteria, ExportCache, OfflineCalendar
 from .contracts import TaskSpec
 from .store import Conflict, Store
 
@@ -37,6 +37,7 @@ class Worker:
         self.store = Store(self.data_dir / "monitor.sqlite3")
         self.now, self.timeout = now, timeout
         self.stop = threading.Event()
+        self._exports = ExportCache()
         if provider_factory is None:
             from .detail import DetailProvider
 
@@ -73,9 +74,25 @@ class Worker:
             if spec.mode == "calendar":
                 directory = self.data_dir / "calendar"
                 directory.mkdir(mode=0o700, exist_ok=True)
-                calendar = OfflineCalendar(directory, timedelta(days=7))
-                for path in sorted(directory.glob("*.json")):
-                    calendar.import_file(path.name, self.now())
+                calendar = OfflineCalendar(
+                    directory, timedelta(days=7), exports=self._exports
+                )
+                for index, path in enumerate(sorted(directory.glob("*.json"))):
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError()
+                    if index % 64 == 0:
+                        self.store.heartbeat(self.now())
+                        if (
+                            self.stop.is_set()
+                            or self.store.get_run(run_id)["cancel_requested"]
+                        ):
+                            return self.store.finish(
+                                run_id, "cancelled", self.now(), completed=0, requests=0
+                            )
+                    # Keep the same sorted prefix warm even when a scan exceeds capacity.
+                    calendar.import_file(
+                        path.name, self.now(), cache=index < self._exports.capacity
+                    )
                 criteria = Criteria(origin=spec.origin, destination=spec.destination)
                 days = {
                     r.date: r for r in calendar.query(criteria, start, end, self.now())
