@@ -96,4 +96,6 @@ docker compose -p "$trial" run --rm --no-deps -T migrate sh -ec '
 
 Worker 的健康檢查要求本次容器啟動後有新心跳，且距今少於 90 秒。緩慢的 SMTP 或檔案操作也可能讓心跳逾時，請先檢查工作進度。停止寬限為 5 分鐘，超時強制結束仍可能造成已送達通知重送。備份前確認容器實際已停止。
 
-本機 smoke 只接受 Unix socket 和 Docker Engine 28 以上，請先確認 socket 沒有轉送到外部主機，並使用本機預設 builder。腳本不會改動原專案的 volume。
+本機 smoke 只接受 Unix socket 和 Docker Engine 28 以上，請先確認 socket 沒有轉送到外部主機，並使用本機預設 builder。腳本建立隨機專案和全新 volume，結束時刪除測試資源。建置時可能需要下載映像和套件。執行時只讀取合成日曆，停用外部查價，也不設定通知。
+
+腳本讓 Docker 在 `127.0.0.1` 動態分配兩個埠，用相同 Host 與 Origin 分別請求兩個 Web 實例，模擬同源路由。測試會透過 API 建立排程，再停止全部 Web 實例，透過 CLI 新增另一個排程。兩個任務都應由同一個 Worker 各完成一次。接著腳本重啟 Web、離線備份並在私有暫存目錄還原和執行 migration，最後重建所有服務，核對工作階段、任務與兩筆執行紀錄。日常部署仍預設使用單一 Web 和固定埠，直接指定 `--scale web=2` 會造成埠衝突。

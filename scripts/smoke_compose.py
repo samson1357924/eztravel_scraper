@@ -1,13 +1,13 @@
 """Smoke-test an isolated local deployment without scheduling provider requests."""
 
 import argparse
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
 import re
 import secrets
-import socket
 import subprocess
 import time
 import sys
@@ -34,12 +34,14 @@ with sqlite3.connect(data / "monitor.sqlite3") as db:
 """
 
 
-def check_http(port, password, compose):
+def check_http(ports, password, compose):
     # Direct connection only. Never use host proxy settings or follow redirects.
-    headers = {"Origin": f"http://127.0.0.1:{port}"}
+    # Model a single origin routed to either replica, including after recreation.
+    host = f"127.0.0.1:{ports[0]}"
+    headers = {"Host": host, "Origin": f"http://{host}"}
 
-    def request(path, status=200, body=None):
-        conn = HTTPConnection("127.0.0.1", port, timeout=10)
+    def request(path, status=200, body=None, replica=0):
+        conn = HTTPConnection("127.0.0.1", ports[replica], timeout=10)
         try:
             if body is None:
                 conn.request("GET", path, headers=headers)
@@ -105,7 +107,26 @@ def check_http(port, password, compose):
         assert health["queue_depth"] == 0 and health["heartbeat_at"]
         return health["heartbeat_at"]
 
+    assert json.loads(request("/api/v1/session", replica=1)) == session
+    scheduled, offline = check_scheduling(compose, request, spec)
+    ports = web_ports(compose)
     before = heartbeat()
+    logs = compose("logs", "--no-color", "--no-log-prefix", capture_output=True)
+    output = logs.stdout + logs.stderr
+    for secret in (password, headers["Cookie"].split("=", 1)[1], session["csrf"]):
+        if secret in output:
+            raise RuntimeError("Authentication secret found in service logs")
+    records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    assert sum(r.get("event") == "worker_started" for r in records) == 1
+    imports = [r for r in records if r.get("event") == "calendar_import"]
+    assert len(imports) == 2 and {r["run_id"] for r in imports} == {
+        scheduled["id"],
+        offline["id"],
+    }
+    assert all(
+        r["http_requests"] == r["detail_queries"] == r["page_navigations"] == 0
+        for r in imports
+    )
     # Recreate both processes and rerun migration against the same named volume.
     compose("down")
     # The migration service has no network. Restore into a new private directory
@@ -121,6 +142,7 @@ def check_http(port, password, compose):
         """
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from backend.database import migrate
 from backend.maintenance import backup_database, restore_database
 from backend.store import Store
 import sys
@@ -129,11 +151,16 @@ with TemporaryDirectory(dir="/data") as tmp:
     restored = Path(tmp) / "monitor.sqlite3"
     backup_database(Path("/data/monitor.sqlite3"), saved)
     restore_database(saved, restored)
-    assert Store(restored).get_task(sys.argv[1])["spec"]["enabled"] is False
+    migrate(restored)
+    store = Store(restored)
+    assert store.get_task(sys.argv[1])["spec"]["enabled"] is False
+    assert {run["id"] for run in store.list_runs()} == set(sys.argv[2:])
 """,
         task["id"],
+        scheduled["id"],
+        offline["id"],
     )
-    start(compose)
+    ports = start(compose)
     assert json.loads(request("/api/v1/session")) == session
     restored = json.loads(request(f"/api/v1/tasks/{task['id']}"))
     assert restored["id"] == task["id"] and restored["spec"] == task["spec"]
@@ -143,10 +170,112 @@ with TemporaryDirectory(dir="/data") as tmp:
         if time.monotonic() >= deadline:
             raise RuntimeError("Worker heartbeat did not advance after restart")
         time.sleep(1)
+    for replica in (0, 1):
+        runs = json.loads(request("/api/v1/runs", replica=replica))
+        assert len(runs) == 2 and {r["id"] for r in runs} == {
+            scheduled["id"],
+            offline["id"],
+        }
+
+
+def check_scheduling(compose, request, spec):
+    def worker(*args, **kwargs):
+        return compose(
+            "exec", "-T", "worker", *args, capture_output=True, **kwargs
+        ).stdout
+
+    def cli(*args, **kwargs):
+        return json.loads(
+            worker(
+                "python", "-m", "backend.cli", "--data-dir", "/data", *args, **kwargs
+            )
+        )
+
+    def completed(task_id, read_runs):
+        deadline = time.monotonic() + 30
+        while True:
+            runs = [r for r in read_runs() if r["task_id"] == task_id]
+            if runs and runs[0]["finished_at"]:
+                (run,) = runs
+                assert run["trigger"] == "scheduled" and run["status"] == "succeeded"
+                assert run["requests"] == 0 and run["completed"] == 1
+                return run
+            if time.monotonic() >= deadline:
+                raise RuntimeError("No completed scheduled run")
+            time.sleep(1)
+
+    now = datetime.now(timezone.utc)
+    day = now.date() + timedelta(days=2)
+    export = {
+        "criteria": {
+            "origin": "TPE",
+            "destination": "NRT",
+            "journey": "oneway",
+            "cabin": "Any",
+            "adults": 1,
+            "source": "EzTravel",
+        },
+        "first_month": day.replace(day=1).isoformat(),
+        "observed_at": (now - timedelta(minutes=1)).isoformat(),
+        "currency": "TWD",
+        "verified": False,
+        "days": [{"date": day.isoformat(), "status": "price", "price_minor": 120000}],
+    }
+    worker(
+        "sh",
+        "-ec",
+        "umask 077; mkdir -p /data/calendar && cat > /data/calendar/smoke.json",
+        input=json.dumps(export),
+    )
+    due = dict(
+        spec,
+        enabled=True,
+        name="Two APIs",
+        start_date=day.isoformat(),
+        end_date=day.isoformat(),
+    )
+    del due["rolling_days"]
+    task = json.loads(request("/api/v1/tasks", body=due, replica=1))
+    scheduled = completed(task["id"], lambda: json.loads(request("/api/v1/runs")))
+
+    # A second due task exists only after all API processes have stopped.
+    compose("stop", "web")
+    task = cli(
+        "add", "--json", "/dev/stdin", input=json.dumps(dict(due, name="No API"))
+    )
+    offline = completed(task["id"], lambda: cli("status")["runs"])
+    compose(
+        "up",
+        "-d",
+        "--no-deps",
+        "--no-build",
+        "--scale",
+        "web=2",
+        "--wait",
+        "--wait-timeout",
+        "90",
+        "web",
+    )
+    return scheduled, offline
+
+
+def web_ports(compose):
+    ports = []
+    for index in ("1", "2"):
+        address = compose(
+            "port", "--index", index, "web", "8000", capture_output=True
+        ).stdout.strip()
+        host, port = address.split(":")
+        assert host == "127.0.0.1" and int(port) > 0
+        ports.append(int(port))
+    assert ports[0] != ports[1]
+    return ports
 
 
 def start(compose):
-    compose("up", "-d", "--no-build", "--wait", "--wait-timeout", "90")
+    compose(
+        "up", "-d", "--scale", "web=2", "--no-build", "--wait", "--wait-timeout", "90"
+    )
     for service in ("web", "worker"):
         compose("exec", "-T", service, "python", "-c", RUNTIME_CHECK)
     other = compose(
@@ -163,6 +292,7 @@ def start(compose):
         capture_output=True,
     )
     assert other.returncode and "worker already running" in other.stderr, other.stderr
+    return web_ports(compose)
 
 
 def local_docker(env):
@@ -213,10 +343,7 @@ def main():
         if not k.startswith(("COMPOSE_", "MONITOR_", "EZTRAVEL_"))
     }
     env = local_docker(env)
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    env.update(EZTRAVEL_ALLOW_LIVE="0", MONITOR_PORT=str(port), MONITOR_IMAGE=image)
+    env.update(EZTRAVEL_ALLOW_LIVE="0", MONITOR_PORT="0", MONITOR_IMAGE=image)
 
     def compose(*args, check=True, **kwargs):
         return subprocess.run(
@@ -249,6 +376,10 @@ def main():
     assert not volumes["data"].get("external") and not volumes["data"].get(
         "driver_opts"
     )
+    assert set(config["services"]) == {"migrate", "web", "worker"}
+    assert config["services"]["worker"]["environment"]["EZTRAVEL_ALLOW_LIVE"] == "0"
+    assert set(config["services"]["worker"]["networks"]) == {"outbound"}
+    assert set(config["services"]["web"]["networks"]) == {"frontend"}
     assert config["services"]["migrate"]["network_mode"] == "none"
     for name, service in config["services"].items():
         assert service["image"] == image
@@ -258,7 +389,7 @@ def main():
         ports = service.get("ports", [])
         if name == "web":
             assert len(ports) == 1 and ports[0]["host_ip"] == "127.0.0.1"
-            assert int(ports[0]["published"]) == port and ports[0]["target"] == 8000
+            assert int(ports[0]["published"]) == 0 and ports[0]["target"] == 8000
         else:
             assert not ports
 
@@ -280,11 +411,9 @@ def main():
             "--password-stdin",
             input=password + "\n",
         )
-        start(compose)
-        check_http(port, password, compose)
+        check_http(start(compose), password, compose)
     except Exception:
         compose("ps", "-a", check=False)
-        compose("logs", "--tail", "50", check=False)
         raise
     finally:
         failed = sys.exc_info()[0] is not None
