@@ -80,6 +80,8 @@ class Export(BaseModel):
             value.get("days"), (list, tuple)
         ):
             return value
+        if len(value["days"]) > 62:
+            raise ValueError("two months cannot contain more than 62 days")
         days = []
         for row in value["days"]:
             if not isinstance(row, dict) or "display_twd" not in row:

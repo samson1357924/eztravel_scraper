@@ -97,7 +97,19 @@ assert s.config_permission_blocked(v2)[0]
 
 
 def test_legacy_fallback_and_warning(app):
-    result = run(app, 'import scraper, run_schedule as s; assert s.initialize_cli() == 0; print(scraper.load_cli_settings().TARGET_PRICE, s.INTERVAL_MINUTES)')
+    result = run(app, """
+from pathlib import Path
+import scraper, run_schedule as s
+assert s.initialize_cli() == 0
+first = scraper.load_cli_settings()
+print(first.TARGET_PRICE, s.INTERVAL_MINUTES)
+legacy = Path("config.py")
+legacy.write_text(legacy.read_text().replace("9876", "4567"))
+assert scraper.load_cli_settings().TARGET_PRICE == 4567
+assert first.TARGET_PRICE == 9876
+legacy.unlink()
+assert scraper.main() == scraper.EXIT_CONFIG_ERROR
+""")
     assert result.returncode == 0, result.stdout + result.stderr
     assert '9876.0 11' in result.stdout
     assert (app / 'legacy-executed').exists()
@@ -169,3 +181,29 @@ raise SystemExit(scraper.main())
     assert result.returncode == 1
     assert 'Traceback' not in result.stderr
     assert not (app / 'legacy-executed').exists()
+
+
+def test_standalone_helpers_select_json_before_any_legacy_read(app):
+    write_json(app, SETTINGS)
+    for call in (
+        "scraper.send_notification_text_detailed('test')",
+        "scheduler.notify_failure('test', 'detail')",
+        "scheduler.job()",
+        "scheduler.run_script(scheduler.SCRAPER_PATH, 'test', timeout_seconds=30)",
+    ):
+        result = run(app, f"""
+from unittest.mock import patch
+import run_schedule as scheduler
+import scraper
+import sanitize_util as settings
+with patch.object(scheduler.subprocess, 'run') as child:
+    child.return_value.returncode = 0
+    child.return_value.stdout = child.return_value.stderr = ''
+    {call}
+    if child.called:
+        assert child.call_args.kwargs['env'][settings.REQUIRE_JSON_ENV] == '1'
+assert settings.using_json_config()
+assert settings.get_config().TARGET_PRICE == 1234
+""")
+        assert result.returncode == 0, (call, result.stdout, result.stderr)
+        assert not (app / 'legacy-executed').exists(), call

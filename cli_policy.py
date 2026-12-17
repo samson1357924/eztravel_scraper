@@ -39,3 +39,63 @@ def request_delay_seconds(config) -> tuple[float, str | None]:
         return 60.0, f'REQUEST_DELAY_SECONDS（{delay}）超過上限，已改用 60 秒'
     floor = 0.0 if os.environ.get('EZTRAVEL_ALLOW_SHORT_DELAY') == '1' else 0.3
     return max(floor, delay), None
+
+LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS = 3600
+RATE_LIMIT_MAX_COOLDOWN_SECONDS = 365 * 86400
+
+
+def _finite_epoch_number(value):
+    """Reject booleans, non-finite epochs and overflowing integers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        _value = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return _value if math.isfinite(_value) else None
+
+
+def _active_cooldown_state_unverifiable(state, now):
+    """Whether present cooldown fields could hide an active, longer-than-legacy cooldown.
+
+    Expired finite deadlines are safe to self-heal. Active or time-unverifiable safety
+    fields must form a consistent legacy deadline or an explicitly marked extended pair.
+    """
+    keys = ('rate_limit_until', 'rate_limit_issued_at', 'rate_limit_extended')
+    if not any(key in state for key in keys):
+        return False
+    if 'rate_limit_until' not in state:
+        return True
+
+    until = _finite_epoch_number(state.get('rate_limit_until'))
+    if until is None:
+        return True
+
+    marker_present = 'rate_limit_extended' in state
+    extended = state.get('rate_limit_extended')
+    # The V3 worker writes an explicit False on ordinary cooldown pairs.
+    if marker_present and type(extended) is not bool:
+        return True
+    issued_present = 'rate_limit_issued_at' in state
+    if issued_present:
+        issued = _finite_epoch_number(state.get('rate_limit_issued_at'))
+        if issued is None:
+            return True
+        duration = until - issued
+        if duration < 0 or duration > RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+            return True
+        if extended is True:
+            if duration <= LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+                return True
+        elif duration > LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+            return True
+    elif marker_present:
+        return True
+
+    if now is None:
+        return True
+    if until <= now:
+        return False
+    if not issued_present:
+        return until - now > LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS
+    return False

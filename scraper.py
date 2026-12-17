@@ -221,9 +221,9 @@ API_TIMEOUT = 30  # scheduler 預算以 2*API_TIMEOUT 估算（timeout 分別作
 ACCESS_DENIED_STATUSES = {401, 403}
 STOP_STATUSES = ACCESS_DENIED_STATUSES | {429, 503}
 # 舊快照從不寫超過一小時的冷卻。新配對必須有明確標記才允許更長期限。
-LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS = 3600
+LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS = cli_policy.LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS
 # 可自動恢復的最長等待時間；超過時落盤 request_blocked，禁止到上限就重試。
-RATE_LIMIT_MAX_COOLDOWN_SECONDS = 365 * 86400
+RATE_LIMIT_MAX_COOLDOWN_SECONDS = cli_policy.RATE_LIMIT_MAX_COOLDOWN_SECONDS
 # 429/503 缺少或無法解析 Retry-After 時的預設冷卻。
 RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS = 300
 
@@ -344,78 +344,14 @@ class _RateLimitedError(Exception):
                 self.retry_after_clamped = False
 
 
-def _finite_epoch_number(value):
-    """狀態檔 epoch 秒數的有效值（float），否則 None。
-
-    bool 不算、非 int/float 不算；非有限值與超大整數轉換溢位（10**400）
-    一律視為無效（冷卻檢查忽略、merge 不採用），避免壞快照鎖死或崩潰。
-    有限但過遠的未來值（距 now 超過舊版上限）不在此
-    攔截、仍回傳 float；冷卻檢查處，成對 pair（until/issued duration 合法）不受
-    距今距離影響判讀（回撥早於 issued 仍 rc7），僅 legacy 單鍵以 remaining>上限
-    視為壞快照失效並照常查詢；save_state merge 亦同：pair 候選繞過 now 過濾、
-    legacy 才以 time.time() 過濾（恰上限仍有效、時鐘不可用時不濾），兩側皆無
-    候選時 pop 兩鍵；如此之後合法落盤的冷卻值才不會被遠期原值吞噬，合法配對
-    亦不會因壁鐘回撥被誤判遠期而刪除或鎖死查詢。
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    try:
-        _value = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return _value if math.isfinite(_value) else None
+_finite_epoch_number = cli_policy._finite_epoch_number
+_active_cooldown_state_unverifiable = cli_policy._active_cooldown_state_unverifiable
 
 
 def _valid_cooldown_pair(until, issued, state):
     limit = (RATE_LIMIT_MAX_COOLDOWN_SECONDS if state.get('rate_limit_extended') is True
              else LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS)
     return issued is not None and until is not None and issued <= until <= issued + limit
-
-
-def _active_cooldown_state_unverifiable(state, now):
-    """Whether present cooldown fields could hide an active, longer-than-legacy cooldown.
-
-    Expired finite deadlines are safe to self-heal. Active or time-unverifiable safety
-    fields must form a consistent legacy deadline or an explicitly marked extended pair.
-    """
-    keys = ('rate_limit_until', 'rate_limit_issued_at', 'rate_limit_extended')
-    if not any(key in state for key in keys):
-        return False
-    if 'rate_limit_until' not in state:
-        return True
-
-    until = _finite_epoch_number(state.get('rate_limit_until'))
-    if until is None:
-        return True
-
-    marker_present = 'rate_limit_extended' in state
-    extended = state.get('rate_limit_extended')
-    # The V3 worker writes an explicit False on ordinary cooldown pairs.
-    if marker_present and type(extended) is not bool:
-        return True
-    issued_present = 'rate_limit_issued_at' in state
-    if issued_present:
-        issued = _finite_epoch_number(state.get('rate_limit_issued_at'))
-        if issued is None:
-            return True
-        duration = until - issued
-        if duration < 0 or duration > RATE_LIMIT_MAX_COOLDOWN_SECONDS:
-            return True
-        if extended is True:
-            if duration <= LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS:
-                return True
-        elif duration > LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS:
-            return True
-    elif marker_present:
-        return True
-
-    if now is None:
-        return True
-    if until <= now:
-        return False
-    if not issued_present:
-        return until - now > LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS
-    return False
 
 
 def _retry_after_cooldown_info(raw, now):

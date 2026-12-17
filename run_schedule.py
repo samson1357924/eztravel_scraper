@@ -836,7 +836,8 @@ def run_script(script_name, job_name, timeout_seconds=None):
         _latch_cooldown_persistence_failure(getattr(result, "stderr", None))
         # 子程序啟動時才發現來源變更，也不能使用舊收件者發送失敗通知。
         child_reported = (result.returncode == EXIT_CONFIG_ERROR
-                          and sanitize_util.SOURCE_CHANGED_MESSAGE in (result.stdout or '').splitlines())
+                          and any(sanitize_util.SOURCE_CHANGED_MESSAGE in (stream or '').splitlines()
+                                  for stream in (result.stdout, getattr(result, 'stderr', None))))
         if sanitize_util.config_source_changed(child_reported=child_reported):
             logger.error(sanitize_util.SOURCE_CHANGED_MESSAGE)
             return EXIT_CONFIG_ERROR

@@ -91,3 +91,26 @@ def test_scheduler_refuses_unsafe_log(tmp_path, kind):
         run_schedule.SecureRotatingFileHandler(log)
     assert target.read_text() == "unchanged"
     assert target.stat().st_mode & 0o777 == 0o640
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_child_source_change_prevents_old_recipient_notification(monkeypatch, stream):
+    import subprocess
+    from unittest.mock import Mock
+    import run_schedule
+    import sanitize_util
+
+    result = subprocess.CompletedProcess([], 1, "", "")
+    setattr(result, stream, sanitize_util.SOURCE_CHANGED_MESSAGE + "\n")
+    monkeypatch.setattr(subprocess, "run", Mock(return_value=result))
+    monkeypatch.setattr(
+        sanitize_util,
+        "config_source_changed",
+        lambda child_reported=False: child_reported,
+    )
+    notify = Mock()
+    monkeypatch.setattr(run_schedule, "notify_failure", notify)
+    assert (
+        run_schedule.run_script("unused", "test", 30) == run_schedule.EXIT_CONFIG_ERROR
+    )
+    notify.assert_not_called()

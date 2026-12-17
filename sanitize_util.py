@@ -75,6 +75,7 @@ import os
 import re
 import stat
 import sys
+import threading
 import types
 import unicodedata
 import urllib.parse
@@ -175,33 +176,59 @@ def _json_present(path):
 def config_source_changed(*, child_reported=False):
     """舊版 CLI 或子行程一旦發現 JSON 就停止讀取與發送，須重啟才能切換。"""
     global _legacy_changed
+    _select_source()
     if using_legacy_config() and (child_reported or _json_present(_legacy_json_path)):
         _legacy_changed = True
     return _legacy_changed
 
 
-def startup_config(script_file):
-    """CLI 入口優先採用腳本同目錄的 JSON。只有確定不存在時才 import 舊設定。"""
-    global _json_path, _legacy_json_path, _legacy_changed
-    if using_json_config():
-        return default_config()
+_source_lock = threading.Lock()
 
+
+def _injected_config():
+    # 明確注入的記憶體模組（離線測試）不探查使用者的真實設定檔。
+    module = sys.modules.get('config')
+    return (isinstance(module, types.ModuleType)
+            and not vars(module).get('__file__') and vars(module).get('__spec__') is None)
+
+
+def _select_source(script_file=__file__):
+    """Pin the source before even a standalone sanitizer, notifier or job can load config."""
+    global _json_path, _legacy_json_path, _legacy_changed
+    if using_json_config() or using_legacy_config():
+        return
     require_json = os.environ.get(REQUIRE_JSON_ENV) == '1'
     require_legacy = os.environ.get(REQUIRE_LEGACY_ENV) == '1'
-    module = sys.modules.get('config')
-    # 明確注入的記憶體模組（離線測試）不探查使用者的真實設定檔。
-    injected = (isinstance(module, types.ModuleType)
-                and not vars(module).get('__file__') and vars(module).get('__spec__') is None)
-    if not using_legacy_config() and (require_json or require_legacy or not injected):
+    if not require_json and not require_legacy and _injected_config():
+        return
+    with _source_lock:
+        if using_json_config() or using_legacy_config():
+            return
         path = os.path.join(os.path.dirname(os.path.realpath(script_file)), 'config.json')
         if not require_legacy and (require_json or _json_present(path)):
             _json_path = path
-            return default_config()
-        _legacy_json_path = path
-        _legacy_changed = require_legacy and require_json  # 互斥的子行程要求一律拒絕。
+        else:
+            _legacy_changed = require_legacy and require_json  # 互斥的子行程要求一律拒絕。
+            _legacy_json_path = path
 
-    config = default_config()
-    pin_loaded_config()
+
+def startup_config(script_file):
+    """CLI 入口優先採用腳本同目錄的 JSON。只有確定不存在時才 import 舊設定。"""
+    _select_source(script_file)
+    if using_json_config():
+        return default_config()
+
+    module = sys.modules.get('config')
+    injected = _injected_config()
+    # A repeated CLI invocation may still have the previous version in sys.modules.
+    # Never pin that stale module to the new file's stat key.
+    if module is not None and module is _config_origin_module:
+        config = get_config()
+        if config is None:
+            raise RuntimeError("config.py 無法重新載入")
+    else:
+        config = default_config()
+        pin_loaded_config()
     if not injected:
         print('警告：config.py 已棄用，請遷移至 config.json', file=sys.stderr)
     return config
@@ -210,6 +237,7 @@ def startup_config(script_file):
 def default_config():
     """重新確認 JSON 快照；舊版沿用 import 快取，避免重複執行 config.py。"""
     global _json_snapshot, _last_good_config_module
+    _select_source()
     if not using_json_config():
         if config_source_changed():
             raise JsonConfigError(SOURCE_CHANGED_MESSAGE)
@@ -390,7 +418,7 @@ def _atomic_reload_config(module, key):
 
     新 module 執行失敗時例外向外拋、舊 module 未被觸碰（不經 loader 載入執行，
     故不受 bytecode cache 影響）；成功時 clear + update 使舊檔案已刪除的屬性一併消失。
-    模組物件身分不變，故所有持有同一參照者（scraper.config／run_schedule.config）同步看到新值。"""
+    模組物件身分不變，故所有持有同一參照者同步看到新值。"""
     spec = getattr(module, '__spec__', None) or importlib.util.spec_from_file_location('config', key[0])
     fresh = _exec_config_snapshot(key[0], spec, install=False)
     module.__dict__.clear()
@@ -405,6 +433,7 @@ def get_config():
     global _config_ok_key, _config_reload_fail_key, _config_origin, _config_origin_module
     global _config_fail_key
     try:
+        _select_source()
         if using_json_config():
             return default_config()
         if config_source_changed():

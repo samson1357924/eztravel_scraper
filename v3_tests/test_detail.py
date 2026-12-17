@@ -293,11 +293,19 @@ def test_interrupted_query_keeps_guard(tmp_path, post):
         {"rate_limit_until": float("nan")},
         {"rate_limit_until": float("inf")},
         {"rate_limit_issued_at": 1},
+        {"rate_limit_extended": True},
+        {"rate_limit_until": 1, "rate_limit_extended": False},
+        {"rate_limit_until": 2, "rate_limit_issued_at": 1, "rate_limit_extended": "false"},
+        {"rate_limit_until": 2, "rate_limit_issued_at": 1, "rate_limit_extended": True},
+        {"rate_limit_until": 7201, "rate_limit_issued_at": 1},
         {"rate_limit_until": 1, "rate_limit_issued_at": 2},
     ],
 )
 def test_invalid_cooldown_blocks_requests(tmp_path, post, state):
+    from backend.services import _request_status
+
     (tmp_path / STATE).write_text(json.dumps(state))
+    assert _request_status(tmp_path, NOW)["blocked"]
     with DetailProvider(tmp_path, allow_live=True) as provider:
         with pytest.raises(StopQuery, match="rate_limited|provider") as exc:
             provider.fetch(TASK, DAY, "Ct", NOW)

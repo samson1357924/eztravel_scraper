@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 import stat
 
+import cli_policy
 import request_ledger
 import state_util
 
@@ -29,6 +30,7 @@ def _request_status(data_dir: Path, now: datetime):
         state = state_util._read_dict_strict(state_path)
         in_flight = state.get("request_blocked") == "detail_in_flight"
         blocked |= "request_blocked" in state
+        blocked |= cli_policy._active_cooldown_state_unverifiable(state, now.timestamp())
         for key in ("rate_limit_issued_at", "rate_limit_until"):
             value = state.get(key, 0)
             if type(value) not in (float, int):

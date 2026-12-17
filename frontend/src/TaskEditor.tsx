@@ -34,7 +34,7 @@ export function TaskAction({ task, close, remove = false, done }: Required<Props
   return <Modal title={action + "任務"} compact close={close}>
     <p>確定要{action}「{task.spec.name}」嗎？</p>
     <p className="muted mt-2">{remove
-      ? "刪除後無法復原。請先取消或完成此任務的執行。"
+      ? "請先取消或完成執行。刪除後無法復原任務，歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。"
       : enabled ? "停止後續排程，已排隊或執行中的工作仍會繼續。"
         : "背景服務會在下一次檢查時啟動排程。"}</p>
     <Feedback error={mutation.error}/>

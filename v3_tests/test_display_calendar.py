@@ -44,3 +44,8 @@ def test_displayed_twd_is_not_an_exact_quote_when_rounded():
 def test_ambiguous_labels_rejected(label):
     with pytest.raises(ValueError):
         parse(label)
+
+
+def test_limit_before_validating_individual_days():
+    with pytest.raises(ValueError, match="more than 62 days"):
+        parse(*(["invalid"] * 63))

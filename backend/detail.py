@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import time
 
+import cli_policy
 import request_ledger
 import scraper
 import state_util
@@ -37,22 +38,12 @@ def _read(path):
 
 
 def _check_cooldown(state):
-    if "request_blocked" in state:
-        raise StopQuery("rate_limited")
-    if "rate_limit_issued_at" in state and "rate_limit_until" not in state:
-        raise StopQuery("rate_limited")
-    for field in ("rate_limit_until", "rate_limit_issued_at"):
-        if field in state:
-            value = state[field]
-            if (
-                type(value) not in (float, int)
-                or not math.isfinite(value)
-                or value > time.time()
-            ):
-                raise StopQuery("rate_limited")
+    now = time.time()
     if (
-        "rate_limit_issued_at" in state
-        and state["rate_limit_until"] < state["rate_limit_issued_at"]
+        "request_blocked" in state
+        or not math.isfinite(now)
+        or cli_policy._active_cooldown_state_unverifiable(state, now)
+        or state.get("rate_limit_until", now) > now
     ):
         raise StopQuery("rate_limited")
 
