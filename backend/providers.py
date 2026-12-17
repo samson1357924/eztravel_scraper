@@ -36,8 +36,7 @@ class CalendarProvider:
             r.date: r
             for r in calendar.query(criteria, start, end, now, checkpoint=checkpoint)
         }
-        self._windows = set()
-        self._priced = self._sold_out = 0
+        self._observations = {}
 
     def fetch(self, spec: TaskSpec, day: date, source: str, now: datetime) -> dict:
         if (
@@ -55,10 +54,8 @@ class CalendarProvider:
                 raise ValueError("future calendar observation")
             if now - observed > self._max_age:
                 status = "stale"
-            elif status != "stale":
-                self._windows.add(result.first_month)
-        self._priced += status == "price"
-        self._sold_out += status == "sold_out"
+        # A repeated read of one day must not inflate window coverage.
+        self._observations[day] = (status, result.first_month)
         return dict(
             status=status,
             price_minor=result.price_minor if status == "price" else None,
@@ -72,10 +69,16 @@ class CalendarProvider:
     def metrics(self):
         # No browser, HTTP client or detail provider participates in this import.
         return dict(
-            windows_used=len(self._windows),
+            windows_used=len(
+                {
+                    month
+                    for status, month in self._observations.values()
+                    if month is not None and status != "stale"
+                }
+            ),
             days_requested=len(self._days),
-            priced_days=self._priced,
-            sold_out_days=self._sold_out,
+            priced_days=sum(s == "price" for s, _ in self._observations.values()),
+            sold_out_days=sum(s == "sold_out" for s, _ in self._observations.values()),
             page_navigations=0,
             http_requests=0,
             detail_queries=0,
