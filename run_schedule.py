@@ -172,6 +172,7 @@ STOP_REASON_RATE_LIMIT_COOLDOWN = 'rate_limit_cooldown'
 STOP_REASON_RATE_LIMITED_STOP = 'rate_limited_stop'
 STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE = 'clock_rollback_unverifiable'
 STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED = 'cooldown_state_persist_failed'
+STOP_REASON_STATE_REREAD_FAILED = 'state_reread_failed'
 
 # Process-local safety latch: a failed cooldown persistence stops this scheduler instance only.
 _SAFETY_STOPPED = False
@@ -197,7 +198,11 @@ def _latch_cooldown_persistence_failure(stderr):
         return
 
     signal = f"{STOP_REASON_PREFIX}{STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED}"
-    if signal not in stderr.splitlines():
+    lines = stderr.splitlines()
+    if STOP_REASON_PREFIX + STOP_REASON_STATE_REREAD_FAILED in lines:
+        _SAFETY_STOPPED = True
+        logger.error("查詢後無法核對狀態，已停止後續排程，請停機檢查後再啟動")
+    if signal not in lines:
         return
 
     _SAFETY_STOPPED = True

@@ -114,3 +114,17 @@ def test_child_source_change_prevents_old_recipient_notification(monkeypatch, st
         run_schedule.run_script("unused", "test", 30) == run_schedule.EXIT_CONFIG_ERROR
     )
     notify.assert_not_called()
+
+
+def test_reread_failure_stops_next_scheduler_job(monkeypatch):
+    import run_schedule
+    import scraper
+    from unittest.mock import Mock
+
+    monkeypatch.setattr(run_schedule, "_SAFETY_STOPPED", False)
+    child = Mock()
+    monkeypatch.setattr(run_schedule.subprocess, "run", child)
+    signal = scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_STATE_REREAD_FAILED
+    run_schedule._latch_cooldown_persistence_failure((signal + "\n").encode())
+    run_schedule.run_script("unused", "test")
+    child.assert_not_called()

@@ -14223,6 +14223,16 @@ def test_state_reread_io_failure_preserves_failure_exit():
     assert queries
     assert sends
     assert code == scraper.EXIT_TOTAL_FAILURE_ALERTED
+    for price, expected in ((9999, 8), (123, 4)):
+        stderr, saves = [], []
+        with patch.object(scraper, 'load_state', side_effect=[
+            {'partial_failure_streak': 2}, scraper.StateFileUnverifiableError('private')
+        ]):
+            code, sends, queries, _state = _main_exit_case(
+                (True, price, None), True, stderr_out=stderr, save_calls_out=saves)
+        assert code == expected and queries and not sends and not saves
+        assert scraper.STOP_REASON_STATE_REREAD_FAILED in ''.join(stderr)
+        assert 'private' not in ''.join(stderr)
 
 
 def run_all():

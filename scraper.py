@@ -67,6 +67,7 @@ STOP_REASON_RATE_LIMITED_STOP = 'rate_limited_stop'
 STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE = 'clock_rollback_unverifiable'
 STOP_REASON_PARTIAL_ALERT_DELIVERED = 'partial_failure_alert_delivered'  # 子程序已送達同故障告警，排程器不重複通知
 STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED = 'cooldown_state_persist_failed'
+STOP_REASON_STATE_REREAD_FAILED = 'state_reread_failed'
 
 
 def _emit_stop_reason(reason):
@@ -2082,10 +2083,15 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     print(PRICE_DISCLAIMER_LINE.strip())
 
     summary_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    reread_failed = False
     try:
         state = load_state()
-    except OSError as e:
-        print(f"警告：無法重讀狀態檔 {os.path.basename(_state_path())}（{e.__class__.__name__}），使用本輪開始時快照")
+    except (OSError, StateFileUnverifiableError) as e:
+        # Preserve results but never infer new low-price deliveries or reset the
+        # streak from a stale snapshot. Still report total failure if applicable.
+        print(f"無法重讀狀態檔（{e.__class__.__name__}），暫停自動查詢，請停機檢查")
+        _emit_stop_reason(STOP_REASON_STATE_REREAD_FAILED)
+        reread_failed = True
         state = _cooldown_state
     # 防禦（stub 信任域健壯性）：先與已知 label 鍵求交集，未知 cause 常數不入 label/guide 與單ton判斷；交集後為空退回 {OTHER}，避免空白標籤句
     _effective_causes = (round_causes & _CAUSE_LABELS.keys()) or {_CAUSE_OTHER}
@@ -2159,7 +2165,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
                 except Exception as e:
                     _delivered_total = None
                     print(f"全部查詢失敗冷卻時間未取得（{e.__class__.__name__}），僅冷卻未落盤")
-                if _delivered_total is not None:
+                if _delivered_total is not None and not reread_failed:
                     save_state({'last_failure_alert': _delivered_total})
                 exit_code = EXIT_TOTAL_FAILURE_ALERTED
             else:
@@ -2168,6 +2174,10 @@ def _run_scraper_core_body(start_date_str, end_date_str):
         else:
             print("（全部查詢失敗告警在冷卻期內，略過本次通知）")
             exit_code = EXIT_TOTAL_FAILURE_ALERTED
+    elif reread_failed:
+        if found_cheap_flights:
+            undelivered_items = len(found_cheap_flights)
+            print("無法核對去重狀態，本輪不送出票價通知")
     elif found_cheap_flights:
         # 去重（航線鍵）：同航線同日期已通知且價格未再跌 → 不重發；legacy 日期鍵不在航線鍵查詢範圍，自然不抑制
         notified = state.get('notified', {}) if isinstance(state.get('notified', {}), dict) else {}
@@ -2244,7 +2254,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     if undelivered_items > 0 and exit_code not in (EXIT_TOTAL_FAILURE_ALERTED, EXIT_TOTAL_FAILURE_UNALERTED):
         exit_code = EXIT_CHEAP_UNDELIVERED
 
-    _streak_persist_failed = False
+    _streak_persist_failed = reread_failed
     _partial_time_failed = False
     _partial_alert_delivered_this_run = False
 
@@ -2260,7 +2270,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     # 一律不異動 streak；降級輪（partial>0 或 failed>0，ok>0）遞增，達門檻且冷卻到期時告警（送達歸零並寫冷卻、未送達保留）；
     # 完全乾淨輪（partial=0、failed=0、incomplete=0）歸零；僅 incomplete（限流中斷且無 partial/failed）為不合格輪，streak 不增不歸零、由非 0 exit（通常 7，便宜票未送達時為 4）排程器通知處理。
     # 告警本身不改 exit code；僅 streak 落盤失敗且本輪 exit 為 0 時回 exit 8（優先序 2/3＞4＞7＞8，8 僅代替 0；告警送達失敗本身若落盤成功不回 8）。時間取得例外本輪亦同樣觸發 exit 8（streak 仍遞增落盤，僅告警略過）。
-    if ok_resource_calls > 0:
+    if ok_resource_calls > 0 and not reread_failed:
         _loaded_streak = _valid_partial_failure_streak(state.get('partial_failure_streak'))
         _loaded_streak = _loaded_streak if _loaded_streak is not None else 0
         _degraded = partial_days > 0 or failed_days > 0 or real_failure_days > 0
