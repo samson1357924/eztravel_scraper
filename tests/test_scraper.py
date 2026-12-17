@@ -458,6 +458,50 @@ def test_run_scraper_25_cheap_dates_two_batches_all_marked():
         fake_config.REQUEST_DELAY_SECONDS = real_delay
 
 
+def test_round_rejects_recipient_change_during_query_or_between_batches():
+    import sanitize_util
+    from pathlib import Path
+
+    start, end, dates = _cheap_range_dates(25)
+    for change_during_query in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'config.json')
+            first, second = 'U' + '1' * 32, 'U' + '2' * 32
+            sent = []
+
+            def replace_config(recipient, destination):
+                new = path.with_suffix('.new')
+                new.write_text(json.dumps(dict(
+                    FROM_CITY='TPE', TO_CITY=destination, START_DATE=start, END_DATE=end,
+                    TARGET_PRICE=4000, RESOURCE_TYPES=['Ct'], REQUEST_DELAY_SECONDS=0,
+                    LINE_CHANNEL_ACCESS_TOKEN='offline', LINE_USER_ID=recipient)))
+                new.chmod(0o600)
+                new.replace(path)
+
+            def query(date, resource):
+                if change_during_query and date.strftime('%Y-%m-%d') == end:
+                    replace_config(second, 'LAX')
+                return True, 100, None
+
+            def deliver(*args, **kwargs):
+                sent.append(kwargs['json']['to'])
+                replace_config(second, 'LAX')
+                return fake_resp({})
+
+            replace_config(first, 'NRT')
+            with patch.object(sanitize_util, '_json_path', str(path)), \
+                    patch.object(sanitize_util, '_json_snapshot', (None, None)), \
+                    patch.object(sanitize_util, '_last_good_config_module', None), \
+                    patch.object(scraper, 'STATE_FILE', str(Path(tmp, 'state.json'))), \
+                    patch.object(scraper, 'query_one_resource', side_effect=query), \
+                    patch.object(notification_util, '_http_post', side_effect=deliver):
+                assert scraper.main() == scraper.EXIT_CHEAP_UNDELIVERED
+                assert sent == ([] if change_during_query else [first])
+                expected_dates = [] if change_during_query else dates[:20]
+                assert scraper.load_state().get('notified', {}) == {
+                    f'TPE->NRT|{date}': 100 for date in expected_dates}
+
+
 def test_run_scraper_second_batch_failure_marks_only_first_then_resends_rest():
     sends = []
     results = [True, False]

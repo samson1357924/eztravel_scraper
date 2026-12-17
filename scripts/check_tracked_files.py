@@ -7,7 +7,7 @@ import sys
 
 def private_path(name: str) -> bool:
     path = PurePosixPath(name.casefold().rstrip("~"))
-    if path.as_posix() in {
+    if name in {
         "config.py.template",
         "config.json.template",
         "config.json.example",
@@ -17,9 +17,14 @@ def private_path(name: str) -> bool:
         bool(
             {"__pycache__", "monitor-data", "monitor-backups"}.intersection(path.parts)
         )
+        or ("calendar" in path.parts[:-1] and ".json" in path.name)
         or path.name.endswith((".pyc", ".pyo", ".pem", ".key"))
         or path.name.startswith(
             (
+                "export.json",
+                "monitor_password",
+                "credentials.yaml",
+                "credentials.yml",
                 "config.py",
                 "config.json",
                 "credentials.py",

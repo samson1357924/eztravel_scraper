@@ -1,7 +1,7 @@
 import { useState } from "react"
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight } from "lucide-react"
-import { api, type CalendarRow, type Price, type Task } from "./api"
+import { api, ApiError, type CalendarRow, type Price, type Task } from "./api"
 import { money, stamp, status } from "./format"
 import { booking } from "./prices-data"
 import { Feedback, Pager } from "./ui"
@@ -59,13 +59,14 @@ interface Props {
 
 export default function History({task,day,rows,source,revision}: Props) {
   const [offset,setOffset] = useState(0)
+  const client = useQueryClient()
   const {spec,id} = task
   const history = useQuery({
     queryKey:["prices",id,day,source,offset,revision],
     queryFn:() => api.prices(id,day,day,source,offset,task.version),
   })
   const sources = source ? [source] : spec.sources
-  const data = history.data?.filter(row => sources.includes(row.source))
+  const data = (history.error ? undefined : history.data)?.filter(row => sources.includes(row.source))
   return <section className="section">
     <div className="row">
       <h2>票價歷史</h2>
@@ -77,6 +78,10 @@ export default function History({task,day,rows,source,revision}: Props) {
       {rows.map(row => <span key={row.id}>{row.source} 歷史最低&emsp;{money(row.low_minor)} · 最新觀測 {stamp(row.observed_at, true)}</span>)}
     </div>
     <Feedback pending={history.isPending} error={history.error}/>
+    {history.error && <button onClick={async () => {
+        if (history.error instanceof ApiError && history.error.status === 409) await client.invalidateQueries({queryKey:["tasks",id], exact:true})
+        await history.refetch()
+      }}>重新載入票價歷史</button>}
     {data?.length === 0 && <p className="empty">此日期尚無票價紀錄</p>}
     {!!data?.length && <>
       <Trend rows={data} sources={sources}/>
@@ -90,6 +95,6 @@ export default function History({task,day,rows,source,revision}: Props) {
         </tr>)}</tbody>
       </table>
     </>}
-    <Pager offset={offset} count={history.data?.length ?? 0} change={setOffset}/>
+    {!history.error && <Pager offset={offset} count={history.data?.length ?? 0} change={setOffset}/>}
   </section>
 }

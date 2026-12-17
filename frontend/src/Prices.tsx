@@ -1,7 +1,7 @@
 import { useState } from "react"
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ChevronLeft, ChevronRight } from "lucide-react"
-import { api, type CalendarRow, type Run, type Task } from "./api"
+import { api, ApiError, type CalendarRow, type Run, type Task } from "./api"
 import { money, stamp } from "./format"
 import { best, dayInfo, monthDays, monthStart, shiftMonth } from "./prices-data"
 import { Feedback } from "./ui"
@@ -45,13 +45,14 @@ export default function Prices({task,start,end,latest}: {task:Task,start:string,
   const [month,setMonth] = useState(monthStart(start))
   const previous = shiftMonth(month,-1)
   const next = shiftMonth(month,1)
+  const client = useQueryClient()
   const {id,spec} = task
   const revision = [task.version,latest?.id,latest?.finished_at].join()
   const calendar = useQuery({
     queryKey:["calendar",id,start,end,revision],
     queryFn:() => api.calendar(id,start,end,task.version),
   })
-  const rows = calendar.data?.filter(row => !source || row.source === source) ?? []
+  const rows = (calendar.error ? undefined : calendar.data)?.filter(row => !source || row.source === source) ?? []
   const days = new Map<string, CalendarRow[]>()
   for (const row of rows) {
     const group = days.get(row.departure_date) ?? []
@@ -88,17 +89,21 @@ export default function Prices({task,start,end,latest}: {task:Task,start:string,
           : !calendar.isPending && !calendar.error && <span>{rows.length ? "尚無完整票價" : "尚無票價紀錄"}</span>}
       </div>
       <Feedback pending={calendar.isPending} error={calendar.error}/>
-      <div className="months">
+      {calendar.error && <button onClick={async () => {
+        if (calendar.error instanceof ApiError && calendar.error.status === 409) await client.invalidateQueries({queryKey:["tasks",id], exact:true})
+        await calendar.refetch()
+      }}>重新載入票價日曆</button>}
+      {!calendar.error && <div className="months">
         <Month {...props} month={month}/>
         {next && <Month {...props} month={next}/>}
-      </div>
-      <div className="notes">
+      </div>}
+      {!calendar.error && <div className="notes">
         <span>{spec.mode === "calendar" && "日曆僅供參考，可能與明細不同。"}票價以訂票頁為準。各日期與來源可能來自不同執行，請查看個別觀測時間。{rows.some(row => !row.verified) && "含未驗證票價。"}</span>
         {updated && <span>最新觀測 {stamp(updated)}</span>}
-      </div>
-      {calendar.data && (Array.from({length: Math.round((Date.parse(end)-Date.parse(start))/86400000)+1}, (_, i) => new Date(Date.parse(start)+i*86400000).toISOString().slice(0,10)).some(day => (days.get(day)?.length ?? 0) < count) || [...days.values()].some(group => group.some(row=>!row.complete))) &&
+      </div>}
+      {!calendar.error && calendar.data && (Array.from({length: Math.round((Date.parse(end)-Date.parse(start))/86400000)+1}, (_, i) => new Date(Date.parse(start)+i*86400000).toISOString().slice(0,10)).some(day => (days.get(day)?.length ?? 0) < count) || [...days.values()].some(group => group.some(row=>!row.complete))) &&
         <p className="warning">* 部分資料缺漏，最低價只採用完整的來源紀錄。</p>}
     </section>
-    <History key={day+source} task={task} day={day} rows={days.get(day) ?? []} source={source} revision={revision}/>
+    {!calendar.error && <History key={day+source} task={task} day={day} rows={days.get(day) ?? []} source={source} revision={revision}/>}
   </>
 }

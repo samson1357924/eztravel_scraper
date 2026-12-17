@@ -9,6 +9,7 @@ import string
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
+from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -108,6 +109,7 @@ class CliSettings:
     REQUEST_DELAY: float
     state_file: str
     config_name: str
+    version: tuple | None
 
 
 # Keep the legacy two-argument query and notification helpers callable while
@@ -124,7 +126,7 @@ def _state_path():
         return STATE_FILE
     directory = os.environ.get('EZTRAVEL_DATA_DIR')
     if directory is None:
-        directory = os.path.dirname(os.path.abspath(__file__))
+        directory = os.path.dirname(os.path.realpath(__file__))
     else:
         try:
             private = (os.path.isabs(directory) and os.path.isdir(directory)
@@ -140,6 +142,10 @@ def load_cli_settings() -> CliSettings:
     """Resolve and validate settings only when a CLI caller requests a round."""
     try:
         config = sanitize_util.startup_config(__file__)
+        version = sanitize_util.snapshot_version(config)
+        expected = os.environ.get(sanitize_util.EXPECTED_VERSION_ENV)
+        if expected is not None and (not version or expected != sanitize_util.version_fingerprint(version)):
+            raise ConfigError("排程啟動後設定版本已變更或無法確認，本輪不執行")
         json_config = sanitize_util.using_json_config()
         config_name = 'config.json' if json_config else 'config.py'
         for field in ('START_DATE', 'END_DATE', 'TARGET_PRICE'):
@@ -147,11 +153,11 @@ def load_cli_settings() -> CliSettings:
                 raise ConfigError(f"{config_name} 缺少必要欄位: {field}")
         if warning := config_permission_warning():
             print(warning, file=sys.stderr)
-        return _normalize_settings(config, config_name)
+        return _normalize_settings(config, config_name, version)
     except ConfigError:
         raise
     except ImportError:
-        raise ConfigError("找不到 config.py，請先執行: cp config.py.template config.py，並填入設定") from None
+        raise ConfigError("找不到 config.py 或 config.json，請先複製 config.json.example 為 config.json，設定權限為 600 並填入設定") from None
     except (Exception, SystemExit) as exc:
         if sanitize_util.config_source_changed():
             raise ConfigError(sanitize_util.SOURCE_CHANGED_MESSAGE) from None
@@ -160,7 +166,7 @@ def load_cli_settings() -> CliSettings:
         raise ConfigError(f"config.py 無法載入（{type(exc).__name__}），請檢查格式後再試") from None
 
 
-def _normalize_settings(config, config_name):
+def _normalize_settings(config, config_name, version):
     json_config = config_name == 'config.json'
 
     def _config_value_repr(value):
@@ -220,7 +226,7 @@ def _normalize_settings(config, config_name):
 
     return CliSettings(str(config.START_DATE), str(config.END_DATE), TARGET_PRICE,
                        FROM_CITY, TO_CITY, tuple(RESOURCE_TYPES), REQUEST_DELAY,
-                       _state_path(), config_name)
+                       _state_path(), config_name, version)
 
 
 def _settings():
@@ -965,9 +971,10 @@ def _price_entry_has_foreign_currency(price_info):
     return _price_entry_currency_status(price_info) != 'domestic'
 
 
-def parse_price(value):
+def parse_price(value, *, to_minor=None):
     """價格嚴格解析：只接受 int/float（不含 bool）與符合格式的字串，其餘一律回傳 None。
 
+    V3 傳入 to_minor 時也接受 Decimal，保留原始精度並回傳整數最小貨幣單位。
     字串含明確非 TWD 幣別標記（USD/US$/JPY/EUR/GBP/HKD/CNY/RMB/SGD/AUD/KRW 等）
     一律回傳 None，不當台幣比價；裸 $、純數字維持既有行為。字串先去除空白，
     再僅剔除開頭單一錨定幣別前綴標記（NT$/NT/TWD/$，大小寫不敏感；僅前綴、
@@ -983,6 +990,8 @@ def parse_price(value):
     try:
         if isinstance(value, bool):
             return None
+        if to_minor is not None and isinstance(value, (int, float, Decimal)):
+            return to_minor(value)
         if isinstance(value, (int, float)):
             try:
                 result = float(value)
@@ -1007,6 +1016,8 @@ def parse_price(value):
             s = s.replace(',', '')
         if not re.fullmatch(r'\d+(\.\d+)?', s):
             return None
+        if to_minor is not None:
+            return to_minor(Decimal(s))
         try:
             result = float(s)
         except (ValueError, OverflowError):
@@ -1077,15 +1088,15 @@ def send_notification_text_detailed(text, subject=None):
     _provider_calls = [0]
     _perm_warned = [False]
     _perm_blocked = [False]
-    _ver_state = {'set': False, 'ver': None}
+    current_round = _round_settings.get()
+    expected_version = current_round.version if current_round is not None else None
 
     def _expected_ver():
-        # 版本鍵必須在首次 get_config() 之後才取樣：get_config 可能因檔案變更而
-        # atomic reload 並更新 _config_ok_key，先取樣會把自己誤判為版本漂移。
-        if not _ver_state['set']:
-            _ver_state['ver'] = config_version()
-            _ver_state['set'] = True
-        return _ver_state['ver']
+        # 每批及各類告警都沿用查詢開始時的版本。獨立通知才在首次載入後取樣。
+        nonlocal expected_version
+        if expected_version is None:
+            expected_version = config_version()
+        return expected_version
 
     def _warn_blocked(perm_warning, first):
         # 每個通知呼叫至多成功印一次阻斷警告（含 provider 與 send_gate 兩處）。
@@ -1295,9 +1306,11 @@ def _redact_without_config(value, limit):
     return sanitize_truncated(value, limit, config=None)
 
 
-def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config):
+def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
+                 to_minor=None):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
 
+    傳入 to_minor 時，每筆價格先精確換算成整數最小貨幣單位再比價，換算失敗計入 causes。
     每次呼叫都重新產生 clientID/transactionID，避免同一日期兩種
     resourceType 或連續查詢共用同一交易識別。
 
@@ -1415,7 +1428,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         )
 
     try:
-        body = response.json()
+        body = response.json(parse_float=Decimal) if to_minor is not None else response.json()
     except ValueError:
         try:
             body_snippet = _one_line(redact(response.text, 200), 200)
@@ -1510,7 +1523,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 continue
             try:
                 raw_price = price_info.get('price')
-                price = parse_price(raw_price)
+                price = parse_price(raw_price, to_minor=to_minor)
             except Exception:
                 parse_failed += 1
                 continue

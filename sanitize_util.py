@@ -69,6 +69,7 @@ cfg），所有來源的精確與百分號編碼變體合併後「單一 pass、
 漏出前綴，此為已接受／已記載的殘餘風險。
 """
 
+import hashlib
 import importlib
 import importlib.util
 import os
@@ -143,6 +144,7 @@ CONFIG_MAX_BYTES = 1024 * 1024
 # JSON 一旦選定即固定來源，包括首次讀取失敗；快照和版本一併替換。
 REQUIRE_JSON_ENV = 'EZTRAVEL_REQUIRE_JSON'
 REQUIRE_LEGACY_ENV = 'EZTRAVEL_REQUIRE_LEGACY'
+EXPECTED_VERSION_ENV = 'EZTRAVEL_EXPECT_CONFIG_VERSION'
 _legacy_json_path = None
 _legacy_changed = False
 SOURCE_CHANGED_MESSAGE = 'config.json 來源與原設定不符或無法確認，請確認設定後重新啟動'
@@ -218,17 +220,18 @@ def startup_config(script_file):
     if using_json_config():
         return default_config()
 
-    module = sys.modules.get('config')
+    global _last_good_config_module
     injected = _injected_config()
-    # A repeated CLI invocation may still have the previous version in sys.modules.
-    # Never pin that stale module to the new file's stat key.
-    if module is not None and module is _config_origin_module:
-        config = get_config()
-        if config is None:
-            raise RuntimeError("config.py 無法重新載入")
-    else:
+    # First load and reload both use the source snapshot. A timestamp-based
+    # .pyc may have the same size and whole-second mtime as a different file.
+    if injected:
         config = default_config()
         pin_loaded_config()
+    else:
+        config = _load_config(startup=True)
+        if config is None:
+            raise RuntimeError("config.py 無法載入")
+        _last_good_config_module = config
     if not injected:
         print('警告：config.py 已棄用，請遷移至 config.json', file=sys.stderr)
     return config
@@ -317,7 +320,7 @@ def _config_file_key():
         return None
 
 
-def _exec_config_snapshot(path, spec, install):
+def _exec_config_snapshot(path, spec, install, expected_key):
     """以 fd 讀取 source 快照後 compile+exec（繞過 bytecode cache）。
 
     讀取前後以 fstat 驗證 (dev, ino, size, mtime_ns, ctime_ns) 與讀到的
@@ -344,7 +347,7 @@ def _exec_config_snapshot(path, spec, install):
         st2 = os.fstat(f.fileno())
         key1 = (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns, st1.st_ctime_ns)
         key2 = (st2.st_dev, st2.st_ino, st2.st_size, st2.st_mtime_ns, st2.st_ctime_ns)
-        if key1 != key2 or len(data) != st1.st_size:
+        if expected_key != (path, *key1) or key1 != key2 or len(data) != st1.st_size:
             raise OSError('config changed during read')
     if config_source_changed():
         raise JsonConfigError(SOURCE_CHANGED_MESSAGE)
@@ -381,7 +384,7 @@ def _exec_config_snapshot(path, spec, install):
 def pin_loaded_config():
     """釘選目前已載入 config 的檔案鍵與來源（best-effort，不得因設定檔/模組屬性存取而終止行程）。
 
-    plain-import 入口（scraper.py、run_schedule.py）import config 成功後立即呼叫，
+    提供給既有程式自行載入 config 後呼叫，
     使首次 get_config() 不重新執行設定檔（避免設定檔頂層程式被重複執行）。
     無真實檔案鍵（如 fake module）時僅記錄最後可用模組供脫敏退回。
     例外範圍：吞下 SystemExit/Exception 以維持啟動流程；KeyboardInterrupt 仍向上拋。"""
@@ -420,7 +423,7 @@ def _atomic_reload_config(module, key):
     故不受 bytecode cache 影響）；成功時 clear + update 使舊檔案已刪除的屬性一併消失。
     模組物件身分不變，故所有持有同一參照者同步看到新值。"""
     spec = getattr(module, '__spec__', None) or importlib.util.spec_from_file_location('config', key[0])
-    fresh = _exec_config_snapshot(key[0], spec, install=False)
+    fresh = _exec_config_snapshot(key[0], spec, install=False, expected_key=key)
     module.__dict__.clear()
     module.__dict__.update(fresh.__dict__)
 
@@ -581,6 +584,25 @@ def config_version():
     return _config_ok_key
 
 
+def snapshot_version(snapshot):
+    """只接受該快照本身的版本。空 tuple 表示無法核對，不能改用下一份設定。"""
+    if snapshot is None:
+        return ()
+    if using_json_config():
+        version, current = _json_snapshot
+        return version if snapshot is current and version is not None else ()
+    if snapshot is sys.modules.get('config') and _injected_config():
+        return None
+    if using_legacy_config() and (snapshot is not _config_origin_module or _config_ok_key is None):
+        return ()
+    return config_version()
+
+
+def version_fingerprint(version):
+    """父子行程核對相同 stat 快照，避免將設定路徑或設定值放進環境。"""
+    return hashlib.sha256(repr(version).encode('utf-8')).hexdigest()
+
+
 def config_permission_warning():
     """設定檔權限過寬或 JSON 來源無法確認時回傳警告字串，否則 None。"""
     if using_json_config():
@@ -601,6 +623,13 @@ def config_permission_blocked(expected_version=None):
     blocked, warning = _config_permission_check()
     if blocked:
         return blocked, warning
+    return config_version_blocked(expected_version)
+
+
+def config_version_blocked(expected_version):
+    """驗證子程序輸出對應的設定版本。通知另須通過權限檢查。"""
+    if using_json_config():
+        return _json_permission_check(expected_version)
     if expected_version is not None:
         try:
             current = config_version()
@@ -616,7 +645,7 @@ def config_permission_blocked(expected_version=None):
     return False, None
 
 
-def _load_config():
+def _load_config(*, startup=False):
     global _config_fail_key, _config_ok_key, _config_reload_fail_key
     global _config_origin, _config_origin_module
     try:
@@ -629,26 +658,24 @@ def _load_config():
             spec = importlib.util.find_spec('config')
         except Exception:
             return None
+        if startup and spec is None:
+            raise ModuleNotFoundError('config')
         if spec is None or not getattr(spec, 'origin', None):
             return None  # 無 spec/來源：不設定失敗快取
         origin = spec.origin
+        if startup and not origin.endswith('.py'):
+            raise ImportError('config.py source required')
         key = _stat_key(origin)
         if key is not None and _config_fail_key == key:
             return None  # 檔案未變：重用失敗結果，不再執行損毀的 config.py
         if isinstance(origin, str) and origin.endswith('.py'):
             try:
-                fresh = _exec_config_snapshot(origin, spec, install=True)
-            except SystemExit:
-                # config 頂層 sys.exit：視同載入失敗（快照 helper 已還原 sys.modules），
-                # 快取失敗鍵不再重執行，不得逸出終止行程；KeyboardInterrupt 仍向上拋
+                fresh = _exec_config_snapshot(origin, spec, install=True, expected_key=key)
+            except (SystemExit, Exception):
                 if key is not None:
                     _config_fail_key = key
-                return None
-            except Exception:
-                # 快照 helper 已還原 sys.modules（exec 失敗時），讀取／compile
-                # 失敗時亦未安裝：不留半套模組；僅在取得檔案鍵時快取失敗。
-                if key is not None:
-                    _config_fail_key = key
+                if startup:
+                    raise
                 return None
             _config_fail_key = None
             if key is not None:
@@ -682,6 +709,8 @@ def _load_config():
             _config_origin_module = _module
             return _module
     except SystemExit:
+        if startup:
+            raise
         # 載入期間逸出的 sys.exit（含內層未捕捉路徑）：fail-safe 回 None 並快取失敗鍵，
         # 不得讓脫敏因設定檔頂層 sys.exit 而終止行程；KeyboardInterrupt 仍向上拋
         try:
@@ -692,6 +721,8 @@ def _load_config():
             pass
         return None
     except Exception:
+        if startup:
+            raise
         # 快取邏輯任何錯誤都不得讓脫敏拋出（fail-safe 回 None）；已知鍵時快取失敗
         try:
             _known_key = _config_file_key()

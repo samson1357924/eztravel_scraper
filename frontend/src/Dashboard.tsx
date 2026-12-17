@@ -40,7 +40,7 @@ function Detail({ task }: { task: Task }) {
   const [editor, setEditor] = useState<Task>()
   const [toggle, setToggle] = useState<Task>()
   const runs = useRuns(id)
-  const latest = runs.data?.[0]
+  const latest = runs.error ? undefined : runs.data?.[0]
   const client = useQueryClient()
   const enqueue = useMutation({
     mutationFn: () => api.enqueue(id, task.version),
@@ -57,7 +57,7 @@ function Detail({ task }: { task: Task }) {
       <div className="flex gap-2">
         <button onClick={() => setEditor(task)}><Pencil/>編輯任務</button>
         {latest && active(latest) ? <CancelRun run={latest}/> :
-          <button className="primary" disabled={enqueue.isPending || runs.isPending} onClick={() => enqueue.mutate()}>
+          <button className="primary" disabled={enqueue.isPending || runs.isPending || !!runs.error} onClick={() => enqueue.mutate()}>
             <Play/>立即執行
           </button>}
       </div>
@@ -74,11 +74,12 @@ function Detail({ task }: { task: Task }) {
           <PreviousRun run={latest} version={task.version}/>
           <RunStatus run={latest}/>&emsp;{stamp(latest.finished_at ?? latest.created_at)}
           {active(latest) && <>&emsp;進度 {latest.completed} / {latest.planned}</>}&emsp;{latest.requests} 筆請求
-        </> : "尚無執行紀錄"}
+        </> : runs.isPending ? "載入執行紀錄中…" : runs.error ? "無法取得執行紀錄" : "尚無執行紀錄"}
         <Link to={"/runs?task=" + id}>查看紀錄</Link>
       </div>
     </div>
     <Feedback error={runs.error || enqueue.error}/>
+    {runs.error && <button onClick={() => runs.refetch()}>重新載入執行紀錄</button>}
     {!start ? <p role="alert">瀏覽器無法辨識時區「{spec.timezone}」，無法顯示票價。請編輯任務並選用支援的時區。</p>
       : !end ? <p role="alert">日期超出支援範圍，請編輯任務並縮短查詢天數。</p>
         : <Prices key={[id,task.version,start].join()} task={task} start={start} end={end} latest={latest}/>}

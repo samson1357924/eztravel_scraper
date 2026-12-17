@@ -2,7 +2,7 @@ import json
 from unittest.mock import Mock
 
 from backend.contracts import TaskSpec
-from backend.store import migrate
+from backend.store import Store, migrate
 from backend.worker import Worker, clock, main
 
 
@@ -41,6 +41,34 @@ def test_service_events(tmp_path, capsys, monkeypatch):
     assert events[2]["status"] == "failed"
     assert events[2]["error"] == "internal"
     assert events[3]["retry"] == 1
+
+
+def test_worker_requires_migration_before_startup(tmp_path, capsys, monkeypatch):
+    db = tmp_path / "monitor.sqlite3"
+    migrate(db, "0004")
+    store = Store(db)
+    spec = TaskSpec(name="secret trip", origin="TPE", destination="NRT", rolling_days=1)
+    task = store.create_task(spec, clock())
+    run = store.enqueue(task["id"], clock())
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    monkeypatch.setattr("backend.worker.signal.signal", Mock())
+    post = Mock()
+    monkeypatch.setattr("requests.post", post)
+    send_tests = Mock()
+    monkeypatch.setattr("backend.worker.Channels.send_tests", send_tests)
+
+    assert main(["--data-dir", str(tmp_path), "--once"]) == 1
+    (failure,) = records(capsys)
+    assert failure["event"] == "worker_failed"
+    assert "migrate" in failure["error"]
+    assert store.health()["heartbeat_at"] is None
+    assert store.get_run(run["id"]) == run
+    assert not store.schema_ready()
+    post.assert_not_called()
+    send_tests.assert_not_called()
+
+    migrate(db)
+    assert Worker(tmp_path).store.schema_ready()
 
 
 def test_service_errors(tmp_path, capsys, monkeypatch):

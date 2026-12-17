@@ -22,6 +22,7 @@ from .providers import CalendarProvider, Provider
 from .store import Conflict, NotFound, Store
 
 
+_SCHEMA_ERROR = "schema not ready, run migrate first"
 STORAGE_ERRORS = (OSError, sqlite3.OperationalError, OperationalError)
 DATA_ERRORS = (
     Conflict,
@@ -47,12 +48,19 @@ def _log(event, **fields):
         pass  # A broken log stream must not interrupt a run.
 
 
+class SchemaNotReady(RuntimeError):
+    """The worker requires the current application schema."""
+
+
 class Worker:
     def __init__(
         self, data_dir, *, provider_factory=None, channels=None, now=clock, timeout=300
     ):
         self.data_dir = Path(data_dir)
         self.store = Store(self.data_dir / "monitor.sqlite3")
+        # worker_lock itself mutates interrupted runs and writes a heartbeat.
+        if not self.store.schema_ready():
+            raise SchemaNotReady(_SCHEMA_ERROR)
         self.now, self.timeout = now, timeout
         self.stop = threading.Event()
         self._deferred = {}
@@ -385,6 +393,9 @@ def main(argv=None):
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: worker.stop.set())
         worker.serve(args.once)
+    except SchemaNotReady:
+        _log("worker_failed", error=_SCHEMA_ERROR)
+        return 1
     except Exception as exc:
         locked = isinstance(exc, Conflict) and exc.args == ("worker already running",)
         category = (

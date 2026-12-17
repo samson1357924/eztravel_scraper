@@ -5,6 +5,11 @@ def test_private_checkout_paths():
     for path in (
         "credentials.py",
         "Config.JSON",
+        "Config.json.example~",
+        "backup/Credentials.YAML",
+        "data/CALENDAR/Trip.JSON",
+        "EXPORT.JSON.bak",
+        "monitor_password~",
         "local/config.py.bak",
         "backend/__pycache__/x.pyc",
         ".env",
@@ -83,6 +88,9 @@ def test_force_added_private_files_are_rejected(tmp_path, monkeypatch, capsys):
     subprocess.run(["git", "init", "-q"], check=True)
     names = [
         "trip.xlsx",
+        "calendar/trip.json",
+        "export.json",
+        "monitor_password",
         "record.har.gz",
         "prices.db~",
         "monitor.sqlite.bak",
@@ -91,6 +99,7 @@ def test_force_added_private_files_are_rejected(tmp_path, monkeypatch, capsys):
         "config_backup.tmp",
     ]
     for name in names:
+        Path(name).parent.mkdir(exist_ok=True)
         Path(name).touch()
     subprocess.run(["git", "add", "."], check=True)
     assert main() == 0

@@ -74,3 +74,19 @@ def test_pr_verification(case):
     else:
         with pytest.raises(ValueError):
             check(4, fetch)
+
+
+def test_required_checks_match_workflow():
+    """Keep gh's independent allowlist in sync with this workflow's job IDs."""
+    from ast import literal_eval
+    from pathlib import Path
+    import re
+
+    workflow = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
+    jobs = workflow.read_text(encoding="utf-8").split("\njobs:\n", 1)[1]
+    names = set(re.findall(r"^  ([a-z0-9-]+):$", jobs, re.M))
+    names.remove("test")
+    matrix = re.search(r"^        python-version: (\[.*\])$", jobs, re.M)
+    assert matrix
+    versions = literal_eval(matrix[1])
+    assert REQUIRED == names | {f"test ({v})" for v in versions}

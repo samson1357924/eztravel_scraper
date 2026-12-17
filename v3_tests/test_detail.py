@@ -101,6 +101,40 @@ def test_legacy_parser(tmp_path, post, routings, status, price, complete):
     assert post.call_count == 1
 
 
+@pytest.mark.parametrize(
+    "invalid,valid,expected",
+    [
+        ("12.345", "13.00", 1300),
+        ("12.345", "11.00", 1100),
+        ("12.340000000000000001", "13.00", 1300),
+        ('"NT$12.340000000000000001"', '"TWD 13.00"', 1300),
+        ("92233720368547758.08", "92233720368547758.07", 2**63 - 1),
+    ],
+)
+def test_validate_each_detail_price_before_minimum(
+    tmp_path, post, invalid, valid, expected
+):
+    body = (
+        '{"head":{"code":0},"data":{"routings":[{"prices":['
+        f'{{"price":{invalid}}},{{"price":{valid}}}'
+        "]}]}}"
+    )
+    post.return_value.json.side_effect = lambda **kwargs: json.loads(body, **kwargs)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert row["status"] == "price"
+    assert row["price_minor"] == expected
+    assert row["complete"] is False
+
+
+def test_legacy_detail_keeps_float_prices(post):
+    post.return_value = response([{"prices": [{"price": 12.345}, {"price": 13.00}]}])
+    result = scraper.query_detail(DAY, "Ct", origin="SPK", destination="TPE")
+    assert result == (True, 12.345, None)
+    assert type(result[1]) is float and not result.causes
+    post.return_value.json.assert_called_once_with()
+
+
 def test_cache_scope_expiry_and_pacing(tmp_path, post):
     with DetailProvider(tmp_path, allow_live=True) as provider:
         original = provider.fetch(TASK, DAY, "Ct", NOW)

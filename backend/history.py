@@ -9,17 +9,25 @@ from backend.database import Database
 from backend.schema import monitor_tasks, price_observations, runs
 
 
-def stable_price():
-    """Complete price from a finished, uncancelled collection."""
+def stable_observation():
+    """Complete prices and sold-out results both advance observation time."""
     p, r = price_observations.c, runs.c
     return and_(
         p.complete,
-        p.status == "price",
-        p.price_minor > 0,
         p.observed_at <= r.finished_at,
-        r.status.in_(("succeeded", "partial")),
+        (
+            (p.status == "price")
+            & (p.price_minor > 0)
+            & r.status.in_(("succeeded", "partial"))
+        )
+        | ((p.status == "sold_out") & r.status.in_(("succeeded", "partial", "empty"))),
         ~r.cancel_requested,
     )
+
+
+def stable_price():
+    """Only prices can participate in comparisons."""
+    return and_(stable_observation(), price_observations.c.status == "price")
 
 
 # A task has at most one active run. Its insertion order also breaks ties
@@ -94,8 +102,14 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
     p, t, r = price_observations.c, monitor_tasks.c, runs.c
     keys = (p.departure_date, p.source, p.currency)
     # Only strictly advancing observations can establish new alert baselines.
-    previous = func.max(case((stable_price(), p.observed_at))).over(
+    valid_time = case((stable_observation(), p.observed_at))
+    previous = func.max(valid_time).over(
         partition_by=keys, order_by=RUN_SEQUENCE, rows=(None, -1)
+    )
+    # Match alerts: the first valid result at the newest timestamp wins.
+    # Its amount is NULL for sold-out observations.
+    latest_amount = func.first_value(p.price_minor).over(
+        partition_by=keys, order_by=(valid_time.desc(), RUN_SEQUENCE)
     )
     rank = func.row_number().over(
         partition_by=keys,
@@ -108,7 +122,8 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
         select(
             price_observations,
             RUN_SEQUENCE.label("sequence"),
-            stable_price().label("stable"),
+            stable_observation().label("stable"),
+            latest_amount.label("latest_amount"),
             previous.label("previous"),
             rank.label("position"),
         )
@@ -127,12 +142,22 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
     )
     c = rows.c
     advancing = c.previous.is_(None) | (c.observed_at > c.previous)
-    lowest = func.min(case((c.stable & advancing, c.price_minor))).over(
+    repeated = (c.observed_at == c.previous) & c.price_minor.is_not_distinct_from(
+        c.latest_amount
+    )
+    eligible = c.stable & advancing & (c.status == "price")
+    lowest = func.min(case((eligible, c.price_minor))).over(
         partition_by=(c.departure_date, c.source, c.currency)
     )
-    ranked = select(rows, lowest.label("low_minor")).subquery()
+    ranked = select(
+        *(c[col.name] for col in price_observations.c),
+        c.sequence,
+        c.position,
+        (c.stable & (advancing | repeated)).label("current"),
+        lowest.label("low_minor"),
+    ).subquery()
     query = (
-        select(*(col for col in ranked.c if col.key not in ("position", "previous")))
+        select(*(col for col in ranked.c if col.key != "position"))
         .where(ranked.c.position == 1)
         .order_by(ranked.c.departure_date, ranked.c.source, ranked.c.currency)
     )
@@ -140,7 +165,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
         conn.exec_driver_sql("BEGIN")
         result = [dict(row) for row in conn.execute(query).mappings()]
         for row in result:
-            if not row.pop("stable") and row["status"] == "price":
+            if not row.pop("current") and row["status"] in ("price", "sold_out"):
                 row["complete"] = False
         if result:
             _mask_uncollected(conn, task_id, result)

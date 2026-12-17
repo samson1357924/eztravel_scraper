@@ -13,7 +13,7 @@ function Brand() {
   return <span className="brand"><Send aria-hidden/>航目</span>
 }
 
-function Login() {
+function Login({ expired }: { expired: boolean }) {
   const client = useQueryClient()
   const login = useMutation({
     mutationFn: async (form: HTMLFormElement) => {
@@ -31,6 +31,7 @@ function Login() {
     <form onSubmit={submit}>
       <Brand/>
       <h1>登入監控工作台</h1>
+      {expired && <p role="alert">登入已過期，未儲存的變更已遺失，請重新登入。</p>}
       <label>管理密碼<input required type="password" name="password" autoComplete="current-password"/></label>
       {login.error instanceof ApiError && login.error.status === 401
         ? <p role="alert">密碼有誤，請再試一次。</p>
@@ -104,6 +105,7 @@ function Workspace({ signOut }: { signOut: () => void }) {
 
 export default function App() {
   const client = useQueryClient()
+  const [expired, setExpired] = useState(false)
   const session = useQuery({
     queryKey: ["session"],
     queryFn: async () => {
@@ -126,8 +128,9 @@ export default function App() {
   }, [client])
 
   useEffect(() => {
-    window.addEventListener("session-expired", signOut)
-    return () => window.removeEventListener("session-expired", signOut)
+    const expire = () => { setExpired(true); signOut() }
+    window.addEventListener("session-expired", expire)
+    return () => window.removeEventListener("session-expired", expire)
   }, [signOut])
 
   if (session.isPending || session.error) return <main className="login">
@@ -136,5 +139,5 @@ export default function App() {
       {session.error && <button onClick={() => session.refetch()}>重新連線</button>}
     </div>
   </main>
-  return session.data ? <Workspace signOut={signOut}/> : <Login/>
+  return session.data ? <Workspace signOut={() => { setExpired(false); signOut() }}/> : <Login expired={expired}/>
 }

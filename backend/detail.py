@@ -113,13 +113,7 @@ def _cache_hit(row):
 
 
 def _observation(result, now):
-    ok, price, _ = result
-    amount = None
-    if ok and price is not None:
-        try:
-            amount = legacy_price_minor(price, 2**63 - 1)
-        except ValueError:
-            ok = False
+    ok, amount, _ = result
     return dict(
         status="error" if not ok else "sold_out" if amount is None else "price",
         price_minor=amount,
@@ -221,7 +215,11 @@ class DetailProvider:
         self._attempted = 1
         try:
             result = scraper.query_detail(
-                day, source, origin=spec.origin, destination=spec.destination
+                day,
+                source,
+                origin=spec.origin,
+                destination=spec.destination,
+                to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
             )
         except scraper._RateLimitedError as exc:
             _save_cooldown(self._state, exc)

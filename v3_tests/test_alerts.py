@@ -175,6 +175,23 @@ def test_range_minimum_is_for_current_run_and_needs_coverage(store):
     assert event["payload"]["departure_date"] == DAY.isoformat()
 
 
+def test_older_sold_out_does_not_complete_range_coverage(store):
+    key = task(store, days=2, range_lowest=True, notify_first=True)
+    assert collect(store, key, 2, "error", "sold_out", status="partial") == []
+    assert collect(store, key, 3, 300000, "sold_out", observed=NOW + HOUR) == []
+    (event,) = collect(store, key, 4, 300000, "sold_out")
+    assert event["rule"] == "range_lowest"
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+def test_unsuccessful_sold_out_does_not_advance_time(store, status):
+    key = task(store, history_low=True)
+    assert not collect(store, key, 0, 10000)
+    assert not collect(store, key, 2, "sold_out", status=status)
+    (event,) = collect(store, key, 3, 5000, observed=NOW + HOUR)
+    assert event["rule"] == "history_low"
+
+
 def test_daily_summary_merges_and_deduplicates_by_local_day_and_source(store):
     key = task(
         store, days=2, notify_first=True, target_price_minor=300000, daily_summary=True

@@ -633,6 +633,11 @@ def load_private_json(path, expected_version):
     if expected_version is None:
         raise SettingsError('config.json 無法確認版本')
     raw = _load_json_raw(path, expected_version=expected_version)
+    # CLI JSON distinguishes an omitted optional field from an explicit null.
+    # Keep the generic Settings normalization compatible with migration.
+    for key, value in raw.items():
+        if value is None:
+            raise SettingsError(f'config.json {key} 不可為 null')
     settings = Settings(**raw, source='json')
     # Validate runnable CLI settings here, before caching or starting a scheduler.
     # Generic settings readers still support incomplete templates for migration.

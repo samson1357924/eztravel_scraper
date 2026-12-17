@@ -198,3 +198,8 @@ test-results/
 *.sqlite~
 *.sqlite3~
 *.pyo
+
+# Calendar exports and local administrator password input (including backups)
+export.json*
+calendar/*.json*
+monitor_password*

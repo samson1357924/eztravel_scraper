@@ -8,7 +8,7 @@ import json
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Text, literal_column, select
+from sqlalchemy import Text, select
 from sqlalchemy.exc import OperationalError
 
 from domain_models import PriceObservation, SearchCriteria
@@ -17,7 +17,7 @@ from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 from .channels import Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import utc
-from .history import stable_price
+from .history import RUN_SEQUENCE, stable_observation
 from .observations import CHANNELS
 from .schema import (
     deliveries,
@@ -53,12 +53,24 @@ def _rule(spec, task_id):
 
 @dataclass
 class _Series:
+    watermark: str | None = None
     last: PriceObservation | None = None
     low: PriceObservation | None = None
     peak: int = 0
     alert: dict | None = None
     legacy: int | None = None
     seen: set[int] = field(default_factory=set)
+
+    def accepts(self, row):
+        stamp = row["observed_at"]
+        if self.watermark is None or stamp > self.watermark:
+            return True
+        if stamp < self.watermark:
+            return False
+        # Only an identical cached result can provide coverage or a summary.
+        if self.last and utc(self.last.observed_at) == stamp:
+            return row["price_minor"] == self.last.amount_minor
+        return row["status"] == "sold_out"
 
     def add(self, obs):
         self.last = obs
@@ -118,32 +130,33 @@ def _history(conn, run, criteria, spec, today):
             series[row.source, row.departure_date].legacy = row.price_minor
 
     p, r = prices.c, runs.c
-    # Only one run per task can be active. During recovery a later run may
-    # already be complete with the same timestamps as the run being evaluated.
-    run_order = literal_column("runs.rowid")
+    # A task runs serially. Wall times can tie or roll back between runs,
+    # so recovery must use insertion order alone to identify earlier runs.
     current_order = (
-        select(run_order).where(r.id == run["id"]).correlate(None).scalar_subquery()
+        select(RUN_SEQUENCE).where(r.id == run["id"]).correlate(None).scalar_subquery()
     )
     query = (
         select(prices)
         .join(runs, p.run_id == r.id)
         .where(
             p.task_id == task_id,
-            run_order < current_order,
+            RUN_SEQUENCE < current_order,
             p.origin == spec.origin,
             p.destination == spec.destination,
             p.mode == spec.mode,
             p.currency == "TWD",
             p.source.in_(spec.sources),
             p.departure_date.between(start, end),
-            stable_price(),
-            r.finished_at <= run["started_at"],
+            stable_observation(),
         )
-        .order_by(run_order)
+        .order_by(RUN_SEQUENCE)
     )
     for row in conn.execute(query).mappings():
         state = series[row["source"], row["departure_date"]]
-        if not state.last or row["observed_at"] > utc(state.last.observed_at):
+        if state.watermark is not None and row["observed_at"] <= state.watermark:
+            continue
+        state.watermark = row["observed_at"]
+        if row["status"] == "price":
             state.add(_observation(row, criteria))
     return series, summarized
 
@@ -246,31 +259,25 @@ def evaluate_run(store, run_id, now, channels):
     cutoff = min(utc(now), run["finished_at"])
     queued = []
     for source in spec.sources:
-        source_rows = [r for r in rows if r["source"] == source]
-        valid = [
+        source_rows = [
             row
-            for row in source_rows
-            if row["complete"]
-            and row["status"] == "price"
+            for row in rows
+            if row["source"] == source
+            and row["complete"]
+            and row["status"] in ("price", "sold_out")
             and row["currency"] == "TWD"
             and row["observed_at"] <= cutoff
-            and (
-                not (prior := series[source, row["departure_date"]].last)
-                or row["observed_at"] >= utc(prior.observed_at)
-            )
+            and series[source, row["departure_date"]].accepts(row)
         ]
+        valid = [row for row in source_rows if row["status"] == "price"]
         if not valid:
             continue
         lowest = min(valid, key=lambda r: (r["price_minor"], r["departure_date"]))
-        sold_out = sum(
-            r["complete"] and r["status"] == "sold_out" and r["observed_at"] <= cutoff
-            for r in source_rows
-        )
-        covered = len(valid) + sold_out == criteria.day_count
+        covered = len(source_rows) == criteria.day_count
         for row in valid:
             current = _observation(row, criteria)
             state = series[source, row["departure_date"]]
-            if state.last and current.observed_at == state.last.observed_at:
+            if row["observed_at"] == state.watermark:
                 # Repeated calendar exports can still supply a new day's summary.
                 reasons, baseline, generation = set(), None, 0
             elif state.alert and row["observed_at"] <= state.alert["observed_at"]:

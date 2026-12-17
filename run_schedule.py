@@ -22,7 +22,7 @@ import sanitize_util
 from sanitize_util import sanitize_truncated, config_permission_warning
 from state_util import try_acquire_lock, update_state
 
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 SCRAPER_PATH = os.path.join(SCRIPT_DIR, 'scraper.py')
 LOG_PATH = os.environ.get('SCHEDULER_LOG_PATH') or os.path.join(SCRIPT_DIR, 'schedule_log.log')  # 測試可注入替代路徑（對行為無影響）
 
@@ -301,7 +301,16 @@ def _safe_warn(message):
         pass
 
 
-def _resolve_job_timeout_seconds():
+def _job_snapshot():
+    try:
+        return sanitize_util.get_config()
+    except KeyboardInterrupt:
+        raise
+    except BaseException:
+        return None
+
+
+def _resolve_job_timeout_seconds(snapshot=_CONFIG_SNAPSHOT_UNSET):
     """每次 job 執行前呼叫：以 sanitize_util.get_config() 快照重算單次逾時（N2 熱重載）。
 
     快照成功且推導成功（ok=True，含合法算出 600）：以該快照推導本次逾時，並更新 last-good
@@ -316,12 +325,8 @@ def _resolve_job_timeout_seconds():
     吞掉並仍回傳 last-good（此兩處警告失敗不阻斷逾時解析與本次 job 啟動）；
     KeyboardInterrupt 仍向上拋。"""
     global _LAST_GOOD_JOB_TIMEOUT_SECONDS
-    try:
-        snapshot = sanitize_util.get_config()
-    except KeyboardInterrupt:
-        raise
-    except BaseException:
-        snapshot = None
+    if snapshot is _CONFIG_SNAPSHOT_UNSET:
+        snapshot = _job_snapshot()
     if snapshot is None:
         _safe_warn(f"無法取得 {_config_name} 快照，本次執行逾時沿用上一次成功推導值 {_LAST_GOOD_JOB_TIMEOUT_SECONDS} 秒")
         return _LAST_GOOD_JOB_TIMEOUT_SECONDS
@@ -663,7 +668,7 @@ def _log_adapter_event(level, event):
     logger.log(_ADAPTER_LOG_LEVELS[safe_level], '通知 adapter event: %s', ' '.join(fields))
 
 
-def notify_failure(job_name, detail):
+def notify_failure(job_name, detail, *, expected_version=None):
     """爬蟲執行失敗時，盡力經共用 adapter 發出通知（LINE + Email + Telegram）。任何 Exception/SystemExit 失敗都只記 log、不外拋；KeyboardInterrupt/GeneratorExit 向上拋出，其他 BaseException 子類亦不捕捉（不擴大為 except BaseException）。
 
     硬性前提：config 無法匯入時，絕對不能嘗試發送——detail 裡可能含 token 原值
@@ -705,14 +710,12 @@ def notify_failure(job_name, detail):
         text = f"機票爬蟲任務 - 執行失敗！\n{sanitize_truncated(job_name, 200)}\n{detail}\n價格警報可能已靜默停止，請於執行目錄檢查 schedule_log.log"
         text = text[:1500]  # 控制長度，避免 LINE/Telegram 因訊息過長拒收而整個送不出去（Email 內文同此上限）
 
-        _ver_state = {'set': False, 'ver': None}
-
         def _expected_ver():
-            # 版本鍵必須在首次 get_config() 之後才取樣（get_config 可能 reload 並更新鍵）
-            if not _ver_state['set']:
-                _ver_state['ver'] = sanitize_util.config_version()
-                _ver_state['set'] = True
-            return _ver_state['ver']
+            # 獨立呼叫時才採用首次載入的設定。子程序告警一律核對啟動快照。
+            nonlocal expected_version
+            if expected_version is None:
+                expected_version = sanitize_util.config_version()
+            return expected_version
 
         # 權限閘門放在 provider 內：adapter 首查與每管道前各呼叫一次，故每次發送前都會
         # 以同一版本鍵重驗（#19 語意）；blocked 回 None 使 adapter 停止後續管道，
@@ -789,11 +792,20 @@ def notify_failure(job_name, detail):
         except BaseException:
             pass
 
-def _log_and_notify_system_error(job_name, exc):
+def _notify_job_failure(job_name, detail, expected_version):
+    if expected_version is None:
+        return notify_failure(job_name, detail)
+    if sanitize_util.config_permission_blocked(expected_version)[0]:
+        logger.error("設定版本或權限已變更或無法確認，略過失敗通知")
+        return
+    notify_failure(job_name, detail, expected_version=expected_version)
+
+
+def _log_and_notify_system_error(job_name, exc, *, expected_version=None):
     # 只記例外類別、不記原始訊息：原始訊息可能含 config 值／路徑等敏感內容；通知內文經 notify_failure 脫敏
     logger.error(f"❌ {job_name} 發生系統錯誤: {exc.__class__.__name__}")
     try:
-        notify_failure(job_name, f"系統錯誤: {exc.__class__.__name__}")
+        _notify_job_failure(job_name, f"系統錯誤: {exc.__class__.__name__}", expected_version)
     except KeyboardInterrupt:
         raise
     except BaseException as e:
@@ -802,7 +814,7 @@ def _log_and_notify_system_error(job_name, exc):
 
 
 # --- 通用執行函式 ---
-def run_script(script_name, job_name, timeout_seconds=None):
+def run_script(script_name, job_name, timeout_seconds=None, *, expected_version=_CONFIG_SNAPSHOT_UNSET):
     global _SAFETY_STOPPED
     if _SAFETY_STOPPED:
         return
@@ -812,8 +824,11 @@ def run_script(script_name, job_name, timeout_seconds=None):
     if sanitize_util.config_source_changed():
         logger.error(sanitize_util.SOURCE_CHANGED_MESSAGE)
         return EXIT_CONFIG_ERROR
-    if timeout_seconds is None:
-        timeout_seconds = _resolve_job_timeout_seconds()
+    if expected_version is _CONFIG_SNAPSHOT_UNSET:
+        snapshot = _job_snapshot()
+        expected_version = sanitize_util.snapshot_version(snapshot)
+        if timeout_seconds is None:
+            timeout_seconds = _resolve_job_timeout_seconds(snapshot)
     logger.info(f"⏳ 正在執行：{job_name}...")
 
     try:
@@ -821,7 +836,10 @@ def run_script(script_name, job_name, timeout_seconds=None):
         # send_notification_text 平時以 masked_body 印脫敏摘要供互動診斷，但
         # 其 stdout 在此被擷取並脫敏寫入 schedule_log.log，未知伺服器片段會
         # 存活於已知憑證遮蔽之外而落盤；設定此變數使其只印 HTTP 狀態碼。
-        child_env = {**os.environ, NOTIFY_HTTP_DETAIL_ENV_VAR: notification_util.HTTP_ERROR_DETAIL_STATUS}
+        child_env = {**os.environ, NOTIFY_HTTP_DETAIL_ENV_VAR: notification_util.HTTP_ERROR_DETAIL_STATUS,
+                     'PYTHONIOENCODING': 'utf-8'}
+        if expected_version is not None:
+            child_env[sanitize_util.EXPECTED_VERSION_ENV] = sanitize_util.version_fingerprint(expected_version)
         if sanitize_util.using_json_config():
             # 設定檔在排程期間被移除，子程序也不得改為執行 config.py。
             child_env[sanitize_util.REQUIRE_JSON_ENV] = '1'
@@ -845,6 +863,9 @@ def run_script(script_name, job_name, timeout_seconds=None):
                                   for stream in (result.stdout, getattr(result, 'stderr', None))))
         if sanitize_util.config_source_changed(child_reported=child_reported):
             logger.error(sanitize_util.SOURCE_CHANGED_MESSAGE)
+            return EXIT_CONFIG_ERROR
+        if expected_version is not None and sanitize_util.config_version_blocked(expected_version)[0]:
+            logger.error("設定版本或權限已變更或無法確認，略過子程序輸出及失敗通知")
             return EXIT_CONFIG_ERROR
 
         finish_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
@@ -926,7 +947,8 @@ def run_script(script_name, job_name, timeout_seconds=None):
                 for line in stderr_tail:
                     logger.error(f"  {sanitize_truncated(line, 500)}")
             try:
-                notify_failure(job_name, f"exit code={result.returncode}\n" + "\n".join(stdout_tail + stderr_tail))
+                _notify_job_failure(job_name, f"exit code={result.returncode}\n" + "\n".join(stdout_tail + stderr_tail),
+                                    expected_version)
             except KeyboardInterrupt:
                 raise
             except BaseException as e:
@@ -936,7 +958,7 @@ def run_script(script_name, job_name, timeout_seconds=None):
         _latch_cooldown_persistence_failure(getattr(exc, 'stderr', None))
         logger.error(f"❌ {job_name} 執行逾時（超過 {timeout_seconds} 秒），已強制終止")
         try:
-            notify_failure(job_name, f"執行逾時（超過 {timeout_seconds} 秒）已強制終止")
+            _notify_job_failure(job_name, f"執行逾時（超過 {timeout_seconds} 秒）已強制終止", expected_version)
         except KeyboardInterrupt:
             raise
         except BaseException as e:
@@ -944,7 +966,7 @@ def run_script(script_name, job_name, timeout_seconds=None):
     except KeyboardInterrupt:
         raise
     except BaseException as e:
-        _log_and_notify_system_error(job_name, e)
+        _log_and_notify_system_error(job_name, e, expected_version=expected_version)
 
 
 # --- 定義任務 ---
@@ -952,12 +974,15 @@ def job():
     # 每次執行前以 get_config 快照重算逾時並傳入 run_script（執行中變更不追溯本輪，見 run_script）；
     # 執行統一的 scraper.py；run_script 內部已攔截子程序例外並發送失敗通知，
     # 此處僅作最後防線：確保任何逸出 run_script 的例外也不會中斷排程迴圈
+    snapshot = _job_snapshot()
+    expected_version = sanitize_util.snapshot_version(snapshot)
     try:
-        run_script(SCRAPER_PATH, "機票爬蟲任務", timeout_seconds=_resolve_job_timeout_seconds())
+        run_script(SCRAPER_PATH, "機票爬蟲任務", timeout_seconds=_resolve_job_timeout_seconds(snapshot),
+                   expected_version=expected_version)
     except KeyboardInterrupt:
         raise
     except BaseException as e:
-        _log_and_notify_system_error("機票爬蟲任務", e)
+        _log_and_notify_system_error("機票爬蟲任務", e, expected_version=expected_version)
 
 
 # singleton 鎖 fd（raw int，無 GC destructor）：必須存活於行程期間，

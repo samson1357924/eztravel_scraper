@@ -224,7 +224,7 @@ def retain_observations(store, before) -> int:
     from sqlalchemy import case, func, select
 
     from backend.database import utc
-    from backend.history import RUN_SEQUENCE, stable_price
+    from backend.history import RUN_SEQUENCE, stable_observation
     from backend.schema import (
         notification_events,
         pending_evaluations,
@@ -296,12 +296,14 @@ def retain_observations(store, before) -> int:
             (p.observed_at > last_alert).label("after_alert"),
         )
         .select_from(joined)
-        .where(stable_price(), p.task_id.not_in(pending_tasks))
+        .where(stable_observation(), p.task_id.not_in(pending_tasks))
         .cte()
     )
     v = valid.c
     series = [v.task_id, *(v[name] for name in dimensions)]
     advances = v.previous.is_(None) | (v.observed_at > v.previous)
+    # A later sold-out result must not displace the last price used for drops.
+    last_price_time = case((advances & v.price_minor.is_not(None), v.observed_at))
     price = case((advances, v.price_minor))
     peak = case((advances & v.after_alert, v.price_minor))
 
@@ -321,6 +323,7 @@ def retain_observations(store, before) -> int:
             | winner(v.price_minor)
             | winner(price)
             | winner(peak, descending=True)
+            | winner(last_price_time, descending=True)
             | winner(case((advances, v.observed_at)), descending=True)
         ).label("keep"),
     ).cte()

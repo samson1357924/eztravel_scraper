@@ -202,3 +202,57 @@ test("a second tab login makes the first tab recover from its stale session", as
   await page.getByRole("button", { name: "登入" }).click();
   await expect(page.getByRole("button", { name: "登出" })).toBeVisible();
 });
+
+test("failed refreshes hide stale results and allow recovery", async ({ page, baseURL }) => {
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await button("登入").click();
+  await button("新增任務").click();
+  await page.getByLabel("任務名稱").fill("測試航線");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("KIX");
+  await button("建立任務").click();
+  await button("立即執行").click();
+  tick(baseURL!);
+  await expect(page.locator("article")).toContainText("成功");
+  await page.reload();
+  await expect(page.getByRole("table", { name: "票價歷史" })).toBeVisible();
+  await expect(page.getByText("已取得完整紀錄中的最低價")).toBeVisible();
+
+  await page.route("**/api/v1/tasks/*/calendar?*", route => route.fulfill({ status: 409, json: {} }));
+  await page.route("**/api/v1/runs?*", route => route.fulfill({ status: 500, json: {} }));
+  await page.waitForTimeout(2100);
+  await page.getByRole("link", { name: "執行紀錄", exact: true }).click();
+  await page.getByRole("link", { name: "監控總覽", exact: true }).click();
+  await expect(button("重新載入票價日曆")).toBeVisible();
+  await expect(page.getByText("已取得完整紀錄中的最低價")).toHaveCount(0);
+  await expect(page.getByRole("table", { name: "票價歷史" })).toHaveCount(0);
+  await expect(button("重新載入執行紀錄")).toBeVisible();
+  await expect(button("立即執行")).toBeDisabled();
+  await expect(page.getByText("尚無執行紀錄")).toHaveCount(0);
+  await page.unroute("**/api/v1/tasks/*/calendar?*");
+  await page.unroute("**/api/v1/runs?*");
+  await button("重新載入票價日曆").click();
+  await button("重新載入執行紀錄").click();
+  await expect(page.getByRole("table", { name: "票價歷史" })).toBeVisible();
+  await expect(button("立即執行")).toBeEnabled();
+
+  await page.route("**/api/v1/tasks/*/prices?*", route => route.fulfill({ status: 500, json: {} }));
+  await page.waitForTimeout(2100);
+  await page.getByRole("link", { name: "執行紀錄", exact: true }).click();
+  await page.getByRole("link", { name: "監控總覽", exact: true }).click();
+  await expect(button("重新載入票價歷史")).toBeVisible();
+  await expect(page.getByRole("table", { name: "票價歷史" })).toHaveCount(0);
+  await page.unroute("**/api/v1/tasks/*/prices?*");
+  await button("重新載入票價歷史").click();
+  await expect(page.getByRole("table", { name: "票價歷史" })).toBeVisible();
+
+  await button("編輯任務").click();
+  await page.getByLabel("任務名稱").fill("尚未儲存");
+  await page.route("**/api/v1/tasks/*", route => route.fulfill({ status: 401, json: {} }), { times: 1 });
+  await button("儲存變更").click();
+  await expect(page.getByText("登入已過期，未儲存的變更已遺失，請重新登入。")).toBeVisible();
+  await expect(page.getByLabel("任務名稱")).toHaveCount(0);
+  await expect(page.getByLabel("管理密碼")).toHaveValue("");
+});

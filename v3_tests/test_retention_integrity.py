@@ -41,7 +41,8 @@ def record(
     now = START + timedelta(hours=hour)
     rid = store.enqueue(key, now)["id"]
     store.claim(now)
-    store.record_price(rid, DAY, "Ct", observed or now, "price", amount)
+    state = "price" if amount is not None else "sold_out"
+    store.record_price(rid, DAY, "Ct", observed or now, state, amount)
     store.finish(rid, status, now, completed=1)
     if pending:
         return rid
@@ -103,8 +104,81 @@ def test_nonadvancing_export_cannot_lower_calendar_or_alert_baseline(
         retain_observations(store, CUTOFF)
     (prior,) = calendar_rows(store, key, DAY, DAY)
     assert prior["low_minor"] == 10000
+    assert not prior["complete"]
     assert record(store, key, 3, 8000) == ["history_low"]
     if clean:
         retain_observations(store, CUTOFF)
     (new,) = calendar_rows(store, key, DAY, DAY)
     assert new["low_minor"] == 8000
+
+
+@pytest.mark.parametrize("clean", [False, True])
+def test_collections_before_clock_rollback_still_count(store, clean):
+    key = task(store, history_low=True)
+    record(store, key, 0, 10000)
+    # A disabled channel must not hide this collection from later evaluations.
+    rid = record(store, key, 2, 5000, pending=True)
+    store.evaluation_complete(rid)
+    if clean:
+        retain_observations(store, CUTOFF)
+    assert record(store, key, 1, 8000) == []
+    (row,) = calendar_rows(store, key, DAY, DAY)
+    assert row["low_minor"] == 5000
+    assert record(store, key, 3, 4000) == ["history_low"]
+
+
+@pytest.mark.parametrize("clean", [False, True])
+@pytest.mark.parametrize("export_hour", [1, 2])
+def test_sold_out_blocks_older_prices_without_replacing_last_price(
+    store, clean, export_hour
+):
+    key = task(store, history_low=True, relative_drop_pct=10)
+    record(store, key, 0, 10000)
+    record(store, key, 2, None, "empty")
+    observed = START + timedelta(hours=export_hour)
+    assert record(store, key, 3, 5000, observed=observed) == []
+    if clean:
+        retain_observations(store, CUTOFF)
+    (row,) = calendar_rows(store, key, DAY, DAY)
+    assert (row["price_minor"], row["low_minor"]) == (5000, 10000)
+    assert not row["complete"]
+    assert record(store, key, 4, 8000) == ["history_low,relative_drop"]
+    if clean:
+        retain_observations(store, CUTOFF)
+    (row,) = calendar_rows(store, key, DAY, DAY)
+    assert row["low_minor"] == 8000
+    assert row["complete"]
+
+
+@pytest.mark.parametrize("clean", [False, True])
+def test_keep_both_latest_price_and_sold_out_time(store, clean):
+    key = task(store, relative_drop_pct=10)
+    record(store, key, 0, 10000)
+    record(store, key, 1, 15000)
+    record(store, key, 2, 20000)
+    record(store, key, 4, None, "empty")
+    record(store, key, 5, 9000, "failed")
+    if clean:
+        assert retain_observations(store, CUTOFF) == 1
+    assert record(store, key, 6, 16000, observed=START + timedelta(hours=3)) == []
+    assert record(store, key, 7, 17000) == ["relative_drop"]
+
+
+@pytest.mark.parametrize("clean", [False, True])
+@pytest.mark.parametrize("amount", [12000, None])
+def test_calendar_accepts_only_identical_repeats_at_latest_time(store, clean, amount):
+    key = task(store, history_low=True)
+    record(store, key, 0, 10000)
+    stamp = START + timedelta(hours=1)
+    status = "empty" if amount is None else "succeeded"
+    record(store, key, 1, amount, status)
+    record(store, key, 2, 5000, observed=stamp)
+    record(store, key, 3, amount, status, observed=stamp)
+    if clean:
+        retain_observations(store, CUTOFF)
+    (row,) = calendar_rows(store, key, DAY, DAY)
+    assert row["complete"]
+    assert (row["price_minor"], row["low_minor"]) == (amount, 10000)
+    record(store, key, 4, 10000, observed=START)
+    (old,) = calendar_rows(store, key, DAY, DAY)
+    assert not old["complete"]

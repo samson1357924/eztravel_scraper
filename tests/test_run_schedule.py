@@ -979,6 +979,92 @@ def test_main_stops_after_later_scheduled_timeout_signal_without_another_scraper
         run_schedule._SAFETY_STOPPED = prior_safety_stop
 
 
+def test_stable_legacy_permissions_allow_query_log_but_block_notification(tmp_path):
+    import sanitize_util
+    from unittest.mock import patch
+
+    path = tmp_path / 'config.py'
+    path.write_text('TARGET_PRICE = 4000')
+    path.chmod(0o644)
+    key = sanitize_util._stat_key(str(path))
+    result = subprocess.CompletedProcess([], 0, 'fare 3999', 'permission warning')
+    with patch.object(sanitize_util, '_config_ok_key', key), \
+            patch.object(sanitize_util, '_config_file_key', return_value=key), \
+            patch.object(sanitize_util, '_module_origin', return_value=str(path)), \
+            patch.object(subprocess, 'run', return_value=result), \
+            patch.object(run_schedule, 'logger') as log:
+        assert sanitize_util.config_permission_blocked(key)[0]
+        run_schedule.run_script('script', 'test', 600, expected_version=key)
+        log.info.assert_any_call('  fare 3999')
+        log.warning.assert_any_call('  permission warning')
+
+
+def test_job_does_not_forward_failure_to_replaced_config():
+    import sanitize_util
+    from pathlib import Path
+    from unittest.mock import patch
+
+    for failure in ('exit', 'timeout', 'system', 'wrapper'):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, 'config.json')
+
+            def replace_config(recipient):
+                new = path.with_suffix('.new')
+                new.write_text(json.dumps(dict(
+                    FROM_CITY='TPE', TO_CITY='NRT', START_DATE=FUTURE, END_DATE=FUTURE,
+                    TARGET_PRICE=4000, LINE_CHANNEL_ACCESS_TOKEN='offline',
+                    LINE_USER_ID='U' + recipient * 32)))
+                new.chmod(0o600)
+                new.replace(path)
+
+            def changed(*args, **kwargs):
+                replace_config('2')
+                if failure == 'exit':
+                    return subprocess.CompletedProcess([], 4, 'previous itinerary', '')
+                if failure == 'timeout':
+                    raise subprocess.TimeoutExpired('scraper', 600)
+                raise OSError()
+
+            replace_config('1')
+            target = run_schedule if failure == 'wrapper' else subprocess
+            with patch.object(sanitize_util, '_json_path', str(path)), \
+                    patch.object(sanitize_util, '_json_snapshot', (None, None)), \
+                    patch.object(sanitize_util, '_last_good_config_module', None), \
+                    patch.object(run_schedule, 'STATE_PATH', str(Path(tmp, 'state.json'))), \
+                    patch.object(run_schedule, '_LAST_GOOD_JOB_TIMEOUT_SECONDS', 600), \
+                    patch.object(target, 'run_script' if failure == 'wrapper' else 'run',
+                                 side_effect=changed) as child, \
+                    patch.object(run_schedule.notification_util, '_http_post', return_value=_Resp()) as post:
+                run_schedule.job()
+                child.assert_called_once()
+                post.assert_not_called()
+                assert run_schedule.load_alert_ts() == 0
+
+
+def test_child_rejects_config_changed_before_scraper_startup():
+    import sanitize_util
+    import scraper
+    from pathlib import Path
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp, 'config.json')
+        settings = dict(FROM_CITY='TPE', TO_CITY='NRT', START_DATE=FUTURE, END_DATE=FUTURE,
+                        TARGET_PRICE=4000)
+        path.write_text(json.dumps(settings))
+        path.chmod(0o600)
+        with patch.object(sanitize_util, '_json_path', str(path)), \
+                patch.object(sanitize_util, '_json_snapshot', (None, None)), \
+                patch.object(sanitize_util, '_last_good_config_module', None), \
+                patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')) as run:
+            run_schedule.run_script(run_schedule.SCRAPER_PATH, 'test', timeout_seconds=600)
+            path.write_text(json.dumps(settings | dict(TO_CITY='LAX')))
+            with patch.dict(os.environ, run.call_args.kwargs['env']), \
+                    patch.object(scraper, '_acquire_run_lock', return_value=(None, 6)) as lock:
+                assert scraper.main() == scraper.EXIT_CONFIG_ERROR
+                lock.assert_not_called()
+
+
 def test_run_script_sets_notify_detail_downgrade_env():
     # FIX3：run_script 啟動 scraper 子程序時環境須含通知降級變數='status'
     # （子程序 stdout 會經脫敏寫入 schedule_log.log），且父行程既有環境變數
@@ -1010,6 +1096,7 @@ def test_run_script_sets_notify_detail_downgrade_env():
         child_env = run_calls[-1][1].get('env')
         assert isinstance(child_env, dict), run_calls[-1][1]
         assert child_env.get(run_schedule.NOTIFY_HTTP_DETAIL_ENV_VAR) == 'status'
+        assert child_env.get('PYTHONIOENCODING') == 'utf-8'
         assert child_env.get(preserve_key) == 'keep-me'
         assert run_calls[-1][0][0][1] == run_schedule.SCRAPER_PATH
     finally:
@@ -3786,6 +3873,9 @@ def fake_post(url, *a, **k):
     return Resp()
 requests.post = fake_post
 import sanitize_util, run_schedule
+import py_compile
+py_compile.compile(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.py'),
+                   doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
 run_schedule.initialize_cli()
 run_schedule.notify_failure('job', 'detail one')
 print('AUTH1', captured[-1][1]['headers']['Authorization'])
@@ -3817,7 +3907,7 @@ print('CALLS', len(captured))
     r = subprocess.run([sys.executable, script_path], cwd=tmp, env=env,
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
-    assert 'PYC_EXISTS True' in r.stdout, r.stdout  # 首次 plain import 確有寫 .pyc（cache_from_source）
+    assert 'PYC_EXISTS True' in r.stdout, r.stdout  # 預先建立 timestamp .pyc（cache_from_source）
     auth1 = next(line for line in r.stdout.splitlines() if line.startswith('AUTH1'))
     auth2 = next(line for line in r.stdout.splitlines() if line.startswith('AUTH2'))
     assert token_a in auth1 and token_b not in auth1
@@ -3939,6 +4029,9 @@ def fake_post(url, *a, **k):
     return Resp()
 requests.post = fake_post
 import run_schedule
+import py_compile
+py_compile.compile(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.py'),
+                   doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
 run_schedule.initialize_cli()
 import importlib.util as _ilu
 _cfg_path0 = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.py')
@@ -4026,6 +4119,9 @@ def fake_post(url, *a, **k):
     return Resp()
 requests.post = fake_post
 import sanitize_util, run_schedule
+import py_compile
+py_compile.compile(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.py'),
+                   doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
 run_schedule.initialize_cli()
 
 def reset_state():

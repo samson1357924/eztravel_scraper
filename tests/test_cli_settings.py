@@ -38,6 +38,8 @@ def write_json(app, value):
 def run(app, code):
     env = {key: value for key, value in os.environ.items()
            if not key.startswith('EZTRAVEL_')}
+    # test_run_schedule sets a process-wide override during collection.
+    env.pop('SCHEDULER_STATE_PATH', None)
     env['PYTHONPATH'] = str(app)
     env['SCHEDULER_LOG_PATH'] = str(app / 'schedule.log')
     return subprocess.run([sys.executable, '-c', code], cwd=app, env=env,
@@ -97,6 +99,28 @@ assert s.config_permission_blocked(v2)[0]
     assert not (app / 'legacy-executed').exists()
 
 
+def test_legacy_timestamp_bytecode_cannot_rebind_old_settings(app):
+    import py_compile
+
+    path = app / 'config.py'
+    path.write_text("START_DATE=END_DATE='2030-01-01'\nTARGET_PRICE=4321\nTO_CITY='NRT'\n")
+    stamp = path.stat().st_mtime_ns
+    py_compile.compile(str(path), doraise=True,
+                       invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP)
+    path.write_text(path.read_text().replace('NRT', 'LAX'))
+    os.utime(path, ns=(stamp, stamp))
+    result = run(app, """
+import os, subprocess, sys, run_schedule, sanitize_util
+assert run_schedule.initialize_cli() == 0
+assert sanitize_util.get_config().TO_CITY == 'LAX'
+env = os.environ.copy()
+env[sanitize_util.EXPECTED_VERSION_ENV] = sanitize_util.version_fingerprint(sanitize_util.config_version())
+subprocess.run([sys.executable, '-c', "import scraper; assert scraper.load_cli_settings().TO_CITY=='LAX'"],
+               env=env, check=True, timeout=10)
+""")
+    assert result.returncode == 0, result.stderr
+
+
 def test_legacy_fallback_and_warning(app):
     result = run(app, """
 from pathlib import Path
@@ -144,6 +168,70 @@ assert run_schedule.initialize_cli() == 1
         assert result.stderr.count(name) == 2
         assert not (app / 'schedule.log').exists()
         assert not (app / 'legacy-executed').exists()
+
+
+@pytest.mark.parametrize('name', [*SETTINGS, 'LINE_USER_ID'])
+def test_explicit_null_fails_both_entrypoints(app, name):
+    write_json(app, SETTINGS | {name: None})
+    result = run(app, """
+import scraper, run_schedule
+assert scraper.main() == 1
+assert run_schedule.initialize_cli() == 1
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stderr.count(name) == 2
+    assert not (app / 'schedule.log').exists()
+    assert not (app / 'legacy-executed').exists()
+
+
+def test_omitted_sources_default_and_generic_null_remains_compatible(app):
+    write_json(app, {k: v for k, v in SETTINGS.items() if k != 'RESOURCE_TYPES'})
+    result = run(app, """
+import scraper, run_schedule
+from settings_loader import Settings
+assert scraper.load_cli_settings().RESOURCE_TYPES == ('Ct', 'EzTravel')
+assert run_schedule.initialize_cli() == 0
+assert Settings(source='json', FROM_CITY=None, RESOURCE_TYPES=None).RESOURCE_TYPES == ('Ct', 'EzTravel')
+assert Settings(source='json', FROM_CITY=None).FROM_CITY == 'SPK'
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_symlink_entrypoints_use_real_state_and_child(app):
+    write_json(app, SETTINGS | dict(START_DATE='2099-01-01', END_DATE='2099-01-01'))
+    (app / '.scraper_state.json').write_text('{"request_blocked":"http_403"}')
+    alias = app / 'alias'
+    alias.mkdir()
+    for name in ('scraper.py', 'run_schedule.py'):
+        (alias / name).symlink_to(app / name)
+    # Block all network even if the state-path check regresses.
+    (app / 'sitecustomize.py').write_text(
+        "import socket\n"
+        "def blocked(*args, **kwargs): raise AssertionError('network forbidden')\n"
+        "socket.socket.connect = blocked\n"
+        "socket.create_connection = blocked\n")
+    result = run(app, """
+import os, runpy, subprocess, sys
+from unittest.mock import patch
+env = dict(os.environ)
+child = subprocess.run([sys.executable, 'alias/scraper.py'], env=env,
+                       text=True, capture_output=True, timeout=10)
+assert child.returncode == 7, (child.stdout, child.stderr)
+assert 'request_blocked' in child.stdout + child.stderr
+assert 'network forbidden' not in child.stdout + child.stderr
+s = runpy.run_path('alias/run_schedule.py', run_name='scheduler_test')
+assert s['SCRAPER_PATH'] == os.path.abspath('scraper.py')
+assert s['STATE_PATH'] == os.path.abspath('.scheduler_state.json')
+assert s['initialize_cli']() == 0
+with patch.object(s['subprocess'], 'run') as mocked:
+    mocked.return_value.returncode = 0
+    mocked.return_value.stdout = mocked.return_value.stderr = ''
+    s['run_script'](s['SCRAPER_PATH'], 'test')
+    assert mocked.call_args.args[0][1] == os.path.abspath('scraper.py')
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (alias / '.scraper_state.json').exists()
+    assert not (app / 'legacy-executed').exists()
 
 
 def test_json_rejects_invalid_query_without_silent_normalization(app):
@@ -264,3 +352,11 @@ assert settings.get_config().TARGET_PRICE == 1234
 """)
         assert result.returncode == 0, (call, result.stdout, result.stderr)
         assert not (app / 'legacy-executed').exists(), call
+
+
+def test_first_install_shows_json_setup_hint(app):
+    (app / 'config.py').unlink()
+    result = run(app, 'import scraper; raise SystemExit(scraper.main())')
+    assert result.returncode == 1
+    assert 'config.json.example' in result.stdout + result.stderr
+    assert 'RuntimeError' not in result.stdout + result.stderr

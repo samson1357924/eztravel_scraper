@@ -134,6 +134,7 @@ jobs:
           package-manager-cache: false
       - name: Check API contract and build UI
         run: |
+          git ls-files --error-unmatch -- docs/openapi.json frontend/src/schema.d.ts
           python -m scripts.export_openapi
           cd frontend
           npm ci
