@@ -49,7 +49,7 @@ async function request<T>(
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
-    if (response.status === 401 && path !== "/login" && path !== "/session") {
+    if ((response.status === 401 || response.status === 403) && path !== "/login" && path !== "/session") {
       csrf = "";
       window.dispatchEvent(new Event("session-expired"));
     }
@@ -94,13 +94,13 @@ export const api = {
     request<Task>("/tasks/" + key(id), "PUT", { spec, version }),
   deleteTask: (id: string, version: number) =>
     request<{ ok: boolean }>(query("/tasks/" + key(id), { version }), "DELETE"),
-  enqueue: (id: string) => request<Run>("/tasks/" + key(id) + "/runs", "POST"),
+  enqueue: (id: string, version?: number) => request<Run>(query("/tasks/" + key(id) + "/runs", { version }), "POST"),
   runs: (task_id?: string, offset = 0) =>
     request<Run[]>(query("/runs", { task_id, offset })),
   cancel: (id: string) => request<Run>("/runs/" + key(id) + "/cancel", "POST"),
-  calendar: (id: string, start: string, end: string) =>
+  calendar: (id: string, start: string, end: string, version?: number) =>
     request<CalendarRow[]>(
-      query("/tasks/" + key(id) + "/calendar", { start, end }),
+      query("/tasks/" + key(id) + "/calendar", { start, end, version }),
     ),
   prices: (
     id: string,
@@ -108,9 +108,10 @@ export const api = {
     end?: string,
     source?: string,
     offset = 0,
+    version?: number,
   ) =>
     request<Price[]>(
-      query("/tasks/" + key(id) + "/prices", { start, end, source, offset }),
+      query("/tasks/" + key(id) + "/prices", { start, end, source, offset, version }),
     ),
   events: (task_id?: string, offset = 0) =>
     request<AlertEvent[]>(query("/events", { task_id, offset })),

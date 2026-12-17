@@ -84,3 +84,5 @@ python -m scripts.export_openapi
 (cd frontend && npm run schema && npm run typecheck)
 python -m pytest v3_tests/test_api.py v3_tests/test_auth.py -q
 ```
+
+手動入隊、日曆及歷史票價查詢可帶入任務的 `version`。工作台會在設定變更後拒絕舊版本的操作（HTTP 409），請先重新取得任務資料。

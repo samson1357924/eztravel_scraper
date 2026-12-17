@@ -43,6 +43,7 @@ class Health(BaseModel):
     daily_used: int | None
     daily_limit: int
     blocked: bool
+    detail_in_flight: bool
     cooldown_until: AwareDatetime | None
 
 

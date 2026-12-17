@@ -20,12 +20,14 @@ def _request_status(data_dir: Path, now: datetime):
     except (OSError, request_ledger.UnverifiableClockRollbackError):
         used = None
     blocked = used is None or used >= request_ledger.DAILY_REQUEST_BUDGET
+    in_flight = False
     until = None
     state_path = data_dir / ".scraper_state.json"
     try:
         if not stat.S_ISREG(state_path.lstat().st_mode):
             raise ValueError("invalid state file")
         state = state_util._read_dict_strict(state_path)
+        in_flight = state.get("request_blocked") == "detail_in_flight"
         blocked |= "request_blocked" in state
         for key in ("rate_limit_issued_at", "rate_limit_until"):
             value = state.get(key, 0)
@@ -43,6 +45,7 @@ def _request_status(data_dir: Path, now: datetime):
         "daily_limit": request_ledger.DAILY_REQUEST_BUDGET,
         "daily_used": used,
         "blocked": blocked,
+        "detail_in_flight": in_flight,
         "cooldown_until": until,
     }
 
@@ -57,13 +60,16 @@ class MonitorService(Store):
     def health(self):
         return super().health() | _request_status(self.path.parent, datetime.now(UTC))
 
-    def calendar(self, task_id, start, end):
-        self.get_task(task_id)
-        return calendar_rows(self, task_id, start, end)
+    def calendar(self, task_id, start, end, *, version=None):
+        self.get_task(task_id, version=version)
+        rows = calendar_rows(self, task_id, start, end)
+        if version is not None:
+            self.get_task(task_id, version=version)
+        return rows
 
-    def prices(self, task_id, start, end, source, limit, offset):
-        spec = self.get_task(task_id)["spec"]
-        return self.list_prices(
+    def prices(self, task_id, start, end, source, limit, offset, *, version=None):
+        spec = self.get_task(task_id, version=version)["spec"]
+        rows = self.list_prices(
             task_id,
             start,
             end,
@@ -75,3 +81,6 @@ class MonitorService(Store):
             limit=limit,
             offset=offset,
         )
+        if version is not None:
+            self.get_task(task_id, version=version)
+        return rows

@@ -38,7 +38,7 @@ function Detail({ task }: { task: Task }) {
   const latest = runs.data?.[0]
   const client = useQueryClient()
   const enqueue = useMutation({
-    mutationFn: () => api.enqueue(id),
+    mutationFn: () => api.enqueue(id, task.version),
     onSuccess: () => client.invalidateQueries({queryKey: ["runs"]}),
   })
   const start = firstDay(spec)
@@ -73,7 +73,7 @@ function Detail({ task }: { task: Task }) {
     <Feedback error={runs.error || enqueue.error}/>
     {!start ? <p role="alert">瀏覽器無法辨識時區「{spec.timezone}」，無法顯示票價。請編輯任務並選用支援的時區。</p>
       : !end ? <p role="alert">日期超出支援範圍，請編輯任務並縮短查詢天數。</p>
-        : <Prices key={[task.version,start].join()} task={task} start={start} end={end} latest={latest}/>}
+        : <Prices key={[id,task.version,start].join()} task={task} start={start} end={end} latest={latest}/>}
     <Events taskId={id} compact/>
     {editor && <TaskEditor task={editor} close={() => setEditor(undefined)}/>}
     {toggle && <TaskAction task={toggle} close={() => setToggle(undefined)}/>}

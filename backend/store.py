@@ -9,7 +9,7 @@ from sqlalchemy import case, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
-from .database import migrate, utc, Conflict, NotFound, _get, _page
+from .database import migrate, utc, Conflict, NotFound, _get, _page, _UNSET
 from .observations import Observations
 from .schema import price_observations as prices
 from .schema import monitor_tasks as tasks, runs, worker_state, pending_evaluations
@@ -116,9 +116,9 @@ class Store(Observations):
             )
             return _get(conn, tasks, key)
 
-    def get_task(self, task_id):
+    def get_task(self, task_id, *, version=None):
         with self.engine.connect() as conn:
-            return _get(conn, tasks, task_id)
+            return _get(conn, tasks, task_id, _UNSET if version is None else version)
 
     def list_tasks(self, limit=50, offset=0, *, include_latest=False):
         with self.engine.connect() as conn:
@@ -174,14 +174,18 @@ class Store(Observations):
                 )
             )
 
-    def enqueue(self, task_id, now, trigger="manual"):
+    def enqueue(self, task_id, now, trigger="manual", *, version=None):
         if trigger not in ("manual", "scheduled", "cli"):
             raise ValueError("invalid trigger")
         with self.write() as conn:
-            task = _get(conn, tasks, task_id)
-            return _enqueue(
+            task = _get(conn, tasks, task_id, _UNSET if version is None else version)
+            run = _enqueue(
                 conn, task, now, trigger, TaskSpec.model_validate(task["spec"])
             )
+
+            if version is not None and run["task_version"] != version:
+                raise Conflict("active run uses another task version")
+            return run
 
     def enqueue_due(self, now):
         with self.write() as conn:

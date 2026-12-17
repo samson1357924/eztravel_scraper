@@ -509,6 +509,10 @@
             ],
             "title": "Daily Used"
           },
+          "detail_in_flight": {
+            "title": "Detail In Flight",
+            "type": "boolean"
+          },
           "heartbeat_at": {
             "anyOf": [
               {
@@ -571,6 +575,7 @@
           "daily_used",
           "daily_limit",
           "blocked",
+          "detail_in_flight",
           "cooldown_until"
         ],
         "title": "Health",
@@ -1400,7 +1405,7 @@
     },
     "securitySchemes": {
       "APIKeyCookie": {
-        "description": "HttpOnly session, bound to the configured origin.",
+        "description": "Origin-bound HttpOnly session. HTTPS uses __Host-eztravel_session, localhost HTTP uses eztravel_session.",
         "in": "cookie",
         "name": "eztravel_session",
         "type": "apiKey"
@@ -4209,6 +4214,23 @@
               "title": "End",
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
           }
         ],
         "responses": {
@@ -4455,6 +4477,23 @@
               "title": "Offset",
               "type": "integer"
             }
+          },
+          {
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
           }
         ],
         "responses": {
@@ -4622,6 +4661,23 @@
             "schema": {
               "title": "Id",
               "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
             }
           },
           {

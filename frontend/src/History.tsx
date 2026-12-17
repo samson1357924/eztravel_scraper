@@ -62,7 +62,7 @@ export default function History({task,day,rows,source,revision}: Props) {
   const {spec,id} = task
   const history = useQuery({
     queryKey:["prices",id,day,source,offset,revision],
-    queryFn:() => api.prices(id,day,day,source,offset),
+    queryFn:() => api.prices(id,day,day,source,offset,task.version),
   })
   const sources = source ? [source] : spec.sources
   const data = history.data?.filter(row => sources.includes(row.source))

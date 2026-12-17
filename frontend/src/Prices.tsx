@@ -49,7 +49,7 @@ export default function Prices({task,start,end,latest}: {task:Task,start:string,
   const revision = [task.version,latest?.id,latest?.finished_at].join()
   const calendar = useQuery({
     queryKey:["calendar",id,start,end,revision],
-    queryFn:() => api.calendar(id,start,end),
+    queryFn:() => api.calendar(id,start,end,task.version),
   })
   const rows = calendar.data?.filter(row => !source || row.source === source) ?? []
   const days = new Map<string, CalendarRow[]>()
@@ -96,7 +96,7 @@ export default function Prices({task,start,end,latest}: {task:Task,start:string,
         <span>{spec.mode === "calendar" && "日曆僅供參考，可能與明細不同。"}票價以訂票頁為準。{rows.some(row => !row.verified) && "含未驗證票價。"}</span>
         {updated && <span>資料更新 {stamp(updated)}</span>}
       </div>
-      {[...days.values()].some(group => group.length < count || group.some(row=>!row.complete)) &&
+      {calendar.data && (Array.from({length: Math.round((Date.parse(end)-Date.parse(start))/86400000)+1}, (_, i) => new Date(Date.parse(start)+i*86400000).toISOString().slice(0,10)).some(day => (days.get(day)?.length ?? 0) < count) || [...days.values()].some(group => group.some(row=>!row.complete))) &&
         <p className="warning">* 部分資料缺漏，最低價只採用完整的來源紀錄。</p>}
     </section>
     <History key={day+source} task={task} day={day} rows={days.get(day) ?? []} source={source} revision={revision}/>

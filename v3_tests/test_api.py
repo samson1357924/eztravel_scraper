@@ -359,3 +359,54 @@ def test_startup_bind_and_credentials(tmp_path, monkeypatch):
         main(args + ["--host", "0.0.0.0"])
     main(args + ["--host", "0.0.0.0", "--container-loopback"])
     assert calls[-1]["host"] == "0.0.0.0"
+
+
+def test_versioned_queries_and_submission(client):
+    task = client.post(API + "/tasks", json=SPEC).json()
+    path = API + "/tasks/" + task["id"]
+    change = {"spec": SPEC | {"destination": "NRT"}, "version": 1}
+    assert client.put(path, json=change).json()["version"] == 2
+    for url in (path + "/prices?", path + f"/calendar?start={DAY}&end={DAY}&"):
+        error(client.get(url + "version=0"), 422)
+        error(client.get(url + "version=1"), 409)
+        assert client.get(url + "version=2").json() == []
+    runs = path + "/runs?version="
+    error(client.post(runs + "0"), 422)
+    error(client.post(runs + "1"), 409)
+    assert client.get(API + "/runs").json() == []
+    assert client.post(runs + "2").json()["task_version"] == 2
+    assert client.put(path, json={"version": 2, "spec": SPEC}).json()["version"] == 3
+    error(client.post(runs + "3"), 409)
+
+
+@pytest.mark.parametrize("endpoint", ["prices", "calendar"])
+def test_edit_during_versioned_read(client, monkeypatch, endpoint):
+    from backend import services
+    from backend.contracts import TaskSpec
+
+    task = client.post(API + "/tasks", json=SPEC).json()
+    monitor = client.app.state.monitor
+    target, name = (
+        (services, "calendar_rows")
+        if endpoint == "calendar"
+        else (monitor, "list_prices")
+    )
+    read = getattr(target, name)
+
+    def concurrent_edit(*args, **kwargs):
+        spec = TaskSpec.model_validate(SPEC | {"destination": "NRT"})
+        monitor.update_task(task["id"], spec, 1, NOW)
+        return read(*args, **kwargs)
+
+    monkeypatch.setattr(target, name, concurrent_edit)
+    url = f"{API}/tasks/{task['id']}/{endpoint}?start={DAY}&end={DAY}&version=1"
+    error(client.get(url), 409)
+
+
+def test_detail_guard_is_visible_without_unblocking(client, data):
+    state = data / ".scraper_state.json"
+    for marker in ("detail_in_flight", "http_403"):
+        state.write_text(json.dumps({"request_blocked": marker}))
+        health = client.get(API + "/health").json()
+        assert health["blocked"]
+        assert health["detail_in_flight"] == (marker == "detail_in_flight")

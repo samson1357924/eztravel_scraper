@@ -1,4 +1,4 @@
-import { useCallback, useEffect, type FormEvent } from "react"
+import { useCallback, useEffect, useState, type FormEvent } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, NavLink, Navigate, Route, Routes, useMatch } from "react-router-dom"
 import { ArrowRight, LogOut, Send } from "lucide-react"
@@ -42,8 +42,11 @@ function Login() {
 
 function Worker() {
   const { data, error } = useQuery({ queryKey: ["health"], queryFn: api.health })
+  const [now, setNow] = useState(Date.now())
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
   const heartbeat = data?.heartbeat_at
-  const online = !error && heartbeat && Date.now() - Date.parse(heartbeat) < 90_000
+  const age = heartbeat ? now - Date.parse(heartbeat) : NaN
+  const online = !error && age >= 0 && age < 90_000
   return <details className="worker">
     <summary className={online ? "online" : ""}>
       背景服務{error ? "連線異常" : !data ? "…" : online ? "運作中" : "未回報"}
@@ -57,6 +60,7 @@ function Worker() {
         <p className="row">下次排程<span>{stamp(data.next_run_at)}</span></p>
         <p className="row">佇列<span>{data.queue_depth} 筆</span></p>
         <p className="row">今日請求<span>{data.daily_used ?? "—"} / {data.daily_limit}</span></p>
+        {data.detail_in_flight && <p>可能有明細請求進行中</p>}
         {data.blocked && <p className="warning">已暫停對外查詢</p>}
         {data.cooldown_until && <p>冷卻至 {stamp(data.cooldown_until)}</p>}
       </>}

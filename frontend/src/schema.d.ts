@@ -511,6 +511,8 @@ export interface components {
             daily_limit: number;
             /** Daily Used */
             daily_used: number | null;
+            /** Detail In Flight */
+            detail_in_flight: boolean;
             /** Heartbeat At */
             heartbeat_at: string | null;
             /** Last Failure At */
@@ -3105,6 +3107,7 @@ export interface operations {
             query: {
                 start: string;
                 end: string;
+                version?: number | null;
             };
             header?: never;
             path: {
@@ -3250,6 +3253,7 @@ export interface operations {
                 source?: ("Ct" | "EzTravel") | null;
                 limit?: number;
                 offset?: number;
+                version?: number | null;
             };
             header?: never;
             path: {
@@ -3389,7 +3393,9 @@ export interface operations {
     };
     enqueue_api_v1_tasks__id__runs_post: {
         parameters: {
-            query?: never;
+            query?: {
+                version?: number | null;
+            };
             header: {
                 "X-CSRF-Token": string;
             };

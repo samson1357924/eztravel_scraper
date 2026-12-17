@@ -27,6 +27,7 @@ from .services import Conflict, MonitorService, NotFound
 PREFIX = "/api/v1"
 Limit = Annotated[int, Query(ge=1, le=500)]
 Offset = Annotated[int, Query(ge=0, le=2**63 - 1)]
+Version = Annotated[int | None, Query(gt=0)]
 Day = Annotated[date, BeforeValidator(iso_date)]
 Filter = Annotated[str | None, Query(min_length=1, max_length=64)]
 ERRORS = {
@@ -207,7 +208,10 @@ def create_app(
     cookie = APIKeyCookie(
         name="__Host-eztravel_session" if public_origin else "eztravel_session",
         auto_error=False,
-        description="HttpOnly session, bound to the configured origin.",
+        description=(
+            "Origin-bound HttpOnly session. HTTPS uses __Host-eztravel_session, "
+            "localhost HTTP uses eztravel_session."
+        ),
     )
     routes = APIRouter(
         prefix=PREFIX,
@@ -258,8 +262,8 @@ def create_app(
         return dto.OK(ok=True)
 
     @routes.post("/tasks/{id}/runs", response_model=dto.Run)
-    def enqueue(id: str, service: Service):
-        return service.enqueue(id, datetime.now(UTC))
+    def enqueue(id: str, service: Service, version: Version = None):
+        return service.enqueue(id, datetime.now(UTC), version=version)
 
     @routes.post("/runs/{id}/cancel", response_model=dto.Run)
     def cancel(id: str, service: Service):
@@ -276,8 +280,10 @@ def create_app(
         return service.get_run(id)
 
     @routes.get("/tasks/{id}/calendar", response_model=list[dto.CalendarRow])
-    def calendar(id: str, start: Day, end: Day, service: Service):
-        return service.calendar(id, start, end)
+    def calendar(
+        id: str, start: Day, end: Day, service: Service, version: Version = None
+    ):
+        return service.calendar(id, start, end, version=version)
 
     @routes.get("/tasks/{id}/prices", response_model=list[dto.Price])
     def prices(
@@ -288,8 +294,9 @@ def create_app(
         source: dto.Source | None = None,
         limit: Limit = 50,
         offset: Offset = 0,
+        version: Version = None,
     ):
-        return service.prices(id, start, end, source, limit, offset)
+        return service.prices(id, start, end, source, limit, offset, version=version)
 
     @routes.get("/events", response_model=list[dto.Event])
     def events(
