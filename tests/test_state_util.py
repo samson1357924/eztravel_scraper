@@ -676,24 +676,206 @@ def test_try_acquire_lock_symlink_lock_file_fails_closed():
         _cleanup(d)
 
 
-def test_update_state_corrupt_current_treated_as_empty():
+def test_update_state_keeps_legacy_tolerance_for_existing_invalid_state():
     d = _tmp()
     try:
         state_path = os.path.join(d, 'state.json')
-        with open(state_path, 'w', encoding='utf-8') as f:
-            f.write('not json')
-        seen = {}
+        for raw in (b'not json', b'[1, 2]'):
+            with open(state_path, 'wb') as f:
+                f.write(raw)
+            seen = []
 
-        def mutator(cur):
-            seen.update(cur)
-            return {**cur, 'ok': True}
+            def mutator(cur):
+                seen.append(cur.copy())
+                return {**cur, 'ok': True}
 
-        result = state_util.update_state(state_path, mutator)
-        assert seen == {}
-        assert result == {'ok': True}
+            assert state_util.update_state(state_path, mutator) == {'ok': True}
+            assert seen == [{}]
         with open(state_path, 'r', encoding='utf-8') as f:
             assert json.load(f) == {'ok': True}
     finally:
+        _cleanup(d)
+
+
+def test_update_state_fail_on_io_error_refuses_existing_invalid_state():
+    d = _tmp()
+    try:
+        state_path = os.path.join(d, 'state.json')
+        for raw in (b'not json', b'[1, 2]'):
+            with open(state_path, 'wb') as f:
+                f.write(raw)
+            called = {'value': False}
+
+            def mutator(cur):
+                called['value'] = True
+                return {**cur, 'ok': True}
+
+            try:
+                state_util.update_state(state_path, mutator, fail_on_io_error=True)
+                raise AssertionError('strict update must refuse existing invalid state')
+            except ValueError:
+                pass
+            assert called['value'] is False
+            with open(state_path, 'rb') as f:
+                assert f.read() == raw
+    finally:
+        _cleanup(d)
+
+
+def test_update_state_fail_on_io_error_does_not_treat_dangling_symlink_as_missing_file():
+    d = _tmp()
+    try:
+        state_path = os.path.join(d, 'state.json')
+        os.symlink(os.path.join(d, 'missing-target'), state_path)
+        try:
+            state_util.update_state(state_path, lambda cur: {**cur, 'ok': True},
+                                    fail_on_io_error=True)
+            raise AssertionError('an existing dangling symlink must not be replaced')
+        except (OSError, ValueError):
+            pass
+        assert os.path.islink(state_path)
+        assert not os.path.exists(os.path.join(d, 'missing-target'))
+    finally:
+        _cleanup(d)
+
+
+def test_update_state_fail_on_io_error_refuses_regular_symlink_without_touching_target():
+    d = _tmp()
+    try:
+        state_path = os.path.join(d, 'state.json')
+        target_path = os.path.join(d, 'target.json')
+        raw = b'{"safe":true}'
+        with open(target_path, 'wb') as f:
+            f.write(raw)
+        os.symlink(target_path, state_path)
+        called = {'value': False}
+
+        def mutator(cur):
+            called['value'] = True
+            return {**cur, 'changed': True}
+
+        try:
+            state_util.update_state(state_path, mutator, fail_on_io_error=True)
+            raise AssertionError('strict update must refuse a regular-file symlink')
+        except (OSError, ValueError):
+            pass
+        assert called['value'] is False
+        assert os.path.islink(state_path)
+        with open(target_path, 'rb') as f:
+            assert f.read() == raw
+    finally:
+        _cleanup(d)
+
+
+def _strict_update_state_in_child(path, result_pipe):
+    try:
+        state_util.update_state(path, lambda current: current,
+                                fail_on_io_error=True)
+    except BaseException as exc:
+        result_pipe.send(('error', type(exc).__name__))
+    else:
+        result_pipe.send(('updated', None))
+    finally:
+        result_pipe.close()
+
+
+def test_update_state_fail_on_io_error_rejects_fifo_without_blocking():
+    if not hasattr(os, 'mkfifo'):
+        return
+    d = _tmp()
+    process = None
+    recv_pipe = send_pipe = None
+    try:
+        state_path = os.path.join(d, 'state.fifo')
+        os.mkfifo(state_path)
+        ctx = multiprocessing.get_context('fork')
+        recv_pipe, send_pipe = ctx.Pipe(duplex=False)
+        process = ctx.Process(target=_strict_update_state_in_child,
+                              args=(state_path, send_pipe))
+        process.start()
+        send_pipe.close()
+        send_pipe = None
+        process.join(timeout=2)
+        assert not process.is_alive(), 'strict state update blocked opening a FIFO'
+        assert recv_pipe.poll(), 'strict state update exited without reporting its result'
+        outcome, detail = recv_pipe.recv()
+        assert outcome == 'error', (outcome, detail)
+        assert detail in ('ValueError', 'OSError'), detail
+        assert stat.S_ISFIFO(os.stat(state_path).st_mode)
+    finally:
+        if process is not None and process.is_alive():
+            process.terminate()
+            process.join(timeout=2)
+        if recv_pipe is not None:
+            recv_pipe.close()
+        if send_pipe is not None:
+            send_pipe.close()
+        _cleanup(d)
+
+
+def test_update_state_fail_on_io_error_rejects_nested_duplicate_json_without_mutation():
+    d = _tmp()
+    try:
+        state_path = os.path.join(d, 'state.json')
+        raw = b'{"nested":{"value":1,"value":2}}'
+        with open(state_path, 'wb') as f:
+            f.write(raw)
+        called = {'value': False}
+
+        def mutator(cur):
+            called['value'] = True
+            return {**cur, 'changed': True}
+
+        try:
+            state_util.update_state(state_path, mutator, fail_on_io_error=True)
+            raise AssertionError('strict update must reject duplicate object keys')
+        except ValueError:
+            pass
+        assert called['value'] is False
+        with open(state_path, 'rb') as f:
+            assert f.read() == raw
+    finally:
+        _cleanup(d)
+
+
+def test_update_state_fail_on_io_error_preserves_file_when_locked_reread_fails():
+    # An I/O error during the locked reread must not invoke the mutator or replace source bytes.
+    d = _tmp()
+    real_os_open = os.open
+    try:
+        state_path = os.path.join(d, 'state.json')
+        raw = b'{"request_blocked":"http_403","rate_limit_until":1700007200}'
+        with open(state_path, 'wb') as f:
+            f.write(raw)
+        called = {'value': False}
+
+        def failing_open(path, *args, **kwargs):
+            if os.fspath(path) == state_path:
+                raise OSError(errno.EIO, 'simulated locked reread failure')
+            return real_os_open(path, *args, **kwargs)
+
+        def mutator(cur):
+            called['value'] = True
+            return {**cur, 'replaced': True}
+
+        os.open = failing_open
+        try:
+            try:
+                state_util.update_state(state_path, mutator, fail_on_io_error=True)
+                raise AssertionError('locked reread I/O error must propagate')
+            except OSError as exc:
+                assert exc.errno == errno.EIO
+        finally:
+            os.open = real_os_open
+
+        assert called['value'] is False
+        with open(state_path, 'rb') as f:
+            assert f.read() == raw
+        # The lock is released on the failure path and a later valid reread can proceed.
+        result = state_util.update_state(state_path, lambda cur: {**cur, 'safe': True})
+        assert result['safe'] is True
+    finally:
+        os.open = real_os_open
         _cleanup(d)
 
 

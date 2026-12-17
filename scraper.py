@@ -24,7 +24,12 @@ from sanitize_util import (
     get_config,
     one_line,
 )
-from state_util import try_acquire_lock, update_state
+from state_util import (
+    try_acquire_lock,
+    update_state,
+    _object_pairs_no_duplicates,
+    _open_regular_state_file,
+)
 
 import request_ledger
 
@@ -292,6 +297,52 @@ def _valid_cooldown_pair(until, issued, state):
     return issued is not None and until is not None and issued <= until <= issued + limit
 
 
+def _active_cooldown_state_unverifiable(state, now):
+    """Whether present cooldown fields could hide an active, longer-than-legacy cooldown.
+
+    Expired finite deadlines are safe to self-heal. Active or time-unverifiable safety
+    fields must form a consistent legacy deadline or an explicitly marked extended pair.
+    """
+    keys = ('rate_limit_until', 'rate_limit_issued_at', 'rate_limit_extended')
+    if not any(key in state for key in keys):
+        return False
+    if 'rate_limit_until' not in state:
+        return True
+
+    until = _finite_epoch_number(state.get('rate_limit_until'))
+    if until is None:
+        return True
+
+    marker_present = 'rate_limit_extended' in state
+    extended = state.get('rate_limit_extended')
+    # The V3 worker writes an explicit False on ordinary cooldown pairs.
+    if marker_present and type(extended) is not bool:
+        return True
+    issued_present = 'rate_limit_issued_at' in state
+    if issued_present:
+        issued = _finite_epoch_number(state.get('rate_limit_issued_at'))
+        if issued is None:
+            return True
+        duration = until - issued
+        if duration < 0 or duration > RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+            return True
+        if extended is True:
+            if duration <= LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+                return True
+        elif duration > LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS:
+            return True
+    elif marker_present:
+        return True
+
+    if now is None:
+        return True
+    if until <= now:
+        return False
+    if not issued_present:
+        return until - now > LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS
+    return False
+
+
 def _retry_after_cooldown_info(raw, now):
     """Retry-After 解析核心：以呼叫端單次取樣的 now（epoch 秒）換算已驗證資訊。
 
@@ -550,25 +601,35 @@ def _valid_partial_failure_alert_ts(value):
         return None
 
 
+class StateFileUnverifiableError(ValueError):
+    """An existing scraper state file could not be parsed as a JSON object."""
+
+
 def load_state():
     try:
-        with open(STATE_FILE, 'r', encoding='utf-8') as f:
-            state = json.load(f)
-        if not isinstance(state, dict):
-            return {}
-        # intent 鍵僅供 save_state 合併時一次性消費、絕不落盤；檔內殘留
-        # （手工植入／舊快照）載入時剔除，避免全快照 save_state 誤消費
-        state.pop('_partial_failure_streak_absolute', None)
-        state.pop('_partial_failure_alert_absolute', None)
-        return state
+        with _open_regular_state_file(STATE_FILE) as f:
+            state = json.load(f, object_pairs_hook=_object_pairs_no_duplicates)
     except OSError as e:
         if e.errno != errno.ENOENT:
             raise
-        return {}
+        try:
+            os.lstat(STATE_FILE)
+        except FileNotFoundError:
+            return {}
+        except OSError:
+            raise
+        raise StateFileUnverifiableError('狀態檔路徑存在但無法讀取') from None
     except Exception as e:
-        if os.path.exists(STATE_FILE):
-            print(f"警告：狀態檔 {os.path.basename(STATE_FILE)} 讀取失敗（{e.__class__.__name__}），去重狀態已重置")
-        return {}
+        raise StateFileUnverifiableError(
+            f'狀態檔 JSON 無法驗證（{e.__class__.__name__}）') from None
+    if not isinstance(state, dict):
+        raise StateFileUnverifiableError(
+            f'狀態檔根物件非 JSON 物件（{type(state).__name__}）')
+    # intent 鍵僅供 save_state 合併時一次性消費、絕不落盤；檔內殘留
+    # （手工植入／舊快照）載入時剔除，避免全快照 save_state 誤消費
+    state.pop('_partial_failure_streak_absolute', None)
+    state.pop('_partial_failure_alert_absolute', None)
+    return state
 
 
 def save_state(state):
@@ -577,6 +638,14 @@ def save_state(state):
     def _merge(current):
         if not isinstance(state, dict):
             return state
+        try:
+            _merge_now = float(time.time())
+        except Exception:
+            _merge_now = None
+        if _merge_now is not None and not math.isfinite(_merge_now):
+            _merge_now = None
+        if _active_cooldown_state_unverifiable(current, _merge_now):
+            raise ValueError('existing cooldown safety state is unverifiable')
         merged = {**current, **state}
         # notified 聯集合併：同鍵取兩側有效價格的 MIN（舊快照不得抬高已通知價格）；
         # 僅一側有效用該側、兩側皆無效捨棄該鍵。舊版無 '|' 的日期鍵為 legacy，
@@ -645,12 +714,7 @@ def save_state(state):
         # 贏家 paired → 兩鍵同步寫；贏家 legacy → 寫 until 並 pop issued（禁止
         # 與別側 issued 混搭）；無候選 → pop 兩鍵（自癒）。過期 pair/legacy 保留
         # （冷卻檢查以 now 比對後忽略），notified-only 存檔不吞盤上 pair。
-        try:
-            _now_rl = float(time.time())
-        except Exception:
-            _now_rl = None
-        if _now_rl is not None and not math.isfinite(_now_rl):
-            _now_rl = None
+        _now_rl = _merge_now
 
         def _rl_candidate(snapshot, _far_label):
             _until = _finite_epoch_number(snapshot.get('rate_limit_until'))
@@ -1661,17 +1725,16 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     date_range = [start_date + timedelta(days=x) for x in range(n_days)]
 
     # 跨輪限流冷卻：日期驗證已通過、且在任何網路查詢之前先查落盤冷卻；
-    # 冷卻中直接以 rc7 結束本輪、零查詢（不送通知、僅印剩餘秒數），
-    # 冷卻到期後忽略過期值照常查詢。配對（until, issued_at 皆有限且
-    # 期限符合版本上限）優先：now 早於 issued 視為壁鐘回撥，仍 rc7 且
-    # 絕不改狀態（避免把接近上限的合法冷卻誤判壞快照後查詢/於 merge pop）；
-    # 兩者皆有限但 duration 越界 → 壞快照警告後照常查詢（自癒留待 merge）；
-    # legacy（僅 until 有限）沿用既有 remaining>3600 判定（回撥殘餘限制見
-    # Phase 3 文件）。until 鍵缺失 → 照常查詢且不警告；鍵存在但型別/有限性無效
-    # → 僅印型別名稱一行警告（絕不印原值）後照常查詢。now 取不到（既有
-    # guarded 取樣）→ 無法判斷是否到期，停止查詢。
+    # 冷卻中直接以 rc7 結束本輪、零查詢（不送通知）。Active cooldown 欄位
+    # 必須可驗證：較長期限須有 rate_limit_extended=True 與完整合法 pair；
+    # 缺 marker/pair、欄位型別錯誤或任一安全狀態無法驗證時，保留原檔並停止
+    # 供人工修復。有限的已過期值不再構成安全阻擋，可照常查詢。
     try:
         _cooldown_state = load_state()
+    except StateFileUnverifiableError as e:
+        print(f"警告：狀態檔 {os.path.basename(STATE_FILE)} 無法驗證（{e.__class__.__name__}），請人工修復；本輪停止查詢")
+        _emit_stop_reason(STOP_REASON_RATE_LIMIT_COOLDOWN)
+        return [], EXIT_RATE_LIMITED_INCOMPLETE
     except OSError as e:
         print(f"警告：無法讀取狀態檔 {os.path.basename(STATE_FILE)}（{e.__class__.__name__}），無法驗證冷卻，本輪停止查詢")
         _emit_stop_reason(STOP_REASON_RATE_LIMIT_COOLDOWN)
@@ -1680,19 +1743,26 @@ def _run_scraper_core_body(start_date_str, end_date_str):
         print("查詢已停用，請先確認存取權限與服務方要求的冷卻期限，再停機解除 request_blocked。")
         _emit_stop_reason(STOP_REASON_RATE_LIMIT_COOLDOWN)
         return [], EXIT_RATE_LIMITED_INCOMPLETE
-    _rate_limit_until = _finite_epoch_number(_cooldown_state.get('rate_limit_until'))
-    _rate_limit_issued_at = _finite_epoch_number(_cooldown_state.get('rate_limit_issued_at'))
-    if 'rate_limit_until' in _cooldown_state and _rate_limit_until is None:
-        print(f"警告：狀態檔 rate_limit_until 型別無效（型別: {sanitize_truncated(_one_line(type(_cooldown_state.get('rate_limit_until')).__name__, 120), 120)}），視為無冷卻，本輪照常查詢")
-    if _rate_limit_until is not None:
+    _has_cooldown_fields = any(
+        key in _cooldown_state
+        for key in ('rate_limit_until', 'rate_limit_issued_at', 'rate_limit_extended'))
+    _now_for_cooldown = None
+    if _has_cooldown_fields:
         try:
             _now_for_cooldown = float(time.time())
         except Exception:
             _now_for_cooldown = None
         if _now_for_cooldown is None or not math.isfinite(_now_for_cooldown):
-            print("無法確認限流冷卻是否到期，本輪停止查詢")
+            print("無法確認限流冷卻狀態，本輪停止查詢")
             _emit_stop_reason(STOP_REASON_RATE_LIMIT_COOLDOWN)
             return [], EXIT_RATE_LIMITED_INCOMPLETE
+        if _active_cooldown_state_unverifiable(_cooldown_state, _now_for_cooldown):
+            print("警告：狀態檔限流冷卻標記或配對無法驗證，為避免提早重試請人工修復；本輪停止查詢")
+            _emit_stop_reason(STOP_REASON_RATE_LIMIT_COOLDOWN)
+            return [], EXIT_RATE_LIMITED_INCOMPLETE
+    _rate_limit_until = _finite_epoch_number(_cooldown_state.get('rate_limit_until'))
+    _rate_limit_issued_at = _finite_epoch_number(_cooldown_state.get('rate_limit_issued_at'))
+    if _rate_limit_until is not None:
         if _valid_cooldown_pair(_rate_limit_until, _rate_limit_issued_at, _cooldown_state):
             # pair 有效
             if _now_for_cooldown < _rate_limit_issued_at:

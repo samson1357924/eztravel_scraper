@@ -170,6 +170,16 @@ def test_cli_shares_lock_budget_cooldown(tmp_path, post, monkeypatch):
     monkeypatch.setenv("EZTRAVEL_DATA_DIR", str(tmp_path))
     cli = runpy.run_path(str(path))
     assert cli["STATE_FILE"] == str(tmp_path / STATE)
+    # The worker records False for a normal (non-extended) cooldown.
+    valid = cli["_active_cooldown_state_unverifiable"]
+    state = {
+        "rate_limit_until": 400,
+        "rate_limit_issued_at": 100,
+        "rate_limit_extended": False,
+    }
+    assert not valid(state, 399)
+    assert not valid(state, 401)
+    assert valid(dict(state, rate_limit_until=8000), 399)
     ledger = cli["_request_ledger_path"]()
     monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", 1)
     request_ledger.record_attempt(ledger)

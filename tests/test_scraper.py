@@ -6,6 +6,7 @@
 """
 import sys
 import os
+import builtins
 import json
 import stat
 import tempfile
@@ -16,6 +17,7 @@ import io
 import re
 import contextlib
 import copy
+import multiprocessing
 
 # Repository root
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -3921,42 +3923,349 @@ def test_query_one_resource_data_non_dict_is_failure():
     assert 'data' in err and '型別 str' in err
 
 
-def test_load_state_corrupt_and_non_dict_json_returns_empty():
-    # D：狀態檔為損毀 JSON 文字或非 dict JSON → load_state 回 {}；
-    # 損毀狀態下 run_scraper 仍須正常跑完（不崩潰）
+def test_load_state_rejects_corrupt_and_non_dict_json_but_keeps_valid_state_sanitizing():
+    # Existing malformed/non-object state is unverifiable, while valid snapshots still
+    # discard transient intent keys as before.
     real_state = scraper.STATE_FILE
-    real_query = scraper.query_one_resource
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     try:
         scraper.STATE_FILE = state_path
-        with open(state_path, 'w', encoding='utf-8') as f:
-            f.write('{not valid json')
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            assert scraper.load_state() == {}
-        assert '讀取失敗' in buf.getvalue()
-        assert 'state.json' in buf.getvalue()
-        assert state_path not in buf.getvalue()
-        with open(state_path, 'w', encoding='utf-8') as f:
-            f.write('[1,2]')
-        assert scraper.load_state() == {}
+        for content in ('{not valid json', '[1,2]'):
+            with open(state_path, 'w', encoding='utf-8') as f:
+                f.write(content)
+            try:
+                scraper.load_state()
+                raise AssertionError('existing invalid state must not be reset')
+            except scraper.StateFileUnverifiableError:
+                pass
         # 檔內殘留 intent 鍵（手工植入／舊快照）載入時剔除，其餘欄位保留
         with open(state_path, 'w', encoding='utf-8') as f:
             json.dump({'partial_failure_streak': 2,
-                       '_partial_failure_streak_absolute': 999,
-                       '_partial_failure_alert_absolute': 1234567890}, f)
+                        '_partial_failure_streak_absolute': 999,
+                        '_partial_failure_alert_absolute': 1234567890}, f)
         assert scraper.load_state() == {'partial_failure_streak': 2}
-        # 損毀狀態下 run_scraper 照常進行（價高於門檻、不通知；只驗流程不崩潰）
-        with open(state_path, 'w', encoding='utf-8') as f:
-            f.write('{corrupt again')
-        scraper.query_one_resource = lambda date, rt: (True, 9999.0, None)
-        with contextlib.redirect_stdout(io.StringIO()):
-            result, _code = scraper.run_scraper(FUTURE, FUTURE)
-        assert result == []
     finally:
         scraper.STATE_FILE = real_state
-        scraper.query_one_resource = real_query
+
+
+def test_missing_state_file_allows_first_run_initialization():
+    real_state = scraper.STATE_FILE
+    tmpdir = tempfile.mkdtemp()
+    state_path = os.path.join(tmpdir, 'state.json')
+    try:
+        scraper.STATE_FILE = state_path
+        assert scraper.load_state() == {}
+        assert not os.path.exists(state_path)
+        assert scraper.save_state({'version': 2}) is True
+        with open(state_path, 'r', encoding='utf-8') as f:
+            assert json.load(f) == {'version': 2}
+    finally:
+        scraper.STATE_FILE = real_state
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_existing_dangling_state_symlink_is_not_first_run_or_replaced():
+    now = 1_700_000_000.0
+    tmpdir = tempfile.mkdtemp()
+    state_path = os.path.join(tmpdir, 'state.json')
+    try:
+        os.symlink(os.path.join(tmpdir, 'missing-target'), state_path)
+        stderr = []
+        code, _sends, queries, _state = _main_exit_case(
+            (True, 9999.0, None), True, fixed_time=now,
+            shared_state_path=state_path, stderr_out=stderr)
+        assert code == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+        assert queries == []
+        assert stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
+        assert os.path.islink(state_path)
+        assert not os.path.exists(os.path.join(tmpdir, 'missing-target'))
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_existing_regular_state_symlink_stops_without_following_or_mutating_target():
+    now = 1_700_000_000.0
+    tmpdir = tempfile.mkdtemp()
+    state_path = os.path.join(tmpdir, 'state.json')
+    target_path = os.path.join(tmpdir, 'target.json')
+    raw = b'{}'
+    try:
+        with open(target_path, 'wb') as f:
+            f.write(raw)
+        os.symlink(target_path, state_path)
+        snapshots, stderr = [], []
+        code, _sends, queries, _state = _main_exit_case(
+            (True, 9999.0, None), True, fixed_time=now,
+            shared_state_path=state_path, state_snapshot_out=snapshots,
+            stderr_out=stderr)
+        assert code == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+        assert queries == []
+        assert stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
+        assert os.path.islink(state_path)
+        assert snapshots[0]['raw'] == snapshots[0]['initial_raw']
+        with open(target_path, 'rb') as f:
+            assert f.read() == raw
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def _load_scraper_state_in_child(path, result_pipe):
+    try:
+        scraper.STATE_FILE = path
+        scraper.load_state()
+    except BaseException as exc:
+        result_pipe.send(('error', type(exc).__name__))
+    else:
+        result_pipe.send(('loaded', None))
+    finally:
+        result_pipe.close()
+
+
+def test_fifo_state_preflight_fails_without_blocking():
+    if not hasattr(os, 'mkfifo'):
+        return
+    tmpdir = tempfile.mkdtemp()
+    state_path = os.path.join(tmpdir, 'state.fifo')
+    process = None
+    recv_pipe = send_pipe = None
+    try:
+        os.mkfifo(state_path)
+        ctx = multiprocessing.get_context('fork')
+        recv_pipe, send_pipe = ctx.Pipe(duplex=False)
+        process = ctx.Process(target=_load_scraper_state_in_child,
+                              args=(state_path, send_pipe))
+        process.start()
+        send_pipe.close()
+        send_pipe = None
+        process.join(timeout=2)
+        assert not process.is_alive(), 'state preflight blocked opening a FIFO'
+        assert recv_pipe.poll(), 'state preflight exited without reporting its result'
+        outcome, detail = recv_pipe.recv()
+        assert outcome == 'error', (outcome, detail)
+        assert detail == 'StateFileUnverifiableError'
+        assert os.path.exists(state_path) and stat.S_ISFIFO(os.stat(state_path).st_mode)
+    finally:
+        if process is not None and process.is_alive():
+            process.terminate()
+            process.join(timeout=2)
+        if recv_pipe is not None:
+            recv_pipe.close()
+        if send_pipe is not None:
+            send_pipe.close()
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_existing_malformed_or_non_object_state_stops_before_queries_and_preserves_bytes():
+    now = 1_700_000_000.0
+    for raw in (b'{not valid json', b'[1, 2]'):
+        tmpdir = tempfile.mkdtemp()
+        state_path = os.path.join(tmpdir, 'state.json')
+        try:
+            with open(state_path, 'wb') as f:
+                f.write(raw)
+            snapshots, stderr = [], []
+            code, _sends, queries, _state = _main_exit_case(
+                (True, 9999.0, None), True, fixed_time=now,
+                shared_state_path=state_path, state_snapshot_out=snapshots,
+                stderr_out=stderr)
+            assert code == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+            assert queries == []
+            assert stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
+            assert snapshots[0]['initial_raw'].encode() == raw
+            assert snapshots[0]['raw'].encode() == raw
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_existing_unreadable_state_stops_before_queries_and_preserves_bytes():
+    real_open = builtins.open
+    now = 1_700_000_000.0
+    tmpdir = tempfile.mkdtemp()
+    state_path = os.path.join(tmpdir, 'state.json')
+    raw = b'{"request_blocked":"http_403"}'
+    try:
+        with real_open(state_path, 'wb') as f:
+            f.write(raw)
+        reads = {'count': 0}
+
+        def unreadable_open(path, *args, **kwargs):
+            if os.fspath(path) == state_path:
+                reads['count'] += 1
+                if reads['count'] > 1:
+                    raise PermissionError('simulated unreadable state')
+            return real_open(path, *args, **kwargs)
+
+        builtins.open = unreadable_open
+        try:
+            stderr = []
+            code, _sends, queries, _state = _main_exit_case(
+                (True, 9999.0, None), True, fixed_time=now,
+                shared_state_path=state_path, stderr_out=stderr)
+        finally:
+            builtins.open = real_open
+
+        assert code == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+        assert queries == []
+        assert stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
+        with real_open(state_path, 'rb') as f:
+            assert f.read() == raw
+    finally:
+        builtins.open = real_open
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_active_extended_cooldown_requires_consistent_marker_and_pair():
+    now = 1_700_000_000.0
+    invalid_states = (
+        # Marker missing, malformed, or false while pair duration requires extended mode.
+        {'rate_limit_until': now + 7200, 'rate_limit_issued_at': now},
+        {'rate_limit_until': now + 7200, 'rate_limit_issued_at': now,
+         'rate_limit_extended': 'true'},
+        {'rate_limit_until': now + 7200, 'rate_limit_issued_at': now,
+         'rate_limit_extended': False},
+        # Extended marker without a complete deadline pair must not be reinterpreted as legacy.
+        {'rate_limit_until': now + 7200, 'rate_limit_extended': True},
+        {'rate_limit_extended': True},
+        # A complete pair can still be contradictory or exceed the supported maximum.
+        {'rate_limit_until': now + 3600, 'rate_limit_issued_at': now + 7200,
+         'rate_limit_extended': True},
+        {'rate_limit_until': now + scraper.RATE_LIMIT_MAX_COOLDOWN_SECONDS + 1,
+         'rate_limit_issued_at': now, 'rate_limit_extended': True},
+    )
+    for seed in invalid_states:
+        tmpdir = tempfile.mkdtemp()
+        state_path = os.path.join(tmpdir, 'state.json')
+        try:
+            snapshots, stderr = [], []
+            code, _sends, queries, _state = _main_exit_case(
+                (True, 9999.0, None), True, fixed_time=now, seed_state=seed,
+                shared_state_path=state_path, state_snapshot_out=snapshots,
+                stderr_out=stderr)
+            assert code == scraper.EXIT_RATE_LIMITED_INCOMPLETE, seed
+            assert queries == [], seed
+            assert stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
+            assert snapshots[0]['raw'] == snapshots[0]['initial_raw'], seed
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_expired_contradictory_cooldown_pairs_stop_and_preserve_original_bytes():
+    now = 1_700_000_000.0
+    invalid_states = (
+        {'rate_limit_until': now - 100, 'rate_limit_issued_at': now,
+         'rate_limit_extended': True},
+        {'rate_limit_until': now - 100,
+         'rate_limit_issued_at': now - 100 - scraper.RATE_LIMIT_MAX_COOLDOWN_SECONDS - 1,
+         'rate_limit_extended': True},
+        {'rate_limit_until': now - 100, 'rate_limit_issued_at': now - 50,
+         'rate_limit_extended': True},
+    )
+    for seed in invalid_states:
+        tmpdir = tempfile.mkdtemp()
+        state_path = os.path.join(tmpdir, 'state.json')
+        raw = json.dumps(seed, separators=(',', ':')).encode('utf-8')
+        try:
+            with open(state_path, 'wb') as f:
+                f.write(raw)
+            snapshots, stderr = [], []
+            code, _sends, queries, _state = _main_exit_case(
+                (True, 9999.0, None), True, fixed_time=now,
+                shared_state_path=state_path, state_snapshot_out=snapshots,
+                stderr_out=stderr)
+            assert code == scraper.EXIT_RATE_LIMITED_INCOMPLETE, seed
+            assert queries == [], seed
+            assert stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
+            assert snapshots[0]['raw'].encode('utf-8') == raw, seed
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_duplicate_cooldown_json_stops_before_queries_and_preserves_bytes():
+    now = 1_700_000_000.0
+    tmpdir = tempfile.mkdtemp()
+    state_path = os.path.join(tmpdir, 'state.json')
+    raw = (f'{{"rate_limit_until":{now + 300},"rate_limit_until":{now - 100}}}'
+           .encode('ascii'))
+    try:
+        with open(state_path, 'wb') as f:
+            f.write(raw)
+        snapshots, stderr = [], []
+        code, _sends, queries, _state = _main_exit_case(
+            (True, 9999.0, None), True, fixed_time=now,
+            shared_state_path=state_path, state_snapshot_out=snapshots,
+            stderr_out=stderr)
+        assert code == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+        assert queries == []
+        assert stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
+        assert snapshots[0]['raw'].encode('ascii') == raw
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_save_state_refuses_to_merge_over_active_inconsistent_cooldown():
+    now = 1_700_000_000.0
+    real_state, real_time = scraper.STATE_FILE, scraper.time
+    tmpdir = tempfile.mkdtemp()
+    state_path = os.path.join(tmpdir, 'state.json')
+    raw = json.dumps({'rate_limit_until': now + 7200,
+                      'rate_limit_issued_at': now}).encode()
+    try:
+        scraper.STATE_FILE = state_path
+        scraper.time = types.SimpleNamespace(time=lambda: now, sleep=lambda _seconds: None)
+        for original in (raw, b'{broken json', b'[1, 2]'):
+            with open(state_path, 'wb') as f:
+                f.write(original)
+            assert scraper.save_state(
+                {'notified': {scraper.dedup_key(FUTURE): 3000}}) is False
+            with open(state_path, 'rb') as f:
+                assert f.read() == original
+    finally:
+        scraper.STATE_FILE, scraper.time = real_state, real_time
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_save_state_refuses_to_erase_expired_contradictory_cooldown_pair():
+    now = 1_700_000_000.0
+    real_state, real_time = scraper.STATE_FILE, scraper.time
+    tmpdir = tempfile.mkdtemp()
+    state_path = os.path.join(tmpdir, 'state.json')
+    raw = (f'{{"rate_limit_until":{now - 100},"rate_limit_issued_at":{now},'
+           '"rate_limit_extended":true}').encode('ascii')
+    try:
+        with open(state_path, 'wb') as f:
+            f.write(raw)
+        scraper.STATE_FILE = state_path
+        scraper.time = types.SimpleNamespace(time=lambda: now, sleep=lambda _seconds: None)
+        assert scraper.save_state(
+            {'notified': {scraper.dedup_key(FUTURE): 3000}}) is False
+        with open(state_path, 'rb') as f:
+            assert f.read() == raw
+    finally:
+        scraper.STATE_FILE, scraper.time = real_state, real_time
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_removing_request_blocked_keeps_positive_retry_after_cooldown_until_expiry():
+    now = 1_700_000_000.0
+    blocked = _main_http_case({'Retry-After': '7200'}, fixed_time=now,
+                              status_code=403, suppress_failure_alert=False)
+    state = dict(blocked['first_state'])
+    assert state['request_blocked'] == 'http_403'
+    assert state['rate_limit_until'] == now + 7200
+    assert state['rate_limit_issued_at'] == now
+    assert state['rate_limit_extended'] is True
+
+    del state['request_blocked']  # operator removes only the manual block marker
+    code, sends, queries, _ = _main_exit_case(
+        (True, 9999.0, None), True, fixed_time=now + 7199, seed_state=state)
+    assert (code, sends, queries) == (scraper.EXIT_RATE_LIMITED_INCOMPLETE, [], [])
+
+    code, sends, queries, _ = _main_exit_case(
+        (True, 9999.0, None), True, fixed_time=now + 7200, seed_state=state)
+    assert code == scraper.EXIT_OK
+    assert sends == []
+    assert len(queries) == 2
 
 
 def test_save_state_write_failure_warns_sanitized():
@@ -8667,19 +8976,20 @@ def test_rate_limit_cooldown_expired_allows_queries():
     assert _state.get('rate_limit_until') == _fixed - 10
 
 
-def test_rate_limit_cooldown_far_future_invalid_allows_queries():
-    # B1(d2)：rate_limit_until 為遠期未來時間戳（now+10**9，距今遠超冷卻上限）
-    # → 視為壞快照失效：印一行警告後照常查詢（2 次，1 天 × 2 來源）、exit 0，不 rc7 鎖死
+def test_rate_limit_cooldown_far_future_unverifiable_stops_queries():
+    # An until-only active deadline beyond the legacy limit may have lost an extended
+    # marker/pair, so it must stop for operator repair instead of being self-healed.
     import time as _time_mod
     _fixed = _time_mod.time()
-    _stdout = []
+    _stderr = []
     _code, _sends, _queries, _state = _main_exit_case(
         (True, 9999.0, None), True, fixed_time=_fixed,
-        seed_state={'rate_limit_until': _fixed + 10**9}, stdout_out=_stdout)
-    assert _code == 0
+        seed_state={'rate_limit_until': _fixed + 10**9}, stderr_out=_stderr)
+    assert _code == scraper.EXIT_RATE_LIMITED_INCOMPLETE
     assert _sends == []
-    assert len(_queries) == 2
-    assert 'rate_limit_until' in _stdout[0] and '警告' in _stdout[0], _stdout
+    assert _queries == []
+    assert _state['rate_limit_until'] == _fixed + 10**9
+    assert _stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
     # B1(d2) 邊界釘選（併入本函式，維持總數）：恰 3600 秒仍有效 → exit 7、零查詢、零通知；
     # fixed_time 凍結時鐘使剩餘恰為 3600（`>` 誤改 `>=` 時本段應變紅：會誤判過遠而照常查詢）。
     assert scraper.LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS == 3600
@@ -8690,33 +9000,32 @@ def test_rate_limit_cooldown_far_future_invalid_allows_queries():
     assert _code == 7 == scraper.EXIT_RATE_LIMITED_INCOMPLETE
     assert _queries == []
     assert _sends == []
-    # B1(d2) 邊界釘選：3601 秒失效（越界第一秒）→ 印警告、照常查詢 2 次、exit 0
-    _stdout3601 = []
+    # 3601 seconds without an extended pair is unverifiable, not a safe legacy expiry.
+    _stderr3601 = []
     _code, _sends, _queries, _state = _main_exit_case(
         (True, 9999.0, None), True, fixed_time=_fixed,
-        seed_state={'rate_limit_until': _fixed + 3601}, stdout_out=_stdout3601)
-    assert _code == 0
+        seed_state={'rate_limit_until': _fixed + 3601}, stderr_out=_stderr3601)
+    assert _code == scraper.EXIT_RATE_LIMITED_INCOMPLETE
     assert _sends == []
-    assert len(_queries) == 2
-    assert 'rate_limit_until' in _stdout3601[0] and '警告' in _stdout3601[0], _stdout3601
+    assert _queries == []
+    assert _stderr3601 == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
 
 
-def test_rate_limit_cooldown_far_future_bad_snapshot_merge_does_not_swallow_new_cooldown():
-    # 複審迴歸：狀態檔種入遠期壞快照（now+10**9）後，第一輪檢查處雖視為無效照常查詢，
-    # 命中 429 Retry-After: 120 落盤新冷卻時，save_state merge 不得以 max 保留遠期原值
-    # 吞噬新值（now+120）；第二輪須在新冷卻內零查詢 exit 7。
+def test_rate_limit_cooldown_far_future_state_refuses_queries_and_merge():
+    # A far-future until-only state is not safely repairable by a regular merge:
+    # refuse the run and preserve the possible active cooldown for operator repair.
     import time as _time_mod
     _tmpdir = tempfile.mkdtemp()
     _state_path = os.path.join(_tmpdir, 'state.json')
     _fixed = _time_mod.time()
-    _stop = scraper._RateLimitedError(
-        'HTTP 429 限流/拒絕停止（Retry-After: 120，片段: limited）', 429, '120')
+    _stderr = []
     _code1, _sends1, _queries1, _state1 = _main_exit_case(
-        [_stop], True, fixed_time=_fixed, shared_state_path=_state_path,
-        seed_state={'rate_limit_until': _fixed + 10**9})
-    assert len(_queries1) == 1, _queries1
-    assert 'rate_limit_until' in _state1, _state1
-    assert abs(_state1['rate_limit_until'] - (_fixed + 120)) < 5, _state1
+        [(True, 9999.0, None)], True, fixed_time=_fixed, shared_state_path=_state_path,
+        seed_state={'rate_limit_until': _fixed + 10**9}, stderr_out=_stderr)
+    assert _code1 == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+    assert _queries1 == []
+    assert _state1['rate_limit_until'] == _fixed + 10**9
+    assert _stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
     _code2, _sends2, _queries2, _state2 = _main_exit_case(
         [(True, 9999.0, None)], True, fixed_time=_fixed,
         shared_state_path=_state_path)
@@ -8763,31 +9072,16 @@ def test_rate_limit_cooldown_merge_not_lost_by_notified_update():
         with open(_state_path, 'r', encoding='utf-8') as _f:
             _merged = json.load(_f)
         assert _merged.get('rate_limit_until') == _until + 100
-        # 兩側皆無效時 pop 掉該欄位（自癒）：檔內壞值 + 存檔壞值（bool 不算有效）
-        with open(_state_path, 'w', encoding='utf-8') as _f:
-            json.dump({'rate_limit_until': 'bogus'}, _f)
-        assert scraper.save_state({'rate_limit_until': True}) is True
-        with open(_state_path, 'r', encoding='utf-8') as _f:
-            _merged = json.load(_f)
-        assert 'rate_limit_until' not in _merged, _merged
-        # notified-only 更新（存檔側無此鍵）遇檔內壞值亦自癒 pop
-        with open(_state_path, 'w', encoding='utf-8') as _f:
-            json.dump({'rate_limit_until': 'bogus'}, _f)
-        assert scraper.save_state({'version': 2, 'notified': {scraper.dedup_key(FUTURE): 3999.0}}) is True
-        with open(_state_path, 'r', encoding='utf-8') as _f:
-            _merged = json.load(_f)
-        assert 'rate_limit_until' not in _merged, _merged
-        # 僅一側有效沿用現行修復語意：檔內無效、存檔有效用該側；反之保留有效側
-        with open(_state_path, 'w', encoding='utf-8') as _f:
-            json.dump({'rate_limit_until': 'bogus'}, _f)
-        assert scraper.save_state({'rate_limit_until': _until}) is True
-        with open(_state_path, 'r', encoding='utf-8') as _f:
-            _merged = json.load(_f)
-        assert _merged.get('rate_limit_until') == _until, _merged
-        assert scraper.save_state({'rate_limit_until': 'bogus'}) is True
-        with open(_state_path, 'r', encoding='utf-8') as _f:
-            _merged = json.load(_f)
-        assert _merged.get('rate_limit_until') == _until, _merged
+        # Invalid active safety fields may not be self-healed by a locked merge.
+        for _bad_state in ({'rate_limit_until': 'bogus'},
+                           {'rate_limit_until': _fixed + 3601}):
+            with open(_state_path, 'w', encoding='utf-8') as _f:
+                json.dump(_bad_state, _f)
+            with open(_state_path, 'rb') as _f:
+                _before = _f.read()
+            assert scraper.save_state({'version': 2, 'notified': {scraper.dedup_key(FUTURE): 3999.0}}) is False
+            with open(_state_path, 'rb') as _f:
+                assert _f.read() == _before
         # 邊界釘選（併入本函式，維持總數）：merge 兩側過濾／恰上限／兩側皆逾限 pop。
         # 直呼 save_state 路徑，並同步 patch scraper.time 為固定時鐘，避免真實時鐘
         # epsilon 使恰 3600 邊界漂移（`>` 誤改 `>=` 時 (d) 應變紅）。
@@ -8797,13 +9091,14 @@ def test_rate_limit_cooldown_merge_not_lost_by_notified_update():
         scraper.time = types.SimpleNamespace(
             sleep=lambda s: None, time=lambda: _fixed_merge)
         try:
-            # (a) 磁碟側遠期逾限 + 存檔側合法 now+120 → 結果合法值、不被遠期 max 吞噬
+            # (a) 磁碟側遠期 until-only 可能是遺失 marker/pair，merge 必須拒絕且保留原檔。
             with open(_state_path, 'w', encoding='utf-8') as _f:
                 json.dump({'rate_limit_until': _fixed_merge + 10**9}, _f)
-            assert scraper.save_state({'rate_limit_until': _fixed_merge + 120}) is True
-            with open(_state_path, 'r', encoding='utf-8') as _f:
-                _merged = json.load(_f)
-            assert _merged.get('rate_limit_until') == _fixed_merge + 120, _merged
+            with open(_state_path, 'rb') as _f:
+                _before = _f.read()
+            assert scraper.save_state({'rate_limit_until': _fixed_merge + 120}) is False
+            with open(_state_path, 'rb') as _f:
+                assert _f.read() == _before
             # (b) 存檔側遠期逾限 + 磁碟側合法 → 合法值（存檔側壞快照被過濾、不覆蓋）
             with open(_state_path, 'w', encoding='utf-8') as _f:
                 json.dump({'rate_limit_until': _fixed_merge + 120}, _f)
@@ -8811,13 +9106,13 @@ def test_rate_limit_cooldown_merge_not_lost_by_notified_update():
             with open(_state_path, 'r', encoding='utf-8') as _f:
                 _merged = json.load(_f)
             assert _merged.get('rate_limit_until') == _fixed_merge + 120, _merged
-            # (c) 兩側皆逾限 → 欄位 pop/absent（磁碟側 3601 越界第一秒、存檔側遠期）
+            # (c) 已到期的 legacy deadline is safe; the incoming far-future candidate is ignored.
             with open(_state_path, 'w', encoding='utf-8') as _f:
-                json.dump({'rate_limit_until': _fixed_merge + 3601}, _f)
+                json.dump({'rate_limit_until': _fixed_merge - 1}, _f)
             assert scraper.save_state({'rate_limit_until': _fixed_merge + 10**9}) is True
             with open(_state_path, 'r', encoding='utf-8') as _f:
                 _merged = json.load(_f)
-            assert 'rate_limit_until' not in _merged, _merged
+            assert _merged.get('rate_limit_until') == _fixed_merge - 1, _merged
             # (d) 恰 3600 一側不被過濾、與合法值取 max → 3600（磁碟側恰上限）
             with open(_state_path, 'w', encoding='utf-8') as _f:
                 json.dump({'rate_limit_until': _fixed_merge + 3600}, _f)
@@ -9778,27 +10073,32 @@ def test_rate_limit_pair_cooldown_check_rollback_expiry_invalid_legacy():
     assert _code == 0
     assert len(_queries) == 2
     assert _sends == []
-    # 無效 pair（duration>3600 與 duration<0）：警告後照常查詢（自癒留待 merge）。
-    for _seed in (
-            {'rate_limit_until': _t + 10**6, 'rate_limit_issued_at': _t},
-            {'rate_limit_until': _t - 100, 'rate_limit_issued_at': _t}):
-        _stdout = []
-        _code, _sends, _queries, _state = _main_exit_case(
-            _ok, True, fixed_time=_t, seed_state=_seed, stdout_out=_stdout)
-        assert _code == 0, _seed
-        assert len(_queries) == 2, _seed
-        assert _sends == [], _seed
-        assert '警告' in _stdout[0] and 'rate_limit_until' in _stdout[0], (_seed, _stdout)
-    # legacy 殘餘釘測：僅 until 無 issued、now=T-60（remaining=3660）→ 照常查詢
-    # （既有 remaining>3600 判定；此為已文件化之殘餘限制停留點，非本階段修復目標）。
-    _stdout = []
+    # Active duration>3600 without the extended marker is unverifiable and stops;
+    # a consistent, expired legacy pair remains safe to query.
+    _snapshot, _stderr = [], []
+    _code, _sends, _queries, _state = _main_exit_case(
+        _ok, True, fixed_time=_t,
+        seed_state={'rate_limit_until': _t + 10**6, 'rate_limit_issued_at': _t},
+        state_snapshot_out=_snapshot, stderr_out=_stderr)
+    assert _code == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+    assert _queries == [] and _sends == []
+    assert _snapshot[0]['raw'] == _snapshot[0]['initial_raw']
+    assert _stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
+    _code, _sends, _queries, _state = _main_exit_case(
+        _ok, True, fixed_time=_t,
+        seed_state={'rate_limit_until': _t - 100, 'rate_limit_issued_at': _t - 200})
+    assert _code == 0 and len(_queries) == 2 and _sends == []
+    # Until-only data over 3600 seconds may have lost its marker/pair; it cannot fall back
+    # to legacy interpretation while the deadline may still be active.
+    _snapshot, _stderr = [], []
     _code, _sends, _queries, _state = _main_exit_case(
         _ok, True, fixed_time=_t - 60,
-        seed_state={'rate_limit_until': _t + 3600}, stdout_out=_stdout)
-    assert _code == 0
-    assert len(_queries) == 2
-    assert _sends == []
-    assert '警告' in _stdout[0] and 'rate_limit_until' in _stdout[0], _stdout
+        seed_state={'rate_limit_until': _t + 3600}, state_snapshot_out=_snapshot,
+        stderr_out=_stderr)
+    assert _code == scraper.EXIT_RATE_LIMITED_INCOMPLETE
+    assert _queries == [] and _sends == []
+    assert _snapshot[0]['raw'] == _snapshot[0]['initial_raw']
+    assert _stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
 
 
 def test_save_state_rate_limit_pair_merge():
@@ -9860,46 +10160,40 @@ def test_save_state_rate_limit_pair_merge():
         _merged = _save({'rate_limit_until': _t + 300, 'rate_limit_issued_at': _t + 100})
         assert _merged['rate_limit_until'] == _t + 300, _merged
         assert _merged['rate_limit_issued_at'] == _t + 100, _merged
-        # 雙側皆無效 pair：無候選，兩鍵皆 pop。
-        _write({'rate_limit_until': _t + 10000, 'rate_limit_issued_at': _t})
-        _merged = _save({'rate_limit_until': _t - 100, 'rate_limit_issued_at': _t})
-        assert 'rate_limit_until' not in _merged, _merged
-        assert 'rate_limit_issued_at' not in _merged, _merged
+        # 合法但已到期的 pair 保留；矛盾的過期 pair 則由專用測試釘選為 fail-closed。
+        _write({'rate_limit_until': _t - 100, 'rate_limit_issued_at': _t - 200})
+        _merged = _save({'rate_limit_until': _t - 100, 'rate_limit_issued_at': _t - 200})
+        assert _merged['rate_limit_until'] == _t - 100, _merged
+        assert _merged['rate_limit_issued_at'] == _t - 200, _merged
     finally:
         scraper.STATE_FILE = _real_state
         scraper.time = _real_time
         shutil.rmtree(_tmpdir, ignore_errors=True)
 
 
-def test_rate_limit_invalid_until_types_warn_and_proceed():
-    # Phase 3 冷卻檢查端：rate_limit_until 鍵存在但型別/有限性無效時，僅印型別名稱
-    # 一行警告（絕不印原值）並照常查詢；鍵缺失不警告；有限的 -5/0 為到期值亦不警告。
+def test_rate_limit_invalid_until_types_fail_closed_without_revealing_values():
+    # Invalid/unknown deadlines cannot prove cooldown expiry; stop and preserve source bytes.
     _t = 1_700_000_000.0
     _ok_empty = (True, None, None)
-    _invalid_cases = [
-        ('bogus_secretmarker', 'str'),
-        (str(int(_t + 600)), 'str'),
-        (True, 'bool'),
-        (None, 'NoneType'),
-        ([1], 'list'),
-        ({'x': 1}, 'dict'),
-        (float('inf'), 'float'),
-        (float('nan'), 'float'),
-        (10**400, 'int'),
+    _invalid_values = [
+        'bogus_secretmarker', str(int(_t + 600)), True, None, [1], {'x': 1},
+        float('inf'), float('nan'), 10**400,
     ]
-    for _seed_value, _type_name in _invalid_cases:
+    for _seed_value in _invalid_values:
         _stdout = []
+        _stderr, _snapshot = [], []
         _code, _sends, _queries, _state = _main_exit_case(
             _ok_empty, True, fixed_time=_t,
-            seed_state={'rate_limit_until': _seed_value}, stdout_out=_stdout)
-        assert _code == 0, (_seed_value, _stdout)
-        assert len(_queries) == 2, (_seed_value, _stdout)
+            seed_state={'rate_limit_until': _seed_value}, stdout_out=_stdout,
+            stderr_out=_stderr, state_snapshot_out=_snapshot)
+        assert _code == scraper.EXIT_RATE_LIMITED_INCOMPLETE, (_seed_value, _stdout)
+        assert _queries == [], (_seed_value, _stdout)
         assert _sends == [], _seed_value
-        assert 'rate_limit_until 型別無效' in _stdout[0], (_seed_value, _stdout)
-        assert f'型別: {_type_name}' in _stdout[0], (_seed_value, _stdout)
+        assert '無法驗證' in _stdout[0], (_seed_value, _stdout)
         assert 'secretmarker' not in _stdout[0], _stdout
-    # 有限 -5/0（已到期數值）與缺鍵皆無型別警告且照常查詢；數字字串原值不洩漏已由
-    # 上列 bogus marker 驗證（警告僅含型別名 str）。
+        assert _snapshot[0]['raw'] == _snapshot[0]['initial_raw']
+        assert _stderr == [scraper.STOP_REASON_PREFIX + scraper.STOP_REASON_RATE_LIMIT_COOLDOWN + '\n']
+    # Finite expired deadlines and no cooldown fields remain safe to query.
     for _seed in ({'rate_limit_until': -5}, {'rate_limit_until': 0}, {}):
         _stdout = []
         _code, _sends, _queries, _state = _main_exit_case(

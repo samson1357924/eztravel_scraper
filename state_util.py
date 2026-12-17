@@ -14,8 +14,9 @@ run_schedule），與 sanitize_util 相同的理由：scheduler 必須能在 con
   臨時檔（O_EXCL、0600），寫入後 flush + fsync、close，再 os.replace
   原子換名。臨時名不可預測，故預先植入 ``<path>.tmp`` 的 symlink 無法
   被跟隨截斷（舊寫法的 F7 攻擊）；0600 由 mkstemp 保證、replace 後保留。
-- update_state(path, mutator)：在鎖內重讀目前狀態（缺檔／損毀／非 dict
-  時視為 {}，與既有 loader 一致）、讓 mutator（收 dict 副本、必須回傳
+- update_state(path, mutator)：在鎖內重讀目前狀態（預設沿用舊容錯：缺檔／
+  損毀／非 dict 視為 {}；scraper 以 fail_on_io_error=True 時，僅缺檔視為 {}，
+  現存檔案不可讀、JSON 損毀或根物件非 dict 皆上拋）、讓 mutator（收 dict 副本、必須回傳
   完整的新 dict，不得回傳 None）依最新內容計算新狀態，最後原子寫回並
   回傳新狀態。因為在鎖內才讀，mutator 永遠看到最新資料，舊快照蓋掉
   新資料的競態（C5）不再發生。
@@ -27,7 +28,8 @@ run_schedule），與 sanitize_util 相同的理由：scheduler 必須能在 con
   深度掃描攔截、寫入期由 _validate_strict_json_value 驗證 mutator
   結果），任一不符皆 raise ValueError 且不寫入。供人工停機維護
   （如刪單一去重鍵）使用，避免讀取失敗被誤寫成空狀態；一般運行時
-  路徑使用 update_state，scraper 以 fail_on_io_error=True 保護非缺檔讀取錯誤。
+  路徑使用 update_state，scraper 以 fail_on_io_error=True 防止安全狀態讀取
+  不完整時被誤當空物件覆寫；scheduler 的獨立通知時間戳沿用預設舊式自癒。
 - backup_state(path)：在同目錄以 mkstemp（O_EXCL、隨機後綴）建立不覆寫
   任何既有檔的備份，回傳備份路徑。複製原始位元組（不驗 JSON 語意），
   出生即 0600；任一步失敗即清掉半成品並上拋（目錄 fsync 除外）。不自動清理舊備份。
@@ -44,6 +46,7 @@ import json
 from decimal import Decimal, InvalidOperation
 import math
 import os
+import stat
 import tempfile
 import time
 from contextlib import contextmanager
@@ -128,17 +131,75 @@ def atomic_write_json(path, data, *, indent=None):
         raise
 
 
-def _read_dict(path, *, fail_on_io_error=False):
-    """缺檔／內容損毀／非 dict 回 {}；fail_on_io_error 時其他 I/O 錯誤上拋。"""
+def _open_regular_state_file(path):
+    """Open a state path without following symlinks or blocking on special files."""
+    path = os.fspath(path)
+    path_stat = os.lstat(path)
+    if not stat.S_ISREG(path_stat.st_mode):
+        raise ValueError('狀態檔路徑必須是一般檔案')
+
+    nofollow = getattr(os, 'O_NOFOLLOW', 0)
+    flags = (os.O_RDONLY
+             | nofollow
+             | getattr(os, 'O_NONBLOCK', 0)
+             | getattr(os, 'O_CLOEXEC', 0)
+             | getattr(os, 'O_BINARY', 0))
+    fd = os.open(path, flags)
     try:
-        with open(path, 'r', encoding='utf-8') as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else {}
+        opened_stat = os.fstat(fd)
+        if not stat.S_ISREG(opened_stat.st_mode):
+            raise ValueError('狀態檔路徑必須是一般檔案')
+        if not nofollow:
+            # Retain symlink protection on platforms without O_NOFOLLOW: compare the
+            # opened inode with the path entry after opening, and reject any link/race.
+            current_stat = os.lstat(path)
+            if (not stat.S_ISREG(current_stat.st_mode)
+                    or (current_stat.st_dev, current_stat.st_ino)
+                    != (opened_stat.st_dev, opened_stat.st_ino)):
+                raise ValueError('狀態檔路徑無法安全驗證')
+        stream = os.fdopen(fd, 'r', encoding='utf-8')
+        fd = None
+        return stream
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_dict(path, *, fail_on_io_error=False):
+    """缺檔／壞內容依模式回 {}；嚴格模式拒絕現存檔案的讀取或驗證錯誤。"""
+    try:
+        stream = (_open_regular_state_file(path) if fail_on_io_error
+                  else open(path, 'r', encoding='utf-8'))
+        with stream as f:
+            if fail_on_io_error:
+                data = json.load(f, object_pairs_hook=_object_pairs_no_duplicates)
+            else:
+                data = json.load(f)
+        if isinstance(data, dict):
+            return data
+        if fail_on_io_error:
+            raise ValueError(f'狀態檔根物件必須為 JSON 物件（型別 {type(data).__name__}）')
+        return {}
     except OSError as exc:
-        if fail_on_io_error and exc.errno != errno.ENOENT:
+        if not fail_on_io_error:
+            return {}
+        if exc.errno == errno.ENOENT:
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                return {}
+            except OSError:
+                raise
+            raise ValueError('狀態檔路徑存在但無法讀取') from None
+        if fail_on_io_error:
             raise
         return {}
     except Exception:
+        if fail_on_io_error:
+            raise
         return {}
 
 
@@ -215,7 +276,7 @@ def _read_dict_strict(path, *, exact_decimal=False):
     攔截過深巢狀（解析期 RecursionError 亦轉譯為 ValueError）。
     與 _read_dict（容錯版）語意相反，exact_decimal 僅供唯讀匯入保留小數精度。
     """
-    with open(path, 'r', encoding='utf-8') as f:
+    with _open_regular_state_file(path) as f:
         try:
             data = json.load(f, object_pairs_hook=_object_pairs_no_duplicates,
                              parse_constant=_reject_json_constant,
@@ -234,8 +295,9 @@ def update_state(path, mutator, *, indent=None, fail_on_io_error=False):
     mutator 收到目前狀態的 dict 副本，必須回傳完整的新 dict（不可
     回傳 None；回傳 None 會寫出 JSON null）。因在鎖內重讀，mutator
     永遠看到最新內容，不會以舊快照覆蓋他人在等待期間寫入的值。
-    寫入失敗／開鎖失敗的例外往上拋；fail_on_io_error=True 時鎖內讀取的
-    非 ENOENT I/O 錯誤也上拋、不寫入。預設保留舊容錯行為。
+    寫入失敗／開鎖失敗的例外往上拋；預設保留舊式容錯，將讀取失敗／壞 JSON／
+    非 dict 根視為空狀態。fail_on_io_error=True 時只有真正缺檔可初始化為空；
+    現存狀態的讀取或驗證錯誤均上拋、不執行 mutator 或寫入。
     """
     with state_lock(path):
         current = _read_dict(path, fail_on_io_error=fail_on_io_error)
