@@ -31,7 +31,24 @@ def private_path(name: str) -> bool:
                 ".worker-alert.json",
             )
         )
-        or path.name == ".env"
+        or path.name.startswith((".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))
+        or path.name
+        in {".env", ".envrc", "secrets.json", "secrets.yaml", "secrets.yml"}
+        or any(
+            suffix in path.suffixes
+            for suffix in (
+                ".pem",
+                ".key",
+                ".p12",
+                ".pfx",
+                ".jks",
+                ".keystore",
+                ".ppk",
+                ".ovpn",
+                ".p8",
+                ".log",
+            )
+        )
         or any(
             path.match(pattern) for pattern in ("*.sqlite*", "*.db", "*.db-*", "*.db.*")
         )

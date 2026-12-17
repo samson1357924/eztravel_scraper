@@ -10,6 +10,7 @@ import secrets
 import socket
 import subprocess
 import time
+import sys
 
 
 RUNTIME_CHECK = """
@@ -107,6 +108,31 @@ def check_http(port, password, compose):
     before = heartbeat()
     # Recreate both processes and rerun migration against the same named volume.
     compose("down")
+    # The migration service has no network. Restore into a new private directory
+    # and verify the task without starting a worker against restored data.
+    compose(
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "migrate",
+        "python",
+        "-c",
+        """
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from backend.maintenance import backup_database, restore_database
+from backend.store import Store
+import sys
+with TemporaryDirectory(dir="/data") as tmp:
+    saved = Path(tmp) / "backup.sqlite"
+    restored = Path(tmp) / "monitor.sqlite3"
+    backup_database(Path("/data/monitor.sqlite3"), saved)
+    restore_database(saved, restored)
+    assert Store(restored).get_task(sys.argv[1])["spec"]["enabled"] is False
+""",
+        task["id"],
+    )
     start(compose)
     assert json.loads(request("/api/v1/session")) == session
     restored = json.loads(request(f"/api/v1/tasks/{task['id']}"))
@@ -139,6 +165,35 @@ def start(compose):
     assert other.returncode and "worker already running" in other.stderr, other.stderr
 
 
+def local_docker(env):
+    """Pin every command, including cleanup, to a local Unix socket."""
+    env = env.copy()
+    if env.get("DOCKER_CONTEXT") or not env.get("DOCKER_HOST"):
+        endpoint = subprocess.check_output(
+            ["docker", "context", "inspect", "--format", "{{.Endpoints.docker.Host}}"],
+            env=env,
+            text=True,
+            timeout=10,
+        ).strip()
+    else:
+        endpoint = env["DOCKER_HOST"]
+    if not endpoint.startswith("unix:///"):
+        raise RuntimeError("smoke requires a local Docker Unix socket")
+    env.pop("DOCKER_CONTEXT", None)
+    env["DOCKER_HOST"] = endpoint
+    if env.get("BUILDX_BUILDER") or env.get("BUILDKIT_HOST"):
+        raise RuntimeError("smoke does not support an external builder override")
+    version = subprocess.check_output(
+        ["docker", "version", "--format", "{{.Server.Version}}"],
+        env=env,
+        text=True,
+        timeout=10,
+    ).strip()
+    if not re.match(r"^[0-9]+[.]", version) or int(version.split(".")[0]) < 28:
+        raise RuntimeError("smoke requires Docker Engine 28 or newer")
+    return env
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -157,6 +212,7 @@ def main():
         for k, v in os.environ.items()
         if not k.startswith(("COMPOSE_", "MONITOR_", "EZTRAVEL_"))
     }
+    env = local_docker(env)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -193,6 +249,7 @@ def main():
     assert not volumes["data"].get("external") and not volumes["data"].get(
         "driver_opts"
     )
+    assert config["services"]["migrate"]["network_mode"] == "none"
     for name, service in config["services"].items():
         assert service["image"] == image
         mounts = service["volumes"]
@@ -230,9 +287,17 @@ def main():
         compose("logs", "--tail", "50", check=False)
         raise
     finally:
-        compose("down", "--volumes")
-        if not args.no_build:
-            subprocess.run(["docker", "image", "rm", image], check=True)
+        failed = sys.exc_info()[0] is not None
+        down = compose("down", "--volumes", check=False)
+        removed = (
+            None
+            if args.no_build
+            else subprocess.run(["docker", "image", "rm", image], env=env, check=False)
+        )
+        if down.returncode or (removed and removed.returncode):
+            print(f"Check local smoke cleanup for {project}", file=sys.stderr)
+            if not failed:
+                raise RuntimeError("smoke cleanup failed")
     print("Compose smoke passed")
 
 

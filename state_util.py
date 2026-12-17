@@ -90,13 +90,14 @@ def state_lock(path):
         os.close(fd)
 
 
-def atomic_write_json(path, data, *, indent=None):
+def atomic_write_json(path, data, *, indent=None, require_dir_sync=False):
     """把 data 以 JSON 原子寫入 path，並保證目的檔權限為 0600。
 
     在目的檔同目錄用 mkstemp 建立隨機臨時檔（O_EXCL 建立、0600，
     symlink 攻擊無法預測／跟隨此路徑），flush + fsync 後 os.replace。
     任一例外都清掉臨時檔並重新拋出（呼叫端決定吞或警告）。indent 預設
-    None（不縮排；scraper 保留舊有 indent=1 格式）。
+    None（不縮排；scraper 保留舊有 indent=1 格式）。require_dir_sync=True 時，
+    目錄同步失敗也會拋錯，此時新檔已發布但持久性未確認。
     """
     path = os.fspath(path)
     directory = os.path.dirname(os.path.abspath(path))
@@ -109,7 +110,7 @@ def atomic_write_json(path, data, *, indent=None):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
-        # 目錄 fsync：讓 rename 本身（目錄項變更）在崩潰後仍存活；失敗僅吞 OSError
+        # 目錄 fsync：讓 rename 本身（目錄項變更）在崩潰後仍存活
         try:
             dir_fd = os.open(directory, os.O_RDONLY)
             try:
@@ -117,7 +118,8 @@ def atomic_write_json(path, data, *, indent=None):
             finally:
                 os.close(dir_fd)
         except OSError:
-            pass
+            if require_dir_sync:
+                raise
     except BaseException:
         if fd is not None:  # fdopen 本身失敗：fd 尚未接管，先關閉避免洩漏
             try:
@@ -266,7 +268,7 @@ def _parse_exact_decimal(text):
         raise ValueError("invalid decimal") from exc
 
 
-def _read_dict_strict(path, *, exact_decimal=False):
+def _read_dict_strict(path, *, exact_decimal=False, max_bytes=None):
     """嚴格讀回 JSON dict（維護用）：任何讀取失敗都不吞錯，語意亦嚴格。
 
     缺檔的 FileNotFoundError、壞 JSON 的 json.JSONDecodeError、壞 UTF-8 的
@@ -278,7 +280,16 @@ def _read_dict_strict(path, *, exact_decimal=False):
     """
     with _open_regular_state_file(path) as f:
         try:
-            data = json.load(f, object_pairs_hook=_object_pairs_no_duplicates,
+            if max_bytes is not None:
+                if type(max_bytes) is not int or max_bytes < 0 or os.fstat(f.fileno()).st_size > max_bytes:
+                    raise ValueError('狀態檔大小超過限制')
+                raw = f.buffer.read(max_bytes + 1)
+                if len(raw) > max_bytes:
+                    raise ValueError('狀態檔大小超過限制')
+                source = raw.decode('utf-8')
+            else:
+                source = f.read()
+            data = json.loads(source, object_pairs_hook=_object_pairs_no_duplicates,
                              parse_constant=_reject_json_constant,
                              parse_float=_parse_exact_decimal if exact_decimal else _parse_finite_float)
         except RecursionError:
@@ -371,7 +382,7 @@ def backup_state(path):
                 except OSError:
                     pass
                 raise
-        # 目錄 fsync：讓備份目錄項在崩潰後仍存活；失敗僅吞 OSError（同 atomic_write_json）
+        # 目錄 fsync：讓備份目錄項在崩潰後仍存活（同 atomic_write_json）
         try:
             dir_fd = os.open(directory, os.O_RDONLY)
             try:
