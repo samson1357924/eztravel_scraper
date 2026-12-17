@@ -316,3 +316,46 @@ def test_manual_change_at_send_gate_blocks_delivery(tmp_path, monkeypatch):
         settings.send_bound(
             "line", "old", revision=settings.enabled_revisions()["line"]
         )
+
+
+@pytest.mark.parametrize(
+    "channel,values",
+    [
+        (
+            "email",
+            {
+                "GMAIL_USER": "sender@example.invalid",
+                "GMAIL_PASSWORD": "fixture",
+                "TO_EMAIL": "one@example.invalid,two@example.invalid",
+            },
+        ),
+        ("telegram", {"TELEGRAM_BOT_TOKEN": "fixture", "TELEGRAM_CHAT_ID": "1234"}),
+        ("line", LINE),
+    ],
+)
+def test_each_legacy_channel_binds_all_fields(tmp_path, monkeypatch, channel, values):
+    from backend.channels import RecipientChanged
+
+    settings = Channels(tmp_path)
+    previous = "b" * 32
+    settings._write(
+        {channel: dict(enabled=True, revision=previous, values=values, test="pending")}
+    )
+    binding = settings.enabled_revisions()[channel]
+    row = settings._read()[channel]
+    assert "test" not in row and binding not in (row["revision"], previous)
+    monkeypatch.setattr(
+        "backend.channels.send_notification",
+        lambda *a, **kw: pytest.fail("unexpected delivery"),
+    )
+    with pytest.raises(RecipientChanged):
+        settings.send_bound(channel, "legacy", revision=previous)
+    for field in values:
+        changed = {
+            **values,
+            field: "other@example.invalid" if field == "TO_EMAIL" else "replacement",
+        }
+        settings._write({channel: {**row, "values": changed}})
+        assert not settings.enabled()
+        with pytest.raises(RecipientChanged):
+            settings.send_bound(channel, "old", revision=binding)
