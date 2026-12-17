@@ -73,8 +73,11 @@ class Channels:
         if not isinstance(row, dict):
             return False
         values = row.get("values")
+        revision = row.get("revision")
         return (
-            isinstance(values, dict)
+            isinstance(revision, str)
+            and re.fullmatch(r"[0-9a-f]{32}", revision) is not None
+            and isinstance(values, dict)
             and values.keys() == set(FIELDS[channel])
             and all(type(v) is str for v in values.values())
             and channel_configured(SimpleNamespace(**values), channel)
@@ -110,14 +113,8 @@ class Channels:
             ):
                 invalid = True
                 continue
-            revision = row.get("revision")
-            if not isinstance(revision, str) or not re.fullmatch(
-                r"[0-9a-f]{32}", revision
-            ):
-                invalid = True
-                continue
             if row["enabled"]:
-                enabled[channel] = revision
+                enabled[channel] = row["revision"]
         if invalid and not enabled:
             raise ValueError("invalid channel configuration")
         return enabled
@@ -154,6 +151,9 @@ class Channels:
             row = rows.get(channel)
             if not self._configured(channel, row):
                 raise ValueError("channel is not configured")
+            if values is None and row.get("enabled") is not enabled:
+                # A disabled channel revokes pending deliveries even if re-enabled.
+                row["revision"] = uuid4().hex
             row["enabled"] = enabled
             if not enabled:
                 row.pop("test", None)
@@ -170,15 +170,21 @@ class Channels:
                 raise ValueError("channel disabled")
             if row.get("test") == "pending":
                 return
-            if row.get("requested") and now - datetime.fromisoformat(
-                row["requested"]
-            ) < timedelta(minutes=1):
-                raise ChannelTestCooldown("test cooldown")
+            if "requested" in row:
+                value = row["requested"]
+                if not isinstance(value, str):
+                    raise ValueError("invalid test timestamp")
+                requested = datetime.fromisoformat(value)
+                if requested.utcoffset() is None:
+                    raise ValueError("invalid test timestamp")
+                if now - requested < timedelta(minutes=1):
+                    raise ChannelTestCooldown("test cooldown")
             row.update(test="pending", requested=now.isoformat())
             self._write(rows)
 
     def send_bound(self, channel, text, *, revision):
-        if not revision or self._read().get(channel, {}).get("revision") != revision:
+        row = self._read().get(channel)
+        if not self._configured(channel, row) or row["revision"] != revision:
             raise RecipientChanged
         return self.send(channel, text, revision=revision)
 
@@ -188,7 +194,7 @@ class Channels:
             if (
                 not self._configured(channel, row)
                 or row.get("enabled") is not True
-                or (revision and row.get("revision") != revision)
+                or (revision is not None and row["revision"] != revision)
             ):
                 return False
             cfg = SimpleNamespace(**row["values"])
@@ -220,7 +226,11 @@ class Channels:
                 with state_lock(self.path):
                     rows = self._read()
                     row = rows.get(channel, {})
-                    if row.get("test") != "pending":
+                    if (
+                        not self._configured(channel, row)
+                        or row.get("enabled") is not True
+                        or row.get("test") != "pending"
+                    ):
                         continue
                     row["test"] = "sending"
                     self._write(rows)
@@ -257,10 +267,13 @@ class Channels:
             f"機票監控執行失敗（{run['id']}）。"
             f"已完成 {run['completed']} / {run['planned']}，請檢查執行紀錄及服務存取權限。"
         )
-        channels = self.enabled()
+        channels = self.enabled_revisions()
         if channels:
             # Reserve before sending so a failed write or crash cannot flood recipients.
             atomic_write_json(path, {"sent": now.isoformat()})
-            delivered = [self.send(channel, text) for channel in channels]
+            delivered = [
+                self.send(channel, text, revision=revision)
+                for channel, revision in channels.items()
+            ]
             if not any(delivered):
                 atomic_write_json(path, {"sent": now.isoformat(), "failed": True})

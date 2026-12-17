@@ -7,7 +7,7 @@ from decimal import Decimal
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import literal_column, select
 from sqlalchemy.exc import OperationalError
 
 from domain_models import PriceObservation, SearchCriteria
@@ -117,12 +117,18 @@ def _history(conn, run, criteria, spec, today):
             series[row.source, row.departure_date].legacy = row.price_minor
 
     p, r = prices.c, runs.c
+    # Only one run per task can be active. During recovery a later run may
+    # already be complete with the same timestamps as the run being evaluated.
+    run_order = literal_column("runs.rowid")
+    current_order = (
+        select(run_order).where(r.id == run["id"]).correlate(None).scalar_subquery()
+    )
     query = (
         select(prices)
         .join(runs, p.run_id == r.id)
         .where(
             p.task_id == task_id,
-            p.run_id != run["id"],
+            run_order < current_order,
             p.origin == spec.origin,
             p.destination == spec.destination,
             p.mode == spec.mode,
@@ -132,7 +138,7 @@ def _history(conn, run, criteria, spec, today):
             stable_price(),
             r.finished_at <= run["started_at"],
         )
-        .order_by(r.started_at, r.created_at, p.id)
+        .order_by(r.started_at, r.created_at, run_order)
     )
     for row in conn.execute(query).mappings():
         state = series[row["source"], row["departure_date"]]

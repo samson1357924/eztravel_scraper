@@ -165,3 +165,32 @@ def test_cancel_before_calendar_import(tmp_path, monkeypatch, during_scan):
     result = worker.run_one(run)
     assert result["status"] == "cancelled"
     assert result["completed"] == result["requests"] == 0
+
+
+def test_transient_heartbeat_failure_does_not_abort_collection(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    migrate(tmp_path / "monitor.sqlite3")
+    provider = MagicMock()
+    provider.return_value.__enter__.return_value.fetch.return_value = dict(
+        status="price",
+        price_minor=12300,
+        complete=True,
+        verified=False,
+        observed_at=NOW,
+        requests=1,
+    )
+    worker = Worker(
+        tmp_path, channels=Channels(), provider_factory=provider, now=lambda: NOW
+    )
+    spec = TaskSpec(
+        name="trip", origin="TPE", destination="NRT", rolling_days=1, sources=["Ct"]
+    )
+    task = worker.store.create_task(spec, NOW)
+    worker.store.enqueue(task["id"], NOW)
+    monkeypatch.setattr(
+        worker.store, "heartbeat", MagicMock(side_effect=OSError("unavailable"))
+    )
+    result = worker.run_one(worker.store.claim(NOW))
+    assert result["status"] == "succeeded"
+    assert result["requests"] == result["completed"] == 1

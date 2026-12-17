@@ -84,3 +84,14 @@ def test_channel_io_failure_does_not_stop_worker(tmp_path, monkeypatch, capsys):
     send.assert_not_called()
     events = [r["event"] for r in records(capsys)]
     assert "worker_warning_error" in events and "channel_test_error" in events
+
+
+def test_closed_log_stream_does_not_abort_worker(tmp_path, monkeypatch):
+    import io
+
+    migrate(tmp_path / "monitor.sqlite3")
+    worker = Worker(tmp_path, channels=Mock())
+    stream = io.StringIO()
+    stream.close()
+    monkeypatch.setattr("backend.worker.sys.stderr", stream)
+    worker.serve(once=True)

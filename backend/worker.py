@@ -29,7 +29,7 @@ def _log(event, **fields):
     record = {"time": clock().isoformat(), "event": event, **fields}
     try:
         print(json.dumps(record), file=sys.stderr, flush=True)
-    except OSError:
+    except (OSError, ValueError):
         pass  # A broken log stream must not interrupt a run.
 
 
@@ -86,7 +86,7 @@ class Worker:
                     if self.stop.is_set():
                         raise InterruptedError()
                     if index % 64 == 0:
-                        self.store.heartbeat(self.now())
+                        self._heartbeat()
                         if self.store.get_run(run_id)["cancel_requested"]:
                             raise InterruptedError()
 
@@ -111,7 +111,7 @@ class Worker:
                 day = start
                 while day <= end:
                     for source in spec.sources:
-                        self.store.heartbeat(self.now())
+                        self._heartbeat()
                         if (
                             self.stop.is_set()
                             or self.store.get_run(run_id)["cancel_requested"]

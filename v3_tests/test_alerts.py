@@ -466,3 +466,21 @@ def test_pending_ties_and_task_head_beyond_batch(store, tmp_path):
     worker.evaluate(ids[-1])
     adapter.enabled.assert_not_called()
     assert store.unfinished_evaluations() == ids[-2:]
+
+
+def test_deferred_evaluation_excludes_later_runs_when_clocks_tie(store, tmp_path):
+    from unittest.mock import Mock
+    from backend.worker import Worker
+
+    adapter = Mock()
+    adapter.enabled.return_value = ["line"]
+    worker = Worker(tmp_path, channels=adapter, now=lambda: NOW)
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 400000, channels=[])
+    collect(store, key, 0, 450000, channels=[])
+    first, second = store.unfinished_evaluations()
+    worker.evaluate(first)
+    worker.evaluate(second)
+    (event,) = store.list_events(key)
+    assert event["run_id"] == first
+    assert event["payload"]["price_minor"] == 400000

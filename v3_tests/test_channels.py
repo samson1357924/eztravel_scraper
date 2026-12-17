@@ -74,7 +74,9 @@ def test_worker_failure_alert_cooldown_persists(tmp_path, monkeypatch):
     settings.update("line", True, LINE)
     sent = []
     monkeypatch.setattr(
-        Channels, "send", lambda self, channel, text: sent.append(text) is None
+        Channels,
+        "send",
+        lambda self, channel, text, *, revision: sent.append(text) is None,
     )
     run = dict(id="abc", status="failed", error="provider", completed=0, planned=2)
     settings.warn_failure(run, now)
@@ -99,8 +101,86 @@ def test_failed_warning_has_shorter_cooldown(tmp_path, monkeypatch):
     settings = Channels(tmp_path)
     settings.update("line", True, LINE)
     calls = []
-    monkeypatch.setattr(settings, "send", lambda *args: calls.append(args))
+    monkeypatch.setattr(settings, "send", lambda *args, revision: calls.append(args))
     run = dict(id="abc", status="failed", error="provider", completed=0, planned=2)
     for minutes in (0, 1, 4, 5):
         settings.warn_failure(run, now + timedelta(minutes=minutes))
     assert len(calls) == 2
+
+
+def test_disabled_and_reenabled_channel_invalidates_queued_sends(tmp_path, monkeypatch):
+    from backend.channels import RecipientChanged
+
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    original = settings.enabled_revisions()["line"]
+    settings.update("line", True)
+    assert settings.enabled_revisions()["line"] == original
+    settings.update("line", False)
+    settings.update("line", True)
+    monkeypatch.setattr(
+        "backend.channels.send_notification",
+        lambda *a, **kw: pytest.fail("delivery survived disable"),
+    )
+    with pytest.raises(RecipientChanged):
+        settings.send_bound("line", "old message", revision=original)
+
+
+def test_partial_channel_corruption_cannot_bypass_revision_check(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    settings.update(
+        "telegram", True, dict(TELEGRAM_BOT_TOKEN="fake", TELEGRAM_CHAT_ID="chat")
+    )
+    settings.queue_test("line")
+    rows = settings._read()
+    rows["line"]["revision"] = ""
+    settings._write(rows)
+    sent = []
+
+    def capture(provider, text, **kwargs):
+        sent.append(vars(provider()))
+        return SimpleNamespace(line="sent", telegram="sent")
+
+    monkeypatch.setattr("backend.channels.send_notification", capture)
+    settings.send_tests()
+    run = dict(id="abc", status="failed", error="provider", completed=0, planned=2)
+    settings.warn_failure(run, datetime.now(UTC))
+    assert sent == [rows["telegram"]["values"]]
+    assert settings.enabled() == ["telegram"]
+    with pytest.raises(ValueError):
+        settings.queue_test("line")
+
+
+@pytest.mark.parametrize("requested", [42, "2028-09-01T00:00:00"])
+def test_invalid_cooldown_is_a_validation_error(tmp_path, requested):
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    rows = settings._read()
+    rows["line"]["requested"] = requested
+    settings._write(rows)
+    with pytest.raises(ValueError):
+        settings.queue_test("line")
+
+
+def test_warning_uses_recipient_snapshot(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+    from state_util import atomic_write_json
+
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+
+    def rotate(path, state):
+        atomic_write_json(path, state)
+        if path.name == ".worker-alert.json":
+            settings.update("line", True, {**LINE, "LINE_USER_ID": "different"})
+
+    monkeypatch.setattr("backend.channels.atomic_write_json", rotate)
+    monkeypatch.setattr(
+        "backend.channels.send_notification",
+        lambda *a, **kw: pytest.fail("warning sent to replacement recipient"),
+    )
+    run = dict(id="abc", status="failed", error="provider", completed=0, planned=2)
+    settings.warn_failure(run, datetime.now(UTC))
