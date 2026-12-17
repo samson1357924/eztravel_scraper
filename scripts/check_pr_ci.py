@@ -5,7 +5,7 @@ import json
 import subprocess
 import sys
 
-REQUIRED = {"audit", "monitor", "docker-smoke"} | {
+REQUIRED = {"audit", "monitor", "monitor-tests (3.12)", "monitor-tests (3.15)", "docker-smoke"} | {
     f"test (3.{minor})" for minor in range(10, 16)
 }
 

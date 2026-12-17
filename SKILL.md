@@ -20,7 +20,7 @@ description: >
 
 ## 自架多航線服務（V3）
 
-- 先讀[架構與舊版遷移](docs/architecture.md)和[部署指南](docs/deploy.md)。使用 Linux、本機磁碟、Python 3.12 及單一 Worker。Node.js 24 僅供前端建置與測試。
+- 先讀[架構與舊版遷移](docs/architecture.md)和[部署指南](docs/deploy.md)。使用 Linux、本機磁碟及單一 Worker。Docker 映像使用 Python 3.15，手動安裝使用 Python 3.12。Node.js 26 僅供前端建置與測試。
 - [瀏覽器工作台](docs/web.md)與[管理命令](docs/worker.md)皆可入隊。預設只讀本機匯出的日曆，啟用明細前須取得許可。與舊 CLI 並行時須設定相同的[請求帳本與鎖](docs/detail.md)。
 - 使用獨立的管理密碼與通知設定，無須貼上 Cookie 或提供舊憑證。備份與升級見[資料庫維護](docs/maintenance.md)。V3 比價規則和重試方式見[提醒文件](docs/alerts.md)。
 - 驗證 V3 須另外安裝 `requirements-v3.lock.txt` 和 `requirements-v3-test.lock.txt`，執行 `python -m pytest v3_tests -q`。前端與離線瀏覽器測試步驟見[WebUI 文件](docs/web.md)。
