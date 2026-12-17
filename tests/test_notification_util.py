@@ -2174,12 +2174,12 @@ def test_scraper_wrapper_bool_contract():
     import scraper
 
     saved = {
-        k: getattr(scraper.config, k, '')
+        k: getattr(fake_config, k, '')
         for k in ('LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER',
                   'GMAIL_PASSWORD', 'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID')
     }
     try:
-        cfg = scraper.config
+        cfg = fake_config
         cfg.LINE_CHANNEL_ACCESS_TOKEN = ''
         cfg.LINE_USER_ID = ''
         cfg.GMAIL_USER = ''
@@ -3128,7 +3128,7 @@ def test_message_sink_keyboard_interrupt_and_generator_exit_propagate():
 def test_scraper_wrapper_forwards_subject_and_keeps_default():
     import scraper
 
-    cfg = scraper.config
+    cfg = fake_config
     saved = {
         k: getattr(cfg, k, '')
         for k in ('LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER',

@@ -46,7 +46,7 @@ def run(app, code):
 def test_json_used_by_both_cli_modules_and_timeout(app):
     write_json(app, SETTINGS)
     result = run(app, "import scraper, run_schedule as s; "
-                      "print(scraper.TARGET_PRICE, s.INTERVAL_MINUTES, s.JOB_TIMEOUT_SECONDS)")
+                      "assert s.initialize_cli() == 0; print(scraper.load_cli_settings().TARGET_PRICE, s.INTERVAL_MINUTES, s.JOB_TIMEOUT_SECONDS)")
     assert result.returncode == 0, result.stdout + result.stderr
     assert '1234.0 17 2121' in result.stdout
     assert not (app / 'legacy-executed').exists()
@@ -59,11 +59,11 @@ def test_invalid_json_does_not_execute_legacy_or_expose_contents(app, bad_json):
     path.write_text(bad_json)
     path.chmod(0o600)
     for module in ('scraper', 'run_schedule'):
-        result = run(app, f'import {module}')
+        result = run(app, f'import {module}; raise SystemExit({module}.main())')
         assert result.returncode == 1
         assert 'SECRET_SENTINEL' not in result.stdout + result.stderr
         assert not (app / 'legacy-executed').exists()
-    assert run(app, 'import scraper').returncode != 0
+    assert not (app / 'schedule.log').exists()
 
 
 def test_json_snapshot_reload_permissions_and_deletion_fail_closed(app):
@@ -72,6 +72,7 @@ def test_json_snapshot_reload_permissions_and_deletion_fail_closed(app):
 import json, os
 import scraper
 import sanitize_util as s
+scraper.load_cli_settings()
 p = 'config.json'
 v = s.config_version()
 assert v is not None
@@ -96,7 +97,7 @@ assert s.config_permission_blocked(v2)[0]
 
 
 def test_legacy_fallback_and_warning(app):
-    result = run(app, 'import scraper, run_schedule as s; print(scraper.TARGET_PRICE, s.INTERVAL_MINUTES)')
+    result = run(app, 'import scraper, run_schedule as s; assert s.initialize_cli() == 0; print(scraper.load_cli_settings().TARGET_PRICE, s.INTERVAL_MINUTES)')
     assert result.returncode == 0, result.stdout + result.stderr
     assert '9876.0 11' in result.stdout
     assert (app / 'legacy-executed').exists()
@@ -111,13 +112,15 @@ def test_unavailable_json_never_falls_back_to_executable_config(app, kind):
     else:
         path.symlink_to(app / 'absent.json')
     for module in ('scraper', 'run_schedule'):
-        run(app, f'import {module}')
+        result = run(app, f'import {module}; raise SystemExit({module}.initialize_cli())' if module == 'run_schedule'
+                     else 'import scraper; raise SystemExit(scraper.main())')
+        assert result.returncode == 1, result.stdout + result.stderr
         assert not (app / 'legacy-executed').exists()
 
 
 def test_missing_required_fields_fail_scraper(app):
     write_json(app, {'TARGET_PRICE': 100})
-    result = run(app, 'import scraper')
+    result = run(app, 'import scraper; raise SystemExit(scraper.main())')
     assert result.returncode == 1
     assert not (app / 'legacy-executed').exists()
 
@@ -127,7 +130,7 @@ def test_scheduler_child_keeps_json_selection_after_deletion(app):
     (app / 'config.py').write_text(
         "from pathlib import Path\nPath('legacy-executed').write_text('yes')\n"
         "raise RuntimeError('stop before any query')\n")
-    result = run(app, "import os, run_schedule as s; os.unlink('config.json'); "
+    result = run(app, "import os, run_schedule as s; assert s.initialize_cli() == 0; os.unlink('config.json'); "
                       "s.run_script(s.SCRAPER_PATH, 'test', timeout_seconds=10)")
     assert result.returncode == 0, result.stdout + result.stderr
     assert not (app / 'legacy-executed').exists()
@@ -140,6 +143,7 @@ import os
 from unittest.mock import patch
 import run_schedule as scheduler
 import sanitize_util as settings
+assert scheduler.initialize_cli() == 0
 version = settings.config_version()
 os.replace('prepared', 'config.json')
 with patch.object(scheduler.subprocess, 'run') as child, \
@@ -160,6 +164,7 @@ import os
 import sanitize_util
 os.environ[sanitize_util.REQUIRE_LEGACY_ENV] = '1'
 import scraper
+raise SystemExit(scraper.main())
 """)
     assert result.returncode == 1
     assert 'Traceback' not in result.stderr

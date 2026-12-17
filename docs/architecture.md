@@ -17,7 +17,7 @@
 - `backend.api` 處理 HTTP、授權與錯誤。輸入和輸出的欄位由 `contracts`、`dto` 定義。瀏覽器只保存目前工作階段所需的短期資訊，透過 [API](api.md) 輪詢執行紀錄與價格。後端不執行從瀏覽器上傳的設定。
 - `backend.services` 擴充本機 CLI 與 Worker 使用的 Store，加入管理頁需要的查詢。Store 透過 SQLAlchemy 交易處理版本衝突、入隊、防重、認領與完成工作。[資料庫文件](store.md)說明金額、時間與資料保留方式。
 - HTTP 路由依賴應用服務，不直接操作通知管道或儲存層；服務向下呼叫 Store、通知設定及歷史查詢。Worker 和本機管理命令共用 Store 的佇列操作，只有 Worker 執行外部查詢。任務規格在入隊時保存快照；執行結果與通知事件分別保存來源、價格及投遞狀態，欄位與狀態契約見 [API](api.md) 和[資料庫文件](store.md)。
-- `backend.worker` 取得單機檔鎖，合併到期排程和手動工作。每次執行使用不可變的任務快照，編輯只影響後續工作。日曆只讀取[本機匯出檔](calendar.md)，[明細](detail.md)透過隔離的相容層重用既有查價及解析邏輯。Worker 預設不啟用外部查價。
+- `backend.worker` 取得單機檔鎖，合併到期排程和手動工作。每次執行使用不可變的任務快照，編輯只影響後續工作。日曆只讀取[本機匯出檔](calendar.md)，[明細](detail.md)與日曆皆實作 `backend.providers.Provider.fetch`。明細將航線直接傳給共用的 `scraper.query_detail`，不讀取 CLI 設定。Worker 預設不啟用外部查價。
 - `backend.alerts` 使用 `domain_models` 與 `price_rules` 比較相同口徑的觀測。事件保存觸發原因及基準，各管道分別記錄投遞結果。送達後若來不及落盤，重試可能重送。詳見[提醒與重試](alerts.md)。
 - 根目錄的 `scraper.py` 和 `run_schedule.py` 保留單航線 CLI，優先採用[JSON 設定](cli-settings.md)。常駐部署使用 `backend.cli` 入隊。舊 CLI 若仍須使用，務必依[共用設定](detail.md)指定同一資料目錄、系統時區和執行帳號，避免各自計算用量。
 

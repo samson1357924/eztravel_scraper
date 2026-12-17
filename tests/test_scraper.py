@@ -18,6 +18,8 @@ import re
 import contextlib
 import copy
 import multiprocessing
+from dataclasses import replace
+from unittest.mock import patch
 
 # Repository root
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -42,6 +44,12 @@ fake_config = sys.modules['config']
 
 import scraper  # noqa: E402
 import notification_util  # noqa: E402 （Email 管道已搬移至此；SMTP patch 目標隨之改指此模組）
+
+
+def _override_settings(**changes):
+    """Inject otherwise unreachable values to exercise downstream guards."""
+    load = scraper.load_cli_settings
+    return patch.object(scraper, 'load_cli_settings', lambda: replace(load(), **changes))
 
 
 class FakeDate:
@@ -95,16 +103,9 @@ if _pytest_for_post_restore is not None:
             scraper.requests.post = _real_post_snapshot
 
     @_pytest_for_post_restore.fixture(autouse=True)
-    def _zero_scraper_request_delay_during_each_test():
-        # N3 地板使 import 時 REQUEST_DELAY 為 0.3（或更高）：in-process 測試若不
-        # 驗延遲值，逐測歸零避免真實 sleep 累積耗時；地板值本身由 subprocess
-        # 子行程控制 env 驗證（見 test_config_request_delay_floor_03_and_override）。
-        _real_delay_snapshot = scraper.REQUEST_DELAY
-        scraper.REQUEST_DELAY = 0
-        try:
-            yield
-        finally:
-            scraper.REQUEST_DELAY = _real_delay_snapshot
+    def _zero_scraper_request_delay_during_each_test(monkeypatch):
+        # 子行程另行驗證延遲地板，避免本行程累積真實 sleep。
+        monkeypatch.setenv('EZTRAVEL_ALLOW_SHORT_DELAY', '1')
 
     @_pytest_for_post_restore.fixture(autouse=True)
     def _isolate_request_ledger_each_test(tmp_path):
@@ -136,7 +137,7 @@ def test_build_found_message_cap():
         'price': 1000 + d, 'link': 'https://x',
     } for d in range(30)]
     msg = scraper.build_found_message(flights)
-    assert f"{scraper.FROM_CITY}->{scraper.TO_CITY}" in msg
+    assert f"{fake_config.FROM_CITY}->{fake_config.TO_CITY}" in msg
     assert msg.count('日期:') == 30
     batches = scraper.chunk_found_flights(flights)
     assert len(batches) == 2
@@ -145,14 +146,14 @@ def test_build_found_message_cap():
         built = scraper.build_found_message(batch, batch_index=i + 1, batch_total=len(batches))
         assert len(batch) <= scraper.MAX_FLIGHTS_PER_MESSAGE
         assert len(built) <= 3800
-        assert f"{scraper.FROM_CITY}->{scraper.TO_CITY}" in built
+        assert f"{fake_config.FROM_CITY}->{fake_config.TO_CITY}" in built
 
 
 def test_build_found_message_batch_label_backward_compatible():
     flights = [{'date': FUTURE, 'price': 3000, 'link': 'https://x'}]
     assert '第 1/3 批' in scraper.build_found_message(flights, batch_index=1, batch_total=3)
     assert '自訂標籤' in scraper.build_found_message(flights, batch_label='自訂標籤')
-    assert f"{scraper.FROM_CITY}->{scraper.TO_CITY}" in scraper.build_found_message(flights)
+    assert f"{fake_config.FROM_CITY}->{fake_config.TO_CITY}" in scraper.build_found_message(flights)
 
 
 def test_chunk_found_flights_long_links_within_3800():
@@ -430,14 +431,14 @@ def test_run_scraper_25_cheap_dates_two_batches_all_marked():
     real_send = scraper.send_notification_text
     real_query = scraper.query_one_resource
     real_state = scraper.STATE_FILE
-    real_delay = scraper.REQUEST_DELAY
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     start, end, dates = _cheap_range_dates(25)
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
     scraper.query_one_resource = lambda date, rt: (True, 3999.0, None)
     scraper.STATE_FILE = state_path
-    scraper.REQUEST_DELAY = 0  # N3：本測不驗延遲值，歸零避免 25 天 × 地板 sleep
+    fake_config.REQUEST_DELAY_SECONDS = 0  # N3：本測不驗延遲值，歸零避免 25 天 × 地板 sleep
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             scraper.run_scraper(start, end)
@@ -454,7 +455,7 @@ def test_run_scraper_25_cheap_dates_two_batches_all_marked():
         scraper.send_notification_text = real_send
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
 
 
 def test_run_scraper_second_batch_failure_marks_only_first_then_resends_rest():
@@ -463,7 +464,7 @@ def test_run_scraper_second_batch_failure_marks_only_first_then_resends_rest():
     real_send = scraper.send_notification_text
     real_query = scraper.query_one_resource
     real_state = scraper.STATE_FILE
-    real_delay = scraper.REQUEST_DELAY
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     start, end, dates = _cheap_range_dates(25)
@@ -475,7 +476,7 @@ def test_run_scraper_second_batch_failure_marks_only_first_then_resends_rest():
     scraper.send_notification_text = fake_send
     scraper.query_one_resource = lambda date, rt: (True, 3999.0, None)
     scraper.STATE_FILE = state_path
-    scraper.REQUEST_DELAY = 0  # N3：本測跑兩輪 25 天，不驗延遲值，歸零避免地板 sleep
+    fake_config.REQUEST_DELAY_SECONDS = 0  # N3：本測跑兩輪 25 天，不驗延遲值，歸零避免地板 sleep
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             scraper.run_scraper(start, end)
@@ -501,7 +502,7 @@ def test_run_scraper_second_batch_failure_marks_only_first_then_resends_rest():
         scraper.send_notification_text = real_send
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
 
 
 def test_run_scraper_oversized_single_flight_not_sent_not_marked():
@@ -511,16 +512,14 @@ def test_run_scraper_oversized_single_flight_not_sent_not_marked():
     real_send = scraper.send_notification_text
     real_query = scraper.query_one_resource
     real_state = scraper.STATE_FILE
-    real_from = scraper.FROM_CITY
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
     scraper.query_one_resource = lambda date, rt: (True, 3999.0, None)
     scraper.STATE_FILE = state_path
-    scraper.FROM_CITY = 'A' * 4000
     try:
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), _override_settings(FROM_CITY='A' * 4000):
             result, _code = scraper.run_scraper(FUTURE, FUTURE)  # 不得拋例外
         assert [f['date'] for f in result] == [FUTURE]
         assert sends == []  # 超限批不得呼叫送出（更不得截斷後送出）
@@ -534,7 +533,6 @@ def test_run_scraper_oversized_single_flight_not_sent_not_marked():
         assert scraper.dedup_key(FUTURE) not in notified
         assert all(not k.endswith(FUTURE) for k in notified)
     finally:
-        scraper.FROM_CITY = real_from
         scraper.send_notification_text = real_send
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
@@ -546,7 +544,7 @@ def test_run_scraper_batch_send_raises_first_unmarked_second_marked():
     real_send = scraper.send_notification_text
     real_query = scraper.query_one_resource
     real_state = scraper.STATE_FILE
-    real_delay = scraper.REQUEST_DELAY
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     start, end, dates = _cheap_range_dates(25)
@@ -561,7 +559,7 @@ def test_run_scraper_batch_send_raises_first_unmarked_second_marked():
     scraper.send_notification_text = fake_send
     scraper.query_one_resource = lambda date, rt: (True, 3999.0, None)
     scraper.STATE_FILE = state_path
-    scraper.REQUEST_DELAY = 0  # N3：本測不驗延遲值，歸零避免 25 天 × 地板 sleep
+    fake_config.REQUEST_DELAY_SECONDS = 0  # N3：本測不驗延遲值，歸零避免 25 天 × 地板 sleep
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             result, _code = scraper.run_scraper(start, end)  # 例外不得逃出 run_scraper
@@ -578,7 +576,7 @@ def test_run_scraper_batch_send_raises_first_unmarked_second_marked():
         scraper.send_notification_text = real_send
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
 
 
 def test_run_scraper_build_raises_first_batch_unmarked_second_marked():
@@ -660,7 +658,7 @@ def test_run_scraper_route_change_resends_same_route_suppresses():
     real_send = scraper.send_notification_text
     real_query = scraper.query_one_resource
     real_state = scraper.STATE_FILE
-    real_to = scraper.TO_CITY
+    real_to = fake_config.TO_CITY
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
@@ -669,7 +667,7 @@ def test_run_scraper_route_change_resends_same_route_suppresses():
     try:
         with open(state_path, 'w', encoding='utf-8') as f:
             json.dump({'notified': {f'SPK->TPE|{FUTURE}': 3999.0}}, f)
-        scraper.TO_CITY = 'OSA'  # 航線變更：同日期同價也須重發
+        fake_config.TO_CITY = 'OSA'  # 航線變更：同日期同價也須重發
         with contextlib.redirect_stdout(io.StringIO()):
             scraper.run_scraper(FUTURE, FUTURE)
         assert len(sends) == 1
@@ -683,7 +681,7 @@ def test_run_scraper_route_change_resends_same_route_suppresses():
             scraper.run_scraper(FUTURE, FUTURE)
         assert len(sends) == 1  # 同航線同價：不再發
     finally:
-        scraper.TO_CITY = real_to
+        fake_config.TO_CITY = real_to
         scraper.send_notification_text = real_send
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
@@ -792,7 +790,7 @@ def test_legacy_date_only_key_does_not_suppress_and_is_pruned():
 
 
 def test_send_notification_text_return_values():
-    cfg = scraper.config
+    cfg = fake_config
     saved = {k: getattr(cfg, k, '') for k in (
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID')}
@@ -927,7 +925,7 @@ def test_send_notification_text_detailed_per_channel_results():
     # detailed 包裝：壞 LINE（HTTP 401）＋未設定 Email＋好 Telegram →
     # result 逐管道 failed/disabled/sent、any_sent True，bool 包裝同 config 仍 True；
     # detailed 不新增輸出（stdout 與既有路徑相同、不含任何憑證原值）。
-    cfg = scraper.config
+    cfg = fake_config
     saved = {k: getattr(cfg, k, '') for k in (
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID')}
@@ -983,7 +981,7 @@ def test_send_notification_text_detailed_per_channel_results():
 def test_send_notification_text_detailed_all_failed_and_all_disabled():
     # detailed 包裝：全管道失敗 → any_sent False、各管道 failed，bool 同為 False；
     # 全部未設定 → 各管道 disabled、any_sent False，bool 同為 False。
-    cfg = scraper.config
+    cfg = fake_config
     saved = {k: getattr(cfg, k, '') for k in (
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID')}
@@ -1165,7 +1163,7 @@ def test_send_notification_text_detailed_preserves_result_when_stdout_fails():
 def test_send_notification_text_preserves_masked_http_summary():
     # P2：scraper wrapper 明確 opt-in masked_body——互動 stdout 保留脫敏後的
     # 良性錯誤摘要與狀態碼，已知憑證仍須遮蔽，wrapper 回 False（全管道失敗）。
-    cfg = scraper.config
+    cfg = fake_config
     saved = {k: getattr(cfg, k, '') for k in (
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID')}
@@ -1456,18 +1454,18 @@ def test_total_failure_alert_respects_send_success():
 
 # H3：test_sanitize_masks_secrets 不以 pytest.mark.parametrize 拆分——run_all() 以零參數直接呼叫 test_*（t()），parametrize 會破壞直接執行路徑；且各 sub-case 的 setup／assert 並不一致（改 config、link 保留、樣式遮蔽等）。
 def test_sanitize_masks_secrets():
-    real_line = getattr(scraper.config, 'LINE_CHANNEL_ACCESS_TOKEN', '')
-    real_tg = getattr(scraper.config, 'TELEGRAM_BOT_TOKEN', '')
+    real_line = getattr(fake_config, 'LINE_CHANNEL_ACCESS_TOKEN', '')
+    real_tg = getattr(fake_config, 'TELEGRAM_BOT_TOKEN', '')
     try:
         _test_sanitize_masks_secrets_body()
     finally:
-        scraper.config.TELEGRAM_BOT_TOKEN = real_tg
-        scraper.config.LINE_CHANNEL_ACCESS_TOKEN = real_line
+        fake_config.TELEGRAM_BOT_TOKEN = real_tg
+        fake_config.LINE_CHANNEL_ACCESS_TOKEN = real_line
 
 
 def _test_sanitize_masks_secrets_body():
-    scraper.config.TELEGRAM_BOT_TOKEN = 'TOKEN_SECRET_123'
-    scraper.config.LINE_CHANNEL_ACCESS_TOKEN = 'LINE_SECRET_ABCDEF'
+    fake_config.TELEGRAM_BOT_TOKEN = 'TOKEN_SECRET_123'
+    fake_config.LINE_CHANNEL_ACCESS_TOKEN = 'LINE_SECRET_ABCDEF'
     leaked = 'Error for https://api.telegram.org/botTOKEN_SECRET_123/sendMessage and line https://api.line.me/v2/bot/message/push TOKEN_SECRET_123 LINE_SECRET_ABCDEF proxy http://u:p@127.0.0.1:1/x'
     out = scraper.sanitize(leaked)
     assert 'TOKEN_SECRET_123' not in out
@@ -1509,7 +1507,7 @@ def test_sanitize_never_crashes_on_nul():
 
 def test_send_notification_text_tolerates_nonstr_config():
     # 非 str 的 config 值（int / bool / None）不得讓通知流程崩潰；並驗證略過訊息確實印出
-    cfg = scraper.config
+    cfg = fake_config
     saved = {k: getattr(cfg, k, '') for k in (
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID')}
@@ -1550,7 +1548,7 @@ def test_send_notification_text_tolerates_nonstr_config():
 def test_send_notification_text_gate_blocks_when_get_config_none():
     # Round-2 Phase 4：scraper 發送閘門——get_config() 回 None 時
     # send_notification_text 直接回 False，不得呼叫任何管道（post/SMTP）。
-    cfg = scraper.config
+    cfg = fake_config
     saved = {k: getattr(cfg, k, '') for k in (
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID')}
@@ -1600,7 +1598,7 @@ def test_send_notification_text_gate_blocks_when_get_config_none():
 def test_send_notification_mid_send_config_loss_stops_remaining_channels():
     # OPTIONAL 3：LINE 已送達後 get_config() 再查回 None（config 中途失效）→
     # 印失效訊息並回傳目前 sent（True），不再嘗試 Email／Telegram 管道。
-    cfg = scraper.config
+    cfg = fake_config
     saved = {k: getattr(cfg, k, '') for k in (
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID')}
@@ -1809,7 +1807,7 @@ def test_request_delay_applies_except_final_request():
     real_time = scraper.time
     real_query = scraper.query_one_resource
     real_state = scraper.STATE_FILE
-    real_delay = scraper.REQUEST_DELAY
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     state_tmp = os.path.join(ROOT, '.test_scraper_state.json')
     if os.path.exists(state_tmp):
         os.remove(state_tmp)
@@ -1819,7 +1817,7 @@ def test_request_delay_applies_except_final_request():
     scraper.STATE_FILE = state_tmp
     try:
         # 釘選實際 delay 值有被傳入 time.sleep（不只驗次數）
-        scraper.REQUEST_DELAY = 0.7
+        fake_config.REQUEST_DELAY_SECONDS = 0.7
         scraper.run_scraper(FUTURE, FUTURE2)  # 2 日期 × 2 種 resourceType = 4 次請求
         assert sleeps == [0.7, 0.7, 0.7]  # 除了流程最後一次請求外，每次請求後都要延遲
         sleeps.clear()
@@ -1829,7 +1827,7 @@ def test_request_delay_applies_except_final_request():
         scraper.time = real_time
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
         if os.path.exists(state_tmp):
             os.remove(state_tmp)
 
@@ -1908,7 +1906,7 @@ def test_date_range_exactly_400_days_allowed_with_override():
     # N3：import 地板使 REQUEST_DELAY 為 0.3，本測以既有慣例直接歸零保持快速（不驗延遲值）
     real_post = scraper.requests.post
     real_state = scraper.STATE_FILE
-    real_delay = scraper.REQUEST_DELAY
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     env_backup = os.environ.get('EZTRAVEL_ALLOW_LONG_RANGE')
     os.environ['EZTRAVEL_ALLOW_LONG_RANGE'] = '1'
     state_tmp = os.path.join(ROOT, '.test_scraper_state.json')
@@ -1922,7 +1920,7 @@ def test_date_range_exactly_400_days_allowed_with_override():
 
     scraper.requests.post = counting_post
     scraper.STATE_FILE = state_tmp
-    scraper.REQUEST_DELAY = 0
+    fake_config.REQUEST_DELAY_SECONDS = 0
     try:
         now = datetime.now()
         start = (now + timedelta(days=30)).strftime('%Y-%m-%d')
@@ -1931,12 +1929,12 @@ def test_date_range_exactly_400_days_allowed_with_override():
         with contextlib.redirect_stdout(buf):
             result, _code = scraper.run_scraper(start, end)
         assert result == []
-        assert len(calls) == 400 * len(scraper.RESOURCE_TYPES)
+        assert len(calls) == 400 * len(fake_config.RESOURCE_TYPES)
         assert '400' in buf.getvalue()
     finally:
         scraper.requests.post = real_post
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
         if env_backup is None:
             os.environ.pop('EZTRAVEL_ALLOW_LONG_RANGE', None)
         else:
@@ -1991,7 +1989,6 @@ def test_sanitize_config_broken_fallback():
     import sanitize_util
     _absent = object()
     saved_config_module = sys.modules.get('config', _absent)
-    saved_scraper_config = scraper.config
     # config 無法 import（例如 config.py 語法錯誤，這裡以 sys.modules['config'] = None 模擬）→ 退回樣式遮蔽
     sys.modules['config'] = None
     try:
@@ -2005,16 +2002,15 @@ def test_sanitize_config_broken_fallback():
             sys.modules.pop('config', None)
         else:
             sys.modules['config'] = saved_config_module
-        scraper.config = saved_scraper_config
 
 
 def _save_config_values(keys):
-    return {k: getattr(scraper.config, k, '') for k in keys}
+    return {k: getattr(fake_config, k, '') for k in keys}
 
 
 def _restore_config_values(saved):
     for k, v in saved.items():
-        setattr(scraper.config, k, v)
+        setattr(fake_config, k, v)
 
 
 def _set_config_module_none():
@@ -2035,7 +2031,7 @@ def test_sanitize_padded_secret_masked():
     # 1. 設定值帶前後空白（發送端 strip 後使用）→ 精確遮蔽須比對 strip 後的值
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = '  TOKEN_SECRET_123  '
+        fake_config.TELEGRAM_BOT_TOKEN = '  TOKEN_SECRET_123  '
         out = scraper.sanitize('https://api.telegram.org/botTOKEN_SECRET_123/sendMessage')
         assert 'TOKEN_SECRET_123' not in out
     finally:
@@ -2046,7 +2042,7 @@ def test_sanitize_non_str_token_masked():
     # 2. 非 str 設定值（int）：發送端以 str(value).strip() 使用，遮蔽須用同一正規化
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = 123456789012
+        fake_config.TELEGRAM_BOT_TOKEN = 123456789012
         out = scraper.sanitize('leaked 123456789012 here')
         assert '123456789012' not in out
     finally:
@@ -2057,7 +2053,7 @@ def test_sanitize_short_secret_masked():
     # 3. 短機密（5 碼）：長度門檻放寬至 >=3，短於舊門檻 6 的值亦遮
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = 'abc12'
+        fake_config.TELEGRAM_BOT_TOKEN = 'abc12'
         out = scraper.sanitize('leaked abc12 here')
         assert 'abc12' not in out
     finally:
@@ -2068,8 +2064,8 @@ def test_sanitize_nested_secrets_longest_first():
     # 4. 短機密為長機密的前綴：須最長優先替換，否則短者先換會留下長者後綴
     saved = _save_config_values(('LINE_CHANNEL_ACCESS_TOKEN', 'TELEGRAM_BOT_TOKEN'))
     try:
-        scraper.config.LINE_CHANNEL_ACCESS_TOKEN = 'NESTEDSECRETAAA111'
-        scraper.config.TELEGRAM_BOT_TOKEN = 'NESTEDSECRETAAA111SUFFIXZZZ999'
+        fake_config.LINE_CHANNEL_ACCESS_TOKEN = 'NESTEDSECRETAAA111'
+        fake_config.TELEGRAM_BOT_TOKEN = 'NESTEDSECRETAAA111SUFFIXZZZ999'
         out = scraper.sanitize('leaked NESTEDSECRETAAA111SUFFIXZZZ999 end')
         assert 'NESTEDSECRETAAA111SUFFIXZZZ999' not in out
         assert 'SUFFIXZZZ999' not in out
@@ -2081,7 +2077,7 @@ def test_sanitize_percent_encoded_secret_masked():
     # 5. 含 ':' 的機密以百分號編碼形式 (%3A) 出現時亦須遮蔽
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = '123456789:ABCdefSECRET123xyz'
+        fake_config.TELEGRAM_BOT_TOKEN = '123456789:ABCdefSECRET123xyz'
         out = scraper.sanitize('leaked 123456789%3AABCdefSECRET123xyz end')
         assert '123456789%3AABCdefSECRET123xyz' not in out
         assert '123456789:ABCdefSECRET123xyz' not in out
@@ -2193,8 +2189,8 @@ def test_sanitize_identifiers_masked():
     # 13. 識別欄位（LINE_USER_ID / TELEGRAM_CHAT_ID）的值亦不得出現在脫敏輸出中
     saved = _save_config_values(('LINE_USER_ID', 'TELEGRAM_CHAT_ID'))
     try:
-        scraper.config.LINE_USER_ID = 'U1234567890abcdefghijklmnopqrstuv'
-        scraper.config.TELEGRAM_CHAT_ID = '-1009876543210'
+        fake_config.LINE_USER_ID = 'U1234567890abcdefghijklmnopqrstuv'
+        fake_config.TELEGRAM_CHAT_ID = '-1009876543210'
         out = scraper.sanitize('user U1234567890abcdefghijklmnopqrstuv chat -1009876543210 end')
         assert 'U1234567890abcdefghijklmnopqrstuv' not in out
         assert '-1009876543210' not in out
@@ -2203,7 +2199,7 @@ def test_sanitize_identifiers_masked():
 
 
 def test_email_placeholder_to_address_never_reaches_smtp():
-    cfg = scraper.config
+    cfg = fake_config
     saved = {k: getattr(cfg, k, '') for k in (
         'GMAIL_USER', 'GMAIL_PASSWORD', 'TO_EMAIL',
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID',
@@ -2318,8 +2314,8 @@ def test_end_to_end_malformed_low_currency_token_does_not_trigger_target_notific
     real_post = scraper.requests.post
     real_send = scraper.send_notification_text
     real_state = scraper.STATE_FILE
-    real_target = scraper.TARGET_PRICE
-    real_delay = scraper.REQUEST_DELAY
+    real_target = fake_config.TARGET_PRICE
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     body = {
         'head': {'code': 0},
         'data': {'routings': [{'prices': [
@@ -2331,8 +2327,8 @@ def test_end_to_end_malformed_low_currency_token_does_not_trigger_target_notific
     scraper.requests.post = lambda *a, **k: fake_resp(body)
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
     scraper.STATE_FILE = os.path.join(tmpdir, 'state.json')
-    scraper.TARGET_PRICE = 4000
-    scraper.REQUEST_DELAY = 0
+    fake_config.TARGET_PRICE = 4000
+    fake_config.REQUEST_DELAY_SECONDS = 0
     try:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -2346,8 +2342,8 @@ def test_end_to_end_malformed_low_currency_token_does_not_trigger_target_notific
         scraper.requests.post = real_post
         scraper.send_notification_text = real_send
         scraper.STATE_FILE = real_state
-        scraper.TARGET_PRICE = real_target
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.TARGET_PRICE = real_target
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -2474,7 +2470,7 @@ def test_config_nan_target_price_exits():
     tmp = tempfile.mkdtemp()
     with open(os.path.join(tmp, 'config.py'), 'w', encoding='utf-8') as f:
         f.write("TARGET_PRICE = float('nan')\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n")
-    r = subprocess.run([sys.executable, '-c', 'import scraper'],
+    r = subprocess.run([sys.executable, '-c', 'import scraper; raise SystemExit(scraper.main())'],
                        cwd=tmp, env={**os.environ, 'PYTHONPATH': child_root()},
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 1
@@ -2484,10 +2480,10 @@ def test_config_nan_target_price_exits():
 def test_city_codes_are_upper_str():
     # 子行程以小寫城市碼匯入：須 strip 後 upper（舊版僅斷言常數本身已大寫，無判別力；
     # Phase-4 的 RESOURCE_TYPES 子行程測試雖含 ' tpe '→'TPE'，此處改以雙向小寫專測取代）
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         "TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n"
         "FROM_CITY = ' spk '\nTO_CITY = ' tpe '\n",
-        "import scraper\nprint(scraper.FROM_CITY, scraper.TO_CITY)\n")
+        _LOAD_SETTINGS + "print(settings.FROM_CITY, settings.TO_CITY)\n")
     assert r.returncode == 0, r.stderr
     assert 'SPK TPE' in r.stdout
     assert 'FROM_CITY 格式' not in r.stdout and 'TO_CITY 格式' not in r.stdout
@@ -2507,9 +2503,9 @@ def test_line_message_truncated_over_4500():
         return R()
 
     scraper.requests.post = fake_post
-    real_token, real_id = scraper.config.LINE_CHANNEL_ACCESS_TOKEN, scraper.config.LINE_USER_ID
-    scraper.config.LINE_CHANNEL_ACCESS_TOKEN = 'fake_line_token_value_0123456789'
-    scraper.config.LINE_USER_ID = 'U' + '0' * 32
+    real_token, real_id = fake_config.LINE_CHANNEL_ACCESS_TOKEN, fake_config.LINE_USER_ID
+    fake_config.LINE_CHANNEL_ACCESS_TOKEN = 'fake_line_token_value_0123456789'
+    fake_config.LINE_USER_ID = 'U' + '0' * 32
     try:
         scraper.send_notification_text('x' * 6000)
         assert captured, '應該要發出 LINE 請求'
@@ -2517,15 +2513,15 @@ def test_line_message_truncated_over_4500():
         assert len(text) <= 4516 and '…(訊息過長已截斷)' in text
     finally:
         scraper.requests.post = real_post
-        scraper.config.LINE_CHANNEL_ACCESS_TOKEN = real_token
-        scraper.config.LINE_USER_ID = real_id
+        fake_config.LINE_CHANNEL_ACCESS_TOKEN = real_token
+        fake_config.LINE_USER_ID = real_id
 
 
 def test_target_price_bad_value_not_leaked():
     tmp = tempfile.mkdtemp()
     with open(os.path.join(tmp, 'config.py'), 'w', encoding='utf-8') as f:
         f.write("TARGET_PRICE = 'mysecret_target_value_xyz'\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n")
-    r = subprocess.run([sys.executable, '-c', 'import scraper'],
+    r = subprocess.run([sys.executable, '-c', 'import scraper; raise SystemExit(scraper.main())'],
                        cwd=tmp, env={**os.environ, 'PYTHONPATH': child_root()},
                        capture_output=True, text=True, timeout=30)
     out = r.stdout + r.stderr
@@ -2534,12 +2530,12 @@ def test_target_price_bad_value_not_leaked():
 
 
 def test_line_non_200_no_token_leak():
-    real_token = scraper.config.LINE_CHANNEL_ACCESS_TOKEN
-    real_id = scraper.config.LINE_USER_ID
+    real_token = fake_config.LINE_CHANNEL_ACCESS_TOKEN
+    real_id = fake_config.LINE_USER_ID
     real_post = scraper.requests.post
     try:
-        scraper.config.LINE_CHANNEL_ACCESS_TOKEN = 'SUPERSECRET_LINE_TOKEN_0123456789'
-        scraper.config.LINE_USER_ID = 'U' + '0' * 32
+        fake_config.LINE_CHANNEL_ACCESS_TOKEN = 'SUPERSECRET_LINE_TOKEN_0123456789'
+        fake_config.LINE_USER_ID = 'U' + '0' * 32
 
         class R:
             status_code = 401
@@ -2556,8 +2552,8 @@ def test_line_non_200_no_token_leak():
         assert 'SUPERSECRET_LINE_TOKEN_0123456789' not in out
     finally:
         scraper.requests.post = real_post
-        scraper.config.LINE_CHANNEL_ACCESS_TOKEN = real_token
-        scraper.config.LINE_USER_ID = real_id
+        fake_config.LINE_CHANNEL_ACCESS_TOKEN = real_token
+        fake_config.LINE_USER_ID = real_id
 
 
 def test_sanitize_truncated_straddle_unit():
@@ -2566,7 +2562,7 @@ def test_sanitize_truncated_straddle_unit():
     secret = 'STRADDLESECRET' + 'X' * 40
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = secret
+        fake_config.TELEGRAM_BOT_TOKEN = secret
         text = 'x' * 490 + secret + 'y' * 100
         out = sanitize_util.sanitize_truncated(text, 500)
         assert len(out) <= 500
@@ -2579,7 +2575,7 @@ def test_sanitize_truncated_straddle_unit():
 
 def test_line_failure_straddle_500_no_leak():
     # R1 integration: token straddling char 500 in LINE exception message
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -2613,7 +2609,7 @@ def test_line_failure_straddle_500_no_leak():
 
 def test_send_notification_raising_str_exception_still_attempts_other_channels():
     # R2: exception whose __str__ raises must not abort Email/Telegram channels
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -2702,7 +2698,7 @@ def test_sanitize_to_email_masked():
     value = 'hidden_receiver_98765@example.com'
     saved = _save_config_values(('TO_EMAIL',))
     try:
-        scraper.config.TO_EMAIL = value
+        fake_config.TO_EMAIL = value
         out = scraper.sanitize(f'leaked {value} end')
         assert value not in out
         assert '***' in out
@@ -2714,7 +2710,7 @@ def test_sanitize_lowercase_percent3a_masked():
     # L3: lowercase %3a variant
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = '123456789:ABCdefSECRET123xyz'
+        fake_config.TELEGRAM_BOT_TOKEN = '123456789:ABCdefSECRET123xyz'
         out = scraper.sanitize('leaked 123456789%3aABCdefSECRET123xyz end')
         assert '123456789%3aABCdefSECRET123xyz' not in out
         assert '123456789:ABCdefSECRET123xyz' not in out
@@ -2726,7 +2722,7 @@ def test_sanitize_double_encoded_secret_masked():
     # L3: double-encoded variant
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = '123456789:ABCdefSECRET123xyz'
+        fake_config.TELEGRAM_BOT_TOKEN = '123456789:ABCdefSECRET123xyz'
         out = scraper.sanitize('leaked 123456789%253AABCdefSECRET123xyz end')
         assert '123456789%253AABCdefSECRET123xyz' not in out
     finally:
@@ -2780,7 +2776,7 @@ def test_sanitize_bidi_inserted_secret_reassembled_masked():
     secret = 'BIDISECRETVALUE99887766'
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = secret
+        fake_config.TELEGRAM_BOT_TOKEN = secret
         out = scraper.sanitize('leaked BIDISECRET\u202eVALUE99887766 end')
         assert secret not in out
         assert 'BIDISECRET' not in out
@@ -2965,7 +2961,7 @@ def test_query_one_resource_fresh_transaction_ids_per_call():
 
 
 def test_telegram_invalid_token_formats_skip_post():
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3016,7 +3012,7 @@ def test_telegram_invalid_token_formats_skip_post():
 
 
 def test_line_token_with_internal_whitespace_skipped():
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3054,7 +3050,7 @@ def test_line_token_with_internal_whitespace_skipped():
 
 
 def test_notification_posts_disable_redirects():
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3089,7 +3085,15 @@ def test_notification_posts_disable_redirects():
         _restore_config_values(saved)
 
 
-def _subprocess_import_scraper(config_text, script, env_overrides=None):
+_LOAD_SETTINGS = """import scraper
+try:
+    settings = scraper.load_cli_settings()
+except scraper.ConfigError as exc:
+    raise SystemExit(str(exc))
+"""
+
+
+def _subprocess_load_scraper(config_text, script, env_overrides=None):
     with tempfile.TemporaryDirectory() as tmp:
         with open(os.path.join(tmp, 'config.py'), 'w', encoding='utf-8') as f:
             f.write(config_text)
@@ -3108,27 +3112,27 @@ def test_config_resource_types_filtered_and_deduped():
     base = "TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n"
     # N3 白名單：格式合法但白名單外（HK）→ exit 1 並印出不合法項目名稱；
     # 格式非法項（''／Bad1／Ez Travel）仍先被格式過濾，不在此路上
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         base + "RESOURCE_TYPES = [' Ct ', 'Ct', '', 'Bad1', 'EzTravel', 'Ez Travel', 'HK', 'EzTravel']\n",
-        "import scraper\nprint(scraper.RESOURCE_TYPES)\n")
+        _LOAD_SETTINGS + "print(list(settings.RESOURCE_TYPES))\n")
     assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
     assert 'HK' in (r.stdout + r.stderr)
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         base + "RESOURCE_TYPES = ['', 'Bad-Type', '123']\n",
-        "import scraper\nprint(scraper.RESOURCE_TYPES)\n")
+        _LOAD_SETTINGS + "print(list(settings.RESOURCE_TYPES))\n")
     assert r.returncode == 0, r.stderr
     assert "['Ct', 'EzTravel']" in r.stdout
     # R-B：非 str 項目（123／None／True）不得經 str() 變成 '123'／'None'／'True' 繞過檢查；
     # N3：格式合法的 'OK' 不在白名單 → exit 1 並印出名稱
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         base + "RESOURCE_TYPES = [123, ' Ct ', None, 'Ct', 'OK', True]\n",
-        "import scraper\nprint(scraper.RESOURCE_TYPES)\n")
+        _LOAD_SETTINGS + "print(list(settings.RESOURCE_TYPES))\n")
     assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
     assert 'OK' in (r.stdout + r.stderr)
     # O1：FROM_CITY／TO_CITY 先 strip 再 upper，' SPK ' 不應觸發格式警告
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         base + "FROM_CITY = ' SPK '\nTO_CITY = ' tpe '\n",
-        "import scraper\nprint(scraper.FROM_CITY, scraper.TO_CITY)\n")
+        _LOAD_SETTINGS + "print(settings.FROM_CITY, settings.TO_CITY)\n")
     assert r.returncode == 0, r.stderr
     assert 'SPK TPE' in r.stdout
     assert 'FROM_CITY 格式' not in r.stdout and 'TO_CITY 格式' not in r.stdout
@@ -3140,13 +3144,12 @@ def test_city_config_rejects_non_string_values_before_queries():
         "import atexit\n"
         "query_calls = []\n"
         "atexit.register(lambda: print('QUERY_COUNT', len(query_calls)))\n"
-        "import scraper\n"
-        "print('IMPORTED')\n"
+        + _LOAD_SETTINGS +
+        "print('LOADED')\n"
         "import os\n"
         "from datetime import datetime\n"
         "scraper.STATE_FILE = os.path.join(os.getcwd(), '.test_state.json')\n"
         "scraper.query_one_resource = lambda date, rt: (query_calls.append(rt) or (True, 9999.0, None))\n"
-        "scraper.REQUEST_DELAY = 0\n"
         "_today = datetime.now().strftime('%Y-%m-%d')\n"
         "scraper.run_scraper(_today, _today)\n")
     long_sentinel = 'CITY_CONFIG_SENTINEL_' + 'x' * 10000
@@ -3160,11 +3163,11 @@ def test_city_config_rejects_non_string_values_before_queries():
         other_field = 'TO_CITY' if field == 'FROM_CITY' else 'FROM_CITY'
         for invalid_value in invalid_values:
             config_text = base + f"{field} = {invalid_value}\n{other_field} = 'OSA'\n"
-            result = _subprocess_import_scraper(config_text, script)
+            result = _subprocess_load_scraper(config_text, script)
             output = result.stdout + result.stderr
 
             assert result.returncode == 1, (field, len(output))
-            assert 'IMPORTED' not in output, (field, len(output))
+            assert 'LOADED' not in output, (field, len(output))
             assert 'QUERY_COUNT 0' in output, (field, len(output))
             assert field in output and '必須是字串' in output, (field, len(output))
             assert 'Traceback' not in output, (field, len(output))
@@ -3177,13 +3180,13 @@ def test_city_config_rejects_non_string_values_before_queries():
 
 def test_city_config_defaults_for_missing_none_and_blank_strings():
     base = "TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n"
-    script = "import scraper\nprint('CITIES', scraper.FROM_CITY, scraper.TO_CITY)\n"
+    script = _LOAD_SETTINGS + "print('CITIES', settings.FROM_CITY, settings.TO_CITY)\n"
     cases = (
         ("TO_CITY = 'OSA'\n", 'SPK', 'OSA'),
         ("FROM_CITY = 'OSA'\n", 'OSA', 'TPE'),
     )
     for config, expected_from, expected_to in cases:
-        result = _subprocess_import_scraper(base + config, script)
+        result = _subprocess_load_scraper(base + config, script)
         assert result.returncode == 0, (config, result.stdout, result.stderr)
         assert f'CITIES {expected_from} {expected_to}' in result.stdout
 
@@ -3192,7 +3195,7 @@ def test_city_config_defaults_for_missing_none_and_blank_strings():
             ('TO_CITY', 'FROM_CITY', ('OSA', 'TPE'))):
         for empty_value in ('None', "''", repr(' \t\n')):
             config = base + f"{field} = {empty_value}\n{other_field} = 'OSA'\n"
-            result = _subprocess_import_scraper(config, script)
+            result = _subprocess_load_scraper(config, script)
             assert result.returncode == 0, (field, empty_value, result.stdout, result.stderr)
             assert f'CITIES {expected[0]} {expected[1]}' in result.stdout, (
                 field, empty_value, result.stdout)
@@ -3200,28 +3203,28 @@ def test_city_config_defaults_for_missing_none_and_blank_strings():
 
 def test_city_config_keeps_string_normalization_and_ascii_length_rule():
     base = "TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n"
-    script = "import scraper\nprint('CITIES', scraper.FROM_CITY, scraper.TO_CITY)\n"
+    script = _LOAD_SETTINGS + "print('CITIES', settings.FROM_CITY, settings.TO_CITY)\n"
     for field in ('FROM_CITY', 'TO_CITY'):
         other_field = 'TO_CITY' if field == 'FROM_CITY' else 'FROM_CITY'
         for invalid_city in ('AB', 'ABCDE'):
             config = base + f"{field} = '{invalid_city}'\n{other_field} = 'OSA'\n"
-            result = _subprocess_import_scraper(config, script)
+            result = _subprocess_load_scraper(config, script)
             output = result.stdout + result.stderr
             assert result.returncode == 1, (field, invalid_city, output)
             assert f'{field} 格式' in output and '已拒絕執行' in output, output
             assert 'CITIES' not in output
 
         config = base + f"{field} = ' abcd '\n{other_field} = 'OSA'\n"
-        result = _subprocess_import_scraper(config, script)
+        result = _subprocess_load_scraper(config, script)
         assert result.returncode == 0, (field, result.stdout, result.stderr)
         expected = 'CITIES ABCD OSA' if field == 'FROM_CITY' else 'CITIES OSA ABCD'
         assert expected in result.stdout
 
 
 def test_config_request_delay_clamped_to_60():
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         "TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\nREQUEST_DELAY_SECONDS = 9999\n",
-        "import scraper\nprint(scraper.REQUEST_DELAY)\n")
+        _LOAD_SETTINGS + "print(settings.REQUEST_DELAY)\n")
     assert r.returncode == 0, r.stderr
     assert '60.0' in r.stdout
 
@@ -3233,9 +3236,9 @@ def test_config_request_delay_floor_03_and_override():
             ('0', 0.3), ('-5', 0.3), ('0.1', 0.3), ('0.29', 0.3), ('0.5', 0.5),
             # edge cases：bool 是 int 子類；-0.0 夾至地板；極大 int 使 float() OverflowError → fallback 0.7
             ('False', 0.3), ('True', 1.0), ('-0.0', 0.3), ('10**400', 0.7)):
-        r = _subprocess_import_scraper(
+        r = _subprocess_load_scraper(
             base + f"REQUEST_DELAY_SECONDS = {raw}\n",
-            "import scraper\nprint('REQUEST_DELAY', scraper.REQUEST_DELAY)\n",
+            _LOAD_SETTINGS + "print('REQUEST_DELAY', settings.REQUEST_DELAY)\n",
             env_overrides={'EZTRAVEL_ALLOW_SHORT_DELAY': None})
         assert r.returncode == 0, (raw, r.stdout, r.stderr)
         _m = re.search(r'(?m)^REQUEST_DELAY\s+(\S+)\s*$', r.stdout)
@@ -3244,18 +3247,18 @@ def test_config_request_delay_floor_03_and_override():
     for raw, expected in (
             ('0', 0.0), ('-5', 0.0), ('0.1', 0.1),
             ('False', 0.0), ('True', 1.0), ('-0.0', 0.0), ('10**400', 0.7)):
-        r = _subprocess_import_scraper(
+        r = _subprocess_load_scraper(
             base + f"REQUEST_DELAY_SECONDS = {raw}\n",
-            "import scraper\nprint('REQUEST_DELAY', scraper.REQUEST_DELAY)\n",
+            _LOAD_SETTINGS + "print('REQUEST_DELAY', settings.REQUEST_DELAY)\n",
             env_overrides={'EZTRAVEL_ALLOW_SHORT_DELAY': '1'})
         assert r.returncode == 0, (raw, r.stdout, r.stderr)
         _m = re.search(r'(?m)^REQUEST_DELAY\s+(\S+)\s*$', r.stdout)
         assert _m is not None and float(_m.group(1)) == expected, (raw, r.stdout)
     # 非精確 '1'（'true'／含空白 ' 1'）不啟用 override，仍套 0.3 地板
     for _override_value in ('true', ' 1'):
-        r = _subprocess_import_scraper(
+        r = _subprocess_load_scraper(
             base + "REQUEST_DELAY_SECONDS = 0\n",
-            "import scraper\nprint('REQUEST_DELAY', scraper.REQUEST_DELAY)\n",
+            _LOAD_SETTINGS + "print('REQUEST_DELAY', settings.REQUEST_DELAY)\n",
             env_overrides={'EZTRAVEL_ALLOW_SHORT_DELAY': _override_value})
         assert r.returncode == 0, (_override_value, r.stdout, r.stderr)
         _m = re.search(r'(?m)^REQUEST_DELAY\s+(\S+)\s*$', r.stdout)
@@ -3263,38 +3266,38 @@ def test_config_request_delay_floor_03_and_override():
 
 
 def test_config_resource_types_allowlist_rejects_and_empty_fallback():
-    # N3 白名單：僅 {'Ct', 'EzTravel'} 精確比對；格式合法但白名單外 → exit 1、印名稱、零查詢（import 即中止）
+    # N3 白名單：僅 {'Ct', 'EzTravel'} 精確比對；格式合法但白名單外 → exit 1、印名稱、零查詢（載入設定即中止）
     base = "TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n"
     for config_value, invalid_names in (
             ("['HK', 'BadResource', 'Ct']", ('HK', 'BadResource')),
             ("['ct']", ('ct',)),
             ("['EzTravel', 'OK']", ('OK',))):
-        r = _subprocess_import_scraper(
+        r = _subprocess_load_scraper(
             base + f"RESOURCE_TYPES = {config_value}\n",
-            "import scraper\nprint('IMPORTED_OK')\n")
+            _LOAD_SETTINGS + "print('LOADED_OK')\n")
         out = r.stdout + r.stderr
         assert r.returncode == 1, (config_value, r.returncode, out)
-        assert 'IMPORTED_OK' not in out, config_value
+        assert 'LOADED_OK' not in out, config_value
         assert 'Traceback' not in out, config_value
         for _name in invalid_names:
             assert _name in out, (config_value, _name, out)
     # 重複的不合法名稱：仍 exit 1、印出名稱、不 crash
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         base + "RESOURCE_TYPES = ['HK', 'HK', 'Ct']\n",
-        "import scraper\nprint('IMPORTED_OK')\n")
+        _LOAD_SETTINGS + "print('LOADED_OK')\n")
     out = r.stdout + r.stderr
     assert r.returncode == 1, (r.returncode, out)
-    assert 'IMPORTED_OK' not in out, out
+    assert 'LOADED_OK' not in out, out
     assert 'Traceback' not in out, out
     assert 'HK' in out, out
     # 超長（format-valid 但不在白名單）名稱：拒絕、無 Traceback、輸出截斷不洩漏完整 token
     _long_name = 'A' * 500
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         base + f"RESOURCE_TYPES = ['{_long_name}']\n",
-        "import scraper\nprint('IMPORTED_OK')\n")
+        _LOAD_SETTINGS + "print('LOADED_OK')\n")
     out = r.stdout + r.stderr
     assert r.returncode == 1, (r.returncode, len(out))
-    assert 'IMPORTED_OK' not in out, out
+    assert 'LOADED_OK' not in out, out
     assert 'Traceback' not in out, out
     assert _long_name not in out, 'full 500-char token must be truncated'
     # sanitizer may mask/repr-truncate the token (e.g. ['***']); accept prefix or sanitized evidence
@@ -3302,45 +3305,44 @@ def test_config_resource_types_allowlist_rejects_and_empty_fallback():
         'should include recognizable truncated/sanitized evidence', out)
     assert len(out) < 5000, ('output should be bounded', len(out))
     # 白名單內（含 strip 後比對）正常通過
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         base + "RESOURCE_TYPES = [' Ct ', 'EzTravel', 'Ct']\n",
-        "import scraper\nprint(scraper.RESOURCE_TYPES)\n")
+        _LOAD_SETTINGS + "print(list(settings.RESOURCE_TYPES))\n")
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert "['Ct', 'EzTravel']" in r.stdout
     # 空清單維持既有行為：警告並退回預設（不 exit）
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         base + "RESOURCE_TYPES = []\n",
-        "import scraper\nprint(scraper.RESOURCE_TYPES)\n")
+        _LOAD_SETTINGS + "print(list(settings.RESOURCE_TYPES))\n")
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert "['Ct', 'EzTravel']" in r.stdout
     # 格式驗證順序：格式非法項先被過濾、不觸發白名單錯誤
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         base + "RESOURCE_TYPES = ['Ct', 'Bad1', 'Ez Travel']\n",
-        "import scraper\nprint(scraper.RESOURCE_TYPES)\n")
+        _LOAD_SETTINGS + "print(list(settings.RESOURCE_TYPES))\n")
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert "['Ct']" in r.stdout
 
 
 def test_config_bad_city_code_fail_closed_exits_without_querying():
     # 城市碼 fail-closed（比照 RESOURCE_TYPES 白名單 exit）：格式不像 3-4 碼
-    # 大寫英文字母時 config 錯誤 exit 1、零查詢（import 階段即拒絕，腳本的
+    # 大寫英文字母時 config 錯誤 exit 1、零查詢（載入設定時拒絕，腳本的
     # 查詢回呼永不執行）。舊版 warn-continue 釘選已隨此決策更新：不合法城市碼
     # 會流入 Referer 標頭／訂票連結／通知航線，繼續使用只會產生壞請求。
     base = "TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n"
     script = (
         "import os\n"
         "from datetime import datetime, timedelta\n"
-        "import scraper\n"
-        "print('CITIES', scraper.FROM_CITY, scraper.TO_CITY)\n"
+        + _LOAD_SETTINGS +
+        "print('CITIES', settings.FROM_CITY, settings.TO_CITY)\n"
         "scraper.STATE_FILE = os.path.join(os.getcwd(), '.test_state.json')\n"
         "calls = []\n"
         "scraper.query_one_resource = lambda date, rt: (calls.append(rt), (True, 9999.0, None))[1]\n"
-        "scraper.REQUEST_DELAY = 0\n"
         "_d = (datetime.now() + timedelta(days=30)).strftime('%Y-%m-%d')\n"
         "scraper.run_scraper(_d, _d)\n"
         "print('QUERIED', calls)\n")
-    # FROM 不合法（TO 合法）：exit 1、印 FROM_CITY、且 import 未完成故無查詢痕跡
-    r = _subprocess_import_scraper(
+    # FROM 不合法（TO 合法）：exit 1、印 FROM_CITY、且 載入設定未完成故無查詢痕跡
+    r = _subprocess_load_scraper(
         base + "FROM_CITY = 'S1'\nTO_CITY = 'TPE'\n",
         script)
     out = r.stdout + r.stderr
@@ -3348,7 +3350,7 @@ def test_config_bad_city_code_fail_closed_exits_without_querying():
     assert 'FROM_CITY 格式' in out and '已拒絕執行' in out, out
     assert 'CITIES' not in r.stdout and 'QUERIED' not in r.stdout, out
     # TO 不合法（FROM 合法）：exit 1、印 TO_CITY、同樣零查詢
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         base + "FROM_CITY = 'SPK'\nTO_CITY = 'TPE99'\n",
         script)
     out = r.stdout + r.stderr
@@ -3357,19 +3359,18 @@ def test_config_bad_city_code_fail_closed_exits_without_querying():
     assert 'CITIES' not in r.stdout and 'QUERIED' not in r.stdout, out
 
 
-def test_config_non_ascii_city_codes_fail_closed_before_import_or_querying():
+def test_config_non_ascii_city_codes_fail_closed_before_querying():
     base = "TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n"
     script = (
         "import atexit\n"
         "query_calls = []\n"
         "atexit.register(lambda: print('QUERY_COUNT', len(query_calls)))\n"
-        "import scraper\n"
-        "print('IMPORT_COMPLETE')\n"
+        + _LOAD_SETTINGS +
+        "print('LOAD_COMPLETE')\n"
         "import os\n"
         "from datetime import datetime\n"
         "scraper.STATE_FILE = os.path.join(os.getcwd(), '.test_state.json')\n"
         "scraper.query_one_resource = lambda date, rt: (query_calls.append(rt) or (True, 9999.0, None))\n"
-        "scraper.REQUEST_DELAY = 0\n"
         "_today = datetime.now().strftime('%Y-%m-%d')\n"
         "scraper.run_scraper(_today, _today)\n")
 
@@ -3377,21 +3378,21 @@ def test_config_non_ascii_city_codes_fail_closed_before_import_or_querying():
         other_field = 'TO_CITY' if field == 'FROM_CITY' else 'FROM_CITY'
         for invalid_city in ('ＡＢＣ', 'ＡＢＣＤ', 'ßPK', 'ıPK'):
             config = base + f"{field} = {invalid_city!r}\n{other_field} = 'OSA'\n"
-            result = _subprocess_import_scraper(config, script)
+            result = _subprocess_load_scraper(config, script)
             output = result.stdout + result.stderr
 
             assert result.returncode == 1, (field, invalid_city, output)
             assert f'{field} 格式' in output and '已拒絕執行' in output, output
-            assert 'IMPORT_COMPLETE' not in output, output
+            assert 'LOAD_COMPLETE' not in output, output
             assert 'QUERY_COUNT 0' in output, output
             assert 'Traceback' not in output, output
 
 
 def test_config_target_price_bool_or_nonpositive_warns():
     for raw in ('0', '-5', 'True'):
-        r = _subprocess_import_scraper(
+        r = _subprocess_load_scraper(
             f"TARGET_PRICE = {raw}\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n",
-            "import scraper\nprint('ok')\n")
+            _LOAD_SETTINGS + "print('ok')\n")
         out = r.stdout + r.stderr
         assert r.returncode == 0, out
         assert 'TARGET_PRICE' in out and '永遠不會觸發' in out, raw
@@ -3416,7 +3417,7 @@ def test_query_one_resource_json_value_error_without_status_code():
 
 def test_telegram_failure_description_does_not_forge_log_line():
     # L1：Telegram 400 description 含換行 → 不得偽造一整行 log
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3447,7 +3448,7 @@ def test_telegram_failure_description_does_not_forge_log_line():
 
 def test_line_token_non_ascii_skipped():
     # L2：LINE token 含零寬字元（U+200B）或非 ASCII（é）→ 略過，不得嘗試 post
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3489,7 +3490,7 @@ def test_line_token_non_ascii_skipped():
 def test_telegram_post_raising_swallowed_after_email_attempted():
     # B：Telegram post 拋 RuntimeError → 吞下不崩潰；Email 管道在 Telegram 之前已送出，
     # 故回傳仍為 True（至少一個管道成功）
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3555,7 +3556,7 @@ def test_telegram_post_raising_swallowed_after_email_attempted():
 
 def test_telegram_response_json_value_error_returns_false():
     # B：scraper Telegram 路徑 resp.json() 拋 ValueError → body={}、回 False、不崩潰
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3589,7 +3590,7 @@ def test_telegram_response_json_value_error_returns_false():
 
 def test_smtp_send_raising_is_swallowed():
     # B：SMTP send_message 真正被呼叫並拋錯 → 吞下回 False，且錯誤輸出不洩漏密碼原值
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3647,7 +3648,7 @@ def test_smtp_send_raising_is_swallowed():
 
 def test_telegram_message_truncated_over_4000():
     # B：Telegram 訊息 >4000 字須截斷並加截斷標記（payload 長度精確斷言）
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3688,7 +3689,7 @@ def test_telegram_message_truncated_over_4000():
 
 def test_line_exactly_one_of_token_user_warns_and_skips():
     # B：LINE token/user 只設定其中一個 → 警告且略過（不打網路、回 False）
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3732,7 +3733,7 @@ def test_line_exactly_one_of_token_user_warns_and_skips():
 
 def test_line_cr_prefixed_ids_accepted_and_malformed_warns_but_sends():
     # B：C 群組／R 房間前綴 ID 為合法格式（不警告、照常送）；畸形格式 ID 僅警告仍送出
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3782,7 +3783,7 @@ def test_line_cr_prefixed_ids_accepted_and_malformed_warns_but_sends():
 
 def test_telegram_int_chat_id_payload_is_str():
     # B：TELEGRAM_CHAT_ID 為未加引號 int（-100…）→ payload chat_id 須為其字串形式
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -3822,7 +3823,7 @@ def test_telegram_int_chat_id_payload_is_str():
 
 def test_line_request_url_auth_header_and_to_payload():
     # B：單一擷取測試：LINE 請求 URL、Authorization 標頭（Bearer 前綴＋假 token 值）、payload 'to'
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -4270,7 +4271,7 @@ def test_removing_request_blocked_keeps_positive_retry_after_cooldown_until_expi
 
 def test_save_state_write_failure_warns_sanitized():
     # D：save_state 寫入失敗 → 印警告、不拋例外；警告僅印 basename 與例外類別（不印絕對路徑/例外訊息，無機密原值）
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     real_state = scraper.STATE_FILE
     real_update = scraper.update_state
@@ -4440,7 +4441,7 @@ def test_run_scraper_past_start_clipped_to_today():
             for d in queried
         )
         assert min(queried) >= today_at_setup.strftime('%Y-%m-%d')
-        assert len(queried) == 2 * len(scraper.RESOURCE_TYPES)
+        assert len(queried) == 2 * len(fake_config.RESOURCE_TYPES)
         assert all(d >= today_str for d in queried)
         assert '已自動裁切至今天' in out and today_str in out
         assert sends == []
@@ -4478,7 +4479,7 @@ def test_run_scraper_partial_failure_with_price_warns():
             result, _code = scraper.run_scraper(FUTURE, FUTURE)
         out = buf.getvalue()
         assert result == []  # 4500 高於門檻 4000，無便宜票
-        assert sorted(calls) == sorted(scraper.RESOURCE_TYPES)
+        assert sorted(calls) == sorted(fake_config.RESOURCE_TYPES)
         assert '部分查詢失敗' in out and '僅依未失敗的來源取價' in out
         assert '部分失敗 1 天' in out  # B2：有價+單源失敗計 partial（非 success）
         assert '當日最低可比較價' in out and '4,500' in out
@@ -4556,9 +4557,9 @@ def test_run_scraper_mixed_new_and_already_notified_skip_message():
 def test_config_missing_start_date_exits_without_leak():
     # G：config 缺 START_DATE 欄位 → 非零退出、不印 traceback、不洩漏 token 原值
     secret = 'TOPSECRET_MISSING_FIELD_CHECK_123456'
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         f"TARGET_PRICE = 4000\nEND_DATE='2027-01-01'\nLINE_CHANNEL_ACCESS_TOKEN = '{secret}'\n",
-        "import scraper\n")
+        "import scraper; raise SystemExit(scraper.main())")
     out = r.stdout + r.stderr
     assert r.returncode == 1
     assert '缺少必要欄位: START_DATE' in out
@@ -4569,9 +4570,9 @@ def test_config_missing_start_date_exits_without_leak():
 def test_config_syntax_error_exits_without_leak():
     # G：config.py 語法錯誤 → 非零退出、不印 traceback、不洩漏 token 原值
     secret = 'TOPSECRET_SYNTAX_ERROR_CHECK_123456'
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         f"LINE_CHANNEL_ACCESS_TOKEN = '{secret}'\nTARGET_PRICE = (\n",
-        "import scraper\n")
+        "import scraper; raise SystemExit(scraper.main())")
     out = r.stdout + r.stderr
     assert r.returncode == 1
     assert '無法載入' in out and 'SyntaxError' in out
@@ -4583,9 +4584,9 @@ def test_config_request_delay_non_numeric_and_non_finite_defaults_07():
     # G：REQUEST_DELAY_SECONDS 為 'abc' / inf / nan → 有效值回退 0.7（子行程印常數驗證）
     base = "TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n"
     for raw in ("'abc'", "float('inf')", "float('nan')"):
-        r = _subprocess_import_scraper(
+        r = _subprocess_load_scraper(
             base + f"REQUEST_DELAY_SECONDS = {raw}\n",
-            "import scraper\nprint('REQUEST_DELAY', scraper.REQUEST_DELAY)\n")
+            _LOAD_SETTINGS + "print('REQUEST_DELAY', settings.REQUEST_DELAY)\n")
         assert r.returncode == 0, (raw, r.stderr)
         _m = re.search(r'(?m)^REQUEST_DELAY\s+(\S+)\s*$', r.stdout)
         assert _m is not None, (raw, r.stdout)
@@ -4603,7 +4604,7 @@ def test_sanitize_direct_non_string_inputs():
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
         secret = 'DIRECT_SANITIZE_SECRET_123456'
-        scraper.config.TELEGRAM_BOT_TOKEN = secret
+        fake_config.TELEGRAM_BOT_TOKEN = secret
         assert sanitize_util.sanitize(RuntimeError(f'boom {secret} end')) == 'boom *** end'
     finally:
         _restore_config_values(saved)
@@ -4671,9 +4672,9 @@ def test_sanitize_exact_secret_length_threshold_boundary():
     # H：精確遮蔽長度門檻的刻意邊界（_MIN_EXACT_LEN=3）：len 2 不遮、len 3 遮
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = 'ab'
+        fake_config.TELEGRAM_BOT_TOKEN = 'ab'
         assert scraper.sanitize('leaked ab here') == 'leaked ab here'
-        scraper.config.TELEGRAM_BOT_TOKEN = 'abc'
+        fake_config.TELEGRAM_BOT_TOKEN = 'abc'
         assert scraper.sanitize('leaked abc here') == 'leaked *** here'
     finally:
         _restore_config_values(saved)
@@ -4694,7 +4695,7 @@ def test_sanitize_invisible_split_secret_masked():
     secret = 'WORDJOINERSECRET123456'
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = secret
+        fake_config.TELEGRAM_BOT_TOKEN = secret
         for ch in ('\u2060', '\u00ad'):
             out = scraper.sanitize(f'leaked {secret[:9]}{ch}{secret[9:]} end')
             assert secret not in out, repr(ch)
@@ -4709,7 +4710,7 @@ def test_sanitize_mixed_case_percent_encoded_secret_masked():
     # S2：百分號編碼後字母大小寫任意混合（非整段小寫、非僅 %xx 大小寫）亦須遮蔽
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = '123456789:ABCdefSECRET123xyz'
+        fake_config.TELEGRAM_BOT_TOKEN = '123456789:ABCdefSECRET123xyz'
         out = scraper.sanitize('leaked 123456789%3aabcDEFsecret123XYZ end')
         assert '123456789%3aabcDEFsecret123XYZ' not in out
         assert '123456789:ABCdefSECRET123xyz' not in out
@@ -4723,7 +4724,7 @@ def test_sanitize_uppercased_to_email_masked():
     value = 'hidden_receiver_98765@example.com'
     saved = _save_config_values(('TO_EMAIL',))
     try:
-        scraper.config.TO_EMAIL = value
+        fake_config.TO_EMAIL = value
         out = scraper.sanitize(f'leaked {value.upper()} end')
         assert value.upper() not in out
         assert '***' in out
@@ -4756,7 +4757,7 @@ def test_sanitize_truncated_oversized_secret_straddling_limit_masked():
     assert len(secret) == 9000
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = secret
+        fake_config.TELEGRAM_BOT_TOKEN = secret
         text = 'x' * 490 + secret + 'y' * 100
         out = sanitize_util.sanitize_truncated(text, 500)
         assert len(out) <= 500
@@ -4768,9 +4769,9 @@ def test_sanitize_truncated_oversized_secret_straddling_limit_masked():
         _restore_config_values(saved)
 
 
-def test_import_time_unsafe_repr_and_huge_int_no_traceback():
+def test_startup_unsafe_repr_and_huge_int_no_traceback():
     # I1：repr 會拋例外的物件與超大整數（10**5000）作 TARGET_PRICE／RESOURCE_TYPES
-    # 進入 import 時警告路徑，不得崩潰成 traceback，須走既有 fail-closed 訊息／預設值
+    # 進入啟動時警告路徑，不得崩潰成 traceback，須走既有 fail-closed 訊息／預設值
     base = "START_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n"
     bad_repr_cls = (
         "class BadRepr:\n"
@@ -4779,37 +4780,37 @@ def test_import_time_unsafe_repr_and_huge_int_no_traceback():
     )
     # TARGET_PRICE = 10**5000：float() OverflowError 已攔截，但 repr() 本身因
     # 整數位數上限（4300）拋 ValueError——須經 _safe_repr 退回乾淨訊息並 exit(1)
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         "TARGET_PRICE = 10**5000\n" + base,
-        "import scraper\nprint('ok')\n")
+        _LOAD_SETTINGS + "print('ok')\n")
     out = r.stdout + r.stderr
     assert r.returncode == 1, out
     assert 'TARGET_PRICE' in out and '必須是數字' in out
     assert 'Traceback' not in out
 
     # TARGET_PRICE 為 __repr__ 拋例外的物件：同樣 exit(1) 且無 traceback
-    r = _subprocess_import_scraper(
+    r = _subprocess_load_scraper(
         bad_repr_cls + "TARGET_PRICE = BadRepr()\n" + base,
-        "import scraper\nprint('ok')\n")
+        _LOAD_SETTINGS + "print('ok')\n")
     out = r.stdout + r.stderr
     assert r.returncode == 1, out
     assert 'TARGET_PRICE' in out
     assert 'Traceback' not in out
 
-    # RESOURCE_TYPES 項目為 __repr__ 拋例外的物件：警告後退回預設，import 成功
-    r = _subprocess_import_scraper(
+    # RESOURCE_TYPES 項目為 __repr__ 拋例外的物件：警告後退回預設，載入設定成功
+    r = _subprocess_load_scraper(
         bad_repr_cls + "TARGET_PRICE = 4000\n" + base + "RESOURCE_TYPES = [BadRepr()]\n",
-        "import scraper\nprint(scraper.RESOURCE_TYPES)\n")
+        _LOAD_SETTINGS + "print(list(settings.RESOURCE_TYPES))\n")
     out = r.stdout + r.stderr
     assert r.returncode == 0, out
     assert 'Traceback' not in out
     assert 'RESOURCE_TYPES 沒有合法項目' in out
     assert "['Ct', 'EzTravel']" in r.stdout
 
-    # RESOURCE_TYPES = [10**5000]：警告後退回預設，import 成功、無 traceback
-    r = _subprocess_import_scraper(
+    # RESOURCE_TYPES = [10**5000]：警告後退回預設，載入設定成功、無 traceback
+    r = _subprocess_load_scraper(
         "TARGET_PRICE = 4000\n" + base + "RESOURCE_TYPES = [10**5000]\n",
-        "import scraper\nprint(scraper.RESOURCE_TYPES)\n")
+        _LOAD_SETTINGS + "print(list(settings.RESOURCE_TYPES))\n")
     out = r.stdout + r.stderr
     assert r.returncode == 0, out
     assert 'Traceback' not in out
@@ -4880,7 +4881,7 @@ def _main_exit_case(query_result, send_result, seed_last_alert=False, save_resul
     notified 鍵以此為準）；seed_last_alert：True 時種入「現在」（有 fixed_time 則為
     fixed_time），數值時種入該時間戳。fixed_time 凍結 scraper.time.time 回傳值（供
     冷卻恰好到期等邊界測試精確控制 elapsed）。lock_oserror：stub try_acquire_lock
-    拋 OSError。from_city：暫時覆寫 scraper.FROM_CITY（供超限連結情境）。
+    拋 OSError。from_city：暫時覆寫 fake_config.FROM_CITY（供超限連結情境）。
     main() 直接回傳 code（如日期範圍拒絕回 1，不經 SystemExit），本 helper 不吞 SystemExit。
     state 為執行後狀態檔內容（不存在時 {}）；save_result 非 None 時 save_state 被
     stub（不落盤），state 僅反映種入值，不得用於斷言持久化結果。
@@ -4905,9 +4906,8 @@ def _main_exit_case(query_result, send_result, seed_last_alert=False, save_resul
     real_query, real_send = scraper.query_one_resource, scraper.send_notification_text
     real_time, real_state = scraper.time, scraper.STATE_FILE
     real_save = scraper.save_state
-    real_start, real_end = scraper.config.START_DATE, scraper.config.END_DATE
-    real_rt = scraper.RESOURCE_TYPES
-    real_from = scraper.FROM_CITY
+    real_start, real_end = fake_config.START_DATE, fake_config.END_DATE
+    real_rt = fake_config.RESOURCE_TYPES
     real_lock = scraper.try_acquire_lock
     real_update = scraper.update_state
     tmpdir = tempfile.mkdtemp()
@@ -4928,11 +4928,10 @@ def _main_exit_case(query_result, send_result, seed_last_alert=False, save_resul
         with open(state_path, 'r', encoding='utf-8') as f:
             _initial_raw = f.read()
     scraper.STATE_FILE = state_path
-    scraper.RESOURCE_TYPES = ['Ct', 'EzTravel']
-    scraper.config.START_DATE = start_date if start_date is not None else FUTURE
-    scraper.config.END_DATE = end_date if end_date is not None else FUTURE
-    if from_city is not None:
-        scraper.FROM_CITY = from_city
+    fake_config.RESOURCE_TYPES = ['Ct', 'EzTravel']
+    fake_config.START_DATE = start_date if start_date is not None else FUTURE
+    fake_config.END_DATE = end_date if end_date is not None else FUTURE
+    route = _override_settings(FROM_CITY=from_city) if from_city is not None else contextlib.nullcontext()
     if lock_oserror:
         def _raising_lock(_path):
             raise OSError('lock boom')
@@ -5018,7 +5017,7 @@ def _main_exit_case(query_result, send_result, seed_last_alert=False, save_resul
     _stdout_buf = io.StringIO()
     _stderr_buf = io.StringIO()
     try:
-        with contextlib.redirect_stdout(_stdout_buf):
+        with contextlib.redirect_stdout(_stdout_buf), route:
             if stderr_out is None:
                 code = scraper.main()
             else:
@@ -5032,9 +5031,8 @@ def _main_exit_case(query_result, send_result, seed_last_alert=False, save_resul
         scraper.save_state = real_save
         scraper.update_state = real_update
         scraper.try_acquire_lock = real_lock
-        scraper.config.START_DATE, scraper.config.END_DATE = real_start, real_end
-        scraper.RESOURCE_TYPES = real_rt
-        scraper.FROM_CITY = real_from
+        fake_config.START_DATE, fake_config.END_DATE = real_start, real_end
+        fake_config.RESOURCE_TYPES = real_rt
     state = {}
     if os.path.exists(state_path):
         try:
@@ -5087,8 +5085,8 @@ def _main_http_case(retry_after_headers, *, fixed_time, fail_first_time_call=Fal
     """
     real_post, real_send = scraper.requests.post, scraper.send_notification_text
     real_time, real_state = scraper.time, scraper.STATE_FILE
-    real_start, real_end = scraper.config.START_DATE, scraper.config.END_DATE
-    real_rt = scraper.RESOURCE_TYPES
+    real_start, real_end = fake_config.START_DATE, fake_config.END_DATE
+    real_rt = fake_config.RESOURCE_TYPES
     posts, sends = [], []
     stream_flags, _closed_flags, _body_accesses = [], [], []
     _mode = {}
@@ -5163,8 +5161,8 @@ def _main_http_case(retry_after_headers, *, fixed_time, fail_first_time_call=Fal
     with open(state_path, 'w', encoding='utf-8') as f:
         json.dump({'last_failure_alert': float(fixed_time)} if suppress_failure_alert else {}, f)
     scraper.STATE_FILE = state_path
-    scraper.RESOURCE_TYPES = ['Ct', 'EzTravel']
-    scraper.config.START_DATE = scraper.config.END_DATE = FUTURE
+    fake_config.RESOURCE_TYPES = ['Ct', 'EzTravel']
+    fake_config.START_DATE = fake_config.END_DATE = FUTURE
     scraper.requests.post = _fake_post
     scraper.send_notification_text = _fake_send
     _time_calls = {'count': 0}
@@ -5201,8 +5199,8 @@ def _main_http_case(retry_after_headers, *, fixed_time, fail_first_time_call=Fal
         scraper.send_notification_text = real_send
         scraper.time = real_time
         scraper.STATE_FILE = real_state
-        scraper.config.START_DATE, scraper.config.END_DATE = real_start, real_end
-        scraper.RESOURCE_TYPES = real_rt
+        fake_config.START_DATE, fake_config.END_DATE = real_start, real_end
+        fake_config.RESOURCE_TYPES = real_rt
         shutil.rmtree(tmpdir, ignore_errors=True)
     return result
 def _coverage_tuple(out):
@@ -5238,9 +5236,9 @@ def _run_two_batch_case(send_results, save_results=None, stdout_out=None):
     sends, save_calls = [], []
     real_send, real_query, real_save = scraper.send_notification_text, scraper.query_one_resource, scraper.save_state
     real_state = scraper.STATE_FILE
-    real_start, real_end = scraper.config.START_DATE, scraper.config.END_DATE
-    real_rt = scraper.RESOURCE_TYPES
-    real_delay = scraper.REQUEST_DELAY
+    real_start, real_end = fake_config.START_DATE, fake_config.END_DATE
+    real_rt = fake_config.RESOURCE_TYPES
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     start, end, dates = _cheap_range_dates(25)
@@ -5264,9 +5262,9 @@ def _run_two_batch_case(send_results, save_results=None, stdout_out=None):
     scraper.send_notification_text = fake_send
     scraper.query_one_resource = lambda date, rt: (True, 3999.0, None)
     scraper.STATE_FILE = state_path
-    scraper.RESOURCE_TYPES = ['Ct', 'EzTravel']
-    scraper.REQUEST_DELAY = 0  # N3：25 天兩批情境不驗延遲值，歸零避免地板 sleep
-    scraper.config.START_DATE, scraper.config.END_DATE = start, end
+    fake_config.RESOURCE_TYPES = ['Ct', 'EzTravel']
+    fake_config.REQUEST_DELAY_SECONDS = 0  # N3：25 天兩批情境不驗延遲值，歸零避免地板 sleep
+    fake_config.START_DATE, fake_config.END_DATE = start, end
     code, exc = None, None
     _buf = io.StringIO()
     try:
@@ -5287,9 +5285,9 @@ def _run_two_batch_case(send_results, save_results=None, stdout_out=None):
         scraper.query_one_resource = real_query
         scraper.save_state = real_save
         scraper.STATE_FILE = real_state
-        scraper.config.START_DATE, scraper.config.END_DATE = real_start, real_end
-        scraper.RESOURCE_TYPES = real_rt
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.START_DATE, fake_config.END_DATE = real_start, real_end
+        fake_config.RESOURCE_TYPES = real_rt
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
         shutil.rmtree(tmpdir, ignore_errors=True)
     return code, exc, sends, save_calls, state, dates
 
@@ -5490,15 +5488,15 @@ def test_main_exit_lock_contended_is_5_and_queries_nothing():
         return
     real_state = scraper.STATE_FILE
     real_query, real_send = scraper.query_one_resource, scraper.send_notification_text
-    real_start, real_end = scraper.config.START_DATE, scraper.config.END_DATE
+    real_start, real_end = fake_config.START_DATE, fake_config.END_DATE
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     queries, sends = [], []
     holder_fd = None
     try:
         scraper.STATE_FILE = state_path
-        scraper.config.START_DATE = FUTURE
-        scraper.config.END_DATE = FUTURE
+        fake_config.START_DATE = FUTURE
+        fake_config.END_DATE = FUTURE
         scraper.query_one_resource = lambda date, rt: (queries.append((date, rt)), (True, 9999.0, None))[1]
         scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
         with open(state_path, 'wb') as f:
@@ -5524,7 +5522,7 @@ def test_main_exit_lock_contended_is_5_and_queries_nothing():
         scraper.query_one_resource = real_query
         scraper.send_notification_text = real_send
         scraper.STATE_FILE = real_state
-        scraper.config.START_DATE, scraper.config.END_DATE = real_start, real_end
+        fake_config.START_DATE, fake_config.END_DATE = real_start, real_end
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -5536,7 +5534,7 @@ def _date_range_strs(n_days):
 
 def _run_range_expecting_refusal(n_days, env_value, resource_types=None):
     real_query = scraper.query_one_resource
-    real_rt = scraper.RESOURCE_TYPES
+    real_rt = fake_config.RESOURCE_TYPES
     real_state = scraper.STATE_FILE
     tmpdir = tempfile.mkdtemp()
     env_backup = os.environ.get('EZTRAVEL_ALLOW_LONG_RANGE')
@@ -5544,22 +5542,21 @@ def _run_range_expecting_refusal(n_days, env_value, resource_types=None):
     try:
         scraper.query_one_resource = lambda date, rt: (calls.append((date, rt)), (True, 9999.0, None))[1]
         scraper.STATE_FILE = os.path.join(tmpdir, 'state.json')
-        if resource_types is not None:
-            scraper.RESOURCE_TYPES = resource_types
+        sources = _override_settings(RESOURCE_TYPES=tuple(resource_types)) if resource_types is not None else contextlib.nullcontext()
         if env_value is None:
             os.environ.pop('EZTRAVEL_ALLOW_LONG_RANGE', None)
         else:
             os.environ['EZTRAVEL_ALLOW_LONG_RANGE'] = env_value
         start, end = _date_range_strs(n_days)
         buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
+        with contextlib.redirect_stdout(buf), sources:
             result = scraper.run_scraper(start, end)
         assert result == ([], 1) == ([], scraper.EXIT_CONFIG_ERROR)
     finally:
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
         shutil.rmtree(tmpdir, ignore_errors=True)
-        scraper.RESOURCE_TYPES = real_rt
+        fake_config.RESOURCE_TYPES = real_rt
         if env_backup is None:
             os.environ.pop('EZTRAVEL_ALLOW_LONG_RANGE', None)
         else:
@@ -5570,23 +5567,23 @@ def _run_range_expecting_refusal(n_days, env_value, resource_types=None):
 def test_date_range_exactly_62_days_allowed():
     real_query = scraper.query_one_resource
     real_state = scraper.STATE_FILE
-    real_delay = scraper.REQUEST_DELAY
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     env_backup = os.environ.pop('EZTRAVEL_ALLOW_LONG_RANGE', None)
     tmpdir = tempfile.mkdtemp()
     calls = []
     scraper.query_one_resource = lambda date, rt: (calls.append((date, rt)), (True, 9999.0, None))[1]
     scraper.STATE_FILE = os.path.join(tmpdir, 'state.json')
-    scraper.REQUEST_DELAY = 0  # N3：本測不驗延遲值，歸零避免 62 天 × 地板 sleep
+    fake_config.REQUEST_DELAY_SECONDS = 0  # N3：本測不驗延遲值，歸零避免 62 天 × 地板 sleep
     start, end = _date_range_strs(62)
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             result, _code = scraper.run_scraper(start, end)
         assert result == []
-        assert len(calls) == 62 * len(scraper.RESOURCE_TYPES)
+        assert len(calls) == 62 * len(fake_config.RESOURCE_TYPES)
     finally:
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
         if env_backup is not None:
             os.environ['EZTRAVEL_ALLOW_LONG_RANGE'] = env_backup
 
@@ -5646,7 +5643,7 @@ class _FakeSMTPOk:
 
 def test_send_notification_badstr_config_isolated_per_channel():
     # Phase 3 A：任一管道的設定值 str() 拋例外不得逸出或阻斷其他管道
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -5752,7 +5749,7 @@ def test_sanitize_quote_plus_and_safe_slash_forms_masked():
     secret = 'my secret/pass phrase SECRET999'
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = secret
+        fake_config.TELEGRAM_BOT_TOKEN = secret
         forms = [
             urllib.parse.quote_plus(secret),
             urllib.parse.quote(secret, safe='/'),
@@ -5775,10 +5772,10 @@ def test_sanitize_nfd_unicode_secret_masked():
     assert nfd != secret
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = secret
+        fake_config.TELEGRAM_BOT_TOKEN = secret
         out = scraper.sanitize(f'leaked {nfd} end')
         assert secret not in out and nfd not in out and 'SECRETvalue123' not in out
-        scraper.config.TELEGRAM_BOT_TOKEN = nfd
+        fake_config.TELEGRAM_BOT_TOKEN = nfd
         out2 = scraper.sanitize(f'leaked {secret} end')
         assert secret not in out2 and nfd not in out2 and 'SECRETvalue123' not in out2
     finally:
@@ -5790,7 +5787,7 @@ def test_sanitize_control_split_secret_masked():
     secret = 'SPLITSECRETvalue123456'
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = secret
+        fake_config.TELEGRAM_BOT_TOKEN = secret
         for ch in ('\x00', '\x01', '\u00a0'):
             out = scraper.sanitize(f'leaked {secret[:9]}{ch}{secret[9:]} end')
             assert secret not in out, repr(ch)
@@ -6190,7 +6187,7 @@ def test_send_notification_blocked_when_config_permission_0644():
     # LINE/Email/Telegram 三管道零呼叫、阻斷訊息只印一次；chmod 0600 → 正常送出（查詢照常、只阻發送）
     import sanitize_util
     from unittest.mock import patch
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -6333,7 +6330,7 @@ def test_send_notification_warn_emit_failure_falls_back_to_generic_message():
     import builtins
     import sanitize_util
     from unittest.mock import patch
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -6641,7 +6638,7 @@ def test_config_systemexit_plain_import_subprocess_scraper_maps_exit1():
             ("import sys\nsys.exit(3)\n", None),
             ("import sys\nsys.exit('TOPSECRET_EXIT_CODE_VALUE_123456')\n",
              'TOPSECRET_EXIT_CODE_VALUE_123456')):
-        r = _subprocess_import_scraper(config_text, "import scraper\nprint('unreachable')\n")
+        r = _subprocess_load_scraper(config_text, _LOAD_SETTINGS + "print('unreachable')\n")
         out = r.stdout + r.stderr
         assert r.returncode == 1 and r.returncode != 3, (r.returncode, out)
         assert '無法載入' in out and 'SystemExit' in out, out
@@ -6691,11 +6688,11 @@ def test_scraper_permission_warning_on_stderr_subprocess():
     with open(cfg_path, 'w', encoding='utf-8') as f:
         f.write("TARGET_PRICE = 4000\nSTART_DATE='2026-12-01'\nEND_DATE='2027-01-01'\n")
     os.chmod(cfg_path, 0o644)
-    r = subprocess.run([sys.executable, '-c', 'import scraper\nprint("imported-ok")'],
+    r = subprocess.run([sys.executable, '-c', 'import scraper\nscraper.load_cli_settings()\nprint("loaded-ok")'],
                        cwd=tmp, env={**os.environ, 'PYTHONPATH': child_root()},
                        capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
-    assert 'imported-ok' in r.stdout
+    assert 'loaded-ok' in r.stdout
     assert '權限過於寬鬆' in r.stderr and 'chmod 600' in r.stderr, r.stderr
     assert '權限過於寬鬆' not in r.stdout and 'chmod 600' not in r.stdout
 
@@ -6705,22 +6702,22 @@ def test_threshold_exact_price_found_and_notified_with_exact_link():
     # found flight dict 欄位與連結格式精確比對
     _d = datetime.strptime(FUTURE, '%Y-%m-%d')
     _expected_link = (
-        f"https://flight.eztravel.com.tw/tickets-oneway-{scraper.FROM_CITY.lower()}-{scraper.TO_CITY.lower()}/"
+        f"https://flight.eztravel.com.tw/tickets-oneway-{fake_config.FROM_CITY.lower()}-{fake_config.TO_CITY.lower()}/"
         f"?outbounddate={_d.day:02d}%2F{_d.month:02d}%2F{_d.year:04d}"
     )
     sends = []
     real_send = scraper.send_notification_text
     real_query = scraper.query_one_resource
     real_state = scraper.STATE_FILE
-    real_delay = scraper.REQUEST_DELAY
-    saved_target = scraper.TARGET_PRICE
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
+    saved_target = fake_config.TARGET_PRICE
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
     scraper.query_one_resource = lambda date, rt: (True, 4000.0, None)
     scraper.STATE_FILE = state_path
-    scraper.REQUEST_DELAY = 0
-    scraper.TARGET_PRICE = 4000
+    fake_config.REQUEST_DELAY_SECONDS = 0
+    fake_config.TARGET_PRICE = 4000
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             found, _code = scraper.run_scraper(FUTURE, FUTURE)
@@ -6734,17 +6731,17 @@ def test_threshold_exact_price_found_and_notified_with_exact_link():
         scraper.send_notification_text = real_send
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
-        scraper.TARGET_PRICE = saved_target
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
+        fake_config.TARGET_PRICE = saved_target
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def test_build_found_message_exact_full_string():
     # Phase 4b：單筆航班訊息全字串精確比對（標頭、航線、價格/門檻千分位、連結）
-    real_from, real_to = scraper.FROM_CITY, scraper.TO_CITY
-    saved_target = scraper.TARGET_PRICE
-    scraper.FROM_CITY, scraper.TO_CITY = 'SPK', 'TPE'
-    scraper.TARGET_PRICE = 4000
+    real_from, real_to = fake_config.FROM_CITY, fake_config.TO_CITY
+    saved_target = fake_config.TARGET_PRICE
+    fake_config.FROM_CITY, fake_config.TO_CITY = 'SPK', 'TPE'
+    fake_config.TARGET_PRICE = 4000
     try:
         flight = {'date': '2026-12-01', 'price': 4518,
                   'link': 'https://example.com/flight?x=1'}
@@ -6759,24 +6756,26 @@ def test_build_found_message_exact_full_string():
         )
         assert scraper.build_found_message([flight]) == expected
     finally:
-        scraper.FROM_CITY, scraper.TO_CITY = real_from, real_to
-        scraper.TARGET_PRICE = saved_target
+        fake_config.FROM_CITY, fake_config.TO_CITY = real_from, real_to
+        fake_config.TARGET_PRICE = saved_target
 
 
 def test_config_target_price_mutation_does_not_affect_threshold_or_message():
-    # TARGET_PRICE 釘選為模組常數：import 後 config.TARGET_PRICE 被改（模擬熱重載）不得影響門檻/訊息
-    saved_config_target = scraper.config.TARGET_PRICE
-    saved_target = scraper.TARGET_PRICE
+    # 輪次開始後的設定變動不得影響該輪門檻與訊息。
+    saved_target = fake_config.TARGET_PRICE
     sends = []
     real_send, real_query = scraper.send_notification_text, scraper.query_one_resource
-    real_state, real_delay = scraper.STATE_FILE, scraper.REQUEST_DELAY
+    real_state, real_delay = scraper.STATE_FILE, fake_config.REQUEST_DELAY_SECONDS
     tmpdir = tempfile.mkdtemp()
-    scraper.config.TARGET_PRICE = 'x'
-    scraper.TARGET_PRICE = 4000
+    def mutate_config(date, rt):
+        fake_config.TARGET_PRICE = 'x'
+        return True, 4000.0, None
+
+    fake_config.TARGET_PRICE = 4000
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
-    scraper.query_one_resource = lambda date, rt: (True, 4000.0, None)
+    scraper.query_one_resource = mutate_config
     scraper.STATE_FILE = os.path.join(tmpdir, 'state.json')
-    scraper.REQUEST_DELAY = 0
+    fake_config.REQUEST_DELAY_SECONDS = 0
     try:
         msg = scraper.build_found_message([{'date': FUTURE, 'price': 4000, 'link': 'https://example.com/x'}])
         assert '門檻 NT$ 4,000' in msg
@@ -6785,12 +6784,11 @@ def test_config_target_price_mutation_does_not_affect_threshold_or_message():
         assert found and found[0]['price'] == 4000.0
         assert sends and '門檻 NT$ 4,000' in sends[0]
     finally:
-        scraper.config.TARGET_PRICE = saved_config_target
-        scraper.TARGET_PRICE = saved_target
+        fake_config.TARGET_PRICE = saved_target
         scraper.send_notification_text = real_send
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -6823,8 +6821,8 @@ def test_query_one_resource_payload_capture_exact_kwargs():
     assert kwargs.get('allow_redirects') is False
     assert kwargs.get('stream') is True
     data = kwargs['json']['data']
-    assert data['fromCityCode'] == scraper.FROM_CITY
-    assert data['toCityCode'] == scraper.TO_CITY
+    assert data['fromCityCode'] == fake_config.FROM_CITY
+    assert data['toCityCode'] == fake_config.TO_CITY
     assert data['resourceType'] == 'Ct'
     assert data['outboundDate'] == '15/01/2027'
     assert data['cabinType'] == 'Any'
@@ -7777,11 +7775,11 @@ def test_build_found_message_contains_unconfirmed_disclaimer():
 def test_run_scraper_stdout_disclaimer_once_per_run():
     # Stage 3：CLI 主輸出每輪恰印一次聲明（日期迴圈後、彙總前；單日 data:null 無票路徑不觸發 sys.exit）
     real_state = scraper.STATE_FILE
-    real_delay = scraper.REQUEST_DELAY
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     scraper.STATE_FILE = state_path
-    scraper.REQUEST_DELAY = 0
+    fake_config.REQUEST_DELAY_SECONDS = 0
     real_post = with_mocked_post({'head': {'code': 0}, 'data': None})
     try:
         buf = io.StringIO()
@@ -7791,7 +7789,7 @@ def test_run_scraper_stdout_disclaimer_once_per_run():
     finally:
         restore_post(real_post)
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
         shutil.rmtree(tmpdir, ignore_errors=True)
     disclaimer_core = scraper.PRICE_DISCLAIMER_LINE.strip().strip('（）')
     assert out.count(disclaimer_core) == 1
@@ -7879,7 +7877,7 @@ def test_query_one_resource_only_zero_price_is_failure():
 
 def test_line_truncation_exact_length_over_4500():
     # Phase 4e：LINE >4500 截斷長度精確等於 4500 + 截斷標記長度（Telegram 既有測試的 LINE 對應版）
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -7918,7 +7916,7 @@ def test_line_truncation_exact_length_over_4500():
 
 def test_line_truncation_exactly_4500_unchanged():
     # 邊界：長度恰 4500 不得截斷（殺 >= mutant），payload 與原文相同、無截斷標記
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -7958,7 +7956,7 @@ def test_line_truncation_exactly_4500_unchanged():
 
 def _smtp_stage_case(stage):
     # Phase 4i 共用：SMTP 的 starttls 或 login 拋例外時，Email 管道失敗但 Telegram 仍須送達
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -8038,7 +8036,7 @@ def test_smtp_login_raises_telegram_still_attempted():
 def test_telegram_json_runtime_error_swallowed_sent_reflects_line():
     # Phase 4j：Telegram resp.json() 拋一般 RuntimeError（非 ValueError）須被吞下，
     # sent 反映其他管道（LINE 成功 → True；僅 Telegram → False）
-    cfg = scraper.config
+    cfg = fake_config
     saved = _save_config_values((
         'LINE_CHANNEL_ACCESS_TOKEN', 'LINE_USER_ID', 'GMAIL_USER', 'GMAIL_PASSWORD',
         'TO_EMAIL', 'TELEGRAM_BOT_TOKEN', 'TELEGRAM_CHAT_ID'))
@@ -8120,7 +8118,7 @@ def test_sanitize_line_user_id_lowercase_variant_masked():
     # Phase 4m：識別欄位小寫變體亦遮（config 為大寫形式、文字中出現小寫形式）
     saved = _save_config_values(('LINE_USER_ID',))
     try:
-        scraper.config.LINE_USER_ID = 'U' + 'ABCDEF0123456789' * 2
+        fake_config.LINE_USER_ID = 'U' + 'ABCDEF0123456789' * 2
         lowercase = 'u' + 'abcdef0123456789' * 2
         out = scraper.sanitize(f'user {lowercase} end')
         assert lowercase not in out
@@ -8133,7 +8131,7 @@ def test_sanitize_regex_metachar_secret_masked_literally():
     # Phase 4m：含正則元字元的機密須以字面值遮蔽（不得當 regex 執行或拋錯）
     saved = _save_config_values(('GMAIL_PASSWORD',))
     try:
-        scraper.config.GMAIL_PASSWORD = 'a+b.*SECRETvalue'
+        fake_config.GMAIL_PASSWORD = 'a+b.*SECRETvalue'
         out = scraper.sanitize('leak a+b.*SECRETvalue end')
         assert 'a+b.*SECRETvalue' not in out
         assert '***' in out
@@ -8148,7 +8146,7 @@ def test_sanitize_lone_surrogate_secret_does_not_crash():
     saved = _save_config_values(('TELEGRAM_BOT_TOKEN',))
     secret = 'TOK' + chr(0xD800) + 'EN_SECRET_123456'
     try:
-        scraper.config.TELEGRAM_BOT_TOKEN = secret
+        fake_config.TELEGRAM_BOT_TOKEN = secret
         out = scraper.sanitize('leak ' + secret + ' end')
         assert secret not in out
         assert isinstance(scraper.sanitize('lone ' + chr(0xD800) + ' text'), str)
@@ -9339,13 +9337,13 @@ def test_run_scraper_mocked_http_foreign_skipped_twd_notified_once_with_disclaim
     sends = []
     real_send = scraper.send_notification_text
     real_state = scraper.STATE_FILE
-    real_delay = scraper.REQUEST_DELAY
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')  # 空白：不預寫任何 state 檔
     key = scraper.dedup_key(FUTURE)
     _d = datetime.strptime(FUTURE, '%Y-%m-%d')
     _expected_link = (
-        f"https://flight.eztravel.com.tw/tickets-oneway-{scraper.FROM_CITY.lower()}-{scraper.TO_CITY.lower()}/"
+        f"https://flight.eztravel.com.tw/tickets-oneway-{fake_config.FROM_CITY.lower()}-{fake_config.TO_CITY.lower()}/"
         f"?outbounddate={_d.day:02d}%2F{_d.month:02d}%2F{_d.year:04d}"
     )
     body = {'head': {'code': 0}, 'data': {'routings': [{'prices': [
@@ -9355,7 +9353,7 @@ def test_run_scraper_mocked_http_foreign_skipped_twd_notified_once_with_disclaim
     ]}]}}
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
     scraper.STATE_FILE = state_path
-    scraper.REQUEST_DELAY = 0
+    fake_config.REQUEST_DELAY_SECONDS = 0
     real_post = with_mocked_post(body)
     try:
         with contextlib.redirect_stdout(io.StringIO()):
@@ -9376,7 +9374,7 @@ def test_run_scraper_mocked_http_foreign_skipped_twd_notified_once_with_disclaim
         restore_post(real_post)
         scraper.send_notification_text = real_send
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -9422,14 +9420,14 @@ def test_chunk_and_send_last_batch_with_dedup_suffix_contains_disclaimer_within_
     real_query = scraper.query_one_resource
     real_send = scraper.send_notification_text
     real_state = scraper.STATE_FILE
-    real_delay = scraper.REQUEST_DELAY
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     _end = (datetime.strptime(FUTURE, '%Y-%m-%d') + timedelta(days=40)).strftime('%Y-%m-%d')
     scraper.query_one_resource = lambda date, rt: (True, 3999.0, None)
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
     scraper.STATE_FILE = state_path
-    scraper.REQUEST_DELAY = 0
+    fake_config.REQUEST_DELAY_SECONDS = 0
     try:
         with open(state_path, 'w', encoding='utf-8') as f:
             json.dump({'notified': {scraper.dedup_key(FUTURE): 3999.0}}, f)
@@ -9445,7 +9443,7 @@ def test_chunk_and_send_last_batch_with_dedup_suffix_contains_disclaimer_within_
         scraper.query_one_resource = real_query
         scraper.send_notification_text = real_send
         scraper.STATE_FILE = real_state
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -9717,7 +9715,7 @@ def test_http_retry_after_config_collision_display_masked_but_persisted():
     _fixed = 1_700_000_000.0
     _saved = _save_config_values(('LINE_CHANNEL_ACCESS_TOKEN',))
     try:
-        scraper.config.LINE_CHANNEL_ACCESS_TOKEN = '120'
+        fake_config.LINE_CHANNEL_ACCESS_TOKEN = '120'
         _res = _main_http_case({'Retry-After': '120'}, fixed_time=_fixed)
     finally:
         _restore_config_values(_saved)
@@ -9739,7 +9737,7 @@ def test_http_retry_after_config_collision_display_masked_but_persisted():
     _tmpdir_split = tempfile.mkdtemp()
     _state_path_split = os.path.join(_tmpdir_split, 'state.json')
     try:
-        scraper.config.LINE_CHANNEL_ACCESS_TOKEN = _secret
+        fake_config.LINE_CHANNEL_ACCESS_TOKEN = _secret
         scraper.STATE_FILE = _state_path_split
         for _sep in ('', '\n', '\t', '\r\n'):
             _split_value = _front + _sep + _back
@@ -9793,7 +9791,7 @@ def test_http_retry_after_config_collision_display_masked_but_persisted():
 
     _saved_matrix = _save_config_values(('LINE_CHANNEL_ACCESS_TOKEN',))
     try:
-        scraper.config.LINE_CHANNEL_ACCESS_TOKEN = _secret
+        fake_config.LINE_CHANNEL_ACCESS_TOKEN = _secret
         # A 類（經 _main_http_case 兩輪，suppress 預設；headers 120 有效，髒 payload 在 body）
         _a_cases = []
         for _sep in ('\t', '\n', '\r\n'):
@@ -10798,7 +10796,7 @@ def test_partial_streak_mixed_failed_day_counts_as_degraded_round():
         seed_state={'partial_failure_streak': 2})
     assert code == 0
     assert len(sends) == 1 and '連續部分失敗輪數: 3' in sends[0]
-    assert f"航線: {scraper.FROM_CITY}->{scraper.TO_CITY}" in sends[0]
+    assert f"航線: {fake_config.FROM_CITY}->{fake_config.TO_CITY}" in sends[0]
     assert '觀察到的失敗原因：其他查詢失敗' in sends[0]
     assert '請檢查網路連線與 ezTravel API 狀態' in sends[0]
     assert '遇限流/拒絕停止' not in sends[0]
@@ -10826,7 +10824,7 @@ def test_partial_streak_mixed_failed_day_counts_as_degraded_round():
         seed_state={'partial_failure_streak': 2})
     assert code == 7 == scraper.EXIT_RATE_LIMITED_INCOMPLETE
     assert len(sends) == 1
-    assert f"航線: {scraper.FROM_CITY}->{scraper.TO_CITY}" in sends[0]
+    assert f"航線: {fake_config.FROM_CITY}->{fake_config.TO_CITY}" in sends[0]
     assert f"本輪並於 {_dates[1]} 遇限流/拒絕停止（HTTP 429，Retry-After: 無）" in sends[0]
     assert _coverage_tuple(sends[0]) == (0, 0, 1, 2)
     assert state.get('partial_failure_streak') == 0
@@ -10951,9 +10949,9 @@ def test_main_exit_oversized_skipped_mixed_delivery_code4():
     real_query, real_send = scraper.query_one_resource, scraper.send_notification_text
     real_build = scraper.build_found_message
     real_state = scraper.STATE_FILE
-    real_start, real_end = scraper.config.START_DATE, scraper.config.END_DATE
-    real_rt = scraper.RESOURCE_TYPES
-    real_delay = scraper.REQUEST_DELAY
+    real_start, real_end = fake_config.START_DATE, fake_config.END_DATE
+    real_rt = fake_config.RESOURCE_TYPES
+    real_delay = fake_config.REQUEST_DELAY_SECONDS
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
 
@@ -10966,9 +10964,9 @@ def test_main_exit_oversized_skipped_mixed_delivery_code4():
     scraper.query_one_resource = lambda date, rt: (True, 3999.0, None)
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
     scraper.STATE_FILE = state_path
-    scraper.RESOURCE_TYPES = ['Ct', 'EzTravel']
-    scraper.REQUEST_DELAY = 0  # N3：本測不驗延遲值，歸零避免 25 天 × 地板 sleep
-    scraper.config.START_DATE, scraper.config.END_DATE = start, end
+    fake_config.RESOURCE_TYPES = ['Ct', 'EzTravel']
+    fake_config.REQUEST_DELAY_SECONDS = 0  # N3：本測不驗延遲值，歸零避免 25 天 × 地板 sleep
+    fake_config.START_DATE, fake_config.END_DATE = start, end
     code = None
     buf = io.StringIO()
     try:
@@ -10981,9 +10979,9 @@ def test_main_exit_oversized_skipped_mixed_delivery_code4():
         scraper.query_one_resource = real_query
         scraper.send_notification_text = real_send
         scraper.STATE_FILE = real_state
-        scraper.config.START_DATE, scraper.config.END_DATE = real_start, real_end
-        scraper.RESOURCE_TYPES = real_rt
-        scraper.REQUEST_DELAY = real_delay
+        fake_config.START_DATE, fake_config.END_DATE = real_start, real_end
+        fake_config.RESOURCE_TYPES = real_rt
+        fake_config.REQUEST_DELAY_SECONDS = real_delay
         shutil.rmtree(tmpdir, ignore_errors=True)
     assert code == 4 == scraper.EXIT_CHEAP_UNDELIVERED
     assert len(sends) >= 1
@@ -11240,7 +11238,6 @@ TELEGRAM_CHAT_ID = '123456789'
     saved_reload_fail_key = sanitize_util._config_reload_fail_key
     saved_fail_key = sanitize_util._config_fail_key
     saved_last_good = sanitize_util._last_good_config_module
-    saved_scraper_config = scraper.config
     real_post = scraper.requests.post
     real_smtplib = notification_util.smtplib
 
@@ -11270,15 +11267,13 @@ TELEGRAM_CHAT_ID = '123456789'
     fake_smtplib = types.SimpleNamespace(SMTP=lambda *a, **k: FakeSMTP(*a, **k))
 
     try:
-        mod = _load_module()
-        scraper.config = mod
+        _load_module()
         scraper.requests.post = fake_post
         notification_util.smtplib = fake_smtplib
 
         # Case 1: 原子替換 config（版本/內容變更）於發送前 -> 應阻斷、零 send
         # get_config() 會 reload 新版本（版本一致可送）；我們驗證的是：讀取憑證後、發送前檔案再漂移 => 阻斷。
         _load_module()
-        scraper.config = sys.modules['config']
         real_get = scraper.get_config
         def get_then_replace():
             m = real_get()
@@ -11307,7 +11302,6 @@ TELEGRAM_CHAT_ID = '123456789'
 
         # Case 2: LINE 送達後、SMTP login 前 config 被原子替換 -> LINE 已送達不回滾，Email/Telegram 不送
         _load_module()
-        scraper.config = sys.modules['config']
         post_calls.clear(); smtp_instances.clear()
         # make email login trigger replacement
         class FakeSMTPReplace(FakeSMTP):
@@ -11333,7 +11327,6 @@ TELEGRAM_CHAT_ID = '123456789'
     finally:
         scraper.requests.post = real_post
         notification_util.smtplib = real_smtplib
-        scraper.config = saved_scraper_config
         if saved_module is None:
             sys.modules.pop('config', None)
         else:
@@ -11372,7 +11365,6 @@ TELEGRAM_CHAT_ID = '123456789'
     saved_reload_fail_key = sanitize_util._config_reload_fail_key
     saved_fail_key = sanitize_util._config_fail_key
     saved_last_good = sanitize_util._last_good_config_module
-    saved_scraper_config = scraper.config
     real_post = scraper.requests.post
     real_smtplib = notification_util.smtplib
     real_blocked = scraper.config_permission_blocked
@@ -11383,7 +11375,6 @@ TELEGRAM_CHAT_ID = '123456789'
         spec.loader.exec_module(mod)
         sys.modules['config'] = mod
         sanitize_util.pin_loaded_config()
-        scraper.config = mod
         return mod
 
     post_calls = []
@@ -11505,7 +11496,6 @@ TELEGRAM_CHAT_ID = '123456789'
         scraper.config_permission_blocked = real_blocked
         scraper.requests.post = real_post
         notification_util.smtplib = real_smtplib
-        scraper.config = saved_scraper_config
         if saved_module is None:
             sys.modules.pop('config', None)
         else:
@@ -11939,14 +11929,14 @@ def test_main_date_validation_returns_1_and_releases_lock():
     import state_util
     real_query = scraper.query_one_resource
     real_state = scraper.STATE_FILE
-    real_start, real_end = scraper.config.START_DATE, scraper.config.END_DATE
+    real_start, real_end = fake_config.START_DATE, fake_config.END_DATE
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     calls = []
     scraper.query_one_resource = lambda date, rt: (calls.append((date, rt)), (True, 9999.0, None))[1]
     scraper.STATE_FILE = state_path
-    scraper.config.START_DATE = '2026/01/01'
-    scraper.config.END_DATE = FUTURE
+    fake_config.START_DATE = '2026/01/01'
+    fake_config.END_DATE = FUTURE
     try:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
@@ -11960,7 +11950,7 @@ def test_main_date_validation_returns_1_and_releases_lock():
     finally:
         scraper.query_one_resource = real_query
         scraper.STATE_FILE = real_state
-        scraper.config.START_DATE, scraper.config.END_DATE = real_start, real_end
+        fake_config.START_DATE, fake_config.END_DATE = real_start, real_end
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -12106,7 +12096,7 @@ def test_main_running_nested_run_scraper_returns_5():
     sends, queries = [], []
     real_query, real_send = scraper.query_one_resource, scraper.send_notification_text
     real_state = scraper.STATE_FILE
-    real_start, real_end = scraper.config.START_DATE, scraper.config.END_DATE
+    real_start, real_end = fake_config.START_DATE, fake_config.END_DATE
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     inner = {}
@@ -12122,8 +12112,8 @@ def test_main_running_nested_run_scraper_returns_5():
         return (True, 9999.0, None)
 
     scraper.STATE_FILE = state_path
-    scraper.config.START_DATE = FUTURE
-    scraper.config.END_DATE = FUTURE
+    fake_config.START_DATE = FUTURE
+    fake_config.END_DATE = FUTURE
     scraper.query_one_resource = fake_query
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
     try:
@@ -12140,7 +12130,7 @@ def test_main_running_nested_run_scraper_returns_5():
         scraper.query_one_resource = real_query
         scraper.send_notification_text = real_send
         scraper.STATE_FILE = real_state
-        scraper.config.START_DATE, scraper.config.END_DATE = real_start, real_end
+        fake_config.START_DATE, fake_config.END_DATE = real_start, real_end
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -12155,7 +12145,7 @@ def test_run_scraper_running_nested_main_returns_5():
     sends, queries = [], []
     real_query, real_send = scraper.query_one_resource, scraper.send_notification_text
     real_state = scraper.STATE_FILE
-    real_start, real_end = scraper.config.START_DATE, scraper.config.END_DATE
+    real_start, real_end = fake_config.START_DATE, fake_config.END_DATE
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
     inner = {}
@@ -12171,8 +12161,8 @@ def test_run_scraper_running_nested_main_returns_5():
         return (True, 9999.0, None)
 
     scraper.STATE_FILE = state_path
-    scraper.config.START_DATE = FUTURE
-    scraper.config.END_DATE = FUTURE
+    fake_config.START_DATE = FUTURE
+    fake_config.END_DATE = FUTURE
     scraper.query_one_resource = fake_query
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
     try:
@@ -12189,7 +12179,7 @@ def test_run_scraper_running_nested_main_returns_5():
         scraper.query_one_resource = real_query
         scraper.send_notification_text = real_send
         scraper.STATE_FILE = real_state
-        scraper.config.START_DATE, scraper.config.END_DATE = real_start, real_end
+        fake_config.START_DATE, fake_config.END_DATE = real_start, real_end
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
@@ -12664,7 +12654,7 @@ def test_main_close_oserror_does_not_mask_query_keyboardinterrupt():
     sends, queries = [], []
     real_query, real_send = scraper.query_one_resource, scraper.send_notification_text
     real_state, real_lock = scraper.STATE_FILE, scraper.try_acquire_lock
-    real_start, real_end = scraper.config.START_DATE, scraper.config.END_DATE
+    real_start, real_end = fake_config.START_DATE, fake_config.END_DATE
     real_close = os.close
     tmpdir = tempfile.mkdtemp()
     state_path = os.path.join(tmpdir, 'state.json')
@@ -12687,8 +12677,8 @@ def test_main_close_oserror_does_not_mask_query_keyboardinterrupt():
         raise KeyboardInterrupt
 
     scraper.STATE_FILE = state_path
-    scraper.config.START_DATE = FUTURE
-    scraper.config.END_DATE = FUTURE
+    fake_config.START_DATE = FUTURE
+    fake_config.END_DATE = FUTURE
     scraper.query_one_resource = _ki_query
     scraper.send_notification_text = lambda text, subject=None: (sends.append(text), True)[1]
     scraper.try_acquire_lock = _capturing_lock
@@ -12706,7 +12696,7 @@ def test_main_close_oserror_does_not_mask_query_keyboardinterrupt():
         scraper.query_one_resource = real_query
         scraper.send_notification_text = real_send
         scraper.STATE_FILE = real_state
-        scraper.config.START_DATE, scraper.config.END_DATE = real_start, real_end
+        fake_config.START_DATE, fake_config.END_DATE = real_start, real_end
         for fd in lock_fds:  # stub 未真正關閉，補關避免洩漏
             try:
                 real_close(fd)
@@ -12784,7 +12774,7 @@ def test_release_run_lock_warning_keyboard_interrupt_propagates_when_body_succee
         shutil.rmtree(tmpdir, ignore_errors=True)
     assert isinstance(_exc, KeyboardInterrupt)
     assert not isinstance(_exc, OSError)
-    assert len(queries) == len(scraper.RESOURCE_TYPES)  # 兩來源皆查完 → body 確實完成
+    assert len(queries) == len(fake_config.RESOURCE_TYPES)  # 兩來源皆查完 → body 確實完成
     assert len(lock_fds) == 1 and close_attempts == lock_fds
 
 
@@ -12812,7 +12802,7 @@ def _ledger_run_case(*, seed_ledger=None, seed_ledger_raw=None, seed_state=None,
     real_query, real_send = scraper.query_one_resource, scraper.send_notification_text
     real_state = scraper.STATE_FILE
     real_ledger = getattr(scraper, 'REQUEST_LEDGER_FILE', None)
-    real_start, real_end = scraper.config.START_DATE, scraper.config.END_DATE
+    real_start, real_end = fake_config.START_DATE, fake_config.END_DATE
     import request_ledger as _ledger_mod
     real_record = _ledger_mod.record_attempt
     real_check = _ledger_mod.check_planned
@@ -12851,8 +12841,8 @@ def _ledger_run_case(*, seed_ledger=None, seed_ledger_raw=None, seed_state=None,
         if save_result is not None:
             scraper.save_state = lambda _state: save_result
         if use_main:
-            scraper.config.START_DATE = start or FUTURE
-            scraper.config.END_DATE = end or FUTURE
+            fake_config.START_DATE = start or FUTURE
+            fake_config.END_DATE = end or FUTURE
         results, outs = [], []
         try:
             for _ in range(rounds):
@@ -12879,7 +12869,7 @@ def _ledger_run_case(*, seed_ledger=None, seed_ledger_raw=None, seed_state=None,
             scraper.send_notification_text = real_send
             scraper.STATE_FILE = real_state
             scraper.REQUEST_LEDGER_FILE = real_ledger
-            scraper.config.START_DATE, scraper.config.END_DATE = real_start, real_end
+            fake_config.START_DATE, fake_config.END_DATE = real_start, real_end
     except BaseException:
         shutil.rmtree(tmpdir, ignore_errors=True)
         raise
@@ -13296,7 +13286,7 @@ def test_ledger_clock_rollback_record_to_800_then_restored_rejects_rc7():
     #     planned_fits_budget(len(RESOURCE_TYPES)) False，run_scraper rc7 + daily_budget_exhausted。
     import time as _time_mod
     import request_ledger as _ledger_mod
-    assert len(scraper.RESOURCE_TYPES) == 2
+    assert len(fake_config.RESOURCE_TYPES) == 2
     real_localtime = _ledger_mod.time.localtime
     orig_today = _ledger_today_str(0)
     base_dt = datetime.strptime(orig_today, '%Y-%m-%d')
@@ -13366,7 +13356,7 @@ def test_ledger_clock_rollback_record_to_800_then_restored_rejects_rc7():
             json.dump({'version': 1, 'date_local': orig_today, 'used': 799, 'updated_at': 1.0}, f)
         assert _ledger_mod.read_used(ledger_path) == 799
         assert _ledger_mod.planned_fits_budget(ledger_path, 1) is True
-        assert _ledger_mod.planned_fits_budget(ledger_path, len(scraper.RESOURCE_TYPES)) is False
+        assert _ledger_mod.planned_fits_budget(ledger_path, len(fake_config.RESOURCE_TYPES)) is False
         _run_expect_rc7(scraper.STOP_REASON_DAILY_BUDGET_EXHAUSTED)
         with open(ledger_path, 'r', encoding='utf-8') as f:
             assert json.load(f)['used'] == 799
@@ -13588,15 +13578,11 @@ def test_ledger_partial_failure_alert_attributes_ledger_only_no_path_or_exc():
             return scraper._QueryResult(False, None, '模擬查詢失敗', {scraper._CAUSE_OTHER})
         return (True, 9999.0, None)
 
-    real_rts = scraper.RESOURCE_TYPES
-    scraper.RESOURCE_TYPES = ['A', 'B', 'C']
-    try:
+    with _override_settings(RESOURCE_TYPES=('A', 'B', 'C')):
         results, outs, sends, queries, ledger, _path, tmpdir = _ledger_run_case(
             seed_state={'partial_failure_streak': 2},
             query_behavior=_query,
             record_stub=flaky_record)
-    finally:
-        scraper.RESOURCE_TYPES = real_rts
     try:
         assert results == [([], 7)], outs
         assert len(queries) == 2 and len(sends) == 1  # 3rd blocked before query
@@ -13883,7 +13869,7 @@ def test_ledger_preflight_vs_record_date_change_gate():
     # ChatGPT P2：預檢與 record_attempt 之間若發生時鐘回撥或正常跨日，鎖內 budget 閘門仍精準把關。
     import time as _time_mod
     import request_ledger as _ledger_mod
-    assert len(scraper.RESOURCE_TYPES) == 2
+    assert len(fake_config.RESOURCE_TYPES) == 2
     real_localtime = _ledger_mod.time.localtime
     base_dt = datetime.strptime(_ledger_today_str(0), '%Y-%m-%d')
     next_dt = base_dt + timedelta(days=1)
@@ -14077,15 +14063,11 @@ def test_real_failure_then_budget_stop_no_price_still_advances_streak():
             return scraper._QueryResult(False, None, '模擬查詢失敗', {scraper._CAUSE_OTHER})
         return (True, 9999.0, None)
 
-    real_rts = scraper.RESOURCE_TYPES
-    scraper.RESOURCE_TYPES = ['A', 'B', 'C']
-    try:
+    with _override_settings(RESOURCE_TYPES=('A', 'B', 'C')):
         results, outs, sends, queries, ledger, ledger_path, tmpdir = _ledger_run_case(
             seed_state={'partial_failure_streak': 2},
             query_behavior=_query,
             record_stub=_budget_on_3rd)
-    finally:
-        scraper.RESOURCE_TYPES = real_rts
     try:
         assert results == [([], 7)], outs
         assert len(queries) == 2  # 3rd blocked before query
@@ -14240,12 +14222,13 @@ def test_state_reread_io_failure_preserves_failure_exit():
 
 
 def run_all():
+    os.environ["EZTRAVEL_ALLOW_SHORT_DELAY"] = "1"
     tests = [v for k, v in sorted(globals().items()) if k.startswith('test_')]
     failed = 0
     for t in tests:
         _post_snapshot = scraper.requests.post
-        _delay_snapshot = scraper.REQUEST_DELAY
-        scraper.REQUEST_DELAY = 0
+        _delay_snapshot = fake_config.REQUEST_DELAY_SECONDS
+        fake_config.REQUEST_DELAY_SECONDS = 0
         _state_snapshot = scraper.STATE_FILE
         _lock_snapshot = scraper.try_acquire_lock
         # 直接執行路徑等價 pytest autouse：逐測隔離帳本至新暫存目錄
@@ -14263,7 +14246,7 @@ def run_all():
             print(f'ERROR {t.__name__}: {e.__class__.__name__}: {e}')
         finally:
             scraper.requests.post = _post_snapshot
-            scraper.REQUEST_DELAY = _delay_snapshot
+            fake_config.REQUEST_DELAY_SECONDS = _delay_snapshot
             scraper.STATE_FILE = _state_snapshot
             scraper.try_acquire_lock = _lock_snapshot
             scraper.REQUEST_LEDGER_FILE = _ledger_snapshot

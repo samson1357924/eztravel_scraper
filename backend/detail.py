@@ -2,14 +2,13 @@
 
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from importlib.util import module_from_spec, spec_from_file_location
 import os
 import math
 from pathlib import Path
 import time
-from types import SimpleNamespace
 
 import request_ledger
+import scraper
 import state_util
 
 from .contracts import TaskSpec
@@ -26,24 +25,6 @@ class StopQuery(Exception):
         super().__init__(reason)
         self.reason = reason
         self.requests = requests
-
-
-def _client(spec: TaskSpec):
-    """Isolate legacy module globals, never registering config or scraper in sys.modules."""
-    path = Path(__file__).resolve().parents[1] / "scraper.py"
-    module = spec_from_file_location("_detail_scraper", path)
-    client = module_from_spec(module)
-    client._detail_config = SimpleNamespace(
-        FROM_CITY=spec.origin,
-        TO_CITY=spec.destination,
-        RESOURCE_TYPES=spec.sources,
-        # CLI-only fields, unused by query_one_resource.
-        START_DATE=spec.start_date,
-        END_DATE=spec.end_date,
-        TARGET_PRICE=1,
-    )
-    module.loader.exec_module(client)
-    return client
 
 
 def _read(path):
@@ -95,9 +76,9 @@ def _finish_request(path, **fields):
         state_util.atomic_write_json(path, state | fields, indent=1)
 
 
-def _save_cooldown(path, client, error):
+def _save_cooldown(path, error):
     fields = {}
-    if error.status_code in client.ACCESS_DENIED_STATUSES:
+    if error.status_code in scraper.ACCESS_DENIED_STATUSES:
         fields["request_blocked"] = f"http_{error.status_code}"
     elif error.retry_after_clamped:
         fields["request_blocked"] = "retry_after_out_of_range"
@@ -112,7 +93,7 @@ def _save_cooldown(path, client, error):
             rate_limit_issued_at=error.retry_after_issued_at,
             rate_limit_extended=(
                 error.retry_after_seconds
-                > client.LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS
+                > scraper.LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS
             ),
         )
     _finish_request(path, **fields)
@@ -177,8 +158,6 @@ class DetailProvider:
         if self._fd is None:
             raise StopQuery("provider")
         self._stop = None
-        self._spec = None
-        self._client = None
         return self
 
     def __exit__(self, *_):
@@ -224,10 +203,6 @@ class DetailProvider:
         if key in entries:
             return _cache_hit(entries[key])
 
-        if self._spec != spec:
-            self._client = _client(spec)
-            self._spec = spec
-        client = self._client
         last_response = cache.get("last_response_at", 0)
         if type(last_response) not in (int, float) or not math.isfinite(last_response):
             raise StopQuery("rate_limited")
@@ -252,9 +227,11 @@ class DetailProvider:
             raise
         self._attempted = 1
         try:
-            result = client.query_one_resource(day, source)
-        except client._RateLimitedError as exc:
-            _save_cooldown(self._state, client, exc)
+            result = scraper.query_detail(
+                day, source, origin=spec.origin, destination=spec.destination
+            )
+        except scraper._RateLimitedError as exc:
+            _save_cooldown(self._state, exc)
             raise StopQuery("rate_limited", 1) from None
 
         row = _observation(result, now)

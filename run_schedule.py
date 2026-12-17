@@ -46,38 +46,53 @@ def _validate_schedule_interval(raw):
 
 EXIT_CONFIG_ERROR = 1
 INTERVAL_MINUTES = 60
-try:
-    config = sanitize_util.startup_config(__file__)
-    INTERVAL_MINUTES = _validate_schedule_interval(getattr(config, 'SCHEDULE_INTERVAL_MINUTES', 60))
-except (Exception, SystemExit) as e:
-    if sanitize_util.config_source_changed():
-        print(sanitize_util.SOURCE_CHANGED_MESSAGE, file=sys.stderr)
-        sys.exit(EXIT_CONFIG_ERROR)
-    if sanitize_util.using_json_config():
-        if isinstance(e, sanitize_util.JsonConfigError):
-            print(e, file=sys.stderr)
-        else:
-            print("config.json 格式錯誤: SCHEDULE_INTERVAL_MINUTES 超出可排程範圍", file=sys.stderr)
-        sys.exit(EXIT_CONFIG_ERROR)
-    # 舊版 config.py 載入錯誤（含 sys.exit）沿用預設值，只印類別名以免外洩敏感資訊。
-    print(f"警告：讀取 config.py 的 SCHEDULE_INTERVAL_MINUTES 失敗（{e.__class__.__name__}），改用預設 {INTERVAL_MINUTES} 分鐘",
-          file=sys.stderr)
+_config_name = 'config.py'
+_initialized = False
 
-_config_name = 'config.json' if sanitize_util.using_json_config() else 'config.py'
 
-# 設定檔權限過寬時提醒（啟動時僅警告、不退出；實際發送時由 notify_failure fail-closed 阻斷）
-if _perm_warning := config_permission_warning():
-    print(_perm_warning, file=sys.stderr)
+def initialize_cli():
+    """Pin the scheduler's source and initial timeout at startup only."""
+    global INTERVAL_MINUTES, JOB_TIMEOUT_SECONDS, _LAST_GOOD_JOB_TIMEOUT_SECONDS
+    global _config_name, _initialized
+    if _initialized:
+        return EXIT_OK
+    interval = 60
+    config = None
+    try:
+        config = sanitize_util.startup_config(__file__)
+        interval = _validate_schedule_interval(getattr(config, 'SCHEDULE_INTERVAL_MINUTES', 60))
+    except (Exception, SystemExit) as e:
+        if sanitize_util.config_source_changed():
+            print(sanitize_util.SOURCE_CHANGED_MESSAGE, file=sys.stderr)
+            return EXIT_CONFIG_ERROR
+        if sanitize_util.using_json_config():
+            if isinstance(e, sanitize_util.JsonConfigError):
+                print(e, file=sys.stderr)
+            else:
+                print("config.json 格式錯誤: SCHEDULE_INTERVAL_MINUTES 超出可排程範圍", file=sys.stderr)
+            return EXIT_CONFIG_ERROR
+        # 舊版 config.py 載入錯誤（含 sys.exit）沿用預設值，只印類別名以免外洩敏感資訊。
+        print(f"警告：讀取 config.py 的 SCHEDULE_INTERVAL_MINUTES 失敗（{e.__class__.__name__}），改用預設 {interval} 分鐘",
+              file=sys.stderr)
+
+    _config_name = 'config.json' if sanitize_util.using_json_config() else 'config.py'
+
+    # 設定檔權限過寬時提醒（啟動時僅警告、不退出；實際發送時由 notify_failure fail-closed 阻斷）
+    if _perm_warning := config_permission_warning():
+        print(_perm_warning, file=sys.stderr)
+    INTERVAL_MINUTES = interval
+    JOB_TIMEOUT_SECONDS = _compute_job_timeout_seconds(config)
+    _LAST_GOOD_JOB_TIMEOUT_SECONDS = JOB_TIMEOUT_SECONDS
+    _configure_logging()
+    _initialized = True
+    return EXIT_OK
 
 
 class SecureRotatingFileHandler(RotatingFileHandler):
     """RotatingFileHandler 讓每次輪替後新建的 log 檔維持 0600。"""
 
     def _open(self):
-        # 以 0600 直接建立檔案，避免輪替後的新檔在 doRollover 的 chmod 前短暫以寬鬆權限存在；
-        # os.fdopen 包裝等同內建 open，encoding／errors 鏡像 FileHandler._open 的屬性。
-        # 本 handler 設計上 append-only：固定以 'a' 開啟，self.mode 屬性被忽略（唯一 call site 用預設 'a'）。
-        fd = os.open(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        fd = _private_log_fd(self.baseFilename, os.O_WRONLY | os.O_CREAT | os.O_APPEND)
         try:
             return os.fdopen(fd, 'a', encoding=self.encoding, errors=self.errors)
         except Exception:
@@ -87,45 +102,45 @@ class SecureRotatingFileHandler(RotatingFileHandler):
                 pass
             raise
 
-    def doRollover(self):
-        super().doRollover()
+
+def _private_log_fd(path, flags):
+    # Check and restrict the opened file itself, including after rollover.
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+            raise PermissionError("expected a private regular log file")
+        os.fchmod(fd, 0o600)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _configure_logging():
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s %(levelname)s %(message)s',
+        handlers=[
+            SecureRotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=5, encoding='utf-8'),
+            logging.StreamHandler(),
+        ],
+    )
+    # range(1, 6) 對應上方 SecureRotatingFileHandler 的 backupCount=5（備份檔 .1–.5）
+    for _backup_index in range(1, 6):
+        _backup_path = f"{LOG_PATH}.{_backup_index}"
         try:
-            os.chmod(self.baseFilename, 0o600)
+            _backup_lstat = os.lstat(_backup_path)
+        except OSError:
+            continue  # 不存在等：無備份可處理，靜默跳過
+        if not stat.S_ISREG(_backup_lstat.st_mode):
+            continue  # symlink／目錄／其他非一般檔：不經 symlink chmod，靜默跳過
+        try:
+            os.close(_private_log_fd(_backup_path, os.O_RDONLY))  # 既有輪替備份同樣僅擁有者可讀
         except OSError as e:
-            print(f"警告：輪替後的 log 檔權限設定失敗（{e.__class__.__name__}），log 檔可能不是 0600", file=sys.stderr)
+            print(f"警告：備份 log 檔權限設定失敗（{e.__class__.__name__}），log 檔可能不是 0600", file=sys.stderr)
 
 
-try:
-    # 先以 0600 建立 log 檔，避免 handler 建立檔案時短暫以寬鬆權限存在（F9 建立競態）
-    os.close(os.open(LOG_PATH, os.O_CREAT | os.O_RDWR, 0o600))
-except OSError:
-    pass
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s %(levelname)s %(message)s',
-    handlers=[
-        SecureRotatingFileHandler(LOG_PATH, maxBytes=1_000_000, backupCount=5, encoding='utf-8'),
-        logging.StreamHandler(),
-    ],
-)
-try:
-    os.chmod(LOG_PATH, 0o600)  # log 內可能含路徑與 stderr 內容，僅擁有者可讀
-except OSError as e:
-    print(f"警告：log 檔權限設定失敗（{e.__class__.__name__}），log 檔可能不是 0600", file=sys.stderr)
-# range(1, 6) 對應上方 SecureRotatingFileHandler 的 backupCount=5（備份檔 .1–.5）
-for _backup_index in range(1, 6):
-    _backup_path = f"{LOG_PATH}.{_backup_index}"
-    try:
-        _backup_lstat = os.lstat(_backup_path)
-    except OSError:
-        continue  # 不存在等：無備份可處理，靜默跳過
-    if not stat.S_ISREG(_backup_lstat.st_mode):
-        continue  # symlink／目錄／其他非一般檔：不經 symlink chmod，靜默跳過
-    try:
-        os.chmod(_backup_path, 0o600)  # 既有輪替備份同樣僅擁有者可讀
-    except OSError as e:
-        print(f"警告：備份 log 檔權限設定失敗（{e.__class__.__name__}），log 檔可能不是 0600", file=sys.stderr)
 logger = logging.getLogger('run_schedule')
 
 STATE_PATH = os.environ.get('SCHEDULER_STATE_PATH') or os.path.join(SCRIPT_DIR, '.scheduler_state.json')  # 測試可注入替代路徑（對行為無影響）
@@ -265,7 +280,7 @@ def _compute_job_timeout_seconds(config_snapshot=_CONFIG_SNAPSHOT_UNSET):
 
 
 # 此值僅為啟動推導初值（last-good 初值），執行期生效值見 _resolve_job_timeout_seconds()
-JOB_TIMEOUT_SECONDS = _compute_job_timeout_seconds()
+JOB_TIMEOUT_SECONDS = 600
 
 _LAST_GOOD_JOB_TIMEOUT_SECONDS = JOB_TIMEOUT_SECONDS  # last-good 逾時：初值為啟動推導值，每次快照推導成功（ok=True）後更新，fallback 不更新
 
@@ -977,6 +992,8 @@ def _release_run_lock(acquired_fd, owner_token):
 
 def main():
     global _RUN_LOCK_FD, _RUN_LOCK_OWNER_TOKEN
+    if initialize_cli() != EXIT_OK:
+        return EXIT_CONFIG_ERROR
     owner_token = object()  # 預建：try_acquire_lock 之前即備妥發布時的 owner token
     # 同行程 guard：mutex 內僅檢查全域是否已被持有（重入路徑）；實際 flock 取得在
     # mutex 外以 local 暫存進行，發布回全域亦在 mutex 內（見下），避免併發啟動的

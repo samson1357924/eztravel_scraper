@@ -3,7 +3,6 @@
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
-import runpy
 import sys
 import time
 from unittest.mock import Mock
@@ -16,6 +15,7 @@ from backend import detail
 from backend.detail import DetailProvider, StopQuery
 import request_ledger
 import sanitize_util
+import scraper
 import state_util
 
 NOW = datetime(2030, 1, 1, tzinfo=timezone.utc)
@@ -166,12 +166,10 @@ def test_durable_stop(tmp_path, post, status, retry, block):
 
 
 def test_cli_shares_lock_budget_cooldown(tmp_path, post, monkeypatch):
-    path = Path(detail.__file__).resolve().parents[1] / "scraper.py"
     monkeypatch.setenv("EZTRAVEL_DATA_DIR", str(tmp_path))
-    cli = runpy.run_path(str(path))
-    assert cli["STATE_FILE"] == str(tmp_path / STATE)
+    assert scraper._state_path() == str(tmp_path / STATE)
     # The worker records False for a normal (non-extended) cooldown.
-    valid = cli["_active_cooldown_state_unverifiable"]
+    valid = scraper._active_cooldown_state_unverifiable
     state = {
         "rate_limit_until": 400,
         "rate_limit_issued_at": 100,
@@ -180,11 +178,11 @@ def test_cli_shares_lock_budget_cooldown(tmp_path, post, monkeypatch):
     assert not valid(state, 399)
     assert not valid(state, 401)
     assert valid(dict(state, rate_limit_until=8000), 399)
-    ledger = cli["_request_ledger_path"]()
+    ledger = scraper._request_ledger_path()
     monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", 1)
     request_ledger.record_attempt(ledger)
     with DetailProvider(tmp_path, allow_live=True) as provider:
-        assert cli["_acquire_run_lock"]() == (None, cli["EXIT_SKIPPED_ALREADY_RUNNING"])
+        assert scraper._acquire_run_lock() == (None, scraper.EXIT_SKIPPED_ALREADY_RUNNING)
         with pytest.raises(StopQuery, match="budget") as stop:
             provider.fetch(TASK, DAY, "Ct", NOW)
         assert stop.value.requests == 0
@@ -194,9 +192,9 @@ def test_cli_shares_lock_budget_cooldown(tmp_path, post, monkeypatch):
             provider.fetch(TASK, DAY, "Ct", NOW)
     post.assert_not_called()
     monkeypatch.setenv("EZTRAVEL_DATA_DIR", "relative")
-    with pytest.raises(SystemExit) as exc:
-        runpy.run_path(str(path))
-    assert exc.value.code == cli["EXIT_CONFIG_ERROR"]
+    with pytest.raises(scraper.ConfigError, match="EZTRAVEL_DATA_DIR"):
+        scraper.load_cli_settings()
+    assert scraper.main() == scraper.EXIT_CONFIG_ERROR
 
 
 def test_cooldown_expiry_and_failed_budget_write(tmp_path, post, monkeypatch):
@@ -257,11 +255,10 @@ def test_failed_cooldown_write_blocks_worker_and_cli(
             provider.fetch(TASK, DAY, "EzTravel", NOW)
         assert exc.value.requests == 0
     monkeypatch.setenv("EZTRAVEL_DATA_DIR", str(tmp_path))
-    cli = runpy.run_path(str(Path(detail.__file__).resolve().parents[1] / "scraper.py"))
     tomorrow = (datetime.now() + timedelta(days=1)).date().isoformat()
-    assert cli["_run_scraper_core"](tomorrow, tomorrow) == (
+    assert scraper._run_scraper_core(tomorrow, tomorrow) == (
         [],
-        cli["EXIT_RATE_LIMITED_INCOMPLETE"],
+        scraper.EXIT_RATE_LIMITED_INCOMPLETE,
     )
     assert post.call_count == 1
     assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1

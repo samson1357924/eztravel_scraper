@@ -39,6 +39,8 @@ fake_config = sys.modules['config']
 import run_schedule  # noqa: E402
 import requests  # noqa: E402
 
+assert run_schedule.initialize_cli() == 0
+
 try:
     import pytest
 except Exception:  # 直接執行本檔（run_all）且未裝 pytest 時：parametrize 退為記錄案例的 identity 裝飾器，run_all 據 _direct_cases 展開呼叫
@@ -2455,7 +2457,7 @@ def _subprocess_interval(raw_value, env_updates):
             else:
                 env[_key] = _value
         return subprocess.run([sys.executable, '-c',
-                               "import run_schedule\nprint('INTERVAL', run_schedule.INTERVAL_MINUTES)"],
+                               "import run_schedule\nrun_schedule.initialize_cli()\nprint('INTERVAL', run_schedule.INTERVAL_MINUTES)"],
                               cwd=tmp, env=env, capture_output=True, text=True, timeout=30)
 
 
@@ -2468,7 +2470,7 @@ def _assert_interval(raw_value, env_updates, expected):
 
 
 def test_interval_minutes_floor_5_and_override():
-    # N3：SCHEDULE_INTERVAL_MINUTES 下限 5 分鐘（子行程 import 驗常數）；
+    # N3：SCHEDULE_INTERVAL_MINUTES 下限 5 分鐘（子行程啟動驗常數）；
     # EZTRAVEL_ALLOW_SHORT_INTERVAL 精確 '1' 時維持原下限 1，非 '1' 不啟用
     for raw_value in ('0', '1', '3', '-2'):
         _assert_interval(raw_value, {'EZTRAVEL_ALLOW_SHORT_INTERVAL': None}, 5)
@@ -2509,7 +2511,7 @@ def test_interval_minutes_broken_config_subprocess_fallback_60():
            'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
     r = subprocess.run([sys.executable, '-c',
-                        "import run_schedule\nprint('INTERVAL', run_schedule.INTERVAL_MINUTES)"],
+                        "import run_schedule\nrun_schedule.initialize_cli()\nprint('INTERVAL', run_schedule.INTERVAL_MINUTES)"],
                        cwd=tmp, env=env, capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     assert 'INTERVAL 60' in r.stdout
@@ -2532,7 +2534,7 @@ def test_config_systemexit_plain_import_subprocess_scheduler_survives():
                'SCHEDULER_LOG_PATH': os.path.join(tmp, 'schedule_log.log'),
                'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
         r = subprocess.run([sys.executable, '-c',
-                            "import run_schedule\n"
+                            "import run_schedule\nrun_schedule.initialize_cli()\n"
                             "print('INTERVAL', run_schedule.INTERVAL_MINUTES)\n"
                             "print('TIMEOUT', run_schedule.JOB_TIMEOUT_SECONDS)"],
                            cwd=tmp, env=env, capture_output=True, text=True, timeout=30)
@@ -2551,6 +2553,7 @@ def test_startup_interval_matrix_subprocess_registration_and_initial_job():
     # 非法值回退 60＋警告（只印類別名、無 Traceback）。
     _STARTUP_SCRIPT = """
 import run_schedule
+run_schedule.initialize_cli()
 print('INTERVAL', run_schedule.INTERVAL_MINUTES)
 calls = []
 run_schedule.run_script = lambda *a, **k: calls.append(True)
@@ -2663,6 +2666,7 @@ import os
 from datetime import datetime, timedelta
 import sanitize_util
 import run_schedule
+run_schedule.initialize_cli()
 
 print('INTERVAL', run_schedule.INTERVAL_MINUTES)
 _cfg0 = sanitize_util.get_config()
@@ -3782,6 +3786,7 @@ def fake_post(url, *a, **k):
     return Resp()
 requests.post = fake_post
 import sanitize_util, run_schedule
+run_schedule.initialize_cli()
 run_schedule.notify_failure('job', 'detail one')
 print('AUTH1', captured[-1][1]['headers']['Authorization'])
 cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.py')
@@ -3846,6 +3851,7 @@ def test_config_forged_mtime_ctime_reload_subprocess():
     script = r"""
 import os
 import sanitize_util, run_schedule
+run_schedule.initialize_cli()
 cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.py')
 cfg0 = sanitize_util.get_config()
 assert cfg0 is not None and cfg0.LINE_CHANNEL_ACCESS_TOKEN == __TOKEN_A_REPR__, cfg0
@@ -3878,8 +3884,8 @@ print('DONE')
     assert 'DONE' in r.stdout
 
 
-def test_log_backup_permissions_chmod_0600_on_import_subprocess():
-    # Phase 3 E：import run_schedule 時既有 .1/.2 備份一併 chmod 0600
+def test_log_backup_permissions_chmod_0600_on_startup_subprocess():
+    # Phase 3 E：排程器啟動時既有 .1/.2 備份一併 chmod 0600
     tmp = tempfile.mkdtemp()
     log_path = os.path.join(tmp, 'schedule_log.log')
     for suffix in ('.1', '.2'):
@@ -3889,7 +3895,7 @@ def test_log_backup_permissions_chmod_0600_on_import_subprocess():
     env = {**os.environ, 'PYTHONPATH': child_root(),
            'SCHEDULER_LOG_PATH': log_path,
            'SCHEDULER_STATE_PATH': os.path.join(tmp, '.scheduler_state.json')}
-    r = subprocess.run([sys.executable, '-c', "import run_schedule\nprint('imported')"],
+    r = subprocess.run([sys.executable, '-c', "import run_schedule\nrun_schedule.initialize_cli()\nprint('imported')"],
                        cwd=tmp, env=env, capture_output=True, text=True, timeout=30)
     assert r.returncode == 0, r.stderr
     assert 'imported' in r.stdout
@@ -3933,6 +3939,7 @@ def fake_post(url, *a, **k):
     return Resp()
 requests.post = fake_post
 import run_schedule
+run_schedule.initialize_cli()
 import importlib.util as _ilu
 _cfg_path0 = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.py')
 print('PYC_EXISTS', os.path.exists(_ilu.cache_from_source(_cfg_path0)))
@@ -4019,6 +4026,7 @@ def fake_post(url, *a, **k):
     return Resp()
 requests.post = fake_post
 import sanitize_util, run_schedule
+run_schedule.initialize_cli()
 
 def reset_state():
     try:
@@ -4138,6 +4146,7 @@ def fake_post(url, *a, **k):
     return Resp()
 requests.post = fake_post
 import sanitize_util, run_schedule
+run_schedule.initialize_cli()
 
 def reset_state():
     try:
@@ -4246,6 +4255,7 @@ def test_config_chmod000_after_success_fail_closed_then_restore_subprocess():
     script = r"""
 import os
 import sanitize_util, run_schedule
+run_schedule.initialize_cli()
 cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.py')
 cfg0 = sanitize_util.get_config()
 assert cfg0 is not None and cfg0.LINE_CHANNEL_ACCESS_TOKEN == __TOKEN_A_REPR__, cfg0
@@ -4357,6 +4367,7 @@ def test_config_chmod000_reload_path_no_exec_with_access_true():
     script = r"""
 import os
 import sanitize_util, run_schedule
+run_schedule.initialize_cli()
 cfg_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.py')
 counter_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'counter.txt')
 def exec_count():
@@ -4456,6 +4467,7 @@ def fake_post(url, *a, **k):
     return Resp()
 requests.post = fake_post
 import sanitize_util, run_schedule
+run_schedule.initialize_cli()
 
 def reset_state():
     try:
@@ -4544,6 +4556,7 @@ def fake_post(url, *a, **k):
     return Resp()
 requests.post = fake_post
 import run_schedule
+run_schedule.initialize_cli()
 run_schedule.notify_failure('job', 'detail mid-send delete')
 print('CALLS', len(captured))
 for _url, _kwargs in captured:

@@ -7,6 +7,8 @@ import math
 import random
 import string
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -35,8 +37,8 @@ import request_ledger
 
 
 def _safe_repr(value):
-    """import 時警告訊息用 repr：__repr__ 拋例外（如自訂物件）或 repr 本身
-    失敗（如 10**5000 超過整數轉字串位數上限）時，不得讓 import 崩潰成
+    """載入設定時警告訊息用 repr：__repr__ 拋例外（如自訂物件）或 repr 本身
+    失敗（如 10**5000 超過整數轉字串位數上限）時，不得讓載入設定崩潰成
     traceback，改回固定占位字串。"""
     try:
         return repr(value)
@@ -45,7 +47,6 @@ def _safe_repr(value):
 
 
 # CLI exit codes；run_schedule.py 鏡像同一組常數（scheduler 不得 import scraper），改值須兩處同步。
-# 置於 config import try block 之前，讓 import-time 的 sys.exit 也能用常數（值維持 1）。
 EXIT_OK = 0
 EXIT_CONFIG_ERROR = 1
 EXIT_TOTAL_FAILURE_ALERTED = 2
@@ -76,67 +77,140 @@ def _emit_stop_reason(reason):
         pass
 
 
-try:
-    # The V3 adapter executes a private module with a credential-free snapshot.
-    # Never consult the process config (including via the diagnostic sanitizer).
-    _detail_config = globals().get('_detail_config')
-    if _detail_config is None:
+class ConfigError(ValueError):
+    """Safe CLI diagnostic. Never include raw JSON values or loader exceptions."""
+
+
+@dataclass(frozen=True)
+class CliSettings:
+    """One search, without the mutable legacy module or delivery credentials."""
+    START_DATE: str
+    END_DATE: str
+    TARGET_PRICE: float
+    FROM_CITY: str
+    TO_CITY: str
+    RESOURCE_TYPES: tuple[str, ...]
+    REQUEST_DELAY: float
+    state_file: str
+    config_name: str
+
+
+# Keep the legacy two-argument query and notification helpers callable while
+# pinning their inputs to the current invocation (including nested calls).
+_round_settings: ContextVar[CliSettings | None] = ContextVar("round_settings", default=None)
+STATE_FILE = None  # Optional explicit path, as with REQUEST_LEDGER_FILE.
+
+
+def _state_path():
+    snapshot = _round_settings.get()
+    if snapshot is not None:
+        return snapshot.state_file
+    if STATE_FILE is not None:
+        return STATE_FILE
+    directory = os.environ.get('EZTRAVEL_DATA_DIR')
+    if directory is None:
+        directory = os.path.dirname(os.path.abspath(__file__))
+    else:
+        try:
+            private = (os.path.isabs(directory) and os.path.isdir(directory)
+                       and not os.path.islink(directory) and not os.stat(directory).st_mode & 0o077)
+        except OSError:
+            private = False
+        if not private:
+            raise ConfigError("EZTRAVEL_DATA_DIR 必須為既有的私有目錄絕對路徑（0700）")
+    return os.path.join(directory, '.scraper_state.json')
+
+
+def load_cli_settings() -> CliSettings:
+    """Resolve and validate settings only when a CLI caller requests a round."""
+    try:
         config = sanitize_util.startup_config(__file__)
-    else:
-        from functools import partial
-        config = _detail_config
-        sanitize_truncated = partial(sanitize_truncated, config=None)
-
-    _json_config = _detail_config is None and sanitize_util.using_json_config()
-    _config_name = 'config.json' if _json_config else 'config.py'
-    # Basic field validation for critical settings
-    # 注意：LINE/Gmail/Telegram 皆為選配管道，未設定即略過，不強制要求
-    required_config = ['START_DATE', 'END_DATE', 'TARGET_PRICE']
-
-    for field in required_config:
-        if _json_config and getattr(config, field) is None:
-            raise sanitize_util.JsonConfigError(f"config.json 缺少必要欄位: {field}")
-        if not hasattr(config, field):
-            raise AttributeError(f"config.py 缺少必要欄位: {field}")
-except ImportError:
-    print("找不到 config.py，請先執行: cp config.py.template config.py，並填入設定")
-    sys.exit(EXIT_CONFIG_ERROR)
-except AttributeError as e:
-    # 錯誤訊息經脫敏後顯示（欄位名訊息可存活於脫敏，保留可偵錯性）
-    print(f"config.py 格式錯誤: {sanitize_truncated(e, 200)}")
-    sys.exit(EXIT_CONFIG_ERROR)
-except (Exception, SystemExit) as e:
-    if _detail_config is None and sanitize_util.config_source_changed():
-        print(sanitize_util.SOURCE_CHANGED_MESSAGE)
-    elif _detail_config is None and sanitize_util.using_json_config() and isinstance(e, sanitize_util.JsonConfigError):
-        print(e)
-    else:
-        # config.py 可拋任意例外（含 sys.exit），只印類別名避免夾帶敏感值。
-        print(f"config.py 無法載入（{e.__class__.__name__}），請檢查格式後再試")
-    sys.exit(EXIT_CONFIG_ERROR)
+        json_config = sanitize_util.using_json_config()
+        config_name = 'config.json' if json_config else 'config.py'
+        for field in ('START_DATE', 'END_DATE', 'TARGET_PRICE'):
+            if not hasattr(config, field) or (json_config and getattr(config, field) is None):
+                raise ConfigError(f"{config_name} 缺少必要欄位: {field}")
+        if warning := config_permission_warning():
+            print(warning, file=sys.stderr)
+        return _normalize_settings(config, config_name)
+    except ConfigError:
+        raise
+    except ImportError:
+        raise ConfigError("找不到 config.py，請先執行: cp config.py.template config.py，並填入設定") from None
+    except (Exception, SystemExit) as exc:
+        if sanitize_util.config_source_changed():
+            raise ConfigError(sanitize_util.SOURCE_CHANGED_MESSAGE) from None
+        if sanitize_util.using_json_config() and isinstance(exc, sanitize_util.JsonConfigError):
+            raise ConfigError(str(exc)) from None
+        raise ConfigError(f"config.py 無法載入（{type(exc).__name__}），請檢查格式後再試") from None
 
 
-def _config_value_repr(value):
-    """舊版保留脫敏診斷，JSON 格式錯誤一律不回顯輸入值。"""
-    return '***' if _json_config else sanitize_truncated(_safe_repr(value), 120)
+def _normalize_settings(config, config_name):
+    json_config = config_name == 'config.json'
+
+    def _config_value_repr(value):
+        """舊版保留脫敏診斷，JSON 格式錯誤一律不回顯輸入值。"""
+        return '***' if json_config else sanitize_truncated(_safe_repr(value), 120)
 
 
-_target_price_raw = config.TARGET_PRICE
-try:
-    TARGET_PRICE = float(config.TARGET_PRICE)
-except (TypeError, ValueError, OverflowError):
-    print(f"{_config_name} 格式錯誤: TARGET_PRICE 必須是數字（收到 {_config_value_repr(_target_price_raw)}）")
-    sys.exit(EXIT_CONFIG_ERROR)
-if not math.isfinite(TARGET_PRICE):
-    print(f"{_config_name} 格式錯誤: TARGET_PRICE 必須是有限數字（收到 {_config_value_repr(_target_price_raw)}）")
-    sys.exit(EXIT_CONFIG_ERROR)
-if isinstance(_target_price_raw, bool) or TARGET_PRICE <= 0:
-    # bool（True==1.0）或非正門檻幾乎永遠不會觸發；僅警告、不改值也不退出
-    print(f"警告：TARGET_PRICE 設定為 bool 或非正數（收到 {_config_value_repr(_target_price_raw)}），門檻將幾乎永遠不會觸發，請確認 {_config_name} 設定")
+    _target_price_raw = config.TARGET_PRICE
+    try:
+        TARGET_PRICE = float(_target_price_raw)
+    except (TypeError, ValueError, OverflowError):
+        raise ConfigError(f"{config_name} 格式錯誤: TARGET_PRICE 必須是數字（收到 {_config_value_repr(_target_price_raw)}）")
+    if not math.isfinite(TARGET_PRICE):
+        raise ConfigError(f"{config_name} 格式錯誤: TARGET_PRICE 必須是有限數字（收到 {_config_value_repr(_target_price_raw)}）")
+    if isinstance(_target_price_raw, bool) or TARGET_PRICE <= 0:
+        # bool（True==1.0）或非正門檻幾乎永遠不會觸發；僅警告、不改值也不退出
+        print(f"警告：TARGET_PRICE 設定為 bool 或非正數（收到 {_config_value_repr(_target_price_raw)}），門檻將幾乎永遠不會觸發，請確認 {config_name} 設定")
 
-# 設定檔權限過寬時提醒（啟動時僅警告、不退出；實際發送時由 send_notification_text fail-closed 阻斷；與 run_schedule 對齊印至 stderr）
-if _detail_config is None and (_perm_warning := config_permission_warning()):
-    print(_perm_warning, file=sys.stderr)
+    # 前端每次搜尋會同時查兩種資源（直營 / 聯營），任一單邊都會漏價，
+    # 因此預設兩種都查並取全域最低價。
+    _resource_types = getattr(config, 'RESOURCE_TYPES', cli_policy.DEFAULT_RESOURCE_TYPES)
+    RESOURCE_TYPES, _resource_warning = cli_policy.normalize_resource_types(_resource_types)
+    if _resource_warning:
+        print(f"警告：RESOURCE_TYPES {_resource_warning}（收到 {_config_value_repr(_resource_types)}），改用預設 {RESOURCE_TYPES}")
+    # 白名單只在查詢前檢查，排程器估算逾時仍計入所有格式合法的來源。
+    _invalid_resource_types = [name for name in RESOURCE_TYPES if name not in cli_policy.DEFAULT_RESOURCE_TYPES]
+    if _invalid_resource_types:
+        raise ConfigError(f"{config_name} 格式錯誤: RESOURCE_TYPES 含不被允許的來源項目 {_config_value_repr(_invalid_resource_types)}（僅允許 'Ct'、'EzTravel' 精確字串），已拒絕執行")
+
+
+    def _reject_city_code_format(field, value):
+        raise ConfigError(f"{config_name} 格式錯誤: {field} 格式不正確（收到 {_config_value_repr(value)}，須為 3-4 碼大寫英文字母城市碼），已拒絕執行")
+
+
+    def _normalize_city_code(field, default):
+        value = getattr(config, field, default)
+        if value is None:
+            return default
+        if not isinstance(value, str):
+            raise ConfigError(f"{config_name} 型別錯誤: {field} 必須是字串（收到非字串值），已拒絕執行")
+        normalized = value.strip()
+        if normalized and not normalized.isascii():
+            _reject_city_code_format(field, normalized)
+        return normalized.upper() if normalized else default
+
+
+    FROM_CITY = _normalize_city_code('FROM_CITY', 'SPK')
+    TO_CITY = _normalize_city_code('TO_CITY', 'TPE')
+    if not re.fullmatch(r'[A-Z]{3,4}', FROM_CITY):
+        _reject_city_code_format('FROM_CITY', FROM_CITY)
+    if not re.fullmatch(r'[A-Z]{3,4}', TO_CITY):
+        _reject_city_code_format('TO_CITY', TO_CITY)
+    # 每個請求之間的禮貌性間隔（秒），避免連續轟炸 ezTravel
+    REQUEST_DELAY, _delay_warning = cli_policy.request_delay_seconds(config)
+    if _delay_warning:
+        print(f"警告：{_delay_warning}")
+
+    return CliSettings(str(config.START_DATE), str(config.END_DATE), TARGET_PRICE,
+                       FROM_CITY, TO_CITY, tuple(RESOURCE_TYPES), REQUEST_DELAY,
+                       _state_path(), config_name)
+
+
+def _settings():
+    return _round_settings.get() or load_cli_settings()
+
 
 # === ezTravel API 設定 ===
 API_URL = 'https://flight.eztravel.com.tw/apiv2/flight/list'
@@ -198,7 +272,8 @@ class _RateLimitedError(Exception):
                  retry_after_seconds=_RETRY_AFTER_UNSET,
                  retry_after_deadline=_RETRY_AFTER_UNSET,
                  retry_after_issued_at=_RETRY_AFTER_UNSET,
-                 retry_after_clamped=_RETRY_AFTER_UNSET, clock_unavailable=False):
+                 retry_after_clamped=_RETRY_AFTER_UNSET, clock_unavailable=False,
+                 redact=sanitize_truncated):
         self.clock_unavailable = clock_unavailable is True
         try:
             _status = int(status_code)
@@ -212,8 +287,8 @@ class _RateLimitedError(Exception):
                 _ra = str(retry_after)
             except Exception:
                 _ra = None
-            self.retry_after = _one_line(sanitize_truncated(_ra, 50), 50) if _ra is not None else None
-        self.message = _one_line(sanitize_truncated(message, 500), 500)
+            self.retry_after = _one_line(redact(_ra, 50), 50) if _ra is not None else None
+        self.message = _one_line(redact(message, 500), 500)
         super().__init__(self.message)
         if all(_v is _RETRY_AFTER_UNSET for _v in (
                 retry_after_seconds, retry_after_deadline,
@@ -473,62 +548,7 @@ def _parse_retry_after_cooldown_seconds(retry_after, now=None):
 
 USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
-# 前端每次搜尋會同時查兩種資源（直營 / 聯營），任一單邊都會漏價，
-# 因此預設兩種都查並取全域最低價。
-_resource_types = getattr(config, 'RESOURCE_TYPES', cli_policy.DEFAULT_RESOURCE_TYPES)
-RESOURCE_TYPES, _resource_warning = cli_policy.normalize_resource_types(_resource_types)
-if _resource_warning:
-    print(f"警告：RESOURCE_TYPES {_resource_warning}（收到 {_config_value_repr(_resource_types)}），改用預設 {RESOURCE_TYPES}")
-# 白名單只在查詢前檢查，排程器估算逾時仍計入所有格式合法的來源。
-_invalid_resource_types = [name for name in RESOURCE_TYPES if name not in cli_policy.DEFAULT_RESOURCE_TYPES]
-if _invalid_resource_types:
-    print(f"{_config_name} 格式錯誤: RESOURCE_TYPES 含不被允許的來源項目 {_config_value_repr(_invalid_resource_types)}（僅允許 'Ct'、'EzTravel' 精確字串），已拒絕執行")
-    sys.exit(EXIT_CONFIG_ERROR)
 
-
-def _reject_city_code_format(config_name, value):
-    print(f"{_config_name} 格式錯誤: {config_name} 格式不正確（收到 {_config_value_repr(value)}，須為 3-4 碼大寫英文字母城市碼），已拒絕執行")
-    sys.exit(EXIT_CONFIG_ERROR)
-
-
-def _normalize_city_code(config_name, default):
-    value = getattr(config, config_name, default)
-    if value is None:
-        return default
-    if not isinstance(value, str):
-        print(f"{_config_name} 型別錯誤: {config_name} 必須是字串（收到非字串值），已拒絕執行")
-        sys.exit(EXIT_CONFIG_ERROR)
-    normalized = value.strip()
-    if normalized and not normalized.isascii():
-        _reject_city_code_format(config_name, normalized)
-    return normalized.upper() if normalized else default
-
-
-FROM_CITY = _normalize_city_code('FROM_CITY', 'SPK')
-TO_CITY = _normalize_city_code('TO_CITY', 'TPE')
-if not re.fullmatch(r'[A-Z]{3,4}', FROM_CITY):
-    _reject_city_code_format('FROM_CITY', FROM_CITY)
-if not re.fullmatch(r'[A-Z]{3,4}', TO_CITY):
-    _reject_city_code_format('TO_CITY', TO_CITY)
-# 每個請求之間的禮貌性間隔（秒），避免連續轟炸 ezTravel
-REQUEST_DELAY, _delay_warning = cli_policy.request_delay_seconds(config)
-if _delay_warning:
-    print(f"警告：{_delay_warning}")
-
-
-# 通知去重狀態檔（記錄已通知的航線→日期→價格），避免同一張便宜票在每次排程重複發送
-_data_dir = os.path.dirname(os.path.abspath(__file__))
-if _detail_config is None and 'EZTRAVEL_DATA_DIR' in os.environ:
-    _data_dir = os.environ['EZTRAVEL_DATA_DIR']
-    try:
-        _private = (os.path.isabs(_data_dir) and os.path.isdir(_data_dir)
-                    and not os.path.islink(_data_dir) and not os.stat(_data_dir).st_mode & 0o077)
-    except OSError:
-        _private = False
-    if not _private:
-        print("EZTRAVEL_DATA_DIR 必須為既有的私有目錄絕對路徑（0700）", file=sys.stderr)
-        sys.exit(EXIT_CONFIG_ERROR)
-STATE_FILE = os.path.join(_data_dir, '.scraper_state.json')
 # 每日滾動請求預算帳本（#6/D3，與 request_ledger 模組同源，語意詳見該模組 docstring）：
 # 自然日窗口以 time.localtime 本地日期為準、每日上限 800 次實際嘗試。帳本預設與
 # STATE_FILE 同目錄的 .request_ledger.json；REQUEST_LEDGER_FILE 非 None 時改用該
@@ -548,7 +568,7 @@ def _request_ledger_path():
     階段直接 fail-closed 停輪 rc7（零查詢且不建立 .lock 鎖檔）。"""
     if REQUEST_LEDGER_FILE is not None:
         return os.fspath(REQUEST_LEDGER_FILE)
-    return request_ledger.ledger_path_for_state_file(STATE_FILE)
+    return request_ledger.ledger_path_for_state_file(_state_path())
 
 
 def _ledger_error_class_name(exc):
@@ -573,7 +593,8 @@ MAX_MESSAGE_CHARS = 3800                   # 單則通知字元上限（Telegram
 
 def dedup_key(date_str):
     """航線範圍去重鍵：``FROM->TO|YYYY-MM-DD``（改航線後舊通知不再抑制新航線）。"""
-    return f"{FROM_CITY}->{TO_CITY}|{date_str}"
+    settings = _settings()
+    return f"{settings.FROM_CITY}->{settings.TO_CITY}|{date_str}"
 
 
 def _valid_price(value):
@@ -607,13 +628,13 @@ class StateFileUnverifiableError(ValueError):
 
 def load_state():
     try:
-        with _open_regular_state_file(STATE_FILE) as f:
+        with _open_regular_state_file(_state_path()) as f:
             state = json.load(f, object_pairs_hook=_object_pairs_no_duplicates)
     except OSError as e:
         if e.errno != errno.ENOENT:
             raise
         try:
-            os.lstat(STATE_FILE)
+            os.lstat(_state_path())
         except FileNotFoundError:
             return {}
         except OSError:
@@ -824,10 +845,10 @@ def save_state(state):
         return merged
 
     try:
-        update_state(STATE_FILE, _merge, indent=1, fail_on_io_error=True)
+        update_state(_state_path(), _merge, indent=1, fail_on_io_error=True)
         return True
     except Exception as e:
-        print(f"警告：無法寫入狀態檔 {os.path.basename(STATE_FILE)}（{e.__class__.__name__}）")
+        print(f"警告：無法寫入狀態檔 {os.path.basename(_state_path())}（{e.__class__.__name__}）")
         return False
 
 
@@ -1235,17 +1256,18 @@ def build_found_message(found_flights, batch_index=None, batch_total=None, batch
     可選批次標籤（向後相容單參數呼叫）：batch_index/batch_total 顯示「第 i/n 批」，
     或直接給 batch_label 字串。
     """
+    settings = _settings()
     if batch_label is None and batch_index is not None:
         batch_label = f"（第 {batch_index}/{batch_total} 批）" if batch_total is not None else f"（第 {batch_index} 批）"
     message_body = "機票爬蟲任務 - 發現便宜機票！\n"
-    message_body += f"航線: {FROM_CITY}->{TO_CITY}\n"
+    message_body += f"航線: {settings.FROM_CITY}->{settings.TO_CITY}\n"
     if batch_label:
         message_body += f"{batch_label}\n"
     message_body += "（價格即時變動，請以下單頁為準）\n\n"
     for flight in found_flights:
         message_body += (
             f"日期: {flight['date']}\n"
-            f"價格: NT$ {flight['price']:,.0f}（門檻 NT$ {TARGET_PRICE:,.0f}）\n"
+            f"價格: NT$ {flight['price']:,.0f}（門檻 NT$ {settings.TARGET_PRICE:,.0f}）\n"
             f"連結: {flight['link']}\n\n"
         )
     message_body += PRICE_DISCLAIMER_LINE
@@ -1318,7 +1340,11 @@ def _close_quietly(resp):
         pass
 
 
-def _query_one_resource_impl(date_obj, resource_type):
+def _redact_without_config(value, limit):
+    return sanitize_truncated(value, limit, config=None)
+
+
+def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
 
     每次呼叫都重新產生 clientID/transactionID，避免同一日期兩種
@@ -1345,8 +1371,8 @@ def _query_one_resource_impl(date_obj, resource_type):
             'infantCnt': 0,
             'isDirectFlight': False,
             'outboundDate': date_obj.strftime('%d/%m/%Y'),
-            'fromCityCode': FROM_CITY,
-            'toCityCode': TO_CITY,
+            'fromCityCode': origin,
+            'toCityCode': destination,
             'fromAirportCode': '',
             'toAirportCode': '',
             'resourceType': resource_type,
@@ -1359,17 +1385,17 @@ def _query_one_resource_impl(date_obj, resource_type):
         'clientid': client_id,
         'transactionid': transaction_id,
         'Origin': 'https://flight.eztravel.com.tw',
-        'Referer': f'https://flight.eztravel.com.tw/tickets-oneway-{FROM_CITY.lower()}-{TO_CITY.lower()}/',
+        'Referer': f'https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/',
         'User-Agent': USER_AGENT,
     }
     try:
         response = requests.post(API_URL, headers=headers, json=payload, timeout=API_TIMEOUT, allow_redirects=False, stream=True)
     except requests.RequestException as e:
-        return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(sanitize_truncated(e, 200), 200)}", {_CAUSE_OTHER})
+        return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
     except Exception as e:
         # 廣義例外契約：header 驗證 ValueError、RecursionError 等都不得中斷整個執行流程
         # （BaseException 如 KeyboardInterrupt 不在此攔截範圍）
-        return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(sanitize_truncated(e, 200), 200)}", {_CAUSE_OTHER})
+        return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
 
     try:
         _status = response.status_code
@@ -1434,23 +1460,24 @@ def _query_one_resource_impl(date_obj, resource_type):
             retry_after_issued_at=_verified_issued_at,
             retry_after_clamped=_verified_clamped,
             clock_unavailable=_clock_unavailable,
+            redact=redact,
         )
 
     try:
         body = response.json()
     except ValueError:
         try:
-            body_snippet = _one_line(sanitize_truncated(response.text, 200), 200)
+            body_snippet = _one_line(redact(response.text, 200), 200)
         except Exception:
             body_snippet = "***"
         _close_quietly(response)
         return _QueryResult(False, None, f"HTTP {_status if _status is not None else '?'}，回應不是 JSON（前 200 字: {body_snippet}）", {_CAUSE_OTHER})
     except Exception as e:
         _close_quietly(response)
-        return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(sanitize_truncated(e, 200), 200)}", {_CAUSE_OTHER})
+        return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
 
     try:
-        _body_snippet = _one_line(sanitize_truncated(response.text, 200), 200)
+        _body_snippet = _one_line(redact(response.text, 200), 200)
     except Exception:
         _body_snippet = "***"
     _close_quietly(response)
@@ -1458,7 +1485,7 @@ def _query_one_resource_impl(date_obj, resource_type):
     try:
         status_ok = 200 <= _status < 300
     except Exception as e:
-        return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(sanitize_truncated(e, 200), 200)}", {_CAUSE_OTHER})
+        return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
     if not status_ok:
         return _QueryResult(False, None, f"HTTP {_status}，回應狀態非 2xx（前 200 字: {_body_snippet}）", {_CAUSE_OTHER})
 
@@ -1475,8 +1502,8 @@ def _query_one_resource_impl(date_obj, resource_type):
         code_ok = False
     if not code_ok:
         # 400405 = 參數無效（程式 bug，不應重試）；其他錯誤也一律回報
-        code_display = _one_line(sanitize_truncated(code, 50), 50)
-        msg_display = _one_line(sanitize_truncated(head.get('message', ''), 200), 200)
+        code_display = _one_line(redact(code, 50), 50)
+        msg_display = _one_line(redact(head.get('message', ''), 200), 200)
         return _QueryResult(False, None, f"HTTP {_status}，head.code={code_display}，message={msg_display}", {_CAUSE_OTHER})
 
     _missing = object()
@@ -1553,11 +1580,11 @@ def _query_one_resource_impl(date_obj, resource_type):
 
     if min_price is not None:
         if malformed_routings:
-            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} 部分 routings 結構異常（{malformed_routings} 筆），已依其餘合法價格取價")
+            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 部分 routings 結構異常（{malformed_routings} 筆），已依其餘合法價格取價")
         if currency_excluded > 0:
-            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} 有 {currency_excluded} 筆價格因幣別排除（非 TWD 或無法辨識為 TWD），已依其餘可比較價格取價")
+            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 {currency_excluded} 筆價格因幣別排除（非 TWD 或無法辨識為 TWD），已依其餘可比較價格取價")
         if parse_failed > 0:
-            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} 有 {parse_failed} 筆價格無法比較（解析失敗或非正數），已依其餘可比較價格取價")
+            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 {parse_failed} 筆價格無法比較（解析失敗或非正數），已依其餘可比較價格取價")
         degraded = set()
         if unknown_currency:
             degraded.add(_CAUSE_CURRENCY)
@@ -1575,20 +1602,20 @@ def _query_one_resource_impl(date_obj, resource_type):
                 f"{_CURRENCY_EXCLUDED_PREFIX}：有航班資料但價格皆因幣別不支援或無法辨識為 TWD 而排除"
                 f"（幣別排除 {currency_excluded} 筆），無可比較票價{_malformed_note}"
             )
-            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} {_err}")
+            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {_err}")
             return _QueryResult(False, None, _err, {_CAUSE_CURRENCY} | _struct_causes)
         if currency_excluded > 0 and parse_failed > 0:
             _err = (
                 f"{_CURRENCY_EXCLUDED_PREFIX}：有航班資料但價格無一可比較"
                 f"（幣別排除 {currency_excluded} 筆、解析失敗 {parse_failed} 筆），無可比較票價{_malformed_note}"
             )
-            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} {_err}")
+            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {_err}")
             return _QueryResult(False, None, _err, {_CAUSE_CURRENCY, _CAUSE_PARSE} | _struct_causes)
-        print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} 有航班資料但價格全部解析失敗，ezTravel 回應格式可能已變更")
+        print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有航班資料但價格全部解析失敗，ezTravel 回應格式可能已變更")
         return _QueryResult(False, None, f"回應結構異常：有航班資料但價格全部解析失敗（ezTravel 回應格式可能已變更）{_malformed_note}", {_CAUSE_PARSE} | _struct_causes)
 
     if routings and not saw_prices_list:
-        print(f"警告：{date_obj.strftime('%Y-%m-%d')} {sanitize_truncated(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")
+        print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")
         return _QueryResult(False, None, "回應結構異常：routings 無任何 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
 
     if malformed_routings:
@@ -1600,10 +1627,12 @@ def _query_one_resource_impl(date_obj, resource_type):
 def query_one_resource(date_obj, resource_type):
     """查詢單一 resourceType；回傳 _QueryResult 三元 tuple (ok, min_price, error_message)。
 
-    直接回傳 _query_one_resource_impl 的結果（不剝除 causes，主流程據此彙總多原因）；
+    直接回傳 query_detail 的結果（不剝除 causes，主流程據此彙總多原因）；
     _RateLimitedError 照常穿透，不在此攔截。
     """
-    return _query_one_resource_impl(date_obj, resource_type)
+    settings = _settings()
+    return query_detail(date_obj, resource_type, origin=settings.FROM_CITY,
+                        destination=settings.TO_CITY, redact=sanitize_truncated)
 
 
 def _acquire_run_lock():
@@ -1615,7 +1644,7 @@ def _acquire_run_lock():
     所有權移交仍有極短殘餘窗口，詳見 `state_util.try_acquire_lock`。
     """
     try:
-        lock_fd = try_acquire_lock(STATE_FILE)
+        lock_fd = try_acquire_lock(_state_path())
     except OSError as e:
         print(f"無法取得執行鎖（{e.__class__.__name__}），本次執行停止")
         return None, EXIT_LOCK_ERROR
@@ -1657,15 +1686,24 @@ def _run_scraper_core(start_date_str, end_date_str, *, lock_held=False):
     ([], EXIT_CONFIG_ERROR) 並保留既有訊息。非同步中斷與 raw fd 跨層
     所有權移交仍有極短殘餘窗口，詳見 `state_util.try_acquire_lock`。
     """
-    if lock_held:
-        return _run_scraper_core_body(start_date_str, end_date_str)
-    lock_fd, error_code = _acquire_run_lock()
-    if error_code is not None:
-        return [], error_code
     try:
-        return _run_scraper_core_body(start_date_str, end_date_str)
+        settings = _settings()
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return [], EXIT_CONFIG_ERROR
+    token = _round_settings.set(settings)
+    try:
+        if lock_held:
+            return _run_scraper_core_body(start_date_str, end_date_str)
+        lock_fd, error_code = _acquire_run_lock()
+        if error_code is not None:
+            return [], error_code
+        try:
+            return _run_scraper_core_body(start_date_str, end_date_str)
+        finally:
+            _release_run_lock(lock_fd)
     finally:
-        _release_run_lock(lock_fd)
+        _round_settings.reset(token)
 
 
 def _run_scraper_core_body(start_date_str, end_date_str):
@@ -1681,22 +1719,23 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     每日帳本預檢 rc7（used + planned > 800 整輪拒絕、零查詢）；查詢迴圈內
     每次實際嘗試前先 record_attempt（見 request_ledger 模組 docstring）。
     """
+    settings = _settings()
     try:
         start_date = datetime.strptime(str(start_date_str), '%Y-%m-%d')
         end_date = datetime.strptime(str(end_date_str), '%Y-%m-%d')
     except ValueError:
-        if _json_config:
+        if settings.config_name == 'config.json':
             print("config.json 日期格式錯誤：START_DATE/END_DATE 必須是 YYYY-MM-DD")
         else:
             print(f"日期格式錯誤：START_DATE/END_DATE 必須是 YYYY-MM-DD（收到 '{sanitize_truncated(start_date_str, 200)}' ~ '{sanitize_truncated(end_date_str, 200)}'）")
         return [], EXIT_CONFIG_ERROR
 
     if end_date < start_date:
-        print(f"START_DATE ({sanitize_truncated(start_date_str, 200)}) 晚於 END_DATE ({sanitize_truncated(end_date_str, 200)})，請修改 {_config_name}")
+        print(f"START_DATE ({sanitize_truncated(start_date_str, 200)}) 晚於 END_DATE ({sanitize_truncated(end_date_str, 200)})，請修改 {settings.config_name}")
         return [], EXIT_CONFIG_ERROR
 
     if end_date.date() < datetime.now().date():
-        print(f"END_DATE ({sanitize_truncated(end_date_str, 200)}) 已過期（所有日期皆為過去），ezTravel 對過去日期只會回 data:null。請更新 {_config_name}")
+        print(f"END_DATE ({sanitize_truncated(end_date_str, 200)}) 已過期（所有日期皆為過去），ezTravel 對過去日期只會回 data:null。請更新 {settings.config_name}")
         return [], EXIT_CONFIG_ERROR
 
     today = datetime.now().date()
@@ -1708,7 +1747,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     if n_days < 1:
         print("日期範圍裁切後無可查詢日期，已拒絕執行")
         return [], EXIT_CONFIG_ERROR
-    n_requests = n_days * len(RESOURCE_TYPES)
+    n_requests = n_days * len(settings.RESOURCE_TYPES)
     if n_days > 400:
         print(f"日期範圍 {n_days} 天超過 400 天上限（{n_requests} 次請求）：為避免對 ezTravel 造成過大負擔已拒絕執行。")
         print("即使設定環境變數 EZTRAVEL_ALLOW_LONG_RANGE=1，日期範圍仍不得超過 400 天上限。")
@@ -1720,7 +1759,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
             return [], EXIT_CONFIG_ERROR
         print(f"警告：日期範圍 {n_days} 天偏大（已用 EZTRAVEL_ALLOW_LONG_RANGE=1 放行），請求數會是 {n_requests} 次")
     if n_requests > 800:
-        print(f"日期範圍 {n_days} 天 × {len(RESOURCE_TYPES)} 種資源共 {n_requests} 次請求，超過 800 次請求上限：為避免對 ezTravel 造成過大負擔已拒絕執行。")
+        print(f"日期範圍 {n_days} 天 × {len(settings.RESOURCE_TYPES)} 種資源共 {n_requests} 次請求，超過 800 次請求上限：為避免對 ezTravel 造成過大負擔已拒絕執行。")
         return [], EXIT_CONFIG_ERROR
     date_range = [start_date + timedelta(days=x) for x in range(n_days)]
 
@@ -1732,11 +1771,11 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     try:
         _cooldown_state = load_state()
     except StateFileUnverifiableError as e:
-        print(f"警告：狀態檔 {os.path.basename(STATE_FILE)} 無法驗證（{e.__class__.__name__}），請人工修復；本輪停止查詢")
+        print(f"警告：狀態檔 {os.path.basename(_state_path())} 無法驗證（{e.__class__.__name__}），請人工修復；本輪停止查詢")
         _emit_stop_reason(STOP_REASON_RATE_LIMIT_COOLDOWN)
         return [], EXIT_RATE_LIMITED_INCOMPLETE
     except OSError as e:
-        print(f"警告：無法讀取狀態檔 {os.path.basename(STATE_FILE)}（{e.__class__.__name__}），無法驗證冷卻，本輪停止查詢")
+        print(f"警告：無法讀取狀態檔 {os.path.basename(_state_path())}（{e.__class__.__name__}），無法驗證冷卻，本輪停止查詢")
         _emit_stop_reason(STOP_REASON_RATE_LIMIT_COOLDOWN)
         return [], EXIT_RATE_LIMITED_INCOMPLETE
     if 'request_blocked' in _cooldown_state:
@@ -1848,7 +1887,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     incomplete_days = 0  # 因限流停止而未完成的日期數（不計成功/失敗）
     real_failure_days = 0  # 至少有一次真實查詢失敗的日期數（供健康 streak；不含純 budget/ledger stop）
     round_causes = set()
-    link_base = f"https://flight.eztravel.com.tw/tickets-oneway-{FROM_CITY.lower()}-{TO_CITY.lower()}/"
+    link_base = f"https://flight.eztravel.com.tw/tickets-oneway-{settings.FROM_CITY.lower()}-{settings.TO_CITY.lower()}/"
 
     for idx, date in enumerate(date_range):
         day_min = None
@@ -1857,7 +1896,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
         day_degraded_data = False
         day_any_ok = False
         day_causes = set()
-        for r_idx, resource_type in enumerate(RESOURCE_TYPES):
+        for r_idx, resource_type in enumerate(settings.RESOURCE_TYPES):
             # 每日預算記帳在實際查詢之前（#6）：record 成功才發出本次查詢，
             # 一般失敗與限流停止的那次嘗試亦已計入帳本。record 失敗 fail-closed
             # 停輪（不發出本次查詢）以守每日上限：record 為本機同目錄 flock +
@@ -1943,9 +1982,9 @@ def _run_scraper_core_body(start_date_str, end_date_str):
                 day_real_failures += 1
                 day_errors.append(f"{sanitize_truncated(resource_type, 200)}: {error}")
             # 除了整個執行流程的最後一次請求外，每次 API 請求後都要禮貌延遲
-            is_last_request = idx == len(date_range) - 1 and r_idx == len(RESOURCE_TYPES) - 1
+            is_last_request = idx == len(date_range) - 1 and r_idx == len(settings.RESOURCE_TYPES) - 1
             if not is_last_request:
-                time.sleep(REQUEST_DELAY)
+                time.sleep(settings.REQUEST_DELAY)
 
         if day_min is not None:
             # 至少一種 resourceType 成功有價：照常評估門檻；真實來源查詢失敗或限流停止 → partial。
@@ -1963,7 +2002,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
             else:
                 success_days += 1
             print(f"已抓取 {date.strftime('%Y-%m-%d')} 票價，當日最低可比較價: NT$ {day_min:,.0f}")
-            if day_min <= TARGET_PRICE:
+            if day_min <= settings.TARGET_PRICE:
                 found_cheap_flights.append({
                     "date": date.strftime('%Y-%m-%d'),
                     "price": day_min,
@@ -2106,7 +2145,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     try:
         state = load_state()
     except OSError as e:
-        print(f"警告：無法重讀狀態檔 {os.path.basename(STATE_FILE)}（{e.__class__.__name__}），使用本輪開始時快照")
+        print(f"警告：無法重讀狀態檔 {os.path.basename(_state_path())}（{e.__class__.__name__}），使用本輪開始時快照")
         state = _cooldown_state
     # 防禦（stub 信任域健壯性）：先與已知 label 鍵求交集，未知 cause 常數不入 label/guide 與單ton判斷；交集後為空退回 {OTHER}，避免空白標籤句
     _effective_causes = (round_causes & _CAUSE_LABELS.keys()) or {_CAUSE_OTHER}
@@ -2320,7 +2359,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
                     try:
                         _partial_alert_sent = send_notification_text(
                             f"機票爬蟲任務 - 部分查詢失敗持續！\n"
-                            f"航線: {FROM_CITY}->{TO_CITY}\n"
+                            f"航線: {settings.FROM_CITY}->{settings.TO_CITY}\n"
                             f"{_partial_stop_line}"
                             f"範圍: {date_range[0].strftime('%Y-%m-%d')} ~ {sanitize_truncated(end_date_str, 200)}（{len(date_range)} 個日期）\n"
                             f"涵蓋統計：成功 {success_days} 天 / 部分失敗 {partial_days} 天 / 失敗 {failed_days} 天 / 未完成 {incomplete_days} 天\n"
@@ -2379,16 +2418,16 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     if (_streak_persist_failed or _partial_time_failed) and exit_code == EXIT_OK:
         exit_code = EXIT_STREAK_PERSIST_FAILED
     if stopped:
-        _planned = len(date_range) * len(RESOURCE_TYPES)
+        _planned = len(date_range) * len(settings.RESOURCE_TYPES)
         print(f"[{summary_time}] 限流/拒絕提前停止：HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}，日期: {stop_date}（實際嘗試 {attempted} / 計劃 {_planned} 次請求，未完成 {incomplete_days} 天，請確認權限及冷卻期限）")
     if ledger_stopped:
-        _planned = len(date_range) * len(RESOURCE_TYPES)
+        _planned = len(date_range) * len(settings.RESOURCE_TYPES)
         if ledger_stop_token == STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE:
             print(f"[{summary_time}] 系統時鐘回撥至無可驗證日期 fail-closed 提前停止：{ledger_stop_error}，日期: {ledger_stop_date}（實際嘗試 {attempted} / 計劃 {_planned} 次請求，未完成 {incomplete_days} 天，請檢查系統時鐘後再試）")
         else:
             print(f"[{summary_time}] 每日請求預算帳本 record 失敗 fail-closed 提前停止：{ledger_stop_error}，日期: {ledger_stop_date}（實際嘗試 {attempted} / 計劃 {_planned} 次請求，未完成 {incomplete_days} 天，未完成部分下輪再試）")
     if budget_stopped:
-        _planned = len(date_range) * len(RESOURCE_TYPES)
+        _planned = len(date_range) * len(settings.RESOURCE_TYPES)
         print(f"[{summary_time}] 每日請求預算已達上限提前停止：日期: {budget_stop_date}（實際嘗試 {attempted} / 計劃 {_planned} 次請求，未完成 {incomplete_days} 天，未完成部分跨日後再試）")
 
     return found_cheap_flights, exit_code
@@ -2412,14 +2451,23 @@ def main():
     非同步中斷與 raw fd 跨層所有權移交仍有極短殘餘窗口，詳見
     `state_util.try_acquire_lock`。
     """
-    lock_fd, error_code = _acquire_run_lock()
-    if error_code is not None:
-        return error_code
     try:
-        _found, exit_code = _run_scraper_core(config.START_DATE, config.END_DATE, lock_held=True)
-        return exit_code
+        settings = load_cli_settings()
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return EXIT_CONFIG_ERROR
+    token = _round_settings.set(settings)
+    try:
+        lock_fd, error_code = _acquire_run_lock()
+        if error_code is not None:
+            return error_code
+        try:
+            _found, exit_code = _run_scraper_core(settings.START_DATE, settings.END_DATE, lock_held=True)
+            return exit_code
+        finally:
+            _release_run_lock(lock_fd)
     finally:
-        _release_run_lock(lock_fd)
+        _round_settings.reset(token)
 
 
 if __name__ == "__main__":

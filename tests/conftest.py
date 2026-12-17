@@ -1,11 +1,10 @@
 # -*- coding: utf-8 -*-
 """共用假 config：pytest 收集測試模組前即安裝，讓 scraper 與 run_schedule
-共用同一個 config 物件（scraper.config is run_schedule.config is
-sys.modules['config']），避免個別測試檔各自注入不同的假模組造成跨檔污染
+共用同一個 config 物件（sys.modules['config']），避免個別測試檔各自注入不同的假模組造成跨檔污染
 （sanitize_util 每次呼叫都重新 import config）。
 
 屬性取自兩個測試檔原本各自假 config 的聯集；故意不定義
-SCHEDULE_INTERVAL_MINUTES，讓 run_schedule import 時走預設 60 分鐘路徑。
+SCHEDULE_INTERVAL_MINUTES，讓 run_schedule 啟動時走預設 60 分鐘路徑。
 
 網路守門：本模組 import 時即安裝守門（冪等），pytest session 內涵蓋
 collection／import 期，pytest_sessionfinish 時還原。它是 defense-in-depth
