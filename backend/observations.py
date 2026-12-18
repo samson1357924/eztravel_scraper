@@ -2,13 +2,15 @@
 
 from datetime import date, datetime
 from hashlib import sha256
+import hmac
 import json
+import re
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import Text, select
 
 from .contracts import TaskSpec
-from .database import Database, utc, Conflict, _get, _page
+from .database import Conflict, Database, NotFound, _get, _page, utc
 from .schema import (
     deliveries,
     notification_events as events,
@@ -47,6 +49,12 @@ def _day(value):
     if type(value) is not date:
         raise ValueError("expected departure date")
     return value.isoformat()
+
+
+def _bound(value):
+    return (
+        isinstance(value, str) and re.fullmatch(r"v1:[0-9a-f]{64}", value) is not None
+    )
 
 
 _PUBLIC_DELIVERY = [col for col in deliveries.c if col.name != "channel_revision"]
@@ -332,7 +340,92 @@ class Observations(Database):
                 .values(next_attempt_at=retry, updated_at=stamp)
             )
 
-    def record_delivery(self, delivery_id, status, now, *, retry_at=None):
+    def recover_delivery(self, delivery_id, now, revisions):
+        """Reserve a single extra attempt. The worker rechecks binding before I/O."""
+        stamp = utc(now)
+        with self.write() as conn:
+            row = _get(conn, deliveries, delivery_id)
+            event = (
+                conn.execute(
+                    select(
+                        events.c.id,
+                        events.c.task_id,
+                        events.c.run_id,
+                        events.c.created_at,
+                        events.c.payload.cast(Text).label("payload"),
+                    ).where(events.c.id == row["event_id"])
+                )
+                .mappings()
+                .first()
+            )
+            if not event:
+                raise NotFound("resource not found")
+            if not conn.execute(
+                select(tasks.c.id).where(
+                    tasks.c.id == event["task_id"], ~tasks.c.deleted
+                )
+            ).first():
+                raise NotFound("resource not found")
+            run = (
+                conn.execute(
+                    select(
+                        runs.c.id,
+                        runs.c.snapshot.cast(Text).label("snapshot"),
+                    ).where(runs.c.id == event["run_id"])
+                )
+                .mappings()
+                .first()
+            )
+            if not run:
+                raise NotFound("resource not found")
+            current = (
+                revisions.get(row["channel"]) if isinstance(revisions, dict) else None
+            )
+            if (
+                not isinstance(revisions, dict)
+                or row["status"] != "failed"
+                or row["failure_reason"] != "exhausted"
+                or row["recovered_at"] is not None
+                or not _bound(row["channel_revision"])
+                or not _bound(current)
+                or not hmac.compare_digest(current, row["channel_revision"])
+            ):
+                raise Conflict("delivery cannot be recovered")
+            try:
+                payload = json.loads(event["payload"])
+                if not isinstance(payload, dict):
+                    raise ValueError("invalid payload")
+                spec = TaskSpec.model_validate_json(run["snapshot"])
+                fresh = spec.alert_fresh(
+                    payload, now, created_at=event["created_at"]
+                )
+            except (ValueError, TypeError, KeyError, RecursionError):
+                raise Conflict("delivery cannot be recovered") from None
+            if not fresh:
+                raise Conflict("alert expired")
+            conn.execute(
+                deliveries.update()
+                .where(deliveries.c.id == delivery_id)
+                .values(
+                    status="retry",
+                    next_attempt_at=stamp,
+                    updated_at=stamp,
+                    recovered_at=stamp,
+                    failure_reason=None,
+                )
+            )
+            result = _get(conn, deliveries, delivery_id)
+            result.pop("channel_revision")
+            return result
+
+    def record_delivery(
+        self, delivery_id, status, now, *, retry_at=None, failure_reason=None
+    ):
+        if failure_reason is not None and (
+            status != "failed"
+            or failure_reason not in ("expired", "recipient_changed", "exhausted")
+        ):
+            raise ValueError("invalid failure reason")
         if status not in ("sent", "failed", "retry") or (status == "retry") != (
             retry_at is not None
         ):
@@ -356,7 +449,9 @@ class Observations(Database):
                 .where(deliveries.c.id == delivery_id)
                 .values(
                     status=status,
-                    attempts=row["attempts"] + 1,
+                    failure_reason=failure_reason,
+                    attempts=row["attempts"]
+                    + int(status != "failed" or failure_reason == "exhausted"),
                     updated_at=stamp,
                     next_attempt_at=retry,
                 )

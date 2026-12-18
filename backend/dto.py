@@ -3,7 +3,7 @@
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from .contracts import TaskSpec
 
@@ -137,12 +137,26 @@ class CalendarRow(Price):
     low_minor: int | None
 
 
+class DeliveryRecovery(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    confirm: Literal[True]
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def explicit_confirmation(cls, value):
+        if value is not True:
+            raise ValueError("confirmation required")
+        return value
+
+
 class Delivery(BaseModel):
     id: str
     event_id: str
     channel: ChannelName
     status: Literal["pending", "sent", "failed", "retry"]
     attempts: int
+    failure_reason: Literal["expired", "recipient_changed", "exhausted"] | None
+    recovered_at: AwareDatetime | None
     next_attempt_at: AwareDatetime | None
     updated_at: AwareDatetime
 

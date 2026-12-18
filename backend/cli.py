@@ -55,6 +55,9 @@ def main(argv=None):
     p.add_argument("--task-id")
     p.add_argument("--limit", type=int, default=50)
     p.add_argument("--offset", type=int, default=0)
+    p = sub.add_parser("recover-delivery", allow_abbrev=False)
+    p.add_argument("id")
+    p.add_argument("--confirm", action="store_true", required=True)
     sub.add_parser("channels")
     p = sub.add_parser("test-channel")
     p.add_argument("channel", choices=("line", "telegram", "email"))
@@ -68,6 +71,12 @@ def main(argv=None):
         if args.command == "init":
             migrate(path)
             result = {"initialized": True}
+        elif args.command == "recover-delivery":
+            from .dto import Delivery
+            from .services import MonitorService
+
+            row = MonitorService(args.data_dir).request_recovery(args.id)
+            result = Delivery.model_validate(row).model_dump(mode="json")
         elif args.command in ("channels", "test-channel"):
             from .channels import Channels
 

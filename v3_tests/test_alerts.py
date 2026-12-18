@@ -380,7 +380,7 @@ def test_worker_recovers_evaluation_and_retries_after_completion(
     settings.path.write_bytes(data)
     calls = []
 
-    def slow(channel, text, *, revision):
+    def slow(channel, text, *, revision, fresh):
         nonlocal now
         calls.append(revision)
         now += 2 * MINUTE
@@ -642,21 +642,139 @@ def test_busy_after_delivery_retries_only_local_write(store, tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("retry", [True, False])
-def test_downgrade_rejects_pending_or_retry(store, retry):
+def test_downgrade_0005_rejects_pending_or_retry_and_clean_succeeds(tmp_path, retry):
+    from alembic import command
+    from alembic.config import Config
+    from backend.database import MIGRATIONS
+
+    path = tmp_path / "v5.sqlite3"
+    migrate(path, "0005")
+    old = Store(path)
+    key = task(old, notify_first=True, target_price_minor=500000)
+    collect(old, key, 0, 400000, channels={"line": "a" * 32})
+    if retry:
+        with old.write() as conn:
+            conn.exec_driver_sql("UPDATE deliveries SET status='retry'")
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS))
+    with (
+        pytest.raises(RuntimeError, match="cannot remove recipient binding with pending"),
+        old.write() as conn,
+    ):
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0004")
+    with old.write() as conn:
+        conn.exec_driver_sql("UPDATE deliveries SET status='sent'")
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0004")
+    with old.engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").one() == (
+            "0004",
+        )
+        cols = {
+            row[1]
+            for row in conn.exec_driver_sql("PRAGMA table_info(deliveries)").all()
+        }
+        assert "channel_revision" not in cols
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    ["pending", "retry", "recovered_sent", "recovered_failed", "task_ttl", "run_ttl"],
+)
+def test_downgrade_0006_guards(store, blocker):
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import select
+    from backend.database import MIGRATIONS
+    from backend.schema import deliveries, monitor_tasks
+
+    if blocker in ("pending", "retry", "recovered_sent", "recovered_failed"):
+        key = task(store, notify_first=True, target_price_minor=500000)
+        (event,) = collect(store, key, 0, 400000, channels={"line": "a" * 32})
+        if blocker == "retry":
+            deliver_due(store, NOW, lambda *args: False)
+        elif blocker in ("recovered_sent", "recovered_failed"):
+            deliver_due(store, NOW, lambda *args: blocker == "recovered_sent")
+            with store.write() as conn:
+                conn.execute(
+                    deliveries.update()
+                    .where(deliveries.c.event_id == event["id"])
+                    .values(recovered_at=NOW.isoformat())
+                )
+    else:
+        key = task(store, notify_first=True, target_price_minor=500000)
+        collect(store, key, 0, 400000, channels=[])
+        if blocker == "run_ttl":
+            with store.write() as conn:
+                row = conn.execute(select(monitor_tasks.c.spec)).scalar_one()
+                row.pop("alert_ttl_minutes", None)
+                conn.execute(monitor_tasks.update().values(spec=row))
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS))
+    with pytest.raises(RuntimeError), store.write() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0005")
+    assert store.schema_ready()
+
+
+def test_downgrade_0006_to_0005_clean_succeeds(store):
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import select
+    from backend.database import MIGRATIONS
+    from backend.schema import monitor_tasks, runs
+
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 400000, channels={"line": "a" * 32})
+    deliver_due(store, NOW, lambda *args: True)
+    with store.write() as conn:
+        for table, col in ((monitor_tasks, "spec"), (runs, "snapshot")):
+            payload = dict(conn.execute(select(getattr(table.c, col))).scalar_one())
+            payload.pop("alert_ttl_minutes", None)
+            conn.execute(table.update().values(**{col: payload}))
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS))
+    with store.write() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0005")
+    with store.engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").one() == (
+            "0005",
+        )
+        cols = {
+            row[1]
+            for row in conn.exec_driver_sql("PRAGMA table_info(deliveries)").all()
+        }
+        assert {"failure_reason", "recovered_at"}.isdisjoint(cols)
+    migrate(store.path)
+    assert store.schema_ready()
+
+
+def test_downgrade_0006_short_circuits_invalid_json(store):
     from alembic import command
     from alembic.config import Config
     from backend.database import MIGRATIONS
 
     key = task(store, notify_first=True, target_price_minor=500000)
-    collect(store, key, 0, 400000, channels={"line": "a" * 32})
-    if retry:
-        deliver_due(store, NOW, lambda *args: False)
+    (event,) = collect(store, key, 0, 400000, channels={"line": "a" * 32})
+    deliver_due(store, NOW, lambda *args: True)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET spec = '{' WHERE id = ?", (key,)
+        )
+        conn.exec_driver_sql(
+            "UPDATE runs SET snapshot = '{' WHERE id = ?", (event["run_id"],)
+        )
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS))
-    with pytest.raises(RuntimeError, match="recipient binding"), store.write() as conn:
+    with store.write() as conn:
         config.attributes["connection"] = conn
-        command.downgrade(config, "0004")
-    assert store.schema_ready()
+        command.downgrade(config, "0005")
+    with store.engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").one() == (
+            "0005",
+        )
 
 
 @pytest.mark.parametrize("retry", [False, True])
@@ -728,3 +846,544 @@ def test_legacy_revision_cannot_authorize_a_send(store, tmp_path, monkeypatch):
     assert settings.enabled_revisions()["line"] != previous
     settings.queue_test("line")
     assert settings.summary()[0]["test"] == "pending"
+
+
+def test_deferred_stale_price_is_only_a_baseline(store):
+    key = task(store, notify_first=True, history_low=True, daily_summary=True)
+    collect(store, key, 0, 500000, channels=[])
+    (rid,) = store.unfinished_evaluations()
+    assert not evaluate_run(store, rid, NOW + 72 * HOUR, ["line"])
+    assert not store.list_events()
+    (event,) = collect(store, key, 73, 490000)
+    assert "history_low" in event["payload"]["reasons"]
+    assert event["payload"]["baseline_minor"] == 500000
+
+
+def test_original_age_and_expiration_in_slow_batch(store):
+    from unittest.mock import Mock
+
+    key = task(
+        store, notify_first=True, target_price_minor=500000, alert_ttl_minutes=61
+    )
+    collect(store, key, 1, 400000, observed=NOW, channels=["line", "email"])
+    clock = Mock(return_value=NOW + HOUR)
+
+    def slow(*args):
+        clock.return_value += MINUTE
+        return True
+
+    sent, skipped = deliver_due(store, NOW + HOUR, slow, clock=clock)
+    assert sent["status"] == "sent"
+    assert (skipped["status"], skipped["failure_reason"], skipped["attempts"]) == (
+        "failed",
+        "expired",
+        0,
+    )
+
+
+def test_expiry_at_final_send_gate(store, tmp_path, monkeypatch):
+    from backend.channels import Channels
+    from types import SimpleNamespace
+
+    key = task(store, notify_first=True, target_price_minor=500000, alert_ttl_minutes=5)
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    )
+    collect(store, key, 0, 400000, channels=settings.enabled_revisions())
+    now = NOW
+
+    def slow(provider, text, *, subject, send_gate):
+        nonlocal now
+        now += 5 * MINUTE
+        assert not send_gate()
+        return SimpleNamespace(line="failed")
+
+    monkeypatch.setattr("backend.channels.send_notification", slow)
+    (result,) = deliver_due(store, NOW, settings, clock=lambda: now)
+    assert result["failure_reason"] == "expired"
+    assert result["attempts"] == 0
+
+
+def test_departure_uses_snapshot_timezone(store):
+    key = task(store, notify_first=True, target_price_minor=500000)
+    at = (DAY - NOW.date()).days * 24
+    collect(store, key, at, 400000)
+    spec = store.get_task(key)["spec"]
+    store.update_task(key, TaskSpec(**{**spec, "timezone": "UTC"}), 1, NOW + at * HOUR)
+    (row,) = deliver_due(
+        store, NOW + (at + 2) * HOUR, lambda *a: pytest.fail("past departure")
+    )
+    assert row["failure_reason"] == "expired"
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_exhausted_recovery_once_per_delivery(store, tmp_path, success):
+    from backend.channels import Channels
+    from backend.store import Conflict
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    )
+    settings.update(
+        "telegram", True, dict(TELEGRAM_BOT_TOKEN="fake", TELEGRAM_CHAT_ID="test")
+    )
+    revisions = settings.enabled_revisions(warnings=True)
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 400000, channels=revisions)
+    for minute in [0, 1, 6]:
+        results = deliver_due(
+            store, NOW + minute * MINUTE, lambda channel, text: channel == "telegram"
+        )
+    (failed,) = results
+    assert failed["failure_reason"] == "exhausted"
+    did = failed["id"]
+    now = NOW + 7 * MINUTE
+    for when, recipients in [
+        (NOW + 24 * HOUR, revisions),
+        (now, {}),
+        (now, {"line": "changed"}),
+    ]:
+        with pytest.raises(Conflict):
+            store.recover_delivery(did, when, recipients)
+    recovery = store.recover_delivery(did, now, revisions)
+    assert "channel_revision" not in recovery
+    assert recovery["recovered_at"] == now.isoformat()
+    restarted = Store(store.path)
+    with pytest.raises(Conflict):
+        restarted.recover_delivery(did, now, revisions)
+    (result,) = deliver_due(restarted, now, lambda ch, text: success)
+    assert result["attempts"] == 4 and result["channel"] == "line"
+    assert result["status"] == ("sent" if success else "failed")
+    with pytest.raises(Conflict):
+        restarted.recover_delivery(did, now, revisions)
+    assert not deliver_due(restarted, now + HOUR, lambda *a: pytest.fail("duplicate"))
+
+
+@pytest.mark.parametrize("skew", [0, 1])
+def test_latest_rearm_uses_insertion_order(store, skew):
+    from backend.schema import notification_events
+
+    key = task(store, notify_first=True, target_price_minor=10000, rearm_pct=10)
+    (first,) = collect(store, key, 0, 10000)
+    collect(store, key, 1, 12000)
+    (second,) = collect(store, key, 2, 10000)
+    assert second["payload"]["generation"] == 1
+    with store.write() as conn:
+        conn.execute(
+            notification_events.update()
+            .where(notification_events.c.id == first["id"])
+            .values(created_at=(NOW + (2 + skew) * HOUR).isoformat())
+        )
+    collect(store, key, 3, 12000)
+    (third,) = collect(store, key, 4, 10000)
+    assert third["payload"]["generation"] == 2
+
+
+@pytest.mark.parametrize("field", ["snapshot", "payload_json", "payload_keys"])
+def test_corrupt_snapshot_or_payload_fails_without_attempt_or_exhausted(
+    store, field
+):
+    from backend.store import Conflict
+
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000)
+    with store.write() as conn:
+        if field == "snapshot":
+            conn.exec_driver_sql(
+                "UPDATE runs SET snapshot = '{' WHERE id = ?", (event["run_id"],)
+            )
+        elif field == "payload_json":
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET payload = '{' WHERE id = ?",
+                (event["id"],),
+            )
+        else:
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET payload = '{}' WHERE id = ?",
+                (event["id"],),
+            )
+    (result,) = deliver_due(store, NOW, lambda *a: pytest.fail("corrupt data sent"))
+    assert (result["status"], result["failure_reason"], result["attempts"]) == (
+        "failed",
+        None,
+        0,
+    )
+    with pytest.raises(Conflict):
+        store.recover_delivery(result["id"], NOW, {})
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["snapshot", "payload", "payload_type", "task_spec", "task_spec_deleted"],
+)
+def test_raw_malformed_json_in_recover_delivery(store, tmp_path, field):
+    from backend.channels import Channels
+    from backend.store import Conflict, NotFound
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    )
+    revisions = settings.enabled_revisions()
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000, channels=revisions)
+    for minute in (0, 1, 6):
+        (failed,) = deliver_due(store, NOW + minute * MINUTE, lambda *a: False)
+    with store.write() as conn:
+        if field == "snapshot":
+            conn.exec_driver_sql(
+                "UPDATE runs SET snapshot = '{' WHERE id = ?", (event["run_id"],)
+            )
+        elif field == "payload":
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET payload = '{' WHERE id = ?",
+                (event["id"],),
+            )
+        elif field == "payload_type":
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET payload = '[]' WHERE id = ?",
+                (event["id"],),
+            )
+        elif field == "task_spec":
+            conn.exec_driver_sql(
+                "UPDATE monitor_tasks SET spec = '{' WHERE id = ?", (key,)
+            )
+        else:
+            conn.exec_driver_sql(
+                "UPDATE monitor_tasks SET spec = '{', deleted = 1 WHERE id = ?",
+                (key,),
+            )
+    if field == "task_spec":
+        recovered = store.recover_delivery(failed["id"], NOW + 7 * MINUTE, revisions)
+        assert recovered["status"] == "retry"
+    elif field == "task_spec_deleted":
+        with pytest.raises(NotFound):
+            store.recover_delivery(failed["id"], NOW + 7 * MINUTE, revisions)
+    else:
+        with pytest.raises(Conflict):
+            store.recover_delivery(failed["id"], NOW + 7 * MINUTE, revisions)
+
+
+def test_clock_failures_defer_without_charging_attempts_and_preserve_send(
+    store, tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+    from backend.channels import Channels
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    )
+    revisions = settings.enabled_revisions()
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000, channels=revisions)
+
+    def broken_clock():
+        raise RuntimeError("clock broken")
+
+    assert not deliver_due(
+        store, NOW, lambda *a: pytest.fail("sent with broken clock"), clock=broken_clock
+    )
+    (row,) = store.list_deliveries(event["id"])
+    assert (row["status"], row["attempts"], row["next_attempt_at"]) == (
+        "pending",
+        0,
+        (NOW + MINUTE).isoformat(),
+    )
+
+    gate_calls = []
+    http_calls = []
+    ticks = iter([NOW + MINUTE, RuntimeError("gate clock broken"), NOW + MINUTE])
+
+    def flaky_clock():
+        val = next(ticks)
+        if isinstance(val, Exception):
+            raise val
+        return val
+
+    def gate_test_send(provider, text, *, subject, send_gate):
+        ok = send_gate()
+        gate_calls.append(ok)
+        if not ok:
+            return SimpleNamespace(line="disabled")
+        http_calls.append(text)
+        return SimpleNamespace(line="sent")
+
+    monkeypatch.setattr("backend.channels.send_notification", gate_test_send)
+    assert not deliver_due(store, NOW + MINUTE, settings, clock=flaky_clock)
+    assert gate_calls == [False]
+    assert not http_calls
+    (row,) = store.list_deliveries(event["id"])
+    assert (row["status"], row["attempts"], row["next_attempt_at"]) == (
+        "pending",
+        0,
+        (NOW + 2 * MINUTE).isoformat(),
+    )
+
+    post_ticks = iter([NOW + 2 * MINUTE, NOW + 2 * MINUTE, RuntimeError("post clock")])
+    monkeypatch.setattr(
+        "backend.channels.send_notification",
+        lambda provider, text, *, subject, send_gate: (
+            assert_gate(send_gate),
+            http_calls.append(text),
+            SimpleNamespace(line="sent"),
+        )[-1],
+    )
+    (sent,) = deliver_due(
+        store,
+        NOW + 2 * MINUTE,
+        settings,
+        clock=lambda: _raise_or_return(next(post_ticks)),
+    )
+    assert (sent["status"], sent["attempts"]) == ("sent", 1)
+    assert len(http_calls) == 1
+
+    # Post-send clock failure when provider returns False also preserves retry outcome.
+    key2 = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key2, 1, 400000, channels=revisions)
+    fail_ticks = iter([NOW + HOUR, NOW + HOUR, RuntimeError("post clock")])
+    monkeypatch.setattr(
+        "backend.channels.send_notification",
+        lambda provider, text, *, subject, send_gate: (
+            assert_gate(send_gate),
+            SimpleNamespace(line="failed"),
+        )[-1],
+    )
+    (retried,) = deliver_due(
+        store,
+        NOW + HOUR,
+        settings,
+        clock=lambda: _raise_or_return(next(fail_ticks)),
+    )
+    assert (retried["status"], retried["attempts"], retried["next_attempt_at"]) == (
+        "retry",
+        1,
+        (NOW + HOUR + MINUTE).isoformat(),
+    )
+
+
+def assert_gate(send_gate):
+    assert send_gate()
+
+
+def _raise_or_return(val):
+    if isinstance(val, Exception):
+        raise val
+    return val
+
+
+def test_legacy_revision_and_null_failure_reason_rejected_by_recover_delivery(
+    store, tmp_path
+):
+    from backend.channels import Channels
+    from backend.schema import deliveries
+    from backend.store import Conflict
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    )
+    revisions = settings.enabled_revisions()
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 400000, channels=revisions)
+    for minute in (0, 1, 6):
+        (failed,) = deliver_due(store, NOW + minute * MINUTE, lambda *a: False)
+    did = failed["id"]
+
+    with store.write() as conn:
+        conn.execute(
+            deliveries.update()
+            .where(deliveries.c.id == did)
+            .values(channel_revision="a" * 32)
+        )
+    with pytest.raises(Conflict):
+        store.recover_delivery(did, NOW + 7 * MINUTE, {"line": "a" * 32})
+
+    with store.write() as conn:
+        conn.execute(
+            deliveries.update()
+            .where(deliveries.c.id == did)
+            .values(channel_revision=revisions["line"], failure_reason=None)
+        )
+    with pytest.raises(Conflict):
+        store.recover_delivery(did, NOW + 7 * MINUTE, revisions)
+
+
+def test_concurrent_recovery_allows_only_one_winner(store, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from backend.channels import Channels
+    from backend.store import Conflict
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    )
+    revisions = settings.enabled_revisions()
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 400000, channels=revisions)
+    for minute in (0, 1, 6):
+        (failed,) = deliver_due(store, NOW + minute * MINUTE, lambda *a: False)
+    did = failed["id"]
+    barrier = Barrier(2)
+
+    def attempt():
+        barrier.wait()
+        try:
+            return ("ok", Store(store.path).recover_delivery(did, NOW + 7 * MINUTE, revisions))
+        except Conflict:
+            return ("conflict", None)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        outcomes = [f.result() for f in (pool.submit(attempt), pool.submit(attempt))]
+    assert sorted(kind for kind, _ in outcomes) == ["conflict", "ok"]
+
+
+@pytest.mark.parametrize("mode", ["recipient_changed", "expired", "deferred_then_sent"])
+def test_recovered_delivery_through_real_channels_adapter(
+    store, tmp_path, monkeypatch, mode
+):
+    from types import SimpleNamespace
+    from backend.channels import Channels
+
+    settings = Channels(tmp_path)
+    line = dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    settings.update("line", True, line)
+    revisions = settings.enabled_revisions()
+    key = task(store, notify_first=True, target_price_minor=500000, alert_ttl_minutes=60)
+    collect(store, key, 0, 400000, channels=revisions)
+    for minute in (0, 1, 6):
+        (failed,) = deliver_due(store, NOW + minute * MINUTE, lambda *a: False)
+    did = failed["id"]
+    recover_at = NOW + 7 * MINUTE
+    recovered = store.recover_delivery(did, recover_at, revisions)
+    assert recovered["status"] == "retry"
+
+    calls = []
+    monkeypatch.setattr(
+        "backend.channels.send_notification",
+        lambda provider, text, *, subject, send_gate: (
+            assert_gate(send_gate),
+            calls.append(text),
+            SimpleNamespace(line="sent"),
+        )[-1],
+    )
+
+    if mode == "recipient_changed":
+        settings.update("line", True, {**line, "LINE_USER_ID": "other"})
+        (final,) = deliver_due(store, recover_at, settings)
+        assert (final["status"], final["failure_reason"], final["attempts"]) == (
+            "failed",
+            "recipient_changed",
+            3,
+        )
+        assert not calls
+    elif mode == "expired":
+        (final,) = deliver_due(store, NOW + 60 * MINUTE, settings)
+        assert (final["status"], final["failure_reason"], final["attempts"]) == (
+            "failed",
+            "expired",
+            3,
+        )
+        assert not calls
+    else:
+        saved = settings.path.read_bytes()
+        settings.path.unlink()
+        assert not deliver_due(store, recover_at, settings)
+        (deferred,) = store.list_deliveries(recovered["event_id"])
+        assert (deferred["status"], deferred["attempts"], deferred["recovered_at"]) == (
+            "retry",
+            3,
+            recover_at.isoformat(),
+        )
+        settings.path.write_bytes(saved)
+        settings.path.chmod(0o600)
+        (final,) = deliver_due(store, recover_at + MINUTE, settings)
+        assert (final["status"], final["attempts"], final["recovered_at"]) == (
+            "sent",
+            4,
+            recover_at.isoformat(),
+        )
+        assert len(calls) == 1
+
+
+def test_editing_alert_ttl_cannot_revive_expired_or_queued_delivery(store, tmp_path):
+    from backend.channels import Channels
+    from backend.store import Conflict
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    )
+    revisions = settings.enabled_revisions()
+    key = task(store, notify_first=True, target_price_minor=500000, alert_ttl_minutes=5)
+    (event,) = collect(store, key, 0, 400000, channels=revisions)
+    spec = store.get_task(key)["spec"]
+    store.update_task(
+        key, TaskSpec(**{**spec, "alert_ttl_minutes": 1440}), 1, NOW + 6 * MINUTE
+    )
+    (expired,) = deliver_due(
+        store, NOW + 6 * MINUTE, lambda *a: pytest.fail("expired delivery sent")
+    )
+    assert (expired["status"], expired["failure_reason"], expired["attempts"]) == (
+        "failed",
+        "expired",
+        0,
+    )
+
+    key2 = task(store, notify_first=True, target_price_minor=500000, alert_ttl_minutes=7)
+    collect(store, key2, 0, 400000, channels=revisions)
+    for minute in (0, 1, 6):
+        (exhausted,) = deliver_due(store, NOW + minute * MINUTE, lambda *a: False)
+    spec2 = store.get_task(key2)["spec"]
+    store.update_task(
+        key2, TaskSpec(**{**spec2, "alert_ttl_minutes": 1440}), 1, NOW + 8 * MINUTE
+    )
+    with pytest.raises(Conflict):
+        store.recover_delivery(exhausted["id"], NOW + 8 * MINUTE, revisions)
+
+
+def test_deliver_due_calls_heartbeat_on_config_unavailable(store, tmp_path):
+    from backend.channels import Channels
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    )
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 400000, channels=settings.enabled_revisions())
+    settings.path.unlink()
+
+    beats = 0
+
+    def heartbeat():
+        nonlocal beats
+        beats += 1
+
+    assert not deliver_due(store, NOW, settings, heartbeat=heartbeat)
+    assert beats == 1
+
+    def broken_clock():
+        raise RuntimeError("clock broken")
+
+    assert not deliver_due(
+        store, NOW + MINUTE, settings, clock=broken_clock, heartbeat=heartbeat
+    )
+    assert beats == 2
+
+
+def test_corrupt_payload_non_string_origin_fails_without_raising(store):
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000)
+    bad_payload = json.dumps({**event["payload"], "origin": 123})
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE notification_events SET payload = ? WHERE id = ?",
+            (bad_payload, event["id"]),
+        )
+    (result,) = deliver_due(store, NOW, lambda *a: pytest.fail("corrupt data sent"))
+    assert result["status"] == "failed"
+    assert result["failure_reason"] is None
+    assert result["attempts"] == 0

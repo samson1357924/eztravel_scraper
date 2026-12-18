@@ -35,7 +35,7 @@ export function TaskAction({ task, close, remove = false, done }: Required<Props
     <p>確定要{action}「{task.spec.name}」嗎？</p>
     <p className="muted mt-2">{remove
       ? "請先取消或完成執行。刪除後無法復原任務，歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。"
-      : enabled ? "停止後續排程，已排隊或執行中的工作仍會繼續。"
+      : enabled ? "停止後續排程，已排隊或執行中的工作仍會繼續，待送通知仍可能送出。"
         : "背景服務會在下一次檢查時啟動排程。"}</p>
     <Feedback error={mutation.error}/>
     <div className="actions">
@@ -56,6 +56,8 @@ function Rules({ spec }: { spec?: TaskSpec }) {
     <label>降幅（%）<input name="percent" type="number" min="1" max="100" defaultValue={spec?.relative_drop_pct ?? ""} placeholder="選填"/></label>
     <label>回升後再提醒（%）<input name="rearm" type="number" min="1" max="100" defaultValue={spec?.rearm_pct ?? ""} placeholder="選填"/></label>
     <label>冷卻時間（分鐘）<input required name="cooldown" type="number" min="0" max="525600" defaultValue={spec?.cooldown_minutes ?? 0}/></label>
+    <label>通知有效期（分鐘）<input required name="ttl" type="number" min="1" max="10080" defaultValue={spec?.alert_ttl_minutes ?? 1440}/></label>
+    <p className="muted col-span-full">從觀測時間起算，超過任務時區的出發日也會停止投遞。修改不影響既有通知。</p>
     <div className="checks col-span-full">
       <label><input type="checkbox" name="history" defaultChecked={spec?.history_low}/>歷史新低</label>
       <label><input type="checkbox" name="lowest" defaultChecked={spec?.range_lowest}/>區間最低</label>
@@ -120,6 +122,7 @@ export default function TaskEditor({ task, close }: Props) {
       enabled: spec?.enabled ?? form.has("enabled"), interval_minutes: interval,
       target_price_minor: amount("target"), min_drop_minor: amount("drop"),
       relative_drop_pct: Number(field("percent")) || null, rearm_pct: Number(field("rearm")) || null,
+      alert_ttl_minutes: Number(field("ttl")),
       cooldown_minutes: Number(field("cooldown")), history_low: form.has("history"),
       range_lowest: form.has("lowest"), daily_summary: form.has("summary"), notify_first: form.has("first"),
     })

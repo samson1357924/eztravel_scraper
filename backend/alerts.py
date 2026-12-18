@@ -8,13 +8,13 @@ import json
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Text, select
+from sqlalchemy import Text, literal_column, select
 from sqlalchemy.exc import OperationalError
 
 from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
-from .channels import Channels, ConfigUnavailable, RecipientChanged
+from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import utc
 from .history import RUN_SEQUENCE, stable_observation
@@ -108,7 +108,7 @@ def _history(conn, run, criteria, spec, today):
             e.payload["origin"].as_string() == spec.origin,
             e.payload["destination"].as_string() == spec.destination,
         )
-        .order_by(e.created_at.desc())
+        .order_by(literal_column("notification_events.rowid").desc())
     )
     for payload in conn.scalars(payloads):
         state = series[payload["source"], payload["departure_date"]]
@@ -267,6 +267,7 @@ def evaluate_run(store, run_id, now, channels):
             and row["status"] in ("price", "sold_out")
             and row["currency"] == "TWD"
             and row["observed_at"] <= cutoff
+            and spec.alert_fresh(row, now)
             and series[source, row["departure_date"]].accepts(row)
         ]
         valid = [row for row in source_rows if row["status"] == "price"]
@@ -393,8 +394,14 @@ def deliver_due(
         sender = owner
     d = deliveries.c
     query = (
-        select(deliveries, events.c.payload.cast(Text).label("payload"))
+        select(
+            deliveries,
+            events.c.payload.cast(Text).label("payload"),
+            events.c.created_at,
+            runs.c.snapshot.cast(Text).label("snapshot"),
+        )
         .join(events, d.event_id == events.c.id)
+        .join(runs, runs.c.id == events.c.run_id)
         .where(d.status.in_(("pending", "retry")), d.next_attempt_at <= utc(now))
         .order_by(d.next_attempt_at, d.id)
         .limit(limit)
@@ -406,21 +413,62 @@ def deliver_due(
         raise DeliveryReadError from exc
     results = []
     for row in due:
-        permanent = False
+        reason = None
         try:
-            args = (row["channel"], format_alert(json.loads(row["payload"])))
+            payload = json.loads(row["payload"])
+            spec = TaskSpec.model_validate_json(row["snapshot"])
+            text = format_alert(payload)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            results.append(
+                store.record_delivery(row["id"], "failed", now, failure_reason=None)
+            )
+            if heartbeat:
+                heartbeat()
+            continue
+
+        def fresh(payload=payload, spec=spec, created_at=row["created_at"]):
+            if clock:
+                try:
+                    current = clock()
+                except Exception as exc:
+                    raise ConfigUnavailable("clock unavailable") from exc
+                if (
+                    not isinstance(current, datetime)
+                    or current.tzinfo is None
+                    or current.utcoffset() is None
+                ):
+                    raise ConfigUnavailable("clock unavailable")
+            else:
+                current = now
+            return spec.alert_fresh(payload, current, created_at=created_at)
+
+        try:
+            if not fresh():
+                raise AlertExpired
+            args = (row["channel"], text)
             if isinstance(sender, Channels):
                 sent = (
-                    sender.send_bound(*args, revision=row["channel_revision"]) is True
+                    sender.send_bound(
+                        *args, revision=row["channel_revision"], fresh=fresh
+                    )
+                    is True
                 )
             else:
                 sent = sender(*args) is True
         except ConfigUnavailable:
-            store.defer_delivery(row["id"], now, now + _RETRIES[0])
+            current = now
+            if clock:
+                try:
+                    current = max(now, clock())
+                except Exception:
+                    current = now
+            store.defer_delivery(row["id"], current, current + _RETRIES[0])
+            if heartbeat:
+                heartbeat()
             continue
-        except RecipientChanged:
+        except (RecipientChanged, AlertExpired) as exc:
             sent = False
-            permanent = True
+            reason = "expired" if isinstance(exc, AlertExpired) else "recipient_changed"
         except Exception:
             sent = False  # Provider exceptions can contain credentials
         try:
@@ -429,11 +477,20 @@ def deliver_due(
             # Never discard a known provider result because the clock failed.
             finished = now
         retry = None
-        if not sent and not permanent and row["attempts"] < len(_RETRIES):
+        if (
+            not sent
+            and not reason
+            and not row["recovered_at"]
+            and row["attempts"] < len(_RETRIES)
+        ):
             retry = finished + _RETRIES[row["attempts"]]
         status = "sent" if sent else "retry" if retry else "failed"
         outcome = dict(
-            delivery_id=row["id"], status=status, now=finished, retry_at=retry
+            delivery_id=row["id"],
+            status=status,
+            now=finished,
+            retry_at=retry,
+            failure_reason=(reason or "exhausted") if status == "failed" else None,
         )
         if pending_result is not None:
             pending_result.update(outcome)

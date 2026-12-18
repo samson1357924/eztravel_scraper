@@ -43,6 +43,7 @@ class TaskSpec(BaseModel):
     relative_drop_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
     rearm_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
     cooldown_minutes: int = Field(default=0, ge=0, le=525600, strict=True)
+    alert_ttl_minutes: int = Field(default=1440, ge=1, le=10080, strict=True)
     notify_first: bool = Field(default=False, strict=True)
 
     @model_validator(mode="before")
@@ -105,6 +106,37 @@ class TaskSpec(BaseModel):
         except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
             raise ValueError("invalid timezone") from exc
         return self
+
+    def alert_fresh(self, row, now, *, created_at=None):
+        """Both the original observation and its event must still be current."""
+        if (
+            not isinstance(now, datetime)
+            or now.tzinfo is None
+            or now.utcoffset() is None
+        ):
+            raise ValueError("now must be timezone-aware")
+        try:
+            departure = date.fromisoformat(row["departure_date"])
+            observed = datetime.fromisoformat(row["observed_at"])
+            created = (
+                datetime.fromisoformat(created_at) if created_at is not None else None
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+        if observed.tzinfo is None or observed.utcoffset() is None:
+            return False
+        if created is not None and (
+            created.tzinfo is None or created.utcoffset() is None
+        ):
+            return False
+        if now.astimezone(ZoneInfo(self.timezone)).date() > departure:
+            return False
+        ttl = timedelta(minutes=self.alert_ttl_minutes)
+        if not timedelta(0) <= now - observed < ttl:
+            return False
+        if created is None:
+            return True
+        return observed <= created and timedelta(0) <= now - created < ttl
 
     def dates(self, now: datetime) -> tuple[date, date]:
         if now.tzinfo is None or now.utcoffset() is None:

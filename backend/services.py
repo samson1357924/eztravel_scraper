@@ -8,7 +8,7 @@ import cli_policy
 import request_ledger
 import state_util
 
-from .channels import Channels, ChannelTestCooldown
+from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .history import calendar_rows
 from .store import Conflict, NotFound, Store
 
@@ -70,6 +70,13 @@ class MonitorService(Store):
 
     def queue_channel_test(self, channel):
         self.channels.queue_test(channel)
+
+    def request_recovery(self, delivery_id):
+        try:
+            revisions = self.channels.enabled_revisions(warnings=True)
+        except (ConfigUnavailable, OSError, ValueError, RecursionError):
+            revisions = None
+        return self.recover_delivery(delivery_id, datetime.now(UTC), revisions)
 
     def calendar(self, task_id, start, end, *, version=None):
         self.get_task(task_id, version=version)

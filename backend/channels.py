@@ -13,6 +13,8 @@ from types import SimpleNamespace
 from notification_util import channel_configured, send_notification
 from state_util import _object_pairs_no_duplicates, atomic_write_json, state_lock
 
+from .observations import _bound
+
 MAX_CHANNEL_BYTES = 262144
 FIELDS = {
     "line": ("LINE_CHANNEL_ACCESS_TOKEN", "LINE_USER_ID"),
@@ -20,6 +22,10 @@ FIELDS = {
     "email": ("GMAIL_USER", "GMAIL_PASSWORD", "TO_EMAIL"),
 }
 TEST_TEXT = "機票監控測試通知。收到這封訊息表示此管道可以送達。"
+
+
+class AlertExpired(Exception):
+    """The price is no longer current at the final send gate."""
 
 
 class RecipientChanged(Exception):
@@ -32,12 +38,6 @@ class ConfigUnavailable(Exception):
 
 def _legacy_revision(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
-
-
-def _bound(value):
-    return (
-        isinstance(value, str) and re.fullmatch(r"v1:[0-9a-f]{64}", value) is not None
-    )
 
 
 def _binding(channel, row):
@@ -289,23 +289,32 @@ class Channels:
             raise RecipientChanged
         return row
 
-    def send_bound(self, channel, text, *, revision):
+    def send_bound(self, channel, text, *, revision, fresh=None):
         if not _bound(revision):
             raise RecipientChanged
         self._recipient(channel, revision)
-        return self.send(channel, text, revision=revision)
+        return self.send(channel, text, revision=revision, fresh=fresh)
 
-    def send(self, channel, text, *, revision=None):
-        blocked = None
+    def send(self, channel, text, *, revision=None, fresh=None):
+        gate_error = None
 
         def gate():
             # notification_util intentionally converts gate exceptions to provider
             # failures. Preserve a local pre-send failure for the durable outbox.
-            nonlocal blocked
+            nonlocal gate_error
             try:
                 self._recipient(channel, row["binding"])
-            except (ConfigUnavailable, RecipientChanged) as exc:
-                blocked = exc
+                if fresh:
+                    try:
+                        ok = fresh()
+                    except (ConfigUnavailable, RecipientChanged, AlertExpired):
+                        raise
+                    except Exception as exc:
+                        raise ConfigUnavailable("freshness check failed") from exc
+                    if not ok:
+                        raise AlertExpired
+            except (ConfigUnavailable, RecipientChanged, AlertExpired) as exc:
+                gate_error = exc
                 return False
             return True
 
@@ -315,14 +324,16 @@ class Channels:
             result = send_notification(
                 lambda: cfg, text, subject="機票監控", send_gate=gate
             )
-            if blocked:
-                raise blocked
+            if gate_error is not None:
+                raise gate_error
             return getattr(result, channel) == "sent"
-        except (ConfigUnavailable, RecipientChanged):
+        except (ConfigUnavailable, RecipientChanged, AlertExpired):
             if revision is not None:
                 raise
             return False
         except Exception:
+            if gate_error is not None and revision is not None:
+                raise gate_error from None
             return False
 
     def _send_once(self, channel, text, revision):

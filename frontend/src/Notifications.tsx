@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useSearchParams } from "react-router-dom"
-import { api, type AlertEvent, type Channel } from "./api"
+import { api, type AlertEvent, type Channel, type Delivery } from "./api"
 import { channelNames, money, stamp, status } from "./format"
 import { Feedback, Modal, Pager } from "./ui"
 
@@ -63,7 +63,89 @@ function ChannelSettings({ item }: { item: Channel }) {
   </li>
 }
 
-export function EventRow({ event }: { event: AlertEvent }) {
+const failureReasons = {
+  expired: "通知已過期",
+  recipient_changed: "收件設定已變更",
+  exhausted: "已用完重試次數",
+}
+
+function RecoverDelivery({
+  delivery,
+  onStart,
+  onError,
+}: {
+  delivery: Delivery
+  onStart: () => void
+  onError: (error: Error) => void
+}) {
+  const client = useQueryClient()
+  const [confirming, setConfirming] = useState(false)
+  const recovery = useMutation({
+    mutationFn: () => api.recoverDelivery(delivery.id),
+    onMutate: () => onStart(),
+    onSuccess: () => {
+      onStart()
+      setConfirming(false)
+    },
+    onError: error => {
+      onError(error)
+      setConfirming(false)
+    },
+    onSettled: () => client.invalidateQueries({queryKey:["events"]}),
+  })
+  return <>
+    <button
+      type="button"
+      aria-label={`補送一次 ${channelNames[delivery.channel]}`}
+      disabled={recovery.isPending || recovery.isSuccess}
+      onClick={() => setConfirming(true)}
+    >
+      {recovery.isSuccess ? "已排入補送" : "補送一次"}
+    </button>
+    {confirming && <Modal
+      title={`補送 ${channelNames[delivery.channel]} 通知`}
+      compact
+      close={() => { if (!recovery.isPending) setConfirming(false) }}
+    >
+      <p>確認 {channelNames[delivery.channel]} 原收件設定未變更，並補送一次？僅限有效通知才能排入。</p>
+      <p className="muted mt-2">若先前外部服務已收件但本機未記錄成功，收件人可能收到重複訊息。</p>
+      <div className="actions">
+        <button type="button" disabled={recovery.isPending} onClick={() => setConfirming(false)}>取消</button>
+        <button type="button" className="primary" disabled={recovery.isPending} onClick={() => recovery.mutate()}>確認補送</button>
+      </div>
+    </Modal>}
+  </>
+}
+
+function updateRecoveryErrors(
+  prev: Record<string, Error>,
+  deliveryId: string,
+  error: Error | null,
+) {
+  if (!error) {
+    if (!(deliveryId in prev)) return prev
+    const next = { ...prev }
+    delete next[deliveryId]
+    return next
+  }
+  return { ...prev, [deliveryId]: error }
+}
+
+export function EventRow({
+  event,
+  recoveryErrors,
+  onRecoveryError,
+}: {
+  event: AlertEvent
+  recoveryErrors?: Record<string, Error>
+  onRecoveryError?: (deliveryId: string, error: Error | null) => void
+}) {
+  const [localErrors, setLocalErrors] = useState<Record<string, Error>>({})
+  const errors = recoveryErrors ?? localErrors
+  const setRecoveryError = (deliveryId: string, error: Error | null) => {
+    if (onRecoveryError) onRecoveryError(deliveryId, error)
+    else setLocalErrors(prev => updateRecoveryErrors(prev, deliveryId, error))
+  }
   const {payload, deliveries} = event
   return <li className="event">
     <div>
@@ -76,8 +158,18 @@ export function EventRow({ event }: { event: AlertEvent }) {
     </div>
     <div>
       {!deliveries.length && <span className="muted">無傳送紀錄</span>}
+      {deliveries.length > 0 && deliveries.every(d => d.status === "failed") && <p className="warning">所有管道均投遞失敗</p>}
       {deliveries.map(delivery => <div key={delivery.id}>
         <p className={delivery.status === "failed" ? "warning" : ""}>{channelNames[delivery.channel]}&emsp;{status[delivery.status]}</p>
+        {delivery.failure_reason && <p className="warning">{failureReasons[delivery.failure_reason]}</p>}
+        {delivery.recovered_at && <p className="muted">已申請補送 {stamp(delivery.recovered_at, true)}</p>}
+        {delivery.status === "failed" && delivery.failure_reason === "exhausted" && !delivery.recovered_at &&
+          <RecoverDelivery
+            delivery={delivery}
+            onStart={() => setRecoveryError(delivery.id, null)}
+            onError={error => setRecoveryError(delivery.id, error)}
+          />}
+        <Feedback error={errors[delivery.id]}/>
         {delivery.status === "retry" && <p className="muted">下次重試 {stamp(delivery.next_attempt_at)}</p>}
       </div>)}
     </div>
@@ -86,7 +178,17 @@ export function EventRow({ event }: { event: AlertEvent }) {
 
 export function Events({taskId, compact = false}: {taskId?: string, compact?: boolean}) {
   const [offset, setOffset] = useState(0)
-  const events = useQuery({queryKey:["events",taskId,offset], queryFn:() => api.events(taskId, offset)})
+  const [recoveryErrors, setRecoveryErrors] = useState<Record<string, Error>>({})
+  const events = useQuery({
+    queryKey:["events",taskId,offset],
+    queryFn:() => api.events(taskId, offset),
+    refetchInterval: query =>
+      query.state.data?.some(e =>
+        e.deliveries.some(d => d.status === "pending" || d.status === "retry"),
+      )
+        ? 3000
+        : false,
+  })
   return <section className="section">
     <div className="row mb-4">
       <h2>{compact ? "近期通知" : "通知紀錄"}</h2>
@@ -94,7 +196,12 @@ export function Events({taskId, compact = false}: {taskId?: string, compact?: bo
     </div>
     <Feedback pending={events.isPending} error={events.error}/>
     {events.data?.length === 0 && <p className="muted">尚無通知紀錄</p>}
-    <ul className="lined">{events.data?.slice(0,compact ? 3 : 50).map(event => <EventRow key={event.id} event={event}/>)}</ul>
+    <ul className="lined">{events.data?.slice(0,compact ? 3 : 50).map(event => <EventRow
+      key={event.id}
+      event={event}
+      recoveryErrors={recoveryErrors}
+      onRecoveryError={(deliveryId, error) => setRecoveryErrors(prev => updateRecoveryErrors(prev, deliveryId, error))}
+    />)}</ul>
     {!compact && <Pager offset={offset} count={events.data?.length ?? 0} change={setOffset}/>}
   </section>
 }
