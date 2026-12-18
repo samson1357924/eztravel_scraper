@@ -81,6 +81,20 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
     page.getByRole("button", { name: /^\d{4}-\d\d-\d\d/ }).first(),
   ).toBeVisible();
   await capture("overview");
+  await expect(history).toContainText("可比較");
+  await expect(history).toContainText("成功");
+  const period = page.getByLabel("歷史觀測範圍");
+  const recent = page.waitForResponse(r => r.url().includes("observed_since="));
+  await period.selectOption("7");
+  expect((await recent).ok()).toBe(true);
+  await expect(history).toContainText("Ct");
+  const trend = page.waitForResponse(r => r.url().includes("/price-trend?"));
+  await period.selectOption("trend");
+  expect((await trend).ok()).toBe(true);
+  await expect(history).toContainText("EzTravel");
+  await expect(page.getByLabel("圖表包含不可比較票價")).toHaveCount(0);
+  await fits();
+  await period.selectOption("");
   await page.getByLabel("票價來源").selectOption("Ct");
   await expect(history).not.toContainText("EzTravel");
   await expect(history).toContainText("Ct");

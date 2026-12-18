@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime
 import logging
 from pathlib import Path
 from threading import Lock
-from typing import Annotated
+from typing import Annotated, get_args
 
 from fastapi import APIRouter, Depends, FastAPI, Query, Request, Response
 from fastapi.concurrency import run_in_threadpool
@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from fastapi.security import APIKeyCookie
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, BeforeValidator
+from pydantic import AwareDatetime, BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
 from . import dto
@@ -25,9 +25,13 @@ from .services import ChannelTestCooldown, Conflict, MonitorService, NotFound
 
 PREFIX = "/api/v1"
 Limit = Annotated[int, Query(ge=1, le=500)]
+# 121 UTC buckets (latest + 120 prior months) * 2 extrema * N sources.
+_TREND_LIMIT = len(get_args(dto.Source)) * 121 * 2
+assert _TREND_LIMIT <= 500
 Offset = Annotated[int, Query(ge=0, le=2**63 - 1)]
 Version = Annotated[int | None, Query(gt=0)]
 Day = Annotated[date, BeforeValidator(iso_date)]
+Since = Annotated[AwareDatetime, BeforeValidator(lambda s: datetime.fromisoformat(s))]
 Filter = Annotated[str | None, Query(min_length=1, max_length=64)]
 ERRORS = {
     code: {"model": dto.ErrorResponse}
@@ -310,12 +314,41 @@ def create_app(
         service: Service,
         start: Day | None = None,
         end: Day | None = None,
+        observed_since: Since | None = None,
         source: dto.Source | None = None,
         limit: Limit = 50,
         offset: Offset = 0,
         version: Version = None,
     ):
-        return service.prices(id, start, end, source, limit, offset, version=version)
+        return service.prices(
+            id,
+            start,
+            end,
+            source,
+            limit,
+            offset,
+            version=version,
+            observed_since=observed_since,
+        )
+
+    @routes.get("/tasks/{id}/price-trend", response_model=list[dto.Price])
+    def price_trend(
+        id: str,
+        departure_date: Day,
+        service: Service,
+        source: dto.Source | None = None,
+        version: Version = None,
+    ):
+        return service.prices(
+            id,
+            departure_date,
+            departure_date,
+            source,
+            _TREND_LIMIT,
+            0,
+            version=version,
+            trend=True,
+        )
 
     @routes.get("/events", response_model=list[dto.Event])
     def events(

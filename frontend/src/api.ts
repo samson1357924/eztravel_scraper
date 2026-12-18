@@ -129,10 +129,13 @@ export const api = {
     source?: string,
     offset = 0,
     version?: number,
+    observed_since?: string,
   ) =>
     request<Price[]>(
-      query("/tasks/" + key(id) + "/prices", { start, end, source, offset, version }),
+      query("/tasks/" + key(id) + "/prices", { start, end, source, offset, version, observed_since }),
     ),
+  priceTrend: (id: string, departure_date: string, source: string, version: number) =>
+    request<Price[]>(query("/tasks/" + key(id) + "/price-trend", { departure_date, source, version })),
   events: (task_id?: string, offset = 0) =>
     request<AlertEvent[]>(query("/events", { task_id, offset })),
   recoverDelivery: (id: string) =>

@@ -3,7 +3,15 @@
 from datetime import date
 from typing import Annotated, Literal
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    PlainSerializer,
+    SecretStr,
+    field_validator,
+)
 
 from .contracts import TaskSpec
 
@@ -104,6 +112,26 @@ class Run(BaseModel):
     )
 
 
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _wire_amount(
+    value: int,
+) -> (
+    Annotated[int, Field(gt=0, le=MAX_SAFE_INTEGER)]
+    | Annotated[str, Field(pattern=r"^[1-9][0-9]{15,18}$")]
+):
+    """Keep SQLite integers exact when a browser decodes JSON."""
+    return str(value) if value > MAX_SAFE_INTEGER else value
+
+
+MoneyMinor = Annotated[
+    int,
+    Field(strict=True, gt=0, lt=2**63),
+    PlainSerializer(_wire_amount, when_used="json"),
+]
+
+
 class Observation(BaseModel):
     task_id: str
     origin: str
@@ -116,7 +144,7 @@ class Observation(BaseModel):
     currency: Literal["TWD"]
 
 
-class Price(Observation):
+class PriceObservation(Observation):
     id: str
     run_id: str
     status: Literal[
@@ -130,11 +158,16 @@ class Price(Observation):
         "unknown",
     ]
     complete: bool
-    price_minor: int | None
+    price_minor: MoneyMinor | None
 
 
-class CalendarRow(Price):
-    low_minor: int | None
+class Price(PriceObservation):
+    run_status: RunStatus
+    comparison_eligible: bool
+
+
+class CalendarRow(PriceObservation):
+    low_minor: MoneyMinor | None
 
 
 class CalendarWindow(BaseModel):
@@ -185,8 +218,8 @@ class EventPayload(Observation):
     version: int
     task_version: int
     generation: int
-    price_minor: int
-    baseline_minor: int | None
+    price_minor: MoneyMinor
+    baseline_minor: MoneyMinor | None
     summary_date: date | None = None
     summary_count: int | None = None
     reasons: list[

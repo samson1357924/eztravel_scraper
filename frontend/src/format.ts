@@ -11,15 +11,25 @@ export function stamp(value?: string | null, year = false) {
   return (year ? date.getFullYear() + "/" : "") + clock.format(date)
 }
 
-export function money(value: number | null) {
-  return value == null ? "—" : number.format(value / 100)
+export function money(value: number | string | bigint | null) {
+  if (value == null) return "—"
+  // Even safe integer cents can round incorrectly after floating-point division.
+  const minor = BigInt(value)
+  const sign = minor < 0n ? "-" : ""
+  const abs = minor < 0n ? -minor : minor
+  const cents = abs % 100n
+  return sign + number.format(abs / 100n) + (cents ? "." + cents.toString().padStart(2, "0") : "")
 }
 
 export function firstDay(spec: TaskSpec) {
   if (spec.start_date) return spec.start_date
+  return taskToday(spec.timezone)
+}
+
+export function taskToday(timezone: string) {
   // The server may know timezone names that the browser's Intl does not.
   try {
-    return new Intl.DateTimeFormat("sv-SE", {timeZone: spec.timezone}).format(new Date())
+    return new Intl.DateTimeFormat("sv-SE", {timeZone: timezone}).format(new Date())
   } catch (error) {
     if (error instanceof RangeError) return null
     throw error

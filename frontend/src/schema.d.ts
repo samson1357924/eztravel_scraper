@@ -279,6 +279,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tasks/{id}/price-trend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Price Trend */
+        get: operations["price_trend_api_v1_tasks__id__price_trend_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tasks/{id}/prices": {
         parameters: {
             query?: never;
@@ -370,7 +387,7 @@ export interface components {
             /** Id */
             id: string;
             /** Low Minor */
-            low_minor: number | null;
+            low_minor: number | string | null;
             /**
              * Mode
              * @enum {string}
@@ -384,7 +401,7 @@ export interface components {
             /** Origin */
             origin: string;
             /** Price Minor */
-            price_minor: number | null;
+            price_minor: number | string | null;
             /** Run Id */
             run_id: string;
             /**
@@ -550,7 +567,7 @@ export interface components {
         /** EventPayload */
         EventPayload: {
             /** Baseline Minor */
-            baseline_minor: number | null;
+            baseline_minor: number | string | null;
             /**
              * Currency
              * @constant
@@ -578,7 +595,7 @@ export interface components {
             /** Origin */
             origin: string;
             /** Price Minor */
-            price_minor: number;
+            price_minor: number | string;
             /** Reasons */
             reasons: ("target" | "history_low" | "relative_drop" | "rearm" | "first" | "range_lowest" | "summary")[];
             /**
@@ -640,6 +657,8 @@ export interface components {
         };
         /** Price */
         Price: {
+            /** Comparison Eligible */
+            comparison_eligible: boolean;
             /** Complete */
             complete: boolean;
             /**
@@ -669,9 +688,14 @@ export interface components {
             /** Origin */
             origin: string;
             /** Price Minor */
-            price_minor: number | null;
+            price_minor: number | string | null;
             /** Run Id */
             run_id: string;
+            /**
+             * Run Status
+             * @enum {string}
+             */
+            run_status: "queued" | "running" | "succeeded" | "empty" | "partial" | "failed" | "cancelled" | "interrupted" | "config_error";
             /**
              * Source
              * @enum {string}
@@ -3639,11 +3663,155 @@ export interface operations {
             };
         };
     };
+    price_trend_api_v1_tasks__id__price_trend_get: {
+        parameters: {
+            query: {
+                departure_date: string;
+                source?: ("Ct" | "EzTravel") | null;
+                version?: number | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Price"][];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Length Required */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     prices_api_v1_tasks__id__prices_get: {
         parameters: {
             query?: {
                 start?: string | null;
                 end?: string | null;
+                observed_since?: string | null;
                 source?: ("Ct" | "EzTravel") | null;
                 limit?: number;
                 offset?: number;
