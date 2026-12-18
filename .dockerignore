@@ -16,6 +16,7 @@
 !backend/api.py
 !backend/auth.py
 !backend/calendar.py
+!backend/calendar_import.py
 !backend/channels.py
 !backend/cli.py
 !backend/contracts.py

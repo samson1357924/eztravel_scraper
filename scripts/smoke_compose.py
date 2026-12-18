@@ -221,12 +221,12 @@ def check_scheduling(compose, request, spec):
         "verified": False,
         "days": [{"date": day.isoformat(), "status": "price", "price_minor": 120000}],
     }
-    worker(
-        "sh",
-        "-ec",
-        "umask 077; mkdir -p /data/calendar && cat > /data/calendar/smoke.json",
-        input=json.dumps(export),
-    )
+    payload = json.dumps(export)
+    preview = cli("import-calendar", input=payload)
+    assert preview["action"] == "create" and not preview["committed"]
+    imported = cli("import-calendar", "--confirm", preview["digest"], input=payload)
+    assert imported["committed"] and imported["http_requests"] == 0
+    assert cli("import-calendar", input=payload)["action"] == "unchanged"
     due = dict(
         spec,
         enabled=True,
@@ -237,6 +237,12 @@ def check_scheduling(compose, request, spec):
     del due["rolling_days"]
     task = json.loads(request("/api/v1/tasks", body=due, replica=1))
     scheduled = completed(task["id"], lambda: json.loads(request("/api/v1/runs")))
+
+    status = json.loads(
+        request(f"/api/v1/tasks/{task['id']}/calendar-status?version={task['version']}")
+    )
+    assert status["fresh_days"] == status["total_days"] == 1
+    assert status["http_requests"] == 0 and status["source_requests"] is None
 
     # A second due task exists only after all API processes have stopped.
     compose("stop", "web")

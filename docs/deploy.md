@@ -23,17 +23,15 @@ Compose 的一次性 `migrate` 服務完成後才會啟動 web 與 worker；不�
 
 Worker 預設不進行外部查價。若先前曾使用舊版 CLI，請先停止舊排程並閱讀[共用帳本與鎖](detail.md)。Compose 的帳本日期預設以容器系統時區 UTC 計算，任務的出發日期另依任務時區決定。切換前必須確認舊 CLI 與容器使用相同系統時區；否則舊帳本無法保證當日額度連續，請保持停查，直到能安全確認額度。建議直接使用容器內的 `backend.cli` 管理佇列。不要在主機上用另一份帳本平行查價。
 
-將[獲准匯出的雙月 JSON](calendar.md)放到已啟動的服務中。以下操作從主機私人目錄的 `export.json` 讀取資料，先寫暫存檔再改名，會取代同名匯出。不同航線或不同月份請分別命名。Worker 下一次執行任務時才會讀取。沒有匯入資料的日期會記錄為缺漏。
+先在主機私人目錄準備[獲准匯出的雙月 JSON](calendar.md)。使用沒有網路的 migrate 容器預覽航線、月份、時效與替換動作，核對後輸入預覽的 `digest` 再提交。兩次須使用同一份資料。
 
 ```sh
-docker compose exec -T worker sh -ec '
-  umask 077
-  mkdir -p /data/calendar
-  part=$(mktemp /data/calendar/import.XXXXXXXX)
-  cat > "$part"
-  mv "$part" /data/calendar/export.json
-' < /private/calendar/export.json
+docker compose run --rm --no-deps -T migrate python -m backend.cli --data-dir /data import-calendar < /private/calendar/export.json
+read -r digest
+docker compose run --rm --no-deps -T migrate python -m backend.cli --data-dir /data import-calendar --confirm "$digest" < /private/calendar/export.json
 ```
+
+若預覽後匯出檔或目標資料有變，請重新預覽。舊版手動放入的 JSON 仍會參與視窗選擇，請避免保留互相矛盾的版本。匯入本身不會觸發查價。Worker 下次執行任務時才會記錄觀測，缺漏日期不會自動轉查明細。
 
 明細查價必須事先確認存取許可、帳本和冷卻狀態，才可設定 `EZTRAVEL_ALLOW_LIVE=1` 並重新建立 Worker。這個開關只影響查價，已啟用的通知仍可對外傳送。
 

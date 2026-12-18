@@ -99,3 +99,15 @@ test("explains missing or deleted-task recovery 404s distinctly", async () => {
     message: "找不到這筆資料",
   });
 });
+
+test("explains calendar-status 503 distinctly from other 503 responses", async () => {
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 503 }));
+  await expect(api.calendarStatus("task/1", 1)).rejects.toMatchObject({
+    status: 503,
+    message: "日曆忙碌或無法讀取，請核對匯入檔後再試。",
+  });
+  await expect(api.health()).rejects.toMatchObject({
+    status: 503,
+    message: "暫時無法完成操作，請稍後再試",
+  });
+});

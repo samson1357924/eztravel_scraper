@@ -7,6 +7,7 @@ export type Task = Models["Task"];
 export type TaskListItem = Models["TaskListItem"];
 export type Run = Models["Run"];
 export type Price = Models["Price"];
+export type CalendarStatus = Models["CalendarStatus"];
 export type CalendarRow = Models["CalendarRow"];
 export type Channel = Models["Channel"];
 export type ChannelName = Channel["channel"];
@@ -70,6 +71,9 @@ async function request<T>(
       429: path.endsWith("/test")
         ? "測試通知每分鐘限一次，請稍後再試"
         : "操作太頻繁，請稍後再試",
+      503: path.split("?")[0].endsWith("/calendar-status")
+        ? "日曆忙碌或無法讀取，請核對匯入檔後再試。"
+        : "暫時無法完成操作，請稍後再試",
     };
     throw new ApiError(
       response.status,
@@ -112,6 +116,8 @@ export const api = {
   runs: (task_id?: string, offset = 0) =>
     request<Run[]>(query("/runs", { task_id, offset })),
   cancel: (id: string) => request<Run>("/runs/" + key(id) + "/cancel", "POST"),
+  calendarStatus: (id: string, version: number) =>
+    request<CalendarStatus>(query("/tasks/" + key(id) + "/calendar-status", { version })),
   calendar: (id: string, start: string, end: string, version?: number) =>
     request<CalendarRow[]>(
       query("/tasks/" + key(id) + "/calendar", { start, end, version }),

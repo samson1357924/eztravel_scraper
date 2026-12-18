@@ -137,6 +137,26 @@ class CalendarRow(Price):
     low_minor: int | None
 
 
+class CalendarWindow(BaseModel):
+    first_month: date
+    observed_at: AwareDatetime
+    valid_until: AwareDatetime
+
+
+class CalendarStatus(BaseModel):
+    source: Literal["EzTravel"]
+    checked_at: AwareDatetime
+    last_success_at: AwareDatetime | None
+    total_days: int
+    fresh_days: int
+    stale_days: int
+    missing_dates: list[date]
+    windows: list[CalendarWindow]
+    skipped_files: int
+    http_requests: Literal[0]
+    source_requests: None
+
+
 class DeliveryRecovery(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     confirm: Literal[True]

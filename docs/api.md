@@ -63,6 +63,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 | GET /runs、GET /runs/{id} | 清單可帶 task_id。單筆含狀態、completed、planned、requests 及錯誤代碼。 |
 | POST /runs/{id}/cancel | 取消排隊或要求執行中的工作在安全位置停止。請輪詢狀態確認結果。 |
 | GET /tasks/{id}/calendar | 必填 start、end，含首尾最多 366 天。依目前航線、模式與來源列出各日最新觀測。low_minor 只採計完整觀測。 |
+| GET /tasks/{id}/calendar-status | 僅限日曆任務。可帶 version。依任務時區略過已過出發日，檢查本機匯出檔與覆蓋率。不建立觀測、不查價。 |
 | GET /tasks/{id}/prices | 依目前航線、模式與來源篩選後再分頁。指定已移除的來源會得到空陣列。可選 start、end、source（Ct 或 EzTravel）。 |
 | GET /events | 依建立時間由新到舊列出提醒與各管道 deliveries。可帶 task_id。每筆投遞含 failure_reason 和 recovered_at，未發生時為 null。 |
 | POST /deliveries/{id}/recover | 傳入 `{"confirm":true}` 將仍有效且收件設定未變的 exhausted 投遞排入一次補送。回傳 Delivery。重複操作或不符條件回傳 409，找不到投遞或任務已刪除回傳 404。 |
@@ -72,9 +73,15 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 管道 values 各欄均為字串。line 需要 LINE_CHANNEL_ACCESS_TOKEN、LINE_USER_ID，telegram 需要 TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID，email 需要 GMAIL_USER、GMAIL_PASSWORD、TO_EMAIL。請勿將憑證放入網址。
 
+查詢日曆匯入狀態時，請按需讀取，避免週期性輪詢。每個 API 程序同時只允許一次掃描。忙碌、掃描超過兩秒的合作式期限、資料夾無法安全讀取或有效匯出內容衝突時回傳 503。沒有資料夾視為尚未匯入。個別無法使用的檔案計入 `skipped_files`。
+
+- `checked_at` 是本次檢查時間。`last_success_at` 是目前任務版本最近一次完整或部分取得有效結果的 Worker 結束時間，含售罄。重讀同一份匯出也能成功，請以 `windows` 的 `observed_at` 判斷各視窗資料時間。`valid_until` 為觀測後七天，超過即失效。時間戳皆為 UTC。
+- `fresh_days` 計算有效的有價及售罄日，除以 `total_days` 即為覆蓋率。已全部過期的任務會回傳零天。`missing_dates` 列出仍需匯入的所有日期，含過期的 `stale_days`。
+- `source` 為 EzTravel。本機讀取的 `http_requests` 為 0，取得原始匯出的 `source_requests` 未知，以 null 表示。
+
 任務、執行、歷史觀測與事件清單回傳陣列，預設 `limit=50&offset=0`，limit 為 1 至 500。未指定的篩選條件請省略。日期使用 YYYY-MM-DD，時間戳使用 UTC，金額為新台幣的百分之一元。缺價不等於零元，[日曆](calendar.md)價格只供參考。
 
-錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘。
+錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘，503 表示服務尚未就緒或日曆無法安全讀取（`calendar_unavailable`）。
 
 ## 契約與離線驗證
 
@@ -86,6 +93,6 @@ python -m scripts.export_openapi
 python -m pytest v3_tests/test_api.py v3_tests/test_auth.py -q
 ```
 
-手動入隊、日曆及歷史票價查詢可帶入任務的 `version`。工作台會在設定變更後拒絕舊版本的操作（HTTP 409），請先重新取得任務資料。
+手動入隊、日曆、日曆匯入狀態（`calendar-status`）及歷史票價查詢可帶入任務的 `version`。工作台會在設定變更後拒絕舊版本的操作（HTTP 409），請先重新取得任務資料。
 
 每個 API 程序同時只執行一次資料庫就緒檢查。重疊的 `/readyz` 請求立即回傳 503，下一次探測會重新讀取狀態。請為反向代理設定探測頻率上限，並避免將多個探測器排在同一時間。僅確認程序存活請用 `/healthz`。

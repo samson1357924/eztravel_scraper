@@ -295,6 +295,15 @@ def create_app(
     ):
         return service.calendar(id, start, end, version=version)
 
+    @routes.get("/tasks/{id}/calendar-status", response_model=dto.CalendarStatus)
+    def calendar_status(id: str, service: Service, version: Version = None):
+        try:
+            return service.calendar_status(id, version=version)
+        except OSError:
+            return _error(
+                503, "calendar_unavailable", "日曆忙碌或無法讀取，請核對匯入檔後再試。"
+            )
+
     @routes.get("/tasks/{id}/prices", response_model=list[dto.Price])
     def prices(
         id: str,

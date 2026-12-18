@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 
+from .calendar_import import PublishedDurabilityUnknown
 from .contracts import TaskSpec
 from .maintenance import legacy_price_minor
 from .store import Store, migrate
@@ -47,6 +48,8 @@ def main(argv=None):
     parser.add_argument("--data-dir", required=True, type=Path)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init")
+    p = sub.add_parser("import-calendar", allow_abbrev=False)
+    p.add_argument("--confirm", metavar="SHA256")
     for name in ("enqueue", "cancel"):
         p = sub.add_parser(name)
         p.add_argument("id")
@@ -71,6 +74,10 @@ def main(argv=None):
         if args.command == "init":
             migrate(path)
             result = {"initialized": True}
+        elif args.command == "import-calendar":
+            from .calendar_import import import_calendar
+
+            result = import_calendar(args.data_dir, sys.stdin.buffer, args.confirm)
         elif args.command == "recover-delivery":
             from .dto import Delivery
             from .services import MonitorService
@@ -123,6 +130,13 @@ def main(argv=None):
                 }
         print(json.dumps(result, default=str, ensure_ascii=False))
         return 0
+    except PublishedDurabilityUnknown:
+        print(
+            "PublishedDurabilityUnknown: export published but directory sync failed; "
+            "inspect storage and re-preview before retrying",
+            file=sys.stderr,
+        )
+        return 1
     except Exception as exc:
         print(
             f"{type(exc).__name__}: operation failed; check input and permissions",
