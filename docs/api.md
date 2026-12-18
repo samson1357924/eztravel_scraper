@@ -66,7 +66,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 | GET /tasks/{id}/calendar-status | 僅限日曆任務。可帶 version。依任務時區略過已過出發日，檢查本機匯出檔與覆蓋率。不建立觀測、不查價。 |
 | GET /tasks/{id}/prices | 依目前航線、模式與來源篩選後再分頁。指定已移除的來源會得到空陣列。可選出發日 start、end、source（Ct 或 EzTravel）及觀測時間下限 observed_since（含）。 |
 | GET /tasks/{id}/price-trend | 必填 departure_date，選填 source 和 version。依來源回傳保留歷史中的月低點與高點，不分頁。 |
-| GET /events | 依建立時間由新到舊列出提醒與各管道 deliveries。可帶 task_id。每筆投遞含 failure_reason 和 recovered_at，未發生時為 null。 |
+| GET /events | 依建立時間由新到舊列出提醒與各管道 deliveries。可帶 task_id。若儲存的通知內容或建立時間損壞，對應的 `payload` 或 `created_at` 回傳 `null`，仍保留該筆投遞摘要與分頁位置。投遞資料損壞時，`channel` 和 `updated_at` 可為 `null`，不提供補送。每筆投遞含 failure_reason 和 recovered_at，未發生時為 null。 |
 | POST /deliveries/{id}/recover | 傳入 `{"confirm":true}` 將仍有效且收件設定未變的 exhausted 投遞排入一次補送。回傳 Delivery。重複操作或不符條件回傳 409，找不到投遞或任務已刪除回傳 404。 |
 | GET /channels | 只提供管道名稱、是否已設定、是否啟用及測試狀態。 |
 | PUT /channels/{channel} | `{"enabled":false}` 保留原有憑證。新增或更換憑證需附完整 values 物件。 |

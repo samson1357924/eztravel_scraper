@@ -374,8 +374,10 @@ test("delivery recovery modal confirms, retains errors across refetch, and polls
       ],
     },
   ];
+  let showEvents = false;
   let eventsCalls = 0;
   await page.route("**/api/v1/events*", async (route) => {
+    if (!showEvents) return route.fulfill({ json: [] });
     eventsCalls++;
     if (eventsCalls >= 4 && eventState[0].deliveries[1].status === "retry") {
       eventState = [
@@ -444,7 +446,13 @@ test("delivery recovery modal confirms, retains errors across refetch, and polls
     await route.fulfill({ status: 409, json: {} });
   });
 
+  await page.clock.install();
   await page.getByRole("link", { name: "通知設定" }).click();
+  await expect(page.getByText("尚無通知紀錄")).toBeVisible();
+  showEvents = true;
+  await page.clock.fastForward(15000);
+  await expect(page.getByRole("button", { name: "補送一次 LINE" })).toBeVisible();
+  await page.clock.resume();
   await page.getByRole("button", { name: "補送一次 LINE" }).click();
   await expect(page.getByRole("dialog")).toContainText("收件人可能收到重複訊息");
   await page.getByRole("button", { name: "取消", exact: true }).click();

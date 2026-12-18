@@ -1393,3 +1393,136 @@ def test_corrupt_payload_non_string_origin_fails_without_raising(store):
     assert result["status"] == "failed"
     assert result["failure_reason"] is None
     assert result["attempts"] == 0
+
+
+@pytest.mark.parametrize("field", ["departure_date", "observed_at", "created_at"])
+def test_invalid_alert_time_is_diagnosed_without_leaking_data(store, field):
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000)
+    value = "private-invalid-date" if field == "departure_date" else "2027-01-01T00:00:00"
+    with store.write() as conn:
+        if field == "created_at":
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET created_at=? WHERE id=?",
+                (value, event["id"]),
+            )
+        else:
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET payload=? WHERE id=?",
+                (json.dumps({**event["payload"], field: value}), event["id"]),
+            )
+    invalid = []
+    (row,) = deliver_due(
+        store, NOW, lambda *a: pytest.fail("invalid alert sent"), on_invalid=invalid.append
+    )
+    assert (row["status"], row["failure_reason"], row["attempts"]) == ("failed", None, 0)
+    assert invalid == [row["id"]]
+
+
+@pytest.mark.parametrize(
+    ("table", "column"),
+    [
+        ("notification_events", "payload"),
+        ("notification_events", "created_at"),
+        ("runs", "snapshot"),
+    ],
+)
+def test_invalid_utf8_does_not_block_next_delivery(store, table, column):
+    bad = task(store, notify_first=True, target_price_minor=500000)
+    good = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, bad, 0, 400000)
+    collect(store, good, 1, 400000)
+    with store.write() as conn:
+        key = event["id"] if table == "notification_events" else event["run_id"]
+        conn.exec_driver_sql(
+            f"UPDATE {table} SET {column}=CAST(X'FF' AS TEXT) WHERE id=?",
+            (key,),
+        )
+    failed, sent = deliver_due(store, NOW + HOUR, lambda *args: True)
+    assert (failed["status"], failed["attempts"]) == ("failed", 0)
+    assert (sent["status"], sent["attempts"]) == ("sent", 1)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"price_minor": -1},
+        {"price_minor": 0},
+        {"price_minor": True},
+        {"price_minor": 2**63},
+        {"baseline_minor": 0},
+        {"verified": "false"},
+        {"currency": "USD"},
+        {"reasons": []},
+        {"origin": "TPE/path"},
+        {"destination": "NRT"},
+        {"mode": "calendar"},
+        {"task_version": 2},
+        {"summary_count": 1, "summary_date": "2027-01-01"},
+        {"task_id": "\ud800"},
+    ],
+)
+def test_invalid_stored_alert_isolated_before_send(store, changes):
+    bad = task(store, notify_first=True, target_price_minor=500000)
+    good = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, bad, 0, 400000)
+    collect(store, good, 1, 300000)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE notification_events SET payload=? WHERE id=?",
+            (json.dumps({**event["payload"], **changes}), event["id"]),
+        )
+    messages = []
+
+    def send(channel, text):
+        messages.append(text)
+        return True
+
+    failed, sent = deliver_due(store, NOW + HOUR, send)
+    assert (failed["status"], failed["failure_reason"], failed["attempts"]) == (
+        "failed", None, 0
+    )
+    assert (sent["status"], sent["attempts"]) == ("sent", 1)
+    assert len(messages) == 1 and "TWD 3,000.00" in messages[0]
+
+
+def test_summary_delivery_keeps_exact_sqlite_integer_amount(store):
+    key = task(store, notify_first=True, daily_summary=True)
+    collect(store, key, 0, 2**63 - 1)
+    messages = []
+
+    def send(channel, text):
+        messages.append(text)
+        return True
+
+    (result,) = deliver_due(store, NOW, send)
+    assert result["status"] == "sent"
+    assert "每日摘要" in messages[0]
+    assert "TWD 92,233,720,368,547,758.07" in messages[0]
+
+
+def test_worker_logs_invalid_delivery_only_after_commit(store, tmp_path, capsys, monkeypatch):
+    from unittest.mock import Mock
+    from backend.worker import Worker
+
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000)
+    (delivery,) = store.list_deliveries(event["id"])
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE notification_events SET payload='private-invalid'")
+    worker = Worker(tmp_path, now=lambda: NOW, channels=Mock())
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: [])
+    monkeypatch.setattr(worker.store, "unfinished_evaluations", lambda **kw: [])
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.store, "fail_invalid_delivery", Mock(side_effect=OSError()))
+        worker.tick()
+    assert "alert_invalid_data" not in capsys.readouterr().err
+    assert store.list_deliveries(event["id"])[0]["status"] == "pending"
+    worker.tick()
+    lines = capsys.readouterr().err
+    assert "private-invalid" not in lines
+    events = [json.loads(line) for line in lines.splitlines()]
+    (invalid,) = [row for row in events if row["event"] == "alert_invalid_data"]
+    assert invalid["delivery_id"] == delivery["id"]
+    assert store.list_deliveries(event["id"])[0]["status"] == "failed"
+    worker.channels.send.assert_not_called()

@@ -206,13 +206,13 @@ class DeliveryRecovery(BaseModel):
 class Delivery(BaseModel):
     id: str
     event_id: str
-    channel: ChannelName
+    channel: ChannelName | None
     status: Literal["pending", "sent", "failed", "retry"]
     attempts: int
     failure_reason: Literal["expired", "recipient_changed", "exhausted"] | None
     recovered_at: AwareDatetime | None
     next_attempt_at: AwareDatetime | None
-    updated_at: AwareDatetime
+    updated_at: AwareDatetime | None
 
 
 class EventPayload(Observation):
@@ -240,10 +240,10 @@ class Event(BaseModel):
     id: str
     task_id: str
     run_id: str
-    created_at: AwareDatetime
+    created_at: AwareDatetime | None
     dedupe_key: str
     rule: str
-    payload: EventPayload
+    payload: EventPayload | None
     deliveries: list[Delivery]
 
 

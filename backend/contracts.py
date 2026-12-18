@@ -107,6 +107,18 @@ class TaskSpec(BaseModel):
             raise ValueError("invalid timezone") from exc
         return self
 
+    @staticmethod
+    def alert_times(row, created_at):
+        """Validate stored timestamps separately from checking the current TTL."""
+        departure = date.fromisoformat(row["departure_date"])
+        observed = datetime.fromisoformat(row["observed_at"])
+        created = datetime.fromisoformat(created_at) if created_at is not None else None
+        if observed.utcoffset() is None or (
+            created is not None and created.utcoffset() is None
+        ):
+            raise ValueError("alert timestamps must be timezone-aware")
+        return departure, observed, created
+
     def alert_fresh(self, row, now, *, created_at=None):
         """Both the original observation and its event must still be current."""
         if (
@@ -116,18 +128,8 @@ class TaskSpec(BaseModel):
         ):
             raise ValueError("now must be timezone-aware")
         try:
-            departure = date.fromisoformat(row["departure_date"])
-            observed = datetime.fromisoformat(row["observed_at"])
-            created = (
-                datetime.fromisoformat(created_at) if created_at is not None else None
-            )
+            departure, observed, created = self.alert_times(row, created_at)
         except (KeyError, TypeError, ValueError):
-            return False
-        if observed.tzinfo is None or observed.utcoffset() is None:
-            return False
-        if created is not None and (
-            created.tzinfo is None or created.utcoffset() is None
-        ):
             return False
         if now.astimezone(ZoneInfo(self.timezone)).date() > departure:
             return False

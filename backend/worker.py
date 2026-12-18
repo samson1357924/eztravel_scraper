@@ -365,6 +365,7 @@ class Worker:
                     clock=self.now,
                     heartbeat=self._heartbeat,
                     pending_result=self._pending_result,
+                    on_invalid=lambda key: _log("alert_invalid_data", delivery_id=key),
                 )
             except DeliveryReadError:
                 _log("delivery_read_error")
