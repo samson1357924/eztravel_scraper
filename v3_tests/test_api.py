@@ -729,6 +729,8 @@ def test_corrupt_slot_readable_before_worker_starts(client, data):
         "payload='{'",
         "payload=json_set(payload, '$.price_minor', -1)",
         "payload=json_set(payload, '$.origin', 'KHH')",
+        "rule=CAST(X'FF' AS TEXT)",
+        "dedupe_key=CAST(X'FF' AS TEXT)",
         "created_at=CAST(X'FF' AS TEXT)",
         "created_at='2031-04-01T00:00:00'",
     ],
@@ -750,7 +752,10 @@ def test_invalid_event_preserves_delivery_summary_and_page(client, exhausted_del
     assert len(page) == 2
     lookup = {event["id"]: event for event in page}
     bad = lookup[original["id"]]
-    assert bad[damage.split("=")[0]] is None
+    if damage.startswith(("rule=", "dedupe_key=")):
+        assert bad["payload"] is None
+    else:
+        assert bad[damage.split("=")[0]] is None
     assert bad["deliveries"] == original["deliveries"]
     assert lookup[good["id"]]["payload"]["price_minor"] == 210000
     assert client.get(events + "?limit=1&offset=1").json() == page[1:]

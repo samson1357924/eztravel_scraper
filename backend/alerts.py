@@ -7,18 +7,24 @@ from decimal import Decimal
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import LargeBinary, literal_column, select
+from sqlalchemy import literal_column, select
 from sqlalchemy.exc import OperationalError
 
 from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
-from .alert_payload import parse_alert_payload, validate_delivery
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import utc
 from .history import RUN_SEQUENCE, stable_observation
-from .observations import CHANNELS, DELIVERY_COLUMNS, decode_delivery, delivery_due_time
+from .observations import (
+    CHANNELS,
+    DELIVERY_COLUMNS,
+    EVENT_COLUMNS,
+    decode_delivery,
+    decode_event,
+    delivery_due_time,
+)
 from .schema import (
     deliveries,
     legacy_baselines,
@@ -403,15 +409,8 @@ def deliver_due(
     d = deliveries.c
     due_time = delivery_due_time()
     query = (
-        select(
-            *DELIVERY_COLUMNS,
-            events.c.payload.cast(LargeBinary).label("payload"),
-            events.c.created_at.cast(LargeBinary).label("created_at"),
-            runs.c.snapshot.cast(LargeBinary).label("snapshot"),
-            runs.c.task_id.cast(LargeBinary).label("task_id"),
-            runs.c.task_version.cast(LargeBinary).label("task_version"),
-            events.c.task_id.cast(LargeBinary).label("event_task_id"),
-        )
+        select(*DELIVERY_COLUMNS, *EVENT_COLUMNS)
+        .select_from(deliveries)
         .outerjoin(events, d.event_id == events.c.id)
         .outerjoin(runs, runs.c.id == events.c.run_id)
         .where(
@@ -432,19 +431,11 @@ def deliver_due(
         try:
             # Decode inside the per-delivery guard, even for invalid SQLite TEXT.
             row = decode_delivery(raw)
-            created_at = raw["created_at"].decode("utf-8")
-            payload = parse_alert_payload(raw["payload"])
-            if payload["task_id"] != raw["event_task_id"].decode("utf-8"):
-                raise ValueError("event task mismatch")
-            spec = validate_delivery(
-                payload,
-                {
-                    "task_id": raw["task_id"].decode("utf-8"),
-                    "task_version": int(raw["task_version"]),
-                    "snapshot": raw["snapshot"],
-                },
-            )
-            spec.alert_times(payload, created_at)
+            event, spec = decode_event(raw)
+            created_at = event["created_at"]
+            if spec is None or created_at is None:
+                raise ValueError("invalid stored event")
+            payload = event["payload"]
             text = format_alert(payload)
         except (
             ValueError,

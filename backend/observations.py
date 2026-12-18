@@ -70,6 +70,58 @@ DELIVERY_COLUMNS = (
 )
 
 
+# Cast before fetching. SQLite can contain malformed UTF-8 even in TEXT
+# columns. Keep the rowid private for matching summaries to damaged events.
+_EVENT_ROWID = literal_column("notification_events.rowid")
+_EVENT_FIELDS = ("id", "task_id", "run_id", "rule", "dedupe_key")
+EVENT_COLUMNS = (
+    _EVENT_ROWID.label("event_rowid"),
+    *(col.cast(LargeBinary).label("stored_" + col.name) for col in events.c),
+    literal_column("runs.rowid").label("run_rowid"),
+    runs.c.task_id.cast(LargeBinary).label("run_task_id"),
+    runs.c.task_version.cast(LargeBinary).label("task_version"),
+    runs.c.snapshot.cast(LargeBinary).label("snapshot"),
+)
+
+
+def _event_query():
+    return select(*EVENT_COLUMNS).select_from(
+        events.outerjoin(runs, runs.c.id == events.c.run_id)
+    )
+
+
+def decode_event(raw):
+    """Return public history fields and the validated snapshot, if available."""
+    event = {}
+    for name in _EVENT_FIELDS:
+        value = raw["stored_" + name]
+        try:
+            event[name] = value.decode("utf-8") if value else ""
+        except UnicodeDecodeError:
+            event[name] = ""
+    event["created_at"] = normalized_due(raw["stored_created_at"])
+    try:
+        if not all(event[name] for name in _EVENT_FIELDS):
+            raise ValueError("invalid event metadata")
+        payload = parse_alert_payload(raw["stored_payload"])
+        if payload["task_id"] != event["task_id"]:
+            raise ValueError("event task mismatch")
+        spec = validate_delivery(
+            payload,
+            {
+                "task_id": raw["run_task_id"].decode("utf-8"),
+                "task_version": int(raw["task_version"]),
+                "snapshot": raw["snapshot"],
+            },
+        )
+        event["payload"] = payload
+        return event, spec
+    except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+        event["id"] = event["id"] or f"invalid-{raw['event_rowid']}"
+        event["payload"] = None
+        return event, None
+
+
 def delivery_due_time():
     # Normalize before LIMIT, preserving microseconds across legacy offsets.
     # An unreadable slot sorts first so it can be retired without provider I/O.
@@ -415,61 +467,30 @@ class Observations(Database):
     def list_events(
         self, task_id=None, limit=50, offset=0, *, include_deliveries=False
     ):
-        # Read untrusted TEXT as bytes so one invalid UTF-8 value cannot
-        # abort SQLite's fetch or displace other records in this page.
-        query = select(
-            events.c.id,
-            events.c.task_id,
-            events.c.run_id,
-            events.c.rule,
-            events.c.dedupe_key,
-            events.c.created_at.cast(LargeBinary).label("created_at"),
-            events.c.payload.cast(LargeBinary).label("payload"),
-            runs.c.task_id.label("run_task_id"),
-            runs.c.task_version,
-            runs.c.snapshot.cast(LargeBinary).label("snapshot"),
-        ).outerjoin(runs, runs.c.id == events.c.run_id).order_by(
-            events.c.created_at.desc(), events.c.id
-        )
+        query = _event_query().order_by(events.c.created_at.desc(), events.c.id)
         if task_id is not None:
             query = query.where(events.c.task_id == task_id)
         with self.engine.connect() as conn:
             if include_deliveries:
                 conn.exec_driver_sql("BEGIN")
-            page = _page(conn, query, limit, offset)
-            for event in page:
-                run = {
-                    "task_id": event.pop("run_task_id"),
-                    "task_version": event.pop("task_version"),
-                    "snapshot": event.pop("snapshot"),
-                }
-                try:
-                    event["created_at"] = utc(
-                        datetime.fromisoformat(event["created_at"].decode("utf-8"))
-                    )
-                except (ValueError, OverflowError):
-                    event["created_at"] = None
-                try:
-                    payload = parse_alert_payload(event["payload"])
-                    if payload["task_id"] != event["task_id"]:
-                        raise ValueError("event task mismatch")
-                    validate_delivery(payload, run)
-                    event["payload"] = payload
-                except (ValueError, RecursionError):
-                    event["payload"] = None
+            rows = _page(conn, query, limit, offset)
+            page = [decode_event(raw)[0] for raw in rows]
             if page and include_deliveries:
-                # Paginate events first, then read their deliveries in one snapshot.
-                event_ids = [event["id"] for event in page]
-                grouped = {key.encode("utf-8"): [] for key in event_ids}
-                rows = (
-                    select(*DELIVERY_COLUMNS)
-                    .where(deliveries.c.event_id.in_(event_ids))
+                # Join by the stored key, even when it cannot round-trip through
+                # Python as text. Both reads use the same SQLite snapshot.
+                grouped = {raw["event_rowid"]: [] for raw in rows}
+                summaries = (
+                    select(*DELIVERY_COLUMNS, _EVENT_ROWID.label("event_rowid"))
+                    .select_from(
+                        deliveries.join(events, deliveries.c.event_id == events.c.id)
+                    )
+                    .where(_EVENT_ROWID.in_(list(grouped)))
                     .order_by(deliveries.c.channel)
                 )
-                for row in conn.execute(rows).mappings():
-                    grouped[row["event_id"]].append(_public_delivery(row))
-                for event in page:
-                    event["deliveries"] = grouped[event["id"].encode("utf-8")]
+                for row in conn.execute(summaries).mappings():
+                    grouped[row["event_rowid"]].append(_public_delivery(row))
+                for raw, event in zip(rows, page):
+                    event["deliveries"] = grouped[raw["event_rowid"]]
             return page
 
     def list_deliveries(self, event_id):
@@ -507,41 +528,22 @@ class Observations(Database):
                 row = decode_delivery(raw)
             except (ValueError, OverflowError):
                 raise Conflict("delivery cannot be recovered") from None
-            event = (
-                conn.execute(
-                    select(
-                        events.c.id,
-                        events.c.task_id,
-                        events.c.run_id,
-                        events.c.created_at.cast(LargeBinary).label("created_at"),
-                        events.c.payload.cast(LargeBinary).label("payload"),
-                    ).where(events.c.id == row["event_id"])
-                )
-                .mappings()
-                .first()
-            )
-            if not event:
+            stored = conn.execute(
+                _event_query().where(events.c.id == row["event_id"])
+            ).mappings().first()
+            if not stored:
                 raise NotFound("resource not found")
-            if not conn.execute(
+            event, spec = decode_event(stored)
+            if not event["task_id"] or not event["run_id"]:
+                raise Conflict("delivery cannot be recovered")
+            if stored["run_rowid"] is None or not conn.execute(
                 select(tasks.c.id).where(
                     tasks.c.id == event["task_id"], ~tasks.c.deleted
                 )
             ).first():
                 raise NotFound("resource not found")
-            run = (
-                conn.execute(
-                    select(
-                        runs.c.id,
-                        runs.c.task_id,
-                        runs.c.task_version,
-                        runs.c.snapshot.cast(LargeBinary).label("snapshot"),
-                    ).where(runs.c.id == event["run_id"])
-                )
-                .mappings()
-                .first()
-            )
-            if not run:
-                raise NotFound("resource not found")
+            if spec is None or event["created_at"] is None:
+                raise Conflict("delivery cannot be recovered")
             current = (
                 revisions.get(row["channel"]) if isinstance(revisions, dict) else None
             )
@@ -556,12 +558,8 @@ class Observations(Database):
             ):
                 raise Conflict("delivery cannot be recovered")
             try:
-                payload = parse_alert_payload(event["payload"])
-                if payload["task_id"] != event["task_id"]:
-                    raise ValueError("event task mismatch")
-                spec = validate_delivery(payload, run)
                 fresh = spec.alert_fresh(
-                    payload, now, created_at=event["created_at"].decode("utf-8")
+                    event["payload"], now, created_at=event["created_at"]
                 )
             except (ValueError, TypeError, KeyError, RecursionError):
                 raise Conflict("delivery cannot be recovered") from None
