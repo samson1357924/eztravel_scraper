@@ -111,3 +111,18 @@ test("explains calendar-status 503 distinctly from other 503 responses", async (
     message: "暫時無法完成操作，請稍後再試",
   });
 });
+
+test("filters raw observations separately from all-time extrema", async () => {
+  const fetch = vi.fn(async () => Response.json([]));
+  vi.stubGlobal("fetch", fetch);
+  await api.prices("a", "2030-05-01", "2030-05-01", "", 50, 3, "2029-01-01T00:00:00Z");
+  expect(fetch).toHaveBeenLastCalledWith(
+    "/api/v1/tasks/a/prices?start=2030-05-01&end=2030-05-01&offset=50&version=3&observed_since=2029-01-01T00%3A00%3A00Z",
+    expect.anything(),
+  );
+  await api.priceTrend("a/b", "2030-05-01", "Ct", 3);
+  expect(fetch).toHaveBeenLastCalledWith(
+    "/api/v1/tasks/a%2Fb/price-trend?departure_date=2030-05-01&source=Ct&version=3",
+    expect.anything(),
+  );
+});

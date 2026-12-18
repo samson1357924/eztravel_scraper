@@ -2,7 +2,8 @@ import { QueryClient, QueryClientProvider, type UseMutationOptions } from "@tans
 import { expect, it, vi } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
 import { CalendarCheck, ImportSummary, PreviousRun } from "./Dashboard"
-import { ApiError, type Run, type Task } from "./api"
+import { Trend } from "./History"
+import { ApiError, type Price, type Run, type Task } from "./api"
 
 const captured: UseMutationOptions<unknown, Error, void>[] = []
 vi.mock("@tanstack/react-query", async () => {
@@ -71,4 +72,19 @@ it("invalidates only the current task query when calendar-status returns 409", (
   expect(invalidate).not.toHaveBeenCalled()
   onError!(new ApiError(409, "stale"), undefined, undefined, undefined as never)
   expect(invalidate).toHaveBeenCalledExactlyOnceWith({ queryKey: ["tasks", "task-1"], exact: true })
+})
+
+it("plots only eligible prices by default and positions adjacent 64-bit values exactly", () => {
+  const rows = ["9223372036854775807","9223372036854775806",100].map((price_minor,i) => ({
+    id:String(i), source:"Ct", observed_at:`2028-01-0${3-i}T00:00:00Z`, price_minor,
+    complete:true, comparison_eligible:i !== 2, run_status:i === 2 ? "cancelled" : "partial",
+  } as Price))
+  const html = renderToStaticMarkup(<Trend rows={rows} sources={["Ct"]}/>)
+  expect(html.match(/<circle/g)).toHaveLength(2)
+  expect(html).toContain('cy="8"')
+  expect(html).toContain('cy="102"')
+  expect(html).not.toContain("NaN")
+  const candidates = renderToStaticMarkup(<Trend rows={rows} sources={["Ct"]} candidates/>)
+  expect(candidates.match(/<circle/g)).toHaveLength(3)
+  expect(candidates).toContain("不可比較")
 })

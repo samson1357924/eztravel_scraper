@@ -3,21 +3,24 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight } from "lucide-react"
 import { api, ApiError, type CalendarRow, type Price, type Task } from "./api"
 import { money, stamp, status } from "./format"
-import { booking } from "./prices-data"
+import { booking, hasObservation, isStale } from "./prices-data"
 import { Feedback, Pager } from "./ui"
 
-function Trend({rows,sources}: {rows:Price[],sources:string[]}) {
-  const priced = rows.filter(row => row.complete && row.price_minor !== null)
+export function Trend({rows,sources,aggregate=false,candidates=false}: {
+  rows:Price[], sources:string[], aggregate?:boolean, candidates?:boolean
+}) {
+  const priced = rows.filter(row => row.price_minor !== null && (row.comparison_eligible || candidates))
   if (!sources.some(source => priced.filter(row => row.source === source).length > 1)) return null
-  const values = priced.map(row => row.price_minor!)
-  const [low,high] = [Math.min(...values),Math.max(...values)]
-  const first = rows[rows.length-1].observed_at
-  const last = rows[0].observed_at
+  const values = priced.map(row => BigInt(row.price_minor!))
+  const low = values.reduce((a,b) => a < b ? a : b)
+  const high = values.reduce((a,b) => a > b ? a : b)
+  const first = priced[priced.length-1].observed_at
+  const last = priced[0].observed_at
   const duration = Date.parse(last)-Date.parse(first)
   if (!duration) return null
 
   return <figure className="trend">
-    <figcaption>本頁完整票價走勢
+    <figcaption>{aggregate ? "全期高低點" : candidates ? "本頁走勢（含不可比較票價）" : "本頁可比較票價走勢"}
       {sources.map(source => <span className={"key " + source} key={source}>{source}</span>)}
     </figcaption>
     <div className="graph">
@@ -28,23 +31,23 @@ function Trend({rows,sources}: {rows:Price[],sources:string[]}) {
           let previous = ""
           return <g key={source} className={source}>
             {series.map(row => {
-              if (!row.complete || row.price_minor == null) {
+              if ((!row.comparison_eligible && !candidates) || row.price_minor == null) {
                 previous = ""
                 return null
               }
               const x = 6 + (Date.parse(row.observed_at)-Date.parse(first)) / duration * 588
-              const y = high === low ? 55 : 102 - (row.price_minor-low)/(high-low)*94
+              const y = high === low ? 55 : 102 - Number(BigInt(row.price_minor)-low)/Number(high-low)*94
               const point = x + "," + y
-              const line = previous && <path d={"M" + previous + "L" + point} strokeWidth="2" fill="none"/>
-              previous = point
-              return <g key={row.id}>{line}<circle cx={x} cy={y} r="3">
-                <title>{source} · {stamp(row.observed_at)} · {money(row.price_minor)}</title>
+              const line = !aggregate && previous && row.comparison_eligible && <path d={"M" + previous + "L" + point} strokeWidth="2" fill="none"/>
+              previous = row.comparison_eligible ? point : ""
+              return <g key={row.id}>{line}<circle cx={x} cy={y} r={row.comparison_eligible ? 3 : 5} opacity={row.comparison_eligible ? 1 : 0.5}>
+                <title>{source} · {row.observed_at} · {money(row.price_minor)}{!row.comparison_eligible && " · 不可比較"}</title>
               </circle></g>
             })}
           </g>
         })}
       </svg>
-      <div className="row col-start-2"><span>{stamp(first)}</span><span>{stamp(last)}</span></div>
+      <div className="row flex-wrap col-start-2"><span>{stamp(first,true)}</span><span>{stamp(last,true)}</span></div>
     </div>
   </figure>
 }
@@ -59,11 +62,16 @@ interface Props {
 
 export default function History({task,day,rows,source,revision}: Props) {
   const [offset,setOffset] = useState(0)
+  const [range,setRange] = useState("")
+  const [since,setSince] = useState<string>()
+  const [candidates,setCandidates] = useState(false)
+  const aggregate = range === "trend"
   const client = useQueryClient()
   const {spec,id} = task
   const history = useQuery({
-    queryKey:["prices",id,day,source,offset,revision],
-    queryFn:() => api.prices(id,day,day,source,offset,task.version),
+    queryKey:["prices",id,day,source,offset,revision,aggregate,since],
+    queryFn:() => aggregate ? api.priceTrend(id,day,source,task.version)
+      : api.prices(id,day,day,source,offset,task.version,since),
   })
   const sources = source ? [source] : spec.sources
   const data = (history.error ? undefined : history.data)?.filter(row => sources.includes(row.source))
@@ -73,28 +81,49 @@ export default function History({task,day,rows,source,revision}: Props) {
       <a className="flex items-center gap-1" href={booking(spec.origin,spec.destination,day)}
         rel="noopener noreferrer" target="_blank">前往訂票<ArrowUpRight/></a>
     </div>
-    <p className="muted mt-2">{day} 出發 · TWD</p>
+    <p className="muted mt-2">{day} 出發 · TWD · 任務時區 {spec.timezone} · 畫面時間 {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
     <div className="flex flex-wrap gap-x-6 mt-2">
-      {rows.map(row => <span key={row.id}>{row.source} 歷史最低&emsp;{money(row.low_minor)} · 最新觀測 {stamp(row.observed_at, true)}</span>)}
+      {rows.map(row => <span key={row.id}>{row.source} 歷史最低&emsp;{money(row.low_minor)} · {hasObservation(row)
+        ? <>最新觀測 {stamp(row.observed_at,true)}{isStale(row,spec.interval_minutes) && <strong className="warning">（已過期或時間異常）</strong>}</>
+        : "本輪缺漏"}</span>)}
     </div>
+    <div className="flex flex-wrap items-center gap-4 mt-4">
+      <select aria-label="歷史觀測範圍" value={range} onChange={event => {
+        const next = event.target.value
+        setRange(next)
+        setOffset(0)
+        setSince(Number(next) ? new Date(Date.now() - Number(next)*86400000).toISOString() : undefined)
+      }}>
+        <option value="">全部原始紀錄（分頁）</option>
+        {[7,30,90].map(days => <option key={days} value={days}>近 {days} 天（分頁）</option>)}
+        <option value="trend">全期高低點</option>
+      </select>
+      {!aggregate && <label><input type="checkbox" checked={candidates} onChange={event => setCandidates(event.target.checked)}/>圖表包含不可比較票價</label>}
+    </div>
+    {aggregate ? <p className="muted mt-2">僅列可比較票價。最近有資料的月份起回溯 120 個 UTC 月份，每月各來源取最低與最高價，更早資料合併取高低點。</p>
+      : <p className="muted mt-2">{since && `自 ${stamp(since,true)} 起。`}表格保留各輪次紀錄。可比較代表可建立歷史基準，不保證票價仍有效。</p>}
     <Feedback pending={history.isPending} error={history.error}/>
     {history.error && <button onClick={async () => {
         if (history.error instanceof ApiError && history.error.status === 409) await client.invalidateQueries({queryKey:["tasks",id], exact:true})
         await history.refetch()
       }}>重新載入票價歷史</button>}
-    {data?.length === 0 && <p className="empty">此日期尚無票價紀錄</p>}
+    {data?.length === 0 && <p className="empty">{aggregate ? "尚無可比較票價" : "此範圍尚無票價紀錄"}</p>}
     {!!data?.length && <>
-      <Trend rows={data} sources={sources}/>
+      <Trend rows={data} sources={sources} aggregate={aggregate} candidates={candidates && !aggregate}/>
+      <div className="overflow-x-auto">
       <table aria-label="票價歷史">
-        <thead><tr><th>資料時間</th><th>來源</th><th>完整性</th><th>票價</th></tr></thead>
+        <thead><tr><th>資料時間</th><th>來源與輪次</th><th>完整性與資格</th><th>票價</th></tr></thead>
         <tbody>{data.map(row => <tr key={row.id}>
-          <td>{stamp(row.observed_at,true)}</td><td>{row.source}</td>
-          <td className={row.complete ? "" : "warning"}>{row.complete ? "完整" : "不完整"}
+          <td>{row.status === "missing" ? "—" : <time dateTime={row.observed_at} title={row.observed_at}>{stamp(row.observed_at,true)}</time>}</td>
+          <td>{row.source}<small className="block">{status[row.run_status]}</small></td>
+          <td className={row.comparison_eligible ? "" : "warning"}>{row.complete ? "完整" : "不完整"}
+            <small className="block">{row.comparison_eligible ? "可比較" : "不可比較"}</small>
             {!row.verified && row.price_minor !== null && <small className="block">未驗證</small>}</td>
           <td>{row.price_minor == null ? status[row.status] : money(row.price_minor)}</td>
         </tr>)}</tbody>
       </table>
+      </div>
     </>}
-    {!history.error && <Pager offset={offset} count={history.data?.length ?? 0} change={setOffset}/>}
+    {!aggregate && !history.error && <Pager offset={offset} count={history.data?.length ?? 0} change={setOffset}/>}
   </section>
 }

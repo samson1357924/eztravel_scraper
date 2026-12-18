@@ -2,10 +2,10 @@
 
 from datetime import date, datetime
 
-from sqlalchemy import LargeBinary, and_, case, func, literal_column, select
+from sqlalchemy import Integer, LargeBinary, and_, case, func, literal_column, select
 
 from backend.contracts import TaskSpec
-from backend.database import Database
+from backend.database import Database, utc
 from backend.schema import monitor_tasks, price_observations, runs
 
 
@@ -33,6 +33,82 @@ def stable_price():
 # A task has at most one active run. Its insertion order also breaks ties
 # between runs with identical timestamps, unlike random observation IDs.
 RUN_SEQUENCE = literal_column("runs.rowid")
+
+
+def _previous_time(keys):
+    p = price_observations.c
+    return func.max(case((stable_observation(), p.observed_at))).over(
+        partition_by=keys, order_by=RUN_SEQUENCE, rows=(None, -1)
+    )
+
+
+def _advances(c):
+    return c.previous.is_(None) | (c.observed_at > c.previous)
+
+
+def _eligible(c):
+    return c.stable & _advances(c) & (c.status == "price")
+
+
+def history_query(query, *, observed_since=None, trend=False):
+    """Derive eligibility in collection order before filtering by time or page."""
+    p, r = price_observations.c, runs.c
+    keys = (p.origin, p.destination, p.mode, p.departure_date, p.source, p.currency)
+    rows = (
+        query.order_by(None)
+        .join(runs, r.id == p.run_id)
+        .add_columns(
+            r.status.label("run_status"),
+            stable_observation().label("stable"),
+            _previous_time(keys).label("previous"),
+        )
+        .subquery()
+    )
+    c = rows.c
+    history = select(
+        *(c[col.name] for col in price_observations.c),
+        c.run_status,
+        _eligible(c).label("comparison_eligible"),
+    )
+    if observed_since is not None:
+        try:
+            history = history.where(c.observed_at >= utc(observed_since))
+        except OverflowError as exc:
+            raise ValueError("time outside supported range") from exc
+    if trend:
+        return _trend_query(history.where(_eligible(c)).subquery())
+    return history.order_by(c.observed_at.desc(), c.id)
+
+
+def _trend_query(rows):
+    """UTC monthly extrema for one departure, plus one older period per source."""
+    c = rows.c
+    month = func.substr(c.observed_at, 1, 4).cast(Integer) * 12 + func.substr(
+        c.observed_at, 6, 2
+    ).cast(Integer)
+    # A single common cutoff keeps comparisons across sources meaningful.
+    buckets = select(
+        rows, func.max(month, func.max(month).over() - 120).label("bucket")
+    ).subquery()
+    b = buckets.c
+
+    def rank(amount):
+        return func.row_number().over(
+            partition_by=(b.source, b.bucket),
+            order_by=(amount, b.observed_at, b.id),
+        )
+
+    ranked = select(
+        buckets,
+        rank(b.price_minor).label("lowest"),
+        rank(b.price_minor.desc()).label("highest"),
+    ).subquery()
+    result = ranked.c
+    return (
+        select(*(result[col.name] for col in rows.c))
+        .where((result.lowest == 1) | (result.highest == 1))
+        .order_by(result.observed_at.desc(), result.id)
+    )
 
 
 def _mask_uncollected(conn, task_id, rows):
@@ -107,9 +183,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
     keys = (p.departure_date, p.source, p.currency)
     # Only strictly advancing observations can establish new alert baselines.
     valid_time = case((stable_observation(), p.observed_at))
-    previous = func.max(valid_time).over(
-        partition_by=keys, order_by=RUN_SEQUENCE, rows=(None, -1)
-    )
+    previous = _previous_time(keys)
     # Match alerts: the first valid result at the newest timestamp wins.
     # Its amount is NULL for sold-out observations.
     latest_amount = func.first_value(p.price_minor).over(
@@ -145,11 +219,11 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
         .subquery()
     )
     c = rows.c
-    advancing = c.previous.is_(None) | (c.observed_at > c.previous)
+    advancing = _advances(c)
     repeated = (c.observed_at == c.previous) & c.price_minor.is_not_distinct_from(
         c.latest_amount
     )
-    eligible = c.stable & advancing & (c.status == "price")
+    eligible = _eligible(c)
     lowest = func.min(case((eligible, c.price_minor))).over(
         partition_by=(c.departure_date, c.source, c.currency)
     )

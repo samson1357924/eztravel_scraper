@@ -12,6 +12,7 @@ from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
 from .database import Conflict, Database, NotFound, _get, _page, utc
+from .history import history_query
 from .schema import (
     deliveries,
     detail_progress,
@@ -172,6 +173,9 @@ class Observations(Database):
         run_id=None,
         origin=None,
         destination=None,
+        audit=False,
+        observed_since=None,
+        trend=False,
         limit=50,
         offset=0,
     ):
@@ -199,6 +203,10 @@ class Observations(Database):
         ):
             if value is not None:
                 query = query.where(column == value)
+        if audit or trend or observed_since is not None:
+            if run_id is not None or (trend and (start is None or start != end)):
+                raise ValueError("history requires complete series")
+            query = history_query(query, observed_since=observed_since, trend=trend)
         with self.engine.connect() as conn:
             return _page(conn, query, limit, offset)
 

@@ -62,9 +62,10 @@ const saved = await fetch(api + "/tasks/" + task.id)
 | POST /tasks/{id}/runs | 手動入隊。若同一任務正在排隊或執行，回傳現有工作。停用排程也可手動入隊。 |
 | GET /runs、GET /runs/{id} | 清單可帶 task_id。單筆含狀態、completed、planned、requests 及錯誤代碼。 |
 | POST /runs/{id}/cancel | 取消排隊或要求執行中的工作在安全位置停止。請輪詢狀態確認結果。 |
-| GET /tasks/{id}/calendar | 必填 start、end，含首尾最多 366 天。依目前航線、模式與來源列出各日最新觀測。low_minor 只採計完整觀測。 |
+| GET /tasks/{id}/calendar | 必填 start、end，含首尾最多 366 天。依目前航線、模式與來源列出各日最新觀測。low_minor 只採計可比較的完整觀測。 |
 | GET /tasks/{id}/calendar-status | 僅限日曆任務。可帶 version。依任務時區略過已過出發日，檢查本機匯出檔與覆蓋率。不建立觀測、不查價。 |
-| GET /tasks/{id}/prices | 依目前航線、模式與來源篩選後再分頁。指定已移除的來源會得到空陣列。可選 start、end、source（Ct 或 EzTravel）。 |
+| GET /tasks/{id}/prices | 依目前航線、模式與來源篩選後再分頁。指定已移除的來源會得到空陣列。可選出發日 start、end、source（Ct 或 EzTravel）及觀測時間下限 observed_since（含）。 |
+| GET /tasks/{id}/price-trend | 必填 departure_date，選填 source 和 version。依來源回傳保留歷史中的月低點與高點，不分頁。 |
 | GET /events | 依建立時間由新到舊列出提醒與各管道 deliveries。可帶 task_id。每筆投遞含 failure_reason 和 recovered_at，未發生時為 null。 |
 | POST /deliveries/{id}/recover | 傳入 `{"confirm":true}` 將仍有效且收件設定未變的 exhausted 投遞排入一次補送。回傳 Delivery。重複操作或不符條件回傳 409，找不到投遞或任務已刪除回傳 404。 |
 | GET /channels | 只提供管道名稱、是否已設定、是否啟用及測試狀態。 |
@@ -82,6 +83,16 @@ const saved = await fetch(api + "/tasks/" + task.id)
 任務、執行、歷史觀測與事件清單回傳陣列，預設 `limit=50&offset=0`，limit 為 1 至 500。未指定的篩選條件請省略。日期使用 YYYY-MM-DD，時間戳使用 UTC，金額為新台幣的百分之一元。缺價不等於零元，[日曆](calendar.md)價格只供參考。
 
 錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘，503 表示服務尚未就緒或日曆無法安全讀取（`calendar_unavailable`）。
+
+## 票價歷史及比較資格
+
+`prices` 依實際觀測時間由新到舊回傳原始紀錄。`observed_since` 請使用含時區的時間戳，例如 `2028-01-01T00:00:00Z`。若使用正時差，請將加號編碼為 `%2B`。`run_status` 表示該筆所屬輪次的狀態。`complete` 保留原始完整性，即使輪次已取消也能查閱。
+
+`comparison_eligible=true` 表示可用於歷史低價與提醒基準的完整票價。每一出發日、來源、航線、模式與幣別各自按輪次建立順序判定。成功或部分成功的完整票價及有效售罄紀錄會推進觀測時間，只有時間嚴格前進的票價可比較。重讀相同匯出仍可作為日曆當前資料，不會再次建立低點。進行中、已取消、中斷、失敗或觀測時間回退的紀錄均不能建立新基準。先判斷資格，再套用觀測時間與分頁條件。資格不代表目前仍可購買或符合即時通知期限，請另查 `verified`、`observed_at` 及[提醒規則](alerts.md)。
+
+`price-trend` 只回傳可比較的實際觀測，格式與排序同 `prices`。從最新可比較觀測所在的 UTC 月份往前共 120 個月，各月每來源保留最低與最高各一筆。更早的資料合併為一個時段。相同金額取最早觀測，最低與最高為同筆時只回傳一次。雙來源最多 484 筆，無資料的月份不補值。需要查核個別候選價或完整資料時，請使用 `prices` 分頁查閱。
+
+回應中的票價及比較基準以分計。金額不超過 9007199254740991 時為 JSON 整數，超過時以十進位字串表示。JavaScript 用戶端應使用 `BigInt` 或保留原始字串，避免轉成浮點數造成精度損失。
 
 ## 契約與離線驗證
 

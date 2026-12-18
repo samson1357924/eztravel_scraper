@@ -2,8 +2,8 @@ import { useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ChevronLeft, ChevronRight } from "lucide-react"
 import { api, ApiError, type CalendarRow, type Run, type Task } from "./api"
-import { money, stamp } from "./format"
-import { best, dayInfo, monthDays, monthStart, shiftMonth } from "./prices-data"
+import { money, stamp, taskToday } from "./format"
+import { calendarView, dayInfo, hasCoverageGap, monthDays, monthStart, shiftMonth } from "./prices-data"
 import { Feedback } from "./ui"
 import History from "./History"
 
@@ -12,13 +12,14 @@ interface MonthProps {
   start: string
   end: string
   days: Map<string, CalendarRow[]>
-  low?: number | null
+  low?: CalendarRow["price_minor"]
+  today: string | null
   count: number
   selected: string
   choose: (day: string) => void
 }
 
-function Month({month,start,end,days,low,count,selected,choose}: MonthProps) {
+function Month({month,start,end,days,low,today,count,selected,choose}: MonthProps) {
   return <section className="month">
     <h3>{month.slice(0,4)} 年 {Number(month.slice(5,7))} 月</h3>
     <div className="week">
@@ -26,13 +27,13 @@ function Month({month,start,end,days,low,count,selected,choose}: MonthProps) {
       {Array.from({length: new Date(month).getUTCDay()}, (_,i) => <div key={i}/>)}
       {monthDays(month).map(day => {
         const { amount, label } = dayInfo(days.get(day) ?? [], count)
-        const lowest = amount != null && amount === low
+        const lowest = today && day >= today && amount != null && amount === low
         const inRange = day >= start && day <= end
         return <button key={day} className={lowest ? "day low" : "day"} disabled={!inRange}
           aria-label={day + " " + label + (lowest ? " 區間最低" : "")}
           aria-pressed={selected === day} onClick={() => choose(day)}>
           <span>{Number(day.slice(-2))}</span>
-          {inRange && <strong>{label}</strong>}
+          {inRange && <strong className="max-w-full wrap-anywhere">{label}</strong>}
         </button>
       })}
     </div>
@@ -53,17 +54,11 @@ export default function Prices({task,start,end,latest}: {task:Task,start:string,
     queryFn:() => api.calendar(id,start,end,task.version),
   })
   const rows = (calendar.error ? undefined : calendar.data)?.filter(row => !source || row.source === source) ?? []
-  const days = new Map<string, CalendarRow[]>()
-  for (const row of rows) {
-    const group = days.get(row.departure_date) ?? []
-    group.push(row)
-    days.set(row.departure_date,group)
-  }
-  const low = best(rows)
+  const today = taskToday(spec.timezone)
+  const {days, updated, stale, low} = calendarView(rows, spec.interval_minutes, today)
   const day = selected || start
   const count = source ? 1 : spec.sources.length
-  const props = {start,end,days,low:low?.price_minor,count,selected:day,choose:setSelected}
-  const updated = rows.length ? new Date(Math.max(...rows.map(r => Date.parse(r.observed_at)))).toISOString() : null
+  const props = {start,end,days,low:low?.price_minor,today,count,selected:day,choose:setSelected}
 
   return <>
     <section className="calendar">
@@ -81,8 +76,8 @@ export default function Prices({task,start,end,latest}: {task:Task,start:string,
         </div>
       </div>
       <div className="calendar-info">
-        <span>{start} 至 {end} · TWD</span>
-        {low ? <button className="plain" onClick={() => {
+        <span>{start} 至 {end} · {spec.timezone} · TWD</span>
+        {low ? <button className="plain whitespace-normal wrap-anywhere" onClick={() => {
           setMonth(monthStart(low.departure_date))
           setSelected(low.departure_date)
         }}>已取得完整紀錄中的最低價&emsp;{low.departure_date.slice(5)}&emsp;{money(low.price_minor)}</button>
@@ -98,12 +93,16 @@ export default function Prices({task,start,end,latest}: {task:Task,start:string,
         {next && <Month {...props} month={next}/>}
       </div>}
       {!calendar.error && <div className="notes">
-        <span>{spec.mode === "calendar" && "日曆僅供參考，可能與明細不同。"}票價以訂票頁為準。各日期與來源可能來自不同執行，請查看個別觀測時間。{rows.some(row => !row.verified) && "含未驗證票價。"}</span>
-        {updated && <span>最新觀測 {stamp(updated)}</span>}
+        <span>{spec.mode === "calendar" && "日曆僅供參考，可能與明細不同。"}票價以訂票頁為準。各日期與來源可能來自不同執行，請查看個別觀測時間。{rows.some(row => !row.verified && row.price_minor != null) && "含未驗證票價。"}</span>
+        <span>觀測時間依瀏覽器時區（{Intl.DateTimeFormat().resolvedOptions().timeZone}）顯示。{updated && <>最新觀測 {stamp(updated,true)}</>}</span>
       </div>}
-      {!calendar.error && calendar.data && (Array.from({length: Math.round((Date.parse(end)-Date.parse(start))/86400000)+1}, (_, i) => new Date(Date.parse(start)+i*86400000).toISOString().slice(0,10)).some(day => (days.get(day)?.length ?? 0) < count) || [...days.values()].some(group => group.some(row=>!row.complete))) &&
-        <p className="warning">* 部分資料缺漏，最低價只採用完整的來源紀錄。</p>}
+      {!spec.enabled && <p className="warning">排程已停用，票價不會自動更新。</p>}
+      {!today && <p className="warning">無法判定任務當地日期，暫不計算區間最低價。</p>}
+      {today && start < today && <p className="muted">已過出發日的紀錄僅供回顧，不計入區間最低價。</p>}
+      {stale > 0 && <p className="warning">{stale} 筆資料過期或時間異常，已排除於區間最低價。{spec.mode === "calendar" ? "日曆有效期為七天。" : `明細超過排程間隔（${spec.interval_minutes} 分鐘）即視為過期。`}</p>}
+      {!calendar.error && calendar.data && hasCoverageGap(days,start,end,count) &&
+        <p className="warning">* 部分日期或來源資料缺漏，最低價只採用有效且完整的來源紀錄。</p>}
     </section>
-    {!calendar.error && <History key={day+source} task={task} day={day} rows={days.get(day) ?? []} source={source} revision={revision}/>}
+    {!calendar.error && <History key={day+source} task={task} day={day} rows={rows.filter(row => row.departure_date === day)} source={source} revision={revision}/>}
   </>
 }

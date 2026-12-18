@@ -174,7 +174,19 @@ class MonitorService(Store):
             self.get_task(task_id, version=version)
         return rows
 
-    def prices(self, task_id, start, end, source, limit, offset, *, version=None):
+    def prices(
+        self,
+        task_id,
+        start,
+        end,
+        source,
+        limit,
+        offset,
+        *,
+        version=None,
+        observed_since=None,
+        trend=False,
+    ):
         spec = self.get_task(task_id, version=version)["spec"]
         rows = self.list_prices(
             task_id,
@@ -185,6 +197,9 @@ class MonitorService(Store):
             mode=spec["mode"],
             allowed_sources=spec["sources"],
             source=source,
+            audit=True,
+            observed_since=observed_since,
+            trend=trend,
             limit=limit,
             offset=offset,
         )

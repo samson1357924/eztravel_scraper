@@ -28,7 +28,13 @@
           "low_minor": {
             "anyOf": [
               {
+                "exclusiveMinimum": 0.0,
+                "maximum": 9007199254740991.0,
                 "type": "integer"
+              },
+              {
+                "pattern": "^[1-9][0-9]{15,18}$",
+                "type": "string"
               },
               {
                 "type": "null"
@@ -56,7 +62,13 @@
           "price_minor": {
             "anyOf": [
               {
+                "exclusiveMinimum": 0.0,
+                "maximum": 9007199254740991.0,
                 "type": "integer"
+              },
+              {
+                "pattern": "^[1-9][0-9]{15,18}$",
+                "type": "string"
               },
               {
                 "type": "null"
@@ -497,7 +509,13 @@
           "baseline_minor": {
             "anyOf": [
               {
+                "exclusiveMinimum": 0.0,
+                "maximum": 9007199254740991.0,
                 "type": "integer"
+              },
+              {
+                "pattern": "^[1-9][0-9]{15,18}$",
+                "type": "string"
               },
               {
                 "type": "null"
@@ -541,8 +559,18 @@
             "type": "string"
           },
           "price_minor": {
-            "title": "Price Minor",
-            "type": "integer"
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 9007199254740991.0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[1-9][0-9]{15,18}$",
+                "type": "string"
+              }
+            ],
+            "title": "Price Minor"
           },
           "reasons": {
             "items": {
@@ -766,6 +794,10 @@
       },
       "Price": {
         "properties": {
+          "comparison_eligible": {
+            "title": "Comparison Eligible",
+            "type": "boolean"
+          },
           "complete": {
             "title": "Complete",
             "type": "boolean"
@@ -808,7 +840,13 @@
           "price_minor": {
             "anyOf": [
               {
+                "exclusiveMinimum": 0.0,
+                "maximum": 9007199254740991.0,
                 "type": "integer"
+              },
+              {
+                "pattern": "^[1-9][0-9]{15,18}$",
+                "type": "string"
               },
               {
                 "type": "null"
@@ -818,6 +856,21 @@
           },
           "run_id": {
             "title": "Run Id",
+            "type": "string"
+          },
+          "run_status": {
+            "enum": [
+              "queued",
+              "running",
+              "succeeded",
+              "empty",
+              "partial",
+              "failed",
+              "cancelled",
+              "interrupted",
+              "config_error"
+            ],
+            "title": "Run Status",
             "type": "string"
           },
           "source": {
@@ -865,7 +918,9 @@
           "run_id",
           "status",
           "complete",
-          "price_minor"
+          "price_minor",
+          "run_status",
+          "comparison_eligible"
         ],
         "title": "Price",
         "type": "object"
@@ -4917,6 +4972,221 @@
         "summary": "Calendar Status"
       }
     },
+    "/api/v1/tasks/{id}/price-trend": {
+      "get": {
+        "operationId": "price_trend_api_v1_tasks__id__price_trend_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "title": "Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "departure_date",
+            "required": true,
+            "schema": {
+              "format": "date",
+              "title": "Departure Date",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "Ct",
+                    "EzTravel"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          },
+          {
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Price"
+                  },
+                  "title": "Response Price Trend Api V1 Tasks  Id  Price Trend Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "411": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Length Required"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Price Trend"
+      }
+    },
     "/api/v1/tasks/{id}/prices": {
       "get": {
         "operationId": "prices_api_v1_tasks__id__prices_get",
@@ -4962,6 +5232,23 @@
                 }
               ],
               "title": "End"
+            }
+          },
+          {
+            "in": "query",
+            "name": "observed_since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Observed Since"
             }
           },
           {
