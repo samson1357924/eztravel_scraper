@@ -204,7 +204,8 @@ def test_unknown_price_source_cannot_release_merged_summary_dedup(store):
     assert next_day["payload"]["summary_date"] != first["payload"]["summary_date"]
 
 
-def test_misdirected_event_key_does_not_suppress_unrelated_task(store):
+@pytest.mark.parametrize("damage", [None, "json", "utf8"])
+def test_misdirected_event_key_does_not_suppress_unrelated_task(store, damage):
     options = dict(notify_first=True, daily_summary=True, target_price_minor=500000)
     original, other = task(store, **options), task(store, **options)
     (first,) = collect(store, original, 2, 480000)
@@ -212,6 +213,8 @@ def test_misdirected_event_key_does_not_suppress_unrelated_task(store):
         conn.exec_driver_sql(
             "UPDATE notification_events SET task_id=? WHERE id=?", (other, first["id"])
         )
+    if damage:
+        damage_payload(store, first, damage)
     (later,) = collect(store, original, 3, 450000)
     assert "summary" not in later["payload"]["reasons"]
     (unrelated,) = collect(store, other, 3, 450000)

@@ -7,7 +7,7 @@ from decimal import Decimal
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import LargeBinary, literal_column, select
+from sqlalchemy import LargeBinary, func, literal_column, select
 from sqlalchemy.exc import OperationalError
 
 from domain_models import PriceObservation, SearchCriteria
@@ -29,6 +29,7 @@ from .observations import (
 from .schema import (
     deliveries,
     legacy_baselines,
+    monitor_tasks as tasks,
     notification_events as events,
     price_observations as prices,
     runs,
@@ -139,20 +140,19 @@ def _history(conn, run, criteria, spec, today):
     history = (
         event_query()
         .add_columns(runs.c.finished_at.cast(LargeBinary).label("finished_at"))
-        .where((e.task_id == task_id) | (runs.c.task_id == task_id))
+        # A run linked to an existing task owns the event even if its payload
+        # is unreadable. Use the event key only when that link is unavailable.
+        .outerjoin(tasks, tasks.c.id == runs.c.task_id)
+        .where(func.coalesce(tasks.c.id, e.task_id) == task_id)
         .order_by(literal_column("notification_events.rowid").desc())
     )
     task_key = task_id.encode()
     for raw in conn.execute(history).mappings():
-        # For history alone, a linked run and validated payload can establish
-        # ownership even when the event's redundant task key is unreadable.
-        # Never repair the stored row or relax dispatch/recovery checks.
-        owner = raw["run_task_id"]
-        if owner and raw["stored_task_id"] != owner:
-            raw = dict(raw, stored_task_id=owner)
+        # Only history can recover the redundant key. Dispatch and recovery
+        # must still reject the damaged stored event.
+        if raw["run_task_id"] == task_key and raw["stored_task_id"] != task_key:
+            raw = dict(raw, stored_task_id=task_key)
         event, _ = decode_event(raw)
-        if event["payload"] is not None and owner != task_key:
-            continue  # A damaged event key points at an unrelated task.
         payload = event["payload"]
         if payload is None:
             run_key = raw["stored_run_id"]
