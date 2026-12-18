@@ -1,0 +1,41 @@
+import { expect, it } from "vitest"
+import { renderToStaticMarkup } from "react-dom/server"
+import { DetailEstimate } from "./TaskEditor"
+import { RunStatus } from "./Runs"
+import type { Run } from "./api"
+
+it("flags both deadline and shared budget pressure for two sources over 62 days", () => {
+  const health = {daily_limit:800, daily_used:760, blocked:false}
+  const html = renderToStaticMarkup(<DetailEstimate pairs={124} interval={60} health={health}/>)
+  expect(html).toContain("每日約 2976 筆")
+  expect(html).toContain("剩餘 40 筆")
+  expect(html).toContain("300 秒約可查 100 筆")
+  expect(html).toContain("可能無法在一輪內查完")
+  expect(html).toContain("不會觸發「區間最低」提醒")
+})
+
+it("distinguishes loading health from unavailable ledger and respects blocked state", () => {
+  const loadingHtml = renderToStaticMarkup(<DetailEstimate pairs={10} interval={1440} health={undefined}/>)
+  expect(loadingHtml).not.toContain("warning")
+  expect(loadingHtml).not.toContain("額度未知")
+
+  const health = {daily_limit:800, daily_used:null, blocked:true}
+  const html = renderToStaticMarkup(<DetailEstimate pairs={100} interval={1440} health={health}/>)
+  expect(html).toContain("今日共享額度未知")
+  expect(html).toContain('class="warning"')
+  expect(html).toContain("暫停對外查詢")
+  expect(html).not.toContain("可能無法在一輪內查完")
+})
+
+it("handles NaN interval safely without rendering NaN", () => {
+  const html = renderToStaticMarkup(<DetailEstimate pairs={10} interval={Number.NaN} health={{daily_limit:800, daily_used:0, blocked:false}}/>)
+  expect(html).not.toContain("NaN")
+  expect(html).toContain("每日約 240 筆")
+})
+
+it("only shows unfinished detail pairs when a timeout interrupted collection", () => {
+  const run = {snapshot:{mode:"detail"}, status:"partial", error:"timeout", completed:30, planned:124} as Run
+  expect(renderToStaticMarkup(<RunStatus run={run}/>)).toContain("94 筆未完成")
+  expect(renderToStaticMarkup(<RunStatus run={{...run, completed:124}}/>)).not.toContain("輪替")
+  expect(renderToStaticMarkup(<RunStatus run={{...run, snapshot:{...run.snapshot, mode:"calendar"}}}/>)).not.toContain("輪替")
+})

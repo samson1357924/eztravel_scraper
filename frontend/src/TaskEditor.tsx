@@ -1,7 +1,7 @@
 import { type FormEvent, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
-import { api, type Task, type TaskListItem, type TaskSpec } from "./api"
+import { api, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { rules } from "./format"
 import { Modal, Feedback } from "./ui"
 
@@ -67,6 +67,33 @@ function Rules({ spec }: { spec?: TaskSpec }) {
   </fieldset>
 }
 
+export function DetailEstimate({pairs, interval, health}: {
+  pairs: number, interval: number, health?: Pick<Health, "daily_used" | "daily_limit" | "blocked">
+}) {
+  const mins = Number.isFinite(interval) ? Math.max(60, interval) : 60
+  const daily = pairs * Math.ceil(1440 / mins)
+  const remaining = health?.daily_used == null ? null : Math.max(0, health.daily_limit - health.daily_used)
+  const responseSeconds = 2
+  const spacingSeconds = 1
+  const capacity = Math.floor((300 + spacingSeconds) / (responseSeconds + spacingSeconds))
+  return <>
+    <p>未命中快取時，每輪最多 {pairs} 筆請求，每日約 {daily} 筆。
+      {health && <>
+        <span className={daily > health.daily_limit ? "warning" : ""}>全站每日上限 {health.daily_limit} 筆。</span>
+        <span className={remaining == null || pairs > remaining ? "warning" : ""}>
+          今日共享額度{remaining == null ? "未知" : `剩餘 ${remaining} 筆`}。
+        </span>
+      </>}
+      {health?.blocked && <span className="warning">目前暫停對外查詢。</span>}
+    </p>
+    <p className={pairs > capacity ? "warning" : ""}>
+      假設每筆回應 {responseSeconds} 秒、間隔 {spacingSeconds} 秒，300 秒約可查 {capacity} 筆。
+      {pairs > capacity && "此區間可能無法在一輪內查完，跨多輪輪替時不會觸發「區間最低」提醒。"}
+      同版本下輪依進度輪替日期與來源，不額外補跑。慢回應或額度不足時無法保證完整覆蓋。
+    </p>
+  </>
+}
+
 export default function TaskEditor({ task, close }: Props) {
   const spec = task?.spec
   const [remove, setRemove] = useState(false)
@@ -82,8 +109,6 @@ export default function TaskEditor({ task, close }: Props) {
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
   const valid = length >= 1 && length <= limit && (calendar || sources.length > 0)
-  const estimate = calendar ? 0 : length * sources.length
-  const daily = estimate * Math.ceil(1440 / Math.max(60, interval))
   const navigate = useNavigate()
   const client = useQueryClient()
   const save = useMutation({
@@ -157,10 +182,8 @@ export default function TaskEditor({ task, close }: Props) {
         <label>間隔（分鐘）<input required type="number" min="60" max="525600" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
         {!task && <label><input type="checkbox" name="enabled" defaultChecked/>啟用排程</label>}
         <div className="muted col-span-full">
-          最多 {limit} 天。{calendar ? "僅讀取已匯入的日曆，不發出查價請求。" : valid && <>
-            估計每次最多 {estimate} 筆請求，每日約 {daily} 筆。
-            {health && <span className={daily > health.daily_limit ? "warning" : ""}>全站每日上限 {health.daily_limit} 筆。</span>}
-          </>}
+          最多 {limit} 天。{calendar ? "僅讀取已匯入的日曆，不發出查價請求。" : valid &&
+            <DetailEstimate pairs={length * sources.length} interval={interval} health={health}/>}
         </div>
       </div>
       <details className="conditions" onInvalidCapture={event => { event.currentTarget.open = true }}>

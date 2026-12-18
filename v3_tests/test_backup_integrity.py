@@ -7,7 +7,9 @@ from backend import maintenance
 from backend.database import Database, migrate
 
 
-@pytest.mark.parametrize("revision", ["0001", "0002", "0003", "0004", "0005", "0006"])
+@pytest.mark.parametrize(
+    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007"]
+)
 def test_restore_then_upgrade(tmp_path, revision):
     source, copy = tmp_path / "source", tmp_path / "copy"
     migrate(source, revision)
@@ -121,3 +123,50 @@ def test_directory_sync_failure_reports_published_backup(tmp_path, monkeypatch):
         maintenance._validate_snapshot(db)
     with pytest.raises(FileExistsError):
         maintenance.backup_database(source, copy)
+
+
+def test_downgrade_0007_to_0006_and_reupgrade_preserves_observations(tmp_path):
+    from datetime import UTC, datetime, timedelta
+    from alembic import command
+    from alembic.config import Config
+    from backend.contracts import TaskSpec
+    from backend.database import MIGRATIONS
+    from backend.store import Store
+
+    db_path = tmp_path / "monitor.sqlite3"
+    migrate(db_path)
+    now = datetime(2027, 1, 1, tzinfo=UTC)
+    store = Store(db_path)
+    spec = TaskSpec(name="trip", origin="TPE", destination="KIX", rolling_days=2)
+    task_id = store.create_task(spec, now)["id"]
+    run_id = store.enqueue(task_id, now)["id"]
+    store.claim(now)
+    obs = store.record_price(run_id, now.date(), "Ct", now, "price", 12300)
+    store.finish(run_id, "partial", now + timedelta(seconds=10), completed=1, requests=1, error="timeout")
+    assert store.detail_cursor(task_id, 1) == 1
+    store.engine.dispose()
+
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with Database(db_path).engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0006")
+    with closing(sqlite3.connect(db_path)) as db:
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone() == ("0006",)
+        maintenance._validate_snapshot(db)
+        assert (
+            db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name='detail_progress'"
+            ).fetchone()
+            is None
+        )
+
+    migrate(db_path)
+    reopened = Store(db_path)
+    assert reopened.detail_cursor(task_id, 1) == 0
+    rows = reopened.list_prices(task_id, now.date(), now.date() + timedelta(days=1))
+    assert len(rows) == 1
+    assert rows[0]["id"] == obs["id"]
+    assert rows[0]["price_minor"] == 12300
+    with closing(sqlite3.connect(db_path)) as db:
+        maintenance._validate_snapshot(db)

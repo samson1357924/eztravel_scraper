@@ -129,6 +129,7 @@ class DetailProvider:
         self._ledger = request_ledger.ledger_path_for_state_file(self._state)
         self._cache = self._state.with_name(".scraper_state.json.detail")
         self._live = allow_live is True
+        self.deadline: float | None = None
         self._fd = None
 
     def __enter__(self):
@@ -175,6 +176,20 @@ class DetailProvider:
             self._stop = "provider"
             raise StopQuery(self._stop, self._attempted) from None
 
+    def _remaining(self):
+        if self.deadline is None:
+            return math.inf
+        return max(0.0, self.deadline - time.monotonic())
+
+    def _request_timeout(self):
+        # Requests applies the same limit separately to connect and read.
+        remaining = self._remaining()
+        if not remaining:
+            raise StopQuery("timeout", self._attempted)
+        # Count attempts only at the POST boundary, independently of the ledger.
+        self._attempted = 1
+        return min(scraper.API_TIMEOUT, remaining / 2)
+
     def _fetch(self, spec, day, source, now):
         _check_cooldown(_read(self._state))
         key = f"{spec.origin}>{spec.destination}|{day}|{source}"
@@ -186,6 +201,8 @@ class DetailProvider:
             <= now - datetime.fromisoformat(v["observed_at"])
             < CACHE_TTL
         }
+        if not self._remaining():
+            raise StopQuery("timeout")
         if key in entries:
             return _cache_hit(entries[key])
 
@@ -196,9 +213,16 @@ class DetailProvider:
         if remaining > MIN_DELAY_SECONDS:
             raise StopQuery("rate_limited")  # local clock rolled back
         if remaining > 0:
+            if remaining >= self._remaining():
+                raise StopQuery("timeout")
             time.sleep(remaining)
+        if not self._remaining():
+            raise StopQuery("timeout")
         _reserve_request(self._state)
         try:
+            # Establishing the guard can itself block on the state lock or fsync.
+            if not self._remaining():
+                raise StopQuery("timeout")
             request_ledger.record_attempt(
                 self._ledger, budget=request_ledger.DAILY_REQUEST_BUDGET
             )
@@ -212,25 +236,39 @@ class DetailProvider:
         except Exception:
             _finish_request(self._state)
             raise
-        self._attempted = 1
+        # Never refund a successful reservation, even if preparation times out.
         try:
+            if not self._remaining():
+                raise StopQuery("timeout")
             result = scraper.query_detail(
                 day,
                 source,
                 origin=spec.origin,
                 destination=spec.destination,
                 to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
+                get_timeout=self._request_timeout,
+                deadline=self.deadline,
             )
+        except StopQuery:
+            # The preflight callback stopped the request before POST.
+            _finish_request(self._state)
+            raise
         except scraper._RateLimitedError as exc:
             _save_cooldown(self._state, exc)
             raise StopQuery("rate_limited", 1) from None
 
-        row = _observation(result, now)
-        entries[key] = dict(row, observed_at=now.isoformat())
+        # Keep pacing durable even when a late response cannot supply a fare.
+        if result.deadline_timed_out or not self._remaining():
+            row = None
+        else:
+            row = _observation(result, now)
+            entries[key] = dict(row, observed_at=now.isoformat())
         state_util.atomic_write_json(
             self._cache,
             dict(last_response_at=time.time(), entries=entries),
             require_dir_sync=True,
         )
         _finish_request(self._state)
+        if row is None or not self._remaining():
+            raise StopQuery("timeout", self._attempted)
         return dict(row, requests=1)

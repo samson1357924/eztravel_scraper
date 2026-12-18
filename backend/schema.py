@@ -142,3 +142,15 @@ pending_evaluations = Table(
     metadata,
     Column("run_id", ForeignKey("runs.id"), primary_key=True),
 )
+
+detail_progress = Table(
+    "detail_progress",
+    metadata,
+    Column("task_id", ForeignKey("monitor_tasks.id"), primary_key=True),
+    Column("task_version", Integer, nullable=False),
+    Column("next_pair", Integer, nullable=False),
+    CheckConstraint(
+        "typeof(task_version) = 'integer' AND task_version > 0 AND typeof(next_pair) = 'integer' AND next_pair >= 0",
+        name="ck_detail_progress_bounds",
+    ),
+)
