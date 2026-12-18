@@ -39,10 +39,10 @@ Worker 建立票價通知或管理介面排入測試時，會綁定管道、收�
 
 評估時略過過期、來自未來或在任務時區已過出發日的觀測。歷史基準仍保留。每次傳送前重新檢查原始觀測與事件，兩者都必須未滿有效期。快取命中、重啟、重試及補送都不會延長期限。停用只停止後續排程，刪除也無法撤回已建立的投遞。已刪除任務不能申請人工補送。
 
-在「通知設定」核對各管道，或在私有資料目錄所在主機執行下列命令。第二行的 ID 取自 `deliveries[].id`，請先確認原收件設定仍正確，並核對收件端是否已收到通知。
+在「通知設定」核對各管道，或在私有資料目錄所在主機執行下列命令。`events` 預設回傳最新 50 筆事件，若要尋找更早的已用完重試紀錄，可加上 `--task-id <TASK_ID>`、`--limit <1..500>` 與 `--offset <N>`。第二行的 ID 取自 `deliveries[].id`，請先確認原收件設定仍正確，並核對收件端是否已收到通知。
 
 ```bash
-python -m backend.cli --data-dir /data events
+python -m backend.cli --data-dir /data events [--task-id "$TASK_ID"] [--limit 50] [--offset 0]
 python -m backend.cli --data-dir /data recover-delivery "$DELIVERY_ID" --confirm
 ```
 

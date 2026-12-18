@@ -561,3 +561,108 @@ def test_cli_recovery_requires_explicit_confirmation(data, exhausted_delivery, c
     assert result["recovered_at"] and result["status"] == "retry"
     assert "channel_revision" not in result
     assert main(args + ["--confirm"]) == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["eligible", "changed_channel", "already_recovered", "corrupt_channels"],
+)
+def test_deleted_task_recovery_returns_404_across_states(
+    client, data, exhausted_delivery, capsys, case
+):
+    from backend.cli import main
+    from backend.schema import deliveries, notification_events
+
+    store = client.app.state.monitor
+    url = API + f"/deliveries/{exhausted_delivery}/recover"
+    with store.engine.connect() as conn:
+        event_id = conn.execute(
+            deliveries.select().where(deliveries.c.id == exhausted_delivery)
+        ).mappings().one()["event_id"]
+        task_id = conn.execute(
+            notification_events.select().where(notification_events.c.id == event_id)
+        ).mappings().one()["task_id"]
+
+    if case == "changed_channel":
+        store.configure_channel("line", False, None)
+    elif case == "already_recovered":
+        client.post(url, json={"confirm": True}).raise_for_status()
+    elif case == "corrupt_channels":
+        store.channels.path.write_bytes(b"{")
+
+    client.delete(API + f"/tasks/{task_id}?version=1").raise_for_status()
+    error(client.post(url, json={"confirm": True}), 404)
+    assert main(["--data-dir", str(data), "recover-delivery", exhausted_delivery, "--confirm"]) == 1
+    assert "NotFound" in capsys.readouterr().err
+
+
+def test_missing_delivery_with_corrupt_channels_returns_404(client, data, capsys):
+    from backend.cli import main
+
+    client.app.state.monitor.channels.path.write_bytes(b"{")
+    error(client.post(API + "/deliveries/nonexistent/recover", json={"confirm": True}), 404)
+    assert main(["--data-dir", str(data), "recover-delivery", "nonexistent", "--confirm"]) == 1
+    assert "NotFound" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "corrupt_target",
+    ["snapshot", "payload", "legacy_null_reason"],
+)
+def test_corrupt_snapshot_payload_and_legacy_null_reason_return_409(
+    client, exhausted_delivery, corrupt_target
+):
+    from backend.schema import deliveries, notification_events
+
+    store = client.app.state.monitor
+    url = API + f"/deliveries/{exhausted_delivery}/recover"
+    with store.engine.connect() as conn:
+        event_id = conn.execute(
+            deliveries.select().where(deliveries.c.id == exhausted_delivery)
+        ).mappings().one()["event_id"]
+        run_id = conn.execute(
+            notification_events.select().where(notification_events.c.id == event_id)
+        ).mappings().one()["run_id"]
+    with store.write() as conn:
+        if corrupt_target == "snapshot":
+            conn.exec_driver_sql(
+                "UPDATE runs SET snapshot = '{' WHERE id = ?", (run_id,)
+            )
+        elif corrupt_target == "payload":
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET payload = '{' WHERE id = ?",
+                (event_id,),
+            )
+        else:
+            conn.execute(
+                deliveries.update()
+                .where(deliveries.c.id == exhausted_delivery)
+                .values(failure_reason=None)
+            )
+    error(client.post(url, json={"confirm": True}), 409)
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_corrupt_task_spec_recovery_behavior(client, exhausted_delivery, deleted):
+    from backend.schema import deliveries, notification_events
+
+    store = client.app.state.monitor
+    url = API + f"/deliveries/{exhausted_delivery}/recover"
+    with store.engine.connect() as conn:
+        event_id = conn.execute(
+            deliveries.select().where(deliveries.c.id == exhausted_delivery)
+        ).mappings().one()["event_id"]
+        task_id = conn.execute(
+            notification_events.select().where(notification_events.c.id == event_id)
+        ).mappings().one()["task_id"]
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET spec = '{', deleted = ? WHERE id = ?",
+            (1 if deleted else 0, task_id),
+        )
+    response = client.post(url, json={"confirm": True})
+    if deleted:
+        error(response, 404)
+    else:
+        response.raise_for_status()
+        assert response.json()["status"] == "retry"

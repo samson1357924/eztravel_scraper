@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { expect, test } from "@playwright/test";
+import type { AlertEvent } from "../src/api";
 
 function tick(baseURL: string) {
   execFileSync(
@@ -255,4 +256,159 @@ test("failed refreshes hide stale results and allow recovery", async ({ page, ba
   await expect(page.getByText("登入已過期，未儲存的變更已遺失，請重新登入。")).toBeVisible();
   await expect(page.getByLabel("任務名稱")).toHaveCount(0);
   await expect(page.getByLabel("管理密碼")).toHaveValue("");
+});
+
+test("delivery recovery modal confirms, retains errors across refetch, and polls retry state", async ({ page }) => {
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", { name: "登入", exact: true }).click();
+  await expect(page.getByRole("button", { name: "登出" })).toBeVisible();
+
+  let eventState: AlertEvent[] = [
+    {
+      id: "ev-1",
+      task_id: "task-1",
+      run_id: "run-1",
+      created_at: "2028-01-01T00:00:00Z",
+      dedupe_key: "k1",
+      rule: "target",
+      payload: {
+        task_id: "task-1",
+        origin: "TPE",
+        destination: "KIX",
+        source: "Ct",
+        mode: "detail",
+        departure_date: "2028-02-01",
+        observed_at: "2028-01-01T00:00:00Z",
+        verified: true,
+        currency: "TWD",
+        version: 1,
+        task_version: 1,
+        generation: 0,
+        price_minor: 450000,
+        baseline_minor: 500000,
+        reasons: ["target"],
+      },
+      deliveries: [
+        {
+          id: "d-line",
+          event_id: "ev-1",
+          channel: "line",
+          status: "failed",
+          attempts: 3,
+          failure_reason: "exhausted",
+          recovered_at: null,
+          next_attempt_at: null,
+          updated_at: "2028-01-01T00:06:00Z",
+        },
+        {
+          id: "d-tg",
+          event_id: "ev-1",
+          channel: "telegram",
+          status: "failed",
+          attempts: 3,
+          failure_reason: "exhausted",
+          recovered_at: null,
+          next_attempt_at: null,
+          updated_at: "2028-01-01T00:06:00Z",
+        },
+      ],
+    },
+  ];
+  let eventsCalls = 0;
+  await page.route("**/api/v1/events*", async (route) => {
+    eventsCalls++;
+    if (eventsCalls >= 4 && eventState[0].deliveries[1].status === "retry") {
+      eventState = [
+        {
+          ...eventState[0],
+          deliveries: [
+            eventState[0].deliveries[0],
+            {
+              ...eventState[0].deliveries[1],
+              status: "sent",
+              attempts: 4,
+              next_attempt_at: null,
+            },
+          ],
+        },
+      ];
+    }
+    await route.fulfill({ json: eventState });
+  });
+
+  let releasePending!: () => void;
+  let lineAttempts = 0;
+  await page.route("**/api/v1/deliveries/*/recover", async (route) => {
+    const url = route.request().url();
+    if (url.endsWith("/d-line/recover")) {
+      lineAttempts++;
+      if (lineAttempts === 1) {
+        await new Promise<void>((resolve) => {
+          releasePending = resolve;
+        });
+        await route.fulfill({ status: 404, json: {} });
+        return;
+      }
+      eventState = [
+        {
+          ...eventState[0],
+          deliveries: [
+            {
+              ...eventState[0].deliveries[0],
+              status: "retry",
+              recovered_at: "2028-01-01T00:07:00Z",
+              next_attempt_at: "2028-01-01T00:07:00Z",
+            },
+            eventState[0].deliveries[1],
+          ],
+        },
+      ];
+      await route.fulfill({ json: eventState[0].deliveries[0] });
+      return;
+    }
+    eventState = [
+      {
+        ...eventState[0],
+        deliveries: [
+          eventState[0].deliveries[0],
+          {
+            ...eventState[0].deliveries[1],
+            status: "retry",
+            failure_reason: null,
+            recovered_at: "2028-01-01T00:07:00Z",
+            next_attempt_at: "2028-01-01T00:08:00Z",
+          },
+        ],
+      },
+    ];
+    await route.fulfill({ status: 409, json: {} });
+  });
+
+  await page.getByRole("link", { name: "通知設定" }).click();
+  await page.getByRole("button", { name: "補送一次 LINE" }).click();
+  await expect(page.getByRole("dialog")).toContainText("收件人可能收到重複訊息");
+  await page.getByRole("button", { name: "取消", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(lineAttempts).toBe(0);
+
+  await page.getByRole("button", { name: "補送一次 LINE" }).click();
+  const confirmBtn = page.getByRole("button", { name: "確認補送", exact: true });
+  await confirmBtn.click();
+  await expect(confirmBtn).toBeDisabled();
+  releasePending();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByText("找不到這筆投遞或所屬任務已刪除，無法補送。")).toBeVisible();
+
+  await page.getByRole("button", { name: "補送一次 Telegram" }).click();
+  await page.getByRole("button", { name: "確認補送", exact: true }).click();
+  await expect(page.getByRole("button", { name: "補送一次 Telegram" })).toHaveCount(0);
+  await expect(
+    page.getByText("無法補送，請確認通知尚未過期、尚未補送且原收件設定仍啟用並未變更。"),
+  ).toBeVisible();
+  await expect(page.getByText("Telegram\u2003已送達")).toBeVisible({ timeout: 10000 });
+
+  await page.getByRole("button", { name: "補送一次 LINE" }).click();
+  await page.getByRole("button", { name: "確認補送", exact: true }).click();
+  await expect(page.getByText("找不到這筆投遞或所屬任務已刪除，無法補送。")).toHaveCount(0);
 });

@@ -417,14 +417,35 @@ def deliver_due(
         try:
             payload = json.loads(row["payload"])
             spec = TaskSpec.model_validate_json(row["snapshot"])
+            text = format_alert(payload)
+        except (ValueError, TypeError, KeyError, RecursionError):
+            results.append(
+                store.record_delivery(row["id"], "failed", now, failure_reason=None)
+            )
+            if heartbeat:
+                heartbeat()
+            continue
 
-            def fresh():
-                current = clock() if clock else now
-                return spec.alert_fresh(payload, current, created_at=row["created_at"])
+        def fresh(payload=payload, spec=spec, created_at=row["created_at"]):
+            if clock:
+                try:
+                    current = clock()
+                except Exception as exc:
+                    raise ConfigUnavailable("clock unavailable") from exc
+                if (
+                    not isinstance(current, datetime)
+                    or current.tzinfo is None
+                    or current.utcoffset() is None
+                ):
+                    raise ConfigUnavailable("clock unavailable")
+            else:
+                current = now
+            return spec.alert_fresh(payload, current, created_at=created_at)
 
+        try:
             if not fresh():
                 raise AlertExpired
-            args = (row["channel"], format_alert(payload))
+            args = (row["channel"], text)
             if isinstance(sender, Channels):
                 sent = (
                     sender.send_bound(
@@ -435,7 +456,15 @@ def deliver_due(
             else:
                 sent = sender(*args) is True
         except ConfigUnavailable:
-            store.defer_delivery(row["id"], now, now + _RETRIES[0])
+            current = now
+            if clock:
+                try:
+                    current = max(now, clock())
+                except Exception:
+                    current = now
+            store.defer_delivery(row["id"], current, current + _RETRIES[0])
+            if heartbeat:
+                heartbeat()
             continue
         except (RecipientChanged, AlertExpired) as exc:
             sent = False

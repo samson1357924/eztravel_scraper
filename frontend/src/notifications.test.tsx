@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router-dom"
 import { EventRow } from "./Notifications"
-import type { AlertEvent } from "./api"
+import { ApiError, type AlertEvent } from "./api"
 
 describe("notification history", () => {
   it("renders the historical event's own mode, verification and summary", () => {
@@ -41,7 +41,37 @@ it("only offers recovery for exhausted deliveries without a previous recovery", 
   expect(html).toContain("通知已過期")
   expect(html).toContain("收件設定已變更")
   expect(html).toContain("已申請補送")
-  expect(html.match(/補送一次/g)).toHaveLength(1)
+  expect(html).toContain('type="button"')
+  expect(html).toContain('aria-label="補送一次 Telegram"')
+  expect(html.match(/補送一次/g)).toHaveLength(2)
   expect(render("failed", true)).not.toContain("補送一次")
   expect(render("sent")).not.toContain("所有管道均投遞失敗")
+})
+
+it("handles null failure_reason, retry with recovered_at, and retained recovery errors", () => {
+  const event = {
+    task_id: "task",
+    created_at: "2028-01-01T00:00:00Z",
+    payload: {
+      origin: "TPE", destination: "KIX", departure_date: "2028-02-01", source: "Ct", mode: "detail",
+      verified: true, observed_at: "2027-12-31T00:00:00Z", task_version: 1, price_minor: 100000, reasons: ["target"],
+    },
+    deliveries: [
+      { id: "legacy", channel: "email", status: "failed", failure_reason: null, recovered_at: null },
+      { id: "retrying", channel: "line", status: "retry", failure_reason: null,
+        recovered_at: "2028-01-01T00:00:00Z", next_attempt_at: "2028-01-01T00:01:00Z" },
+    ],
+  } as unknown as AlertEvent
+  const html = renderToStaticMarkup(<QueryClientProvider client={new QueryClient()}>
+    <MemoryRouter><EventRow
+      event={event}
+      recoveryErrors={{ retrying: new ApiError(409, "無法補送，請確認通知尚未過期、尚未補送且原收件設定仍啟用並未變更。") }}
+    /></MemoryRouter>
+  </QueryClientProvider>)
+  expect(html).not.toContain("補送一次")
+  expect(html).not.toContain("已用完重試次數")
+  expect(html).toContain("等待重試")
+  expect(html).toContain("已申請補送")
+  expect(html).toContain("下次重試")
+  expect(html).toContain("無法補送，請確認通知尚未過期")
 })

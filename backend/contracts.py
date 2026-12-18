@@ -109,17 +109,33 @@ class TaskSpec(BaseModel):
 
     def alert_fresh(self, row, now, *, created_at=None):
         """Both the original observation and its event must still be current."""
-        if now.astimezone(ZoneInfo(self.timezone)).date() > date.fromisoformat(
-            row["departure_date"]
+        if (
+            not isinstance(now, datetime)
+            or now.tzinfo is None
+            or now.utcoffset() is None
+        ):
+            raise ValueError("now must be timezone-aware")
+        try:
+            departure = date.fromisoformat(row["departure_date"])
+            observed = datetime.fromisoformat(row["observed_at"])
+            created = (
+                datetime.fromisoformat(created_at) if created_at is not None else None
+            )
+        except (KeyError, TypeError, ValueError):
+            return False
+        if observed.tzinfo is None or observed.utcoffset() is None:
+            return False
+        if created is not None and (
+            created.tzinfo is None or created.utcoffset() is None
         ):
             return False
+        if now.astimezone(ZoneInfo(self.timezone)).date() > departure:
+            return False
         ttl = timedelta(minutes=self.alert_ttl_minutes)
-        observed = datetime.fromisoformat(row["observed_at"])
         if not timedelta(0) <= now - observed < ttl:
             return False
-        if created_at is None:
+        if created is None:
             return True
-        created = datetime.fromisoformat(created_at)
         return observed <= created and timedelta(0) <= now - created < ttl
 
     def dates(self, now: datetime) -> tuple[date, date]:

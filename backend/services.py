@@ -75,7 +75,7 @@ class MonitorService(Store):
         try:
             revisions = self.channels.enabled_revisions(warnings=True)
         except (ConfigUnavailable, OSError, ValueError, RecursionError):
-            raise Conflict("cannot verify recipients") from None
+            revisions = None
         return self.recover_delivery(delivery_id, datetime.now(UTC), revisions)
 
     def calendar(self, task_id, start, end, *, version=None):

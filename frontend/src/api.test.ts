@@ -87,3 +87,15 @@ test("confirms one delivery and explains recovery conflicts", async () => {
     expect.objectContaining({ method: "POST", body: '{"confirm":true}' }),
   );
 });
+
+test("explains missing or deleted-task recovery 404s distinctly", async () => {
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 404 }));
+  await expect(api.recoverDelivery("a/b")).rejects.toMatchObject({
+    status: 404,
+    message: "找不到這筆投遞或所屬任務已刪除，無法補送。",
+  });
+  await expect(api.task("missing")).rejects.toMatchObject({
+    status: 404,
+    message: "找不到這筆資料",
+  });
+});

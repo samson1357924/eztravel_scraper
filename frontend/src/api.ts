@@ -60,7 +60,9 @@ async function request<T>(
     const fallback: Record<number, string> = {
       401: "請確認管理密碼",
       403: "請重新登入",
-      404: "找不到這筆資料",
+      404: path.endsWith("/recover")
+        ? "找不到這筆投遞或所屬任務已刪除，無法補送。"
+        : "找不到這筆資料",
       409: path.endsWith("/recover")
         ? "無法補送，請確認通知尚未過期、尚未補送且原收件設定仍啟用並未變更。"
         : "任務已更新或仍在執行，請重新整理",

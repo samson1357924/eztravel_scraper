@@ -138,7 +138,7 @@ class CalendarRow(Price):
 
 
 class DeliveryRecovery(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
     confirm: Literal[True]
 
     @field_validator("confirm", mode="before")
