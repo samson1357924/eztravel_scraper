@@ -25,6 +25,10 @@ it("keeps polling while empty and speeds up when a new pending notification arri
   expect(eventPollInterval([])).toBe(15000)
   const event = { deliveries: [{ status: "pending" }] } as unknown as AlertEvent
   expect(eventPollInterval([event])).toBe(3000)
+  const retry = { deliveries: [{ status: "retry" }] } as unknown as AlertEvent
+  const terminal = { deliveries: [{ status: "sent" }, { status: "failed" }] } as unknown as AlertEvent
+  expect(eventPollInterval([retry])).toBe(3000)
+  expect(eventPollInterval([terminal])).toBe(15000)
 })
 
 it("only offers recovery for exhausted deliveries without a previous recovery", () => {
@@ -65,6 +69,7 @@ it("handles null failure_reason, retry with recovered_at, and retained recovery 
       verified: true, observed_at: "2027-12-31T00:00:00Z", task_version: 1, price_minor: 100000, reasons: ["target"],
     },
     deliveries: [
+      { id: "broken-id", channel: null, status: "failed", failure_reason: null },
       { id: "legacy", channel: "email", status: "failed", failure_reason: null, recovered_at: null },
       { id: "retrying", channel: "line", status: "retry", failure_reason: null,
         recovered_at: "2028-01-01T00:00:00Z", next_attempt_at: "2028-01-01T00:01:00Z" },
@@ -77,6 +82,8 @@ it("handles null failure_reason, retry with recovered_at, and retained recovery 
     /></MemoryRouter>
   </QueryClientProvider>)
   expect(html).not.toContain("補送一次")
+  expect(html).toContain("投遞資料無效")
+  expect(html).toContain("broken-id")
   expect(html).not.toContain("已用完重試次數")
   expect(html).toContain("等待重試")
   expect(html).toContain("已申請補送")

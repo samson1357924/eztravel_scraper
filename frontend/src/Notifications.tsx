@@ -69,6 +69,10 @@ const failureReasons = {
   exhausted: "已用完重試次數",
 }
 
+function deliveryChannel({channel}: Delivery) {
+  return channel ? channelNames[channel] : "投遞資料無效"
+}
+
 function RecoverDelivery({
   delivery,
   onStart,
@@ -96,18 +100,18 @@ function RecoverDelivery({
   return <>
     <button
       type="button"
-      aria-label={`補送一次 ${channelNames[delivery.channel]}`}
+      aria-label={`補送一次 ${deliveryChannel(delivery)}`}
       disabled={recovery.isPending || recovery.isSuccess}
       onClick={() => setConfirming(true)}
     >
       {recovery.isSuccess ? "已排入補送" : "補送一次"}
     </button>
     {confirming && <Modal
-      title={`補送 ${channelNames[delivery.channel]} 通知`}
+      title={`補送 ${deliveryChannel(delivery)} 通知`}
       compact
       close={() => { if (!recovery.isPending) setConfirming(false) }}
     >
-      <p>確認 {channelNames[delivery.channel]} 原收件設定未變更，並補送一次？僅限有效通知才能排入。</p>
+      <p>確認 {deliveryChannel(delivery)} 原收件設定未變更，並補送一次？僅限有效通知才能排入。</p>
       <p className="muted mt-2">若先前外部服務已收件但本機未記錄成功，收件人可能收到重複訊息。</p>
       <div className="actions">
         <button type="button" disabled={recovery.isPending} onClick={() => setConfirming(false)}>取消</button>
@@ -153,7 +157,7 @@ export function EventRow({
     <div>
       {!deliveries.length && <span className="muted">無傳送紀錄</span>}
       {deliveries.map(delivery => <p key={delivery.id}>
-        投遞 ID {delivery.id} · {channelNames[delivery.channel]} · {status[delivery.status]}
+        投遞 ID {delivery.id} · {deliveryChannel(delivery)} · {status[delivery.status]}
       </p>)}
     </div>
   </li>
@@ -170,11 +174,11 @@ export function EventRow({
       {!deliveries.length && <span className="muted">無傳送紀錄</span>}
       {deliveries.length > 0 && deliveries.every(d => d.status === "failed") && <p className="warning">所有管道均投遞失敗</p>}
       {deliveries.map(delivery => <div key={delivery.id}>
-        <p className={delivery.status === "failed" ? "warning" : ""}>{channelNames[delivery.channel]}&emsp;{status[delivery.status]}</p>
+        <p className={delivery.status === "failed" ? "warning" : ""}>{deliveryChannel(delivery)}&emsp;{status[delivery.status]}</p>
         {delivery.status === "failed" && !delivery.failure_reason && <p className="muted">投遞 ID {delivery.id}</p>}
         {delivery.failure_reason && <p className="warning">{failureReasons[delivery.failure_reason]}</p>}
         {delivery.recovered_at && <p className="muted">已申請補送 {stamp(delivery.recovered_at, true)}</p>}
-        {delivery.status === "failed" && delivery.failure_reason === "exhausted" && !delivery.recovered_at &&
+        {delivery.channel && delivery.status === "failed" && delivery.failure_reason === "exhausted" && !delivery.recovered_at &&
           <RecoverDelivery
             delivery={delivery}
             onStart={() => setRecoveryError(delivery.id, null)}

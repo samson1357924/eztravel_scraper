@@ -446,12 +446,13 @@ test("delivery recovery modal confirms, retains errors across refetch, and polls
     await route.fulfill({ status: 409, json: {} });
   });
 
+  await page.clock.install();
   await page.getByRole("link", { name: "通知設定" }).click();
   await expect(page.getByText("尚無通知紀錄")).toBeVisible();
   showEvents = true;
-  await expect(page.getByRole("button", { name: "補送一次 LINE" })).toBeVisible({
-    timeout: 22000,
-  });
+  await page.clock.fastForward(15000);
+  await expect(page.getByRole("button", { name: "補送一次 LINE" })).toBeVisible();
+  await page.clock.resume();
   await page.getByRole("button", { name: "補送一次 LINE" }).click();
   await expect(page.getByRole("dialog")).toContainText("收件人可能收到重複訊息");
   await page.getByRole("button", { name: "取消", exact: true }).click();

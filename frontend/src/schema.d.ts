@@ -498,11 +498,8 @@ export interface components {
         Delivery: {
             /** Attempts */
             attempts: number;
-            /**
-             * Channel
-             * @enum {string}
-             */
-            channel: "line" | "telegram" | "email";
+            /** Channel */
+            channel: ("line" | "telegram" | "email") | null;
             /** Event Id */
             event_id: string;
             /** Failure Reason */
@@ -518,11 +515,8 @@ export interface components {
              * @enum {string}
              */
             status: "pending" | "sent" | "failed" | "retry";
-            /**
-             * Updated At
-             * Format: date-time
-             */
-            updated_at: string;
+            /** Updated At */
+            updated_at: string | null;
         };
         /** DeliveryRecovery */
         DeliveryRecovery: {

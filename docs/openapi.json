@@ -322,13 +322,20 @@
             "type": "integer"
           },
           "channel": {
-            "enum": [
-              "line",
-              "telegram",
-              "email"
+            "anyOf": [
+              {
+                "enum": [
+                  "line",
+                  "telegram",
+                  "email"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
             ],
-            "title": "Channel",
-            "type": "string"
+            "title": "Channel"
           },
           "event_id": {
             "title": "Event Id",
@@ -389,9 +396,16 @@
             "type": "string"
           },
           "updated_at": {
-            "format": "date-time",
-            "title": "Updated At",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
           }
         },
         "required": [

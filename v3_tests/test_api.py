@@ -755,3 +755,22 @@ def test_invalid_event_preserves_delivery_summary_and_page(client, exhausted_del
     assert lookup[good["id"]]["payload"]["price_minor"] == 210000
     assert client.get(events + "?limit=1&offset=1").json() == page[1:]
     error(client.post(API + f"/deliveries/{exhausted_delivery}/recover", json={"confirm": True}), 409)
+
+
+def test_invalid_delivery_metadata_is_not_recoverable(client, exhausted_delivery):
+    store = client.app.state.monitor
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE deliveries SET channel=CAST(X'FF' AS TEXT) WHERE id=?",
+            (exhausted_delivery,),
+        )
+    (event,) = client.get(API + "/events").json()
+    assert event["payload"]["price_minor"] == 123400
+    (delivery,) = event["deliveries"]
+    assert delivery["id"] == exhausted_delivery
+    assert delivery["channel"] is None and delivery["failure_reason"] is None
+    assert "channel_revision" not in delivery
+    error(
+        client.post(API + f"/deliveries/{exhausted_delivery}/recover", json={"confirm": True}),
+        409,
+    )

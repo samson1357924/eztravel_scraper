@@ -7,12 +7,12 @@ import json
 import re
 from uuid import uuid4
 
-from sqlalchemy import LargeBinary, select
+from sqlalchemy import LargeBinary, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .alert_payload import parse_alert_payload, validate_delivery
 from .contracts import TaskSpec
-from .database import Conflict, Database, NotFound, _get, _page, utc
+from .database import Conflict, Database, NotFound, _get, _page, normalized_due, utc
 from .history import history_query
 from .schema import (
     deliveries,
@@ -61,7 +61,83 @@ def _bound(value):
     )
 
 
-_PUBLIC_DELIVERY = [col for col in deliveries.c if col.name != "channel_revision"]
+# Never let SQLite decode untrusted TEXT while fetching an entire batch.
+_DELIVERY_ROWID = literal_column("deliveries.rowid")
+DELIVERY_COLUMNS = (
+    _DELIVERY_ROWID.label("delivery_rowid"),
+    func.typeof(deliveries.c.id).label("id_type"),
+    *(column.cast(LargeBinary).label(column.name) for column in deliveries.c),
+)
+
+
+def delivery_due_time():
+    # Normalize before LIMIT, preserving microseconds across legacy offsets.
+    # An unreadable slot sorts first so it can be retired without provider I/O.
+    slot = deliveries.c.next_attempt_at.cast(LargeBinary)
+    return func.coalesce(func.normalized_due(slot), "")
+
+
+def _identifier(raw):
+    return raw.decode("ascii") if raw and re.fullmatch(rb"[0-9a-f]{32}", raw) else None
+
+
+def _attempts(raw):
+    return int(raw) if raw and re.fullmatch(rb"[0-9]{1,18}", raw) else None
+
+
+def decode_delivery(raw):
+    row = {
+        col.name: raw[col.name].decode("utf-8") if raw[col.name] is not None else None
+        for col in deliveries.c
+    }
+    row["attempts"] = _attempts(raw["attempts"])
+    if (
+        row["attempts"] is None
+        or raw["id_type"] != "text"
+        or not _identifier(raw["id"])
+        or not _identifier(raw["event_id"])
+        or row["channel"] not in CHANNELS
+        or row["status"] not in ("pending", "retry", "sent", "failed")
+        or row["failure_reason"]
+        not in (None, "expired", "recipient_changed", "exhausted")
+    ):
+        raise ValueError("invalid delivery")
+    for field in ("updated_at", "next_attempt_at", "recovered_at"):
+        if row[field] is not None:
+            utc(datetime.fromisoformat(row[field]))
+    if row["status"] in ("pending", "retry") and row["next_attempt_at"] is None:
+        raise ValueError("missing retry time")
+    return row
+
+
+def _public_delivery(raw):
+    try:
+        row = decode_delivery(raw)
+    except (ValueError, OverflowError):
+        # A damaged ID cannot be used for recovery or interpolated into logs.
+        status = raw["status"]
+        return dict(
+            id=_identifier(raw["id"]) or f"invalid-{raw['delivery_rowid']}",
+            event_id=_identifier(raw["event_id"]) or "invalid",
+            channel=None,
+            status=status.decode()
+            if status in (b"sent", b"pending", b"retry")
+            else "failed",
+            attempts=_attempts(raw["attempts"]) or 0,
+            failure_reason=None,
+            recovered_at=None,
+            next_attempt_at=None,
+            updated_at=None,
+        )
+    row.pop("channel_revision")
+    return row
+
+
+def _delivery_row(conn, condition):
+    raw = conn.execute(select(*DELIVERY_COLUMNS).where(condition)).mappings().first()
+    if not raw:
+        raise NotFound("resource not found")
+    return raw
 
 
 class Observations(Database):
@@ -383,26 +459,27 @@ class Observations(Database):
                     event["payload"] = None
             if page and include_deliveries:
                 # Paginate events first, then read their deliveries in one snapshot.
-                grouped = {event["id"]: [] for event in page}
+                event_ids = [event["id"] for event in page]
+                grouped = {key.encode("utf-8"): [] for key in event_ids}
                 rows = (
-                    select(*_PUBLIC_DELIVERY)
-                    .where(deliveries.c.event_id.in_(list(grouped)))
+                    select(*DELIVERY_COLUMNS)
+                    .where(deliveries.c.event_id.in_(event_ids))
                     .order_by(deliveries.c.channel)
                 )
                 for row in conn.execute(rows).mappings():
-                    grouped[row["event_id"]].append(dict(row))
+                    grouped[row["event_id"]].append(_public_delivery(row))
                 for event in page:
-                    event["deliveries"] = grouped[event["id"]]
+                    event["deliveries"] = grouped[event["id"].encode("utf-8")]
             return page
 
     def list_deliveries(self, event_id):
         query = (
-            select(*_PUBLIC_DELIVERY)
+            select(*DELIVERY_COLUMNS)
             .where(deliveries.c.event_id == event_id)
             .order_by(deliveries.c.channel)
         )
         with self.engine.connect() as conn:
-            return [dict(row) for row in conn.execute(query).mappings()]
+            return [_public_delivery(row) for row in conn.execute(query).mappings()]
 
     def defer_delivery(self, delivery_id, now, retry_at):
         """Back off before any provider attempt, preserving the original status."""
@@ -416,7 +493,7 @@ class Observations(Database):
                 .where(
                     d.id == delivery_id,
                     d.status.in_(("pending", "retry")),
-                    d.next_attempt_at <= stamp,
+                    delivery_due_time() <= stamp,
                 )
                 .values(next_attempt_at=retry, updated_at=stamp)
             )
@@ -425,7 +502,11 @@ class Observations(Database):
         """Reserve a single extra attempt. The worker rechecks binding before I/O."""
         stamp = utc(now)
         with self.write() as conn:
-            row = _get(conn, deliveries, delivery_id)
+            raw = _delivery_row(conn, deliveries.c.id == delivery_id)
+            try:
+                row = decode_delivery(raw)
+            except (ValueError, OverflowError):
+                raise Conflict("delivery cannot be recovered") from None
             event = (
                 conn.execute(
                     select(
@@ -497,9 +578,34 @@ class Observations(Database):
                     failure_reason=None,
                 )
             )
-            result = _get(conn, deliveries, delivery_id)
-            result.pop("channel_revision")
-            return result
+            return _public_delivery(_delivery_row(conn, deliveries.c.id == delivery_id))
+
+    def fail_invalid_delivery(self, raw, now):
+        """Retire only the corrupt row we read, even when its ID is not UTF-8."""
+        condition = _DELIVERY_ROWID == raw["delivery_rowid"]
+        with self.write() as conn:
+            current = (
+                conn.execute(select(*DELIVERY_COLUMNS).where(condition))
+                .mappings()
+                .first()
+            )
+            if (
+                not current
+                or current["status"] not in (b"pending", b"retry")
+                or any(current[key] != raw[key] for key in current)
+            ):
+                return None  # Deleted or changed since the batch was read.
+            conn.execute(
+                deliveries.update()
+                .where(condition)
+                .values(
+                    status="failed",
+                    failure_reason=None,
+                    next_attempt_at=None,
+                    updated_at=utc(now),
+                )
+            )
+            return _public_delivery(_delivery_row(conn, condition))
 
     def record_delivery(
         self, delivery_id, status, now, *, retry_at=None, failure_reason=None
@@ -520,11 +626,14 @@ class Observations(Database):
         if retry and retry <= stamp:
             raise ValueError("retry must be in the future")
         with self.write() as conn:
-            row = _get(conn, deliveries, delivery_id)
+            row = _delivery_row(conn, deliveries.c.id == delivery_id)
+            attempts = _attempts(row["attempts"])
+            due = normalized_due(row["next_attempt_at"])
             if (
-                row["status"] not in ("pending", "retry")
-                or row["next_attempt_at"] is None
-                or row["next_attempt_at"] > stamp
+                attempts is None
+                or row["status"] not in (b"pending", b"retry")
+                or due is None
+                or due > stamp
             ):
                 raise Conflict("delivery is not due")
             conn.execute(
@@ -533,12 +642,10 @@ class Observations(Database):
                 .values(
                     status=status,
                     failure_reason=failure_reason,
-                    attempts=row["attempts"]
+                    attempts=attempts
                     + int(status != "failed" or failure_reason == "exhausted"),
                     updated_at=stamp,
                     next_attempt_at=retry,
                 )
             )
-            result = dict(_get(conn, deliveries, delivery_id))
-            result.pop("channel_revision")
-            return result
+            return _public_delivery(_delivery_row(conn, deliveries.c.id == delivery_id))

@@ -116,6 +116,7 @@ class Database:
 
 
 def _foreign_keys(connection, _record):
+    connection.create_function("normalized_due", 1, normalized_due, deterministic=True)
     connection.execute("PRAGMA foreign_keys=ON")
     connection.execute("PRAGMA synchronous=FULL")
 

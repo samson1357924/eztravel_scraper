@@ -4,7 +4,6 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-import logging
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -19,7 +18,7 @@ from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChange
 from .contracts import TaskSpec
 from .database import utc
 from .history import RUN_SEQUENCE, stable_observation
-from .observations import CHANNELS
+from .observations import CHANNELS, DELIVERY_COLUMNS, decode_delivery, delivery_due_time
 from .schema import (
     deliveries,
     legacy_baselines,
@@ -384,7 +383,15 @@ class DeliveryReadError(Exception):
 
 
 def deliver_due(
-    store, now, sender, limit=50, *, clock=None, heartbeat=None, pending_result=None
+    store,
+    now,
+    sender,
+    limit=50,
+    *,
+    clock=None,
+    heartbeat=None,
+    pending_result=None,
+    on_invalid=None,
 ):
     """One bounded batch from the single worker. Never hold a DB lock over I/O."""
     if type(limit) is not int or not 1 <= limit <= 500:
@@ -394,20 +401,24 @@ def deliver_due(
     if isinstance(owner, Channels):
         sender = owner
     d = deliveries.c
+    due_time = delivery_due_time()
     query = (
         select(
-            deliveries,
+            *DELIVERY_COLUMNS,
             events.c.payload.cast(LargeBinary).label("payload"),
             events.c.created_at.cast(LargeBinary).label("created_at"),
             runs.c.snapshot.cast(LargeBinary).label("snapshot"),
-            runs.c.task_id,
-            runs.c.task_version,
-            events.c.task_id.label("event_task_id"),
+            runs.c.task_id.cast(LargeBinary).label("task_id"),
+            runs.c.task_version.cast(LargeBinary).label("task_version"),
+            events.c.task_id.cast(LargeBinary).label("event_task_id"),
         )
-        .join(events, d.event_id == events.c.id)
-        .join(runs, runs.c.id == events.c.run_id)
-        .where(d.status.in_(("pending", "retry")), d.next_attempt_at <= utc(now))
-        .order_by(d.next_attempt_at, d.id)
+        .outerjoin(events, d.event_id == events.c.id)
+        .outerjoin(runs, runs.c.id == events.c.run_id)
+        .where(
+            d.status.in_(("pending", "retry")),
+            due_time <= utc(now),
+        )
+        .order_by(due_time, d.id)
         .limit(limit)
     )
     try:
@@ -416,24 +427,38 @@ def deliver_due(
     except (OSError, sqlite3.OperationalError, OperationalError) as exc:
         raise DeliveryReadError from exc
     results = []
-    for row in due:
+    for raw in due:
         reason = None
         try:
             # Decode inside the per-delivery guard, even for invalid SQLite TEXT.
-            created_at = row["created_at"].decode("utf-8")
-            payload = parse_alert_payload(row["payload"])
-            if payload["task_id"] != row["event_task_id"]:
+            row = decode_delivery(raw)
+            created_at = raw["created_at"].decode("utf-8")
+            payload = parse_alert_payload(raw["payload"])
+            if payload["task_id"] != raw["event_task_id"].decode("utf-8"):
                 raise ValueError("event task mismatch")
-            spec = validate_delivery(payload, row)
+            spec = validate_delivery(
+                payload,
+                {
+                    "task_id": raw["task_id"].decode("utf-8"),
+                    "task_version": int(raw["task_version"]),
+                    "snapshot": raw["snapshot"],
+                },
+            )
             spec.alert_times(payload, created_at)
             text = format_alert(payload)
-        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
-            logging.getLogger(__name__).warning(
-                "alert_invalid_data delivery_id=%s", row["id"]
-            )
-            results.append(
-                store.record_delivery(row["id"], "failed", now, failure_reason=None)
-            )
+        except (
+            ValueError,
+            TypeError,
+            KeyError,
+            AttributeError,
+            RecursionError,
+            OverflowError,
+        ):
+            result = store.fail_invalid_delivery(raw, now)
+            if result is not None:
+                results.append(result)
+                if on_invalid:
+                    on_invalid(result["id"])
             if heartbeat:
                 heartbeat()
             continue

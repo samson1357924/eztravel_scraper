@@ -1396,7 +1396,7 @@ def test_corrupt_payload_non_string_origin_fails_without_raising(store):
 
 
 @pytest.mark.parametrize("field", ["departure_date", "observed_at", "created_at"])
-def test_invalid_alert_time_is_diagnosed_without_leaking_data(store, caplog, field):
+def test_invalid_alert_time_is_diagnosed_without_leaking_data(store, field):
     key = task(store, notify_first=True, target_price_minor=500000)
     (event,) = collect(store, key, 0, 400000)
     value = "private-invalid-date" if field == "departure_date" else "2027-01-01T00:00:00"
@@ -1411,21 +1411,32 @@ def test_invalid_alert_time_is_diagnosed_without_leaking_data(store, caplog, fie
                 "UPDATE notification_events SET payload=? WHERE id=?",
                 (json.dumps({**event["payload"], field: value}), event["id"]),
             )
-    (row,) = deliver_due(store, NOW, lambda *a: pytest.fail("invalid alert sent"))
+    invalid = []
+    (row,) = deliver_due(
+        store, NOW, lambda *a: pytest.fail("invalid alert sent"), on_invalid=invalid.append
+    )
     assert (row["status"], row["failure_reason"], row["attempts"]) == ("failed", None, 0)
-    assert f"alert_invalid_data delivery_id={row['id']}" in caplog.text
-    assert value not in caplog.text
+    assert invalid == [row["id"]]
 
 
-def test_invalid_utf8_does_not_block_next_delivery(store):
+@pytest.mark.parametrize(
+    ("table", "column"),
+    [
+        ("notification_events", "payload"),
+        ("notification_events", "created_at"),
+        ("runs", "snapshot"),
+    ],
+)
+def test_invalid_utf8_does_not_block_next_delivery(store, table, column):
     bad = task(store, notify_first=True, target_price_minor=500000)
     good = task(store, notify_first=True, target_price_minor=500000)
     (event,) = collect(store, bad, 0, 400000)
     collect(store, good, 1, 400000)
     with store.write() as conn:
+        key = event["id"] if table == "notification_events" else event["run_id"]
         conn.exec_driver_sql(
-            "UPDATE notification_events SET payload=CAST(X'FF' AS TEXT) WHERE id=?",
-            (event["id"],),
+            f"UPDATE {table} SET {column}=CAST(X'FF' AS TEXT) WHERE id=?",
+            (key,),
         )
     failed, sent = deliver_due(store, NOW + HOUR, lambda *args: True)
     assert (failed["status"], failed["attempts"]) == ("failed", 0)
@@ -1488,3 +1499,30 @@ def test_summary_delivery_keeps_exact_sqlite_integer_amount(store):
     assert result["status"] == "sent"
     assert "每日摘要" in messages[0]
     assert "TWD 92,233,720,368,547,758.07" in messages[0]
+
+
+def test_worker_logs_invalid_delivery_only_after_commit(store, tmp_path, capsys, monkeypatch):
+    from unittest.mock import Mock
+    from backend.worker import Worker
+
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000)
+    (delivery,) = store.list_deliveries(event["id"])
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE notification_events SET payload='private-invalid'")
+    worker = Worker(tmp_path, now=lambda: NOW, channels=Mock())
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: [])
+    monkeypatch.setattr(worker.store, "unfinished_evaluations", lambda **kw: [])
+    with monkeypatch.context() as patch:
+        patch.setattr(worker.store, "fail_invalid_delivery", Mock(side_effect=OSError()))
+        worker.tick()
+    assert "alert_invalid_data" not in capsys.readouterr().err
+    assert store.list_deliveries(event["id"])[0]["status"] == "pending"
+    worker.tick()
+    lines = capsys.readouterr().err
+    assert "private-invalid" not in lines
+    events = [json.loads(line) for line in lines.splitlines()]
+    (invalid,) = [row for row in events if row["event"] == "alert_invalid_data"]
+    assert invalid["delivery_id"] == delivery["id"]
+    assert store.list_deliveries(event["id"])[0]["status"] == "failed"
+    worker.channels.send.assert_not_called()
