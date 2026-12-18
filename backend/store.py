@@ -1,13 +1,13 @@
 """Persistent API queue and independent single-host worker repository."""
 
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import logging
 import os
 import stat
 from uuid import uuid4
 
-from sqlalchemy import case, func, literal_column, select
+from sqlalchemy import LargeBinary, case, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
@@ -59,6 +59,8 @@ def _enqueue(conn, task, now, trigger, spec):
     )
     if old:
         return dict(old)
+    if spec.expired(now):
+        raise Conflict("all departures have expired")
     start, end = spec.dates(now)
     key = uuid4().hex
     conn.execute(
@@ -119,9 +121,11 @@ def _editable_task(conn, task_id, version):
     # Replacing a corrupt legacy specification must not decode its old JSON.
     task = (
         conn.execute(
-            select(tasks.c.version, tasks.c.next_run_at).where(
-                tasks.c.id == task_id, ~tasks.c.deleted
-            )
+            select(
+                tasks.c.version,
+                tasks.c.next_run_at,
+                tasks.c.spec.cast(LargeBinary).label("raw_spec"),
+            ).where(tasks.c.id == task_id, ~tasks.c.deleted)
         )
         .mappings()
         .first()
@@ -131,6 +135,39 @@ def _editable_task(conn, task_id, version):
     if type(version) is not int or version != task["version"]:
         raise Conflict("stale task version")
     return task
+
+
+def _next_interval(spec, now):
+    # Intervals measure elapsed time even across daylight-saving transitions.
+    due = now.astimezone(UTC) + timedelta(minutes=spec.interval_minutes)
+    return None if spec.expired(due) else utc(due)
+
+
+def _updated_schedule(task, spec, now):
+    if not spec.enabled or spec.expired(now):
+        return None
+    try:
+        previous = TaskSpec.model_validate_json(task["raw_spec"])
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return utc(now)  # A repaired task starts a new schedule.
+    due = task["next_run_at"]
+    if not previous.enabled or previous.expired(now):
+        return utc(now)
+    if (
+        due is None
+        and previous.end_date
+        and (
+            spec.end_date is None
+            or spec.end_date > previous.end_date
+            or spec.timezone != previous.timezone
+        )
+    ):
+        return utc(now)
+    if previous.interval_minutes != spec.interval_minutes:
+        return _next_interval(spec, now)
+    if due is not None and spec.expired(datetime.fromisoformat(due)):
+        return None
+    return due
 
 
 class Store(Observations):
@@ -145,7 +182,9 @@ class Store(Observations):
                     spec=spec.model_dump(mode="json"),
                     created_at=stamp,
                     updated_at=stamp,
-                    next_run_at=stamp if spec.enabled else None,
+                    next_run_at=stamp
+                    if spec.enabled and not spec.expired(now)
+                    else None,
                 )
             )
             return _get(conn, tasks, key)
@@ -176,7 +215,6 @@ class Store(Observations):
         with self.write() as conn:
             task = _editable_task(conn, task_id, version)
             spec = TaskSpec.model_validate(spec)
-            due = task["next_run_at"] or utc(now)
             conn.execute(
                 tasks.update()
                 .where(tasks.c.id == task_id)
@@ -184,7 +222,7 @@ class Store(Observations):
                     version=version + 1,
                     updated_at=utc(now),
                     spec=spec.model_dump(mode="json"),
-                    next_run_at=due if spec.enabled else None,
+                    next_run_at=_updated_schedule(task, spec, now),
                 )
             )
             return _get(conn, tasks, task_id)
@@ -236,10 +274,8 @@ class Store(Observations):
                 try:
                     task = _get(conn, tasks, key)
                     spec = TaskSpec.model_validate(task["spec"])
-                    if spec.enabled:
-                        next_run_at = utc(
-                            now + timedelta(minutes=spec.interval_minutes)
-                        )
+                    if spec.enabled and not spec.expired(now):
+                        next_run_at = _next_interval(spec, now)
                         result.append(_enqueue(conn, task, now, "scheduled", spec))
                 except (ValueError, TypeError, RecursionError, OverflowError):
                     logging.getLogger(__name__).warning(

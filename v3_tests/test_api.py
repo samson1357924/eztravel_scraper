@@ -666,3 +666,16 @@ def test_corrupt_task_spec_recovery_behavior(client, exhausted_delivery, deleted
     else:
         response.raise_for_status()
         assert response.json()["status"] == "retry"
+
+
+def test_expired_task_keeps_history_access_but_rejects_new_run(client):
+    spec = dict(name="expired", origin="TPE", destination="KIX",
+                start_date="2000-01-01", end_date="2000-01-02")
+    task = client.post(API + "/tasks", json=spec).json()
+    assert task["next_run_at"] is None
+    base = API + "/tasks/" + task["id"]
+    error(client.post(base + "/runs"), 409)
+    assert client.get(base + "/prices").json() == []
+    updated = client.put(base, json={"spec": SPEC, "version": task["version"]}).json()
+    assert updated["next_run_at"]
+    assert client.post(base + "/runs").json()["status"] == "queued"

@@ -49,6 +49,7 @@
 !frontend/src/styles.css
 !frontend/src/api.ts
 !frontend/src/format.ts
+!frontend/src/schedule.ts
 !frontend/src/prices-data.ts
 !frontend/src/schema.d.ts
 !frontend/src/App.tsx

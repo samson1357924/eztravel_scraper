@@ -17,9 +17,22 @@ python -m backend.worker --data-dir monitor-data
 
 以 `python -m backend.cli --data-dir monitor-data` 接以下子命令管理任務。
 
-- `enqueue TASK_ID` 手動入隊，已有排隊或執行中的工作會沿用其 ID。停用排程仍可手動入隊。
+- `enqueue TASK_ID` 手動入隊，已有排隊或執行中的工作會沿用其 ID。停用排程仍可手動入隊。固定日期已全部過期時只能沿用既有工作，請先編輯日期再新增工作。
 - `cancel RUN_ID` 取消排隊或請求執行中的工作在下一個安全位置停止。
 - `add --legacy config.py` 用 AST 讀取字面量，不執行設定檔。只映射城市、日期、來源、頻率及門檻，台幣元轉為分。請先確認沒有動態計算或執行期修改。任務間隔至少 60 分鐘。通知憑證須另設。
+
+## 預覽舊版任務
+
+先在受保護的終端預覽，不會開啟資料庫、查價或傳送通知。預覽會列出航線、出發日及規則，請勿公開。請特別核對來源、門檻與是否允許首次通知。
+
+```sh
+python -m backend.cli --data-dir monitor-data add --legacy /private/config.py --dry-run --no-notify-first
+```
+
+- `spec` 是即將提交的設定。舊版日期會轉為固定日期，不會每日向後滾動。預設使用 Asia/Taipei，`expired=true` 表示出發日已全部過去。請先修改日期，若要滾動區間可另建 JSON 任務。
+- 舊版按同日最低價判斷門檻，V3 分開評估每一個出發日與來源，可能收到多則通知。省略選項或使用 `--no-notify-first` 時，第一筆有效票價只建立基準。若希望第一筆不高於門檻就能提醒，請改用 `--notify-first` 重新預覽。沒有設定門檻時，兩種選項都只記錄價格。提醒仍受時效、去重及管道設定限制。
+- 先停止重複的舊排程。確認資料未變後，保留所選通知旗標並移除 `--dry-run` 才會建立任務。每次提交都重新讀檔並新增一筆任務，預設啟用排程。明細查價須先取得許可並在 Worker 設定 `EZTRAVEL_ALLOW_LIVE=1`。
+- 只接受 `add --legacy` 搭配上述選項。使用 `add --json` 時請直接指定 `notify_first`。舊版通知憑證與歷史基準不隨任務轉入。若要沿用已送達紀錄，請在啟動 Worker 前核對[單一來源限制與匯入方式](maintenance.md#匯入舊版通知基線)。
 
 ## 查看通知與測試投遞
 

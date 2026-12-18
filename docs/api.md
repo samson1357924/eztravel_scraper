@@ -59,7 +59,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 | POST /tasks | 直接送出 TaskSpec。固定日期使用 start_date 和 end_date，滾動日期使用 rolling_days。明細最多 62 天，日曆最多 366 天。間隔至少 60 分鐘。 |
 | PUT /tasks/{id} | 以 `{"spec":{…},"version":1}` 取代完整設定。停用時將 spec.enabled 設為 false。已入隊的工作沿用原本的設定快照。 |
 | DELETE /tasks/{id}?version=1 | 以目前版本刪除任務。若仍在排隊或執行，須先取消並等待結束。歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。 |
-| POST /tasks/{id}/runs | 手動入隊。若同一任務正在排隊或執行，回傳現有工作。停用排程也可手動入隊。 |
+| POST /tasks/{id}/runs | 手動入隊。若同一任務正在排隊或執行，回傳現有工作。停用排程也可手動入隊。若沒有既有工作且任務時區的最後出發日已過，回傳 409，請先修改日期。 |
 | GET /runs、GET /runs/{id} | 清單可帶 task_id。單筆含狀態、completed、planned、requests 及錯誤代碼。 |
 | POST /runs/{id}/cancel | 取消排隊或要求執行中的工作在安全位置停止。請輪詢狀態確認結果。 |
 | GET /tasks/{id}/calendar | 必填 start、end，含首尾最多 366 天。依目前航線、模式與來源列出各日最新觀測。low_minor 只採計可比較的完整觀測。 |

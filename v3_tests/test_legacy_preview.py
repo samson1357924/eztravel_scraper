@@ -1,0 +1,109 @@
+"""Legacy settings remain inert, and the user controls first-hit notifications."""
+
+from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
+import json
+from unittest.mock import Mock
+
+import pytest
+
+from backend.cli import main
+from backend.store import Store, migrate
+from backend.worker import Worker
+
+
+@pytest.fixture
+def legacy(tmp_path, monkeypatch):
+    config = tmp_path / "config.py"
+    config.write_text(
+        "FROM_CITY='TPE'\nTO_CITY='NRT'\nSTART_DATE='2030-03-04'\nEND_DATE='2030-03-04'\n"
+        "RESOURCE_TYPES=['Ct']\nSCHEDULE_INTERVAL_MINUTES=120\nTARGET_PRICE=4000.25\n"
+        "LINE_CHANNEL_ACCESS_TOKEN='do-not-copy'\nraise RuntimeError('do-not-execute')\n"
+    )
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return datetime(2030, 3, 1, tzinfo=tz)
+
+    monkeypatch.setattr("backend.cli.datetime", Clock)
+    return ["--data-dir", str(tmp_path), "add", "--legacy", str(config)]
+
+
+def test_dry_run_offline_and_sanitized(legacy, tmp_path, capsys):
+    assert main(legacy + ["--dry-run"]) == 0
+    captured = capsys.readouterr()
+    assert "do-not" not in captured.out + captured.err
+    preview = json.loads(captured.out)
+    assert preview["dry_run"] and not preview["expired"]
+    spec = preview["spec"]
+    assert spec["sources"] == ["Ct"] and spec["mode"] == "detail"
+    assert spec["interval_minutes"] == 120 and spec["rolling_days"] is None
+    assert spec["target_price_minor"] == 400025 and not spec["notify_first"]
+    assert "EZTRAVEL_ALLOW_LIVE" in captured.out
+    assert "首筆" in captured.out
+    assert not (tmp_path / "monitor.sqlite3").exists()
+    (tmp_path / "config.py").write_text("FROM_CITY='do-not-leak'\n")
+    assert main(legacy + ["--dry-run"]) == 1
+    captured = capsys.readouterr()
+    assert "do-not" not in captured.err and not captured.out
+
+
+@pytest.mark.parametrize(
+    "flags,first",
+    [([], False), (["--no-notify-first"], False), (["--notify-first"], True)],
+)
+def test_real_worker_uses_previewed_first_hit_policy(
+    tmp_path, legacy, capsys, flags, first
+):
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    assert main(legacy + flags + ["--dry-run"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert not Store(path).list_tasks()
+    assert main(legacy + flags) == 0
+    created = json.loads(capsys.readouterr().out)
+    assert created["spec"] == preview["spec"]
+    assert created["spec"]["notify_first"] is first
+    channels = Mock()
+    channels.enabled.return_value = ["line"]
+    channels.send.return_value = True
+    price = 400025
+    provider = Mock()
+    provider.fetch.side_effect = lambda spec, day, source, now: dict(
+        observed_at=now,
+        status="price",
+        price_minor=price,
+        complete=True,
+        verified=False,
+        requests=0,
+    )
+    now = datetime(2030, 3, 1, tzinfo=UTC)
+    worker = Worker(
+        tmp_path,
+        now=lambda: now,
+        channels=channels,
+        provider_factory=lambda *args, **kwargs: nullcontext(provider),
+    )
+    assert worker.tick()["status"] == "succeeded"
+    assert channels.send.call_count == int(first)
+    assert len(worker.store.list_events()) == int(first)
+    if first:
+        assert worker.store.list_events()[0]["rule"] == "first,target"
+    price -= 1
+    now += timedelta(hours=2)
+    assert worker.tick()["status"] == "succeeded"
+    assert channels.send.call_count == int(first) + 1
+    assert worker.store.list_events()[0]["rule"] == "target"
+
+
+def test_legacy_options_cannot_change_json_task(tmp_path, legacy):
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    file = tmp_path / "task.json"
+    file.write_text(
+        json.dumps(dict(name="trip", origin="TPE", destination="NRT", rolling_days=1))
+    )
+    for option in ("--dry-run", "--notify-first", "--no-notify-first"):
+        assert main(legacy[:3] + ["--json", str(file), option]) == 1
+    assert not Store(path).list_tasks()

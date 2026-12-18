@@ -26,10 +26,10 @@ export function firstDay(spec: TaskSpec) {
   return taskToday(spec.timezone)
 }
 
-export function taskToday(timezone: string) {
+export function taskToday(timezone: string, at = new Date()) {
   // The server may know timezone names that the browser's Intl does not.
   try {
-    return new Intl.DateTimeFormat("sv-SE", {timeZone: timezone}).format(new Date())
+    return new Intl.DateTimeFormat("sv-SE", {timeZone: timezone}).format(at)
   } catch (error) {
     if (error instanceof RangeError) return null
     throw error
