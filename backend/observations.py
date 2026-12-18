@@ -192,6 +192,10 @@ def _delivery_row(conn, condition):
     return raw
 
 
+class UnreadableIntent(Conflict):
+    """A damaged prior notification still reserves its deduplication key."""
+
+
 class Observations(Database):
     def detail_cursor(self, task_id, version):
         with self.engine.connect() as conn:
@@ -410,7 +414,7 @@ class Observations(Database):
                 )
             key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
             old = (
-                conn.execute(select(events).where(events.c.dedupe_key == key))
+                conn.execute(_event_query().where(events.c.dedupe_key == key))
                 .mappings()
                 .first()
             )
@@ -424,13 +428,18 @@ class Observations(Database):
                 task_version=run["task_version"],
             )
             if old:
-                existing_channels = dict(
-                    conn.execute(
-                        select(
-                            deliveries.c.channel, deliveries.c.channel_revision
-                        ).where(deliveries.c.event_id == old["id"])
-                    ).all()
-                )
+                old, snapshot = decode_event(old)
+                if snapshot is None or old["created_at"] is None:
+                    raise UnreadableIntent("existing event cannot be verified")
+                try:
+                    existing_channels = {}
+                    for raw in conn.execute(
+                        select(*DELIVERY_COLUMNS).where(deliveries.c.event_id == old["id"])
+                    ).mappings():
+                        delivery = decode_delivery(raw)
+                        existing_channels[delivery["channel"]] = delivery["channel_revision"]
+                except (ValueError, OverflowError):
+                    raise UnreadableIntent("existing delivery cannot be verified") from None
                 if old["payload"] != payload or existing_channels != {
                     ch: revisions.get(ch) for ch in channels
                 }:

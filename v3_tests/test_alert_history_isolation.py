@@ -1,0 +1,93 @@
+"""Damaged alert history must not stall subsequent evaluation or duplicate intent."""
+
+from unittest.mock import Mock
+
+import pytest
+
+from backend.store import Store, migrate
+from backend.worker import Worker
+from v3_tests.test_alerts import DAY, HOUR, NOW, collect, task
+
+
+@pytest.fixture
+def store(tmp_path):
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    return Store(path)
+
+
+def damage_payload(store, event, damage):
+    with store.write() as conn:
+        expression = "CAST(X'FF' AS TEXT)" if damage == "utf8" else "'broken-json'"
+        conn.exec_driver_sql(
+            f"UPDATE notification_events SET payload={expression} WHERE id=?",
+            (event["id"],),
+        )
+
+
+@pytest.mark.parametrize("damage", ["json", "utf8"])
+def test_damaged_history_preserves_dedup_and_allows_later_lower_price(store, damage):
+    key = task(store, notify_first=True, target_price_minor=500000, history_low=True)
+    (first,) = collect(store, key, 0, 480000)
+    damage_payload(store, first, damage)
+    assert not collect(store, key, 1, 480000)
+    (lower,) = collect(store, key, 2, 450000)
+    assert lower["payload"]["price_minor"] == 450000
+    assert len(store.list_events(key)) == 2
+
+
+@pytest.mark.parametrize("damage", ["json", "utf8"])
+def test_damaged_summary_does_not_duplicate_same_day_or_block_next_day(store, damage):
+    key = task(store, notify_first=True, daily_summary=True)
+    (first,) = collect(store, key, 0, 480000)
+    assert "summary" in first["payload"]["reasons"]
+    damage_payload(store, first, damage)
+    assert not collect(store, key, 1, 480000)
+    (next_day,) = collect(store, key, 26, 480000)
+    assert next_day["payload"]["summary_date"] != first["payload"]["summary_date"]
+    assert "summary" in next_day["payload"]["reasons"]
+
+
+def test_worker_removes_evaluated_run_after_damaged_history(store, tmp_path):
+    key = task(store, notify_first=True, target_price_minor=500000, history_low=True)
+    (first,) = collect(store, key, 0, 480000)
+    # Remove the first completed evaluation so the later run is at the head.
+    store.evaluation_complete(first["run_id"])
+    damage_payload(store, first, "utf8")
+    now = NOW + HOUR
+    run = store.enqueue(key, now)["id"]
+    store.claim(now)
+    store.record_price(run, DAY, "EzTravel", now, "price", 450000, complete=True)
+    store.finish(run, "partial", now, completed=1)
+    worker = Worker(tmp_path, now=lambda: now, channels=Mock())
+    worker.store = store
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(run)
+    assert run not in store.unfinished_evaluations(task_id=key)
+    assert any(e["run_id"] == run for e in store.list_events(key))
+
+
+def test_damaged_merged_summary_keeps_original_day_and_source(store):
+    from backend.contracts import TaskSpec
+
+    key = task(store, notify_first=True, daily_summary=True, target_price_minor=500000)
+    (first,) = collect(store, key, 2, 480000)  # Midnight in Taipei.
+    assert first["payload"]["summary_date"] == "2027-01-02"
+    damage_payload(store, first, "json")
+    spec = store.get_task(key)["spec"]
+    spec["timezone"] = "UTC"
+    store.update_task(key, TaskSpec(**spec), 1, NOW + 10 * HOUR)
+    (lower,) = collect(store, key, 11, 450000)
+    assert "summary" not in lower["payload"]["reasons"]
+    (other,) = collect(store, key, 12, 460000, source="Ct")
+    assert "summary" in other["payload"]["reasons"]
+
+
+def test_replay_does_not_replace_unreadable_intent(store):
+    from backend.alerts import evaluate_run
+
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (first,) = collect(store, key, 0, 480000)
+    damage_payload(store, first, "utf8")
+    assert evaluate_run(store, first["run_id"], NOW, ["line"]) == []
+    assert [event["id"] for event in store.list_events(key)] == [first["id"]]

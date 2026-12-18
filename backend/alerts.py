@@ -7,20 +7,22 @@ from decimal import Decimal
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import literal_column, select
+from sqlalchemy import LargeBinary, literal_column, select
 from sqlalchemy.exc import OperationalError
 
 from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
+from .alert_payload import parse_alert_payload
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
-from .database import utc
+from .database import normalized_due, utc
 from .history import RUN_SEQUENCE, stable_observation
 from .observations import (
     CHANNELS,
     DELIVERY_COLUMNS,
     EVENT_COLUMNS,
+    UnreadableIntent,
     decode_delivery,
     decode_event,
     delivery_due_time,
@@ -66,6 +68,7 @@ class _Series:
     alert: dict | None = None
     legacy: int | None = None
     seen: set[int] = field(default_factory=set)
+    uncertain: set[int] = field(default_factory=set)
 
     def accepts(self, row):
         stamp = row["observed_at"]
@@ -86,37 +89,74 @@ class _Series:
             self.peak = max(self.peak, obs.amount_minor)
 
 
+def _possible_summary_sources(conn, run_key, finished, snapshot, today, sources):
+    """A merged summary may use a price key. Reconstruct its local day and sources."""
+    try:
+        original = TaskSpec.model_validate_json(snapshot)
+        stamp = datetime.fromisoformat(normalized_due(finished))
+        day = stamp.astimezone(ZoneInfo(original.timezone)).date()
+        if day.isoformat() != today:
+            return set()
+        run_id = run_key.decode("utf-8")
+    except (TypeError, ValueError, AttributeError, OverflowError, RecursionError):
+        return set(sources)  # No reliable way to rule out a prior summary.
+    p = prices.c
+    candidates = conn.scalars(
+        select(p.source.cast(LargeBinary)).where(
+            p.run_id == run_id, p.complete, p.status == "price"
+        ).distinct()
+    )
+    known = {source.encode(): source for source in original.sources}
+    return {known[key] for key in candidates if key in known} or set(original.sources)
+
+
 def _history(conn, run, criteria, spec, today):
     """Only the low, latest and post-alert high are needed per series."""
     task_id = run["task_id"]
     start, end = criteria.start_date.isoformat(), criteria.end_date.isoformat()
     series = defaultdict(_Series)
     e = events.c
-    summarized = (
-        set(
-            conn.scalars(
-                select(e.payload["source"].as_string()).where(
-                    e.task_id == task_id, e.payload["summary_date"].as_string() == today
-                )
-            )
+    summarized = set()
+    damaged_runs = set()
+    # JSON extraction in SQLite aborts the whole query on malformed history.
+    # Stream bytes and retain the original event keys, including failed sends.
+    history = (
+        select(
+            e.payload.cast(LargeBinary),
+            e.run_id.cast(LargeBinary),
+            e.rule.cast(LargeBinary),
+            runs.c.finished_at.cast(LargeBinary),
+            runs.c.snapshot.cast(LargeBinary),
         )
-        if spec.daily_summary
-        else set()
-    )
-    payloads = (
-        select(e.payload)
-        .where(
-            e.task_id == task_id,
-            e.rule != "summary",
-            e.payload["departure_date"].as_string().between(start, end),
-            e.payload["mode"].as_string() == spec.mode,
-            e.payload["currency"].as_string() == "TWD",
-            e.payload["origin"].as_string() == spec.origin,
-            e.payload["destination"].as_string() == spec.destination,
-        )
+        .outerjoin(runs, e.run_id == runs.c.id)
+        .where(e.task_id == task_id)
         .order_by(literal_column("notification_events.rowid").desc())
     )
-    for payload in conn.scalars(payloads):
+    for raw, run_key, rule, finished, snapshot in conn.execute(history):
+        try:
+            payload = parse_alert_payload(raw)
+            if payload["task_id"] != task_id:
+                raise ValueError("event task mismatch")
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            if rule != b"summary":
+                damaged_runs.add(run_key)
+            if spec.daily_summary and (not rule or b"summary" in rule):
+                summarized.update(
+                    _possible_summary_sources(
+                        conn, run_key, finished, snapshot, today, spec.sources
+                    )
+                )
+            continue
+        if payload.get("summary_date") == today:
+            summarized.add(payload["source"])
+        if (
+            payload["reasons"] == ["summary"]
+            or not start <= payload["departure_date"] <= end
+            or payload["mode"] != spec.mode
+            or payload["origin"] != spec.origin
+            or payload["destination"] != spec.destination
+        ):
+            continue
         state = series[payload["source"], payload["departure_date"]]
         if state.alert is None:
             state.alert = payload
@@ -159,6 +199,16 @@ def _history(conn, run, criteria, spec, today):
     )
     for row in conn.execute(query).mappings():
         state = series[row["source"], row["departure_date"]]
+        if row["status"] == "price" and row["run_id"].encode() in damaged_runs:
+            # Any complete price in this run might have been sent. Do not
+            # re-arm it, but allow a genuinely lower price after cooldown.
+            state.uncertain.add(row["price_minor"])
+            if not state.alert or row["observed_at"] > state.alert["observed_at"]:
+                state.alert = {
+                    "generation": state.alert["generation"] if state.alert else 0,
+                    "observed_at": row["observed_at"],
+                    "price_minor": row["price_minor"],
+                }
         if state.watermark is not None and row["observed_at"] <= state.watermark:
             continue
         state.watermark = row["observed_at"]
@@ -185,6 +235,8 @@ def _match(spec, rule, current, state, is_lowest):
     alert = state.alert
     generation = alert["generation"] if alert else 0
     skip = (set(), None, generation)
+    if current.amount_minor in state.uncertain:
+        return skip
     if not state.last and not spec.notify_first:
         return skip
     if alert and is_in_cooldown(
@@ -301,16 +353,21 @@ def evaluate_run(store, run_id, now, channels):
             ):
                 reasons.add("summary")
             if reasons:
-                event = store.queue_event(
-                    row["id"],
-                    reasons,
-                    channels,
-                    now,
-                    baseline_minor=baseline,
-                    generation=generation,
-                    summary_date=today if "summary" in reasons else None,
-                    summary_count=len(valid) if "summary" in reasons else None,
-                )
+                try:
+                    event = store.queue_event(
+                        row["id"],
+                        reasons,
+                        channels,
+                        now,
+                        baseline_minor=baseline,
+                        generation=generation,
+                        summary_date=today if "summary" in reasons else None,
+                        summary_count=len(valid) if "summary" in reasons else None,
+                    )
+                except UnreadableIntent:
+                    # The unique key is still reserved even if the original
+                    # observation was pruned or this run is being replayed.
+                    continue
                 if event["run_id"] == run_id:
                     queued.append(event)
     return queued
