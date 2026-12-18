@@ -194,3 +194,29 @@ def test_transient_heartbeat_failure_does_not_abort_collection(tmp_path, monkeyp
     result = worker.run_one(worker.store.claim(NOW))
     assert result["status"] == "succeeded"
     assert result["requests"] == result["completed"] == 1
+
+
+@pytest.mark.parametrize("rolling", [False, True])
+def test_queued_window_elapsed_without_provider_or_failure(tmp_path, rolling, capsys):
+    directory = tmp_path / "private"
+    migrate(directory / "monitor.sqlite3")
+    midnight = NOW.replace(hour=16)  # Next day in Taipei.
+    worker = Worker(
+        directory,
+        provider_factory=lambda *a, **kw: pytest.fail("expired run queried provider"),
+        channels=Channels(),
+        now=lambda: midnight,
+    )
+    window = (
+        {"rolling_days": 1}
+        if rolling
+        else {"start_date": NOW.date(), "end_date": NOW.date()}
+    )
+    spec = TaskSpec(name="trip", origin="TPE", destination="NRT", **window)
+    task = worker.store.create_task(spec, NOW)
+    worker.store.enqueue(task["id"], NOW)
+    result = worker.run_one(worker.store.claim(midnight))
+    assert result["status"] == "cancelled"
+    assert result["error"] is None
+    assert result["planned"] == result["completed"] == result["requests"] == 0
+    assert "run_window_expired" in capsys.readouterr().err
