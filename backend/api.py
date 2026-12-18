@@ -21,6 +21,7 @@ from starlette.exceptions import HTTPException
 from . import dto
 from .auth import Auth, AuthError, validate_bind
 from .contracts import TaskSpec, iso_date
+from .store import ScheduleConflict
 from .services import ChannelTestCooldown, Conflict, MonitorService, NotFound
 
 PREFIX = "/api/v1"
@@ -266,7 +267,17 @@ def create_app(
 
     @routes.put("/tasks/{id}", response_model=dto.Task)
     def update_task(id: str, body: dto.TaskUpdate, service: Service):
-        return service.update_task(id, body.spec, body.version, datetime.now(UTC))
+        options = {}
+        if "expected_next_run_at" in body.model_fields_set:
+            options["expected_next_run_at"] = body.expected_next_run_at
+        try:
+            return service.update_task(
+                id, body.spec, body.version, datetime.now(UTC), **options
+            )
+        except ScheduleConflict:
+            return _error(
+                409, "schedule_conflict", "排程已變更，請重新確認下次執行時間。"
+            )
 
     @routes.delete("/tasks/{id}")
     def delete_task(
@@ -277,7 +288,14 @@ def create_app(
 
     @routes.post("/tasks/{id}/runs", response_model=dto.Run)
     def enqueue(id: str, service: Service, version: Version = None):
-        return service.enqueue(id, datetime.now(UTC), version=version)
+        try:
+            return service.enqueue(id, datetime.now(UTC), version=version)
+        except Conflict:
+            return _error(
+                409,
+                "conflict",
+                "任務版本已變更、仍在執行，或出發日皆已過期，請重新整理並確認日期。",
+            )
 
     @routes.post("/runs/{id}/cancel", response_model=dto.Run)
     def cancel(id: str, service: Service):
@@ -361,7 +379,9 @@ def create_app(
         try:
             return service.request_recovery(id)
         except Conflict:
-            return _error(409, "conflict", "目前無法補送，請核對投遞狀態、時效與收件設定。")
+            return _error(
+                409, "conflict", "目前無法補送，請核對投遞狀態、時效與收件設定。"
+            )
 
     @routes.get("/channels", response_model=list[dto.Channel])
     def channels(service: Service):

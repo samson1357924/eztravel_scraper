@@ -14,7 +14,7 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy import Connection, create_engine, event, select
+from sqlalchemy import LargeBinary, Connection, create_engine, event, select
 from sqlalchemy.pool import NullPool
 
 from .schema import metadata, monitor_tasks as tasks
@@ -166,10 +166,32 @@ def _page(conn, query, limit, offset):
 _UNSET = object()
 
 
+def task_query():
+    # Cast before SQLite attempts UTF-8 decoding of a damaged TEXT slot.
+    return select(
+        *(
+            column.cast(LargeBinary).label("next_run_at")
+            if column is tasks.c.next_run_at
+            else column
+            for column in tasks.c
+        )
+    )
+
+
+def normalized_due(raw):
+    if raw is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.decode("utf-8"))
+        return utc(parsed.astimezone(UTC)) if parsed.utcoffset() is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
 def _get(conn, table, key, version=_UNSET):
     query = select(table).where(table.c.id == key)
     if table is tasks:
-        query = query.where(~tasks.c.deleted)
+        query = task_query().where(tasks.c.id == key, ~tasks.c.deleted)
     row = conn.execute(query).mappings().first()
     if not row:
         raise NotFound("resource not found")
@@ -177,4 +199,7 @@ def _get(conn, table, key, version=_UNSET):
         type(version) is not int or version != row["version"]
     ):
         raise Conflict("stale task version")
-    return dict(row)
+    result = dict(row)
+    if table is tasks:
+        result["next_run_at"] = normalized_due(result["next_run_at"])
+    return result

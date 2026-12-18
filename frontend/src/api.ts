@@ -66,7 +66,9 @@ async function request<T>(
         : "找不到這筆資料",
       409: path.endsWith("/recover")
         ? "無法補送，請確認通知尚未過期、尚未補送且原收件設定仍啟用並未變更。"
-        : "任務已更新或仍在執行，請重新整理",
+        : path.split("?")[0].endsWith("/runs")
+          ? "無法執行：任務已更新、仍在執行，或出發日皆已過期，請重新整理。"
+          : "任務已更新或仍在執行，請重新整理",
       422: "請檢查欄位、格式及日期範圍",
       429: path.endsWith("/test")
         ? "測試通知每分鐘限一次，請稍後再試"
@@ -108,8 +110,8 @@ export const api = {
   tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),
   task: (id: string) => request<Task>("/tasks/" + key(id)),
   createTask: (spec: TaskSpec) => request<Task>("/tasks", "POST", spec),
-  updateTask: (id: string, spec: TaskSpec, version: number) =>
-    request<Task>("/tasks/" + key(id), "PUT", { spec, version }),
+  updateTask: (id: string, spec: TaskSpec, version: number, expected_next_run_at?: string | null) =>
+    request<Task>("/tasks/" + key(id), "PUT", { spec, version, expected_next_run_at }),
   deleteTask: (id: string, version: number) =>
     request<{ ok: boolean }>(query("/tasks/" + key(id), { version }), "DELETE"),
   enqueue: (id: string, version?: number) => request<Run>(query("/tasks/" + key(id) + "/runs", { version }), "POST"),

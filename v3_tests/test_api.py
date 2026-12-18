@@ -666,3 +666,52 @@ def test_corrupt_task_spec_recovery_behavior(client, exhausted_delivery, deleted
     else:
         response.raise_for_status()
         assert response.json()["status"] == "retry"
+
+
+def test_expired_task_keeps_history_access_but_rejects_new_run(client):
+    spec = dict(name="expired", origin="TPE", destination="KIX",
+                start_date="2000-01-01", end_date="2000-01-02")
+    task = client.post(API + "/tasks", json=spec).json()
+    assert task["next_run_at"] is None
+    base = API + "/tasks/" + task["id"]
+    rejected = client.post(base + "/runs")
+    error(rejected, 409)
+    assert "出發日皆已過期" in rejected.json()["error"]["message"]
+    assert client.get(base + "/prices").json() == []
+    updated = client.put(base, json={"spec": SPEC, "version": task["version"]}).json()
+    assert updated["next_run_at"]
+    assert client.post(base + "/runs").json()["status"] == "queued"
+
+
+def test_schedule_preview_conflict_does_not_replace_spec(client, data):
+    from backend.store import Store
+
+    spec = dict(name="trip", origin="TPE", destination="KIX",
+                start_date="2096-02-29", end_date="2096-02-29")
+    key = client.post(API + "/tasks", json=spec).json()["id"]
+    path = API + "/tasks/" + key
+    preview = client.get(path).json()
+    change = dict(spec=dict(spec, end_date="2096-03-01", interval_minutes=180),
+                  version=1, expected_next_run_at=None)
+    error(client.put(path, json=change), 409)
+    store = Store(data / "monitor.sqlite3")
+    store.enqueue_due(datetime(2096, 2, 29, 15, 30, tzinfo=UTC))
+    stale = client.put(path, json=dict(change, expected_next_run_at=preview["next_run_at"]))
+    error(stale, 409)
+    assert stale.json()["error"]["code"] == "schedule_conflict"
+    current = client.get(path).json()
+    assert current["version"] == 1 and current["next_run_at"] is None
+    assert current["spec"] == preview["spec"]
+    assert client.put(path, json=change).json()["version"] == 2
+
+
+def test_corrupt_slot_readable_before_worker_starts(client, data):
+    key = client.post(API + "/tasks", json=SPEC).json()["id"]
+    with closing(sqlite3.connect(data / "monitor.sqlite3")) as db:
+        db.execute("UPDATE monitor_tasks SET next_run_at = CAST(X'FF' AS TEXT)")
+        db.commit()
+    path = API + "/tasks/" + key
+    assert client.get(path).json()["next_run_at"] is None
+    assert client.get(API + "/tasks").json()[0]["next_run_at"] is None
+    repaired = client.put(path, json=dict(spec=SPEC, version=1, expected_next_run_at=None))
+    assert repaired.json()["next_run_at"]

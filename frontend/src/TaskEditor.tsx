@@ -1,8 +1,9 @@
 import { type FormEvent, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
-import { api, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
+import { api, ApiError, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { rules } from "./format"
+import { expired, schedulePreview } from "./schedule"
 import { Modal, Feedback } from "./ui"
 
 type Props = { task?: Task, close: () => void }
@@ -13,6 +14,7 @@ export function TaskAction({ task, close, remove = false, done }: Required<Props
   const navigate = useNavigate()
   const client = useQueryClient()
   const enabled = task.spec.enabled
+  const cannotEnable = !remove && !enabled && expired(task.spec)
   const action = remove ? "刪除" : enabled ? "停用" : "啟用"
   const mutation = useMutation({
     mutationFn: async () => {
@@ -38,11 +40,11 @@ export function TaskAction({ task, close, remove = false, done }: Required<Props
     <p className="muted mt-2">{remove
       ? "請先取消或完成執行。刪除後無法復原任務，歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。"
       : enabled ? "停止後續排程，已排隊或執行中的工作仍會繼續，待送通知仍可能送出。"
-        : "背景服務會在下一次檢查時啟動排程。"}</p>
+        : schedulePreview({...task.spec, enabled:true},task)}</p>
     <Feedback error={mutation.error}/>
     <div className="actions">
       <button onClick={close}>返回</button>
-      <button className={remove || enabled ? "danger" : "primary"} disabled={mutation.isPending}
+      <button className={remove || enabled ? "danger" : "primary"} disabled={mutation.isPending || cannotEnable}
         onClick={() => mutation.mutate()}>確認{action}</button>
     </div>
   </Modal>
@@ -106,17 +108,37 @@ export default function TaskEditor({ task, close }: Props) {
   const [days, setDays] = useState(spec?.rolling_days ?? 7)
   const [start, setStart] = useState(spec?.start_date ?? "")
   const [end, setEnd] = useState(spec?.end_date ?? "")
+  const [timezone, setTimezone] = useState(spec?.timezone ?? "Asia/Taipei")
+  const [enabled, setEnabled] = useState(spec?.enabled ?? true)
   const [interval, setIntervalMinutes] = useState(spec?.interval_minutes ?? 60)
   const { data: health } = useQuery({ queryKey: ["health"], queryFn: api.health })
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
   const valid = length >= 1 && length <= limit && (calendar || sources.length > 0)
+  const preview = valid && Number.isInteger(interval) && interval >= 60 && interval <= 525600
+    ? schedulePreview({timezone:timezone.trim(), enabled, interval_minutes:interval, end_date:rolling ? null : end}, task)
+    : null
   const navigate = useNavigate()
   const client = useQueryClient()
   const save = useMutation({
     mutationFn: (data: TaskSpec) => task
-      ? api.updateTask(task.id, data, task.version)
+      ? api.updateTask(task.id, data, task.version, task.next_run_at)
       : api.createTask(data),
+    onError: async error => {
+      if (task && error instanceof ApiError && error.status === 409) {
+        try {
+          const latest = await api.task(task.id)
+          if (latest.version === task.version) {
+            client.setQueryData(["tasks", task.id], latest)
+            setMessage("排程已變更，請確認更新後的預覽，再次儲存。")
+          } else {
+            setMessage("任務設定已變更，請重新整理後再編輯。")
+          }
+        } catch {
+          setMessage("無法取得最新排程，請稍後再試。")
+        }
+      }
+    },
     onSuccess: async result => {
       client.setQueryData(["tasks", result.id], result)
       await client.invalidateQueries({queryKey: ["tasks"]})
@@ -146,7 +168,7 @@ export default function TaskEditor({ task, close }: Props) {
       name: field("name"), origin, destination, timezone: field("timezone"),
       mode: calendar ? "calendar" : "detail", sources: calendar ? ["EzTravel"] : sources,
       start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
-      enabled: spec?.enabled ?? form.has("enabled"), interval_minutes: interval,
+      enabled, interval_minutes: interval,
       target_price_minor: amount("target"), min_drop_minor: amount("drop"),
       relative_drop_pct: Number(field("percent")) || null, rearm_pct: Number(field("rearm")) || null,
       alert_ttl_minutes: Number(field("ttl")),
@@ -180,10 +202,13 @@ export default function TaskEditor({ task, close }: Props) {
             <label>開始日期<input type="date" required value={start} onChange={e => setStart(e.target.value)}/></label>
             <label>結束日期<input type="date" required min={start} value={end} onChange={e => setEnd(e.target.value)}/></label>
           </>}
-        <label>時區<input required name="timezone" defaultValue={spec?.timezone ?? "Asia/Taipei"}/></label>
+        <label>時區<input required name="timezone" value={timezone} onChange={e => setTimezone(e.target.value)}/></label>
         <label>間隔（分鐘）<input required type="number" min="60" max="525600" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
-        {!task && <label><input type="checkbox" name="enabled" defaultChecked/>啟用排程</label>}
+        {!task && <label><input type="checkbox" name="enabled" checked={enabled} onChange={e => setEnabled(e.target.checked)}/>啟用排程</label>}
         <div className="muted col-span-full">
+          {preview && <p aria-live="polite">排程預覽 · {preview}
+            {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
+          </p>}
           最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid &&
             <DetailEstimate pairs={length * sources.length} interval={interval} health={health}/>}
         </div>

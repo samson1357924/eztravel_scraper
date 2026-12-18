@@ -60,6 +60,7 @@ __all__ = [
     'private_json_version',
     'load_private_json',
     'extract_config_literals',
+    'scan_config_literals',
     'convert_config_py_to_json',
 ]
 
@@ -860,6 +861,21 @@ def extract_config_literals(py_path):
     見 ``_scan_module_level``；本函式僅回頂層字面量萃取結果。）
     """
     return _extract_literals_from_tree(_parse_config_py(py_path))
+
+
+def scan_config_literals(py_path):
+    """解析 ``config.py``，萃取頂層字面量並執行模組層阻擋掃描。
+
+    回傳 ``(literals, skipped, blocked, opaque_unresolved)``，供 CLI
+    等需在條件式／就地修改／不透明呼叫出現時 fail-closed 的呼叫端使用。
+    """
+    tree = _parse_config_py(py_path)
+    literals, skipped = _extract_literals_from_tree(tree)
+    try:
+        blocked, opaque_unresolved = _scan_module_level(tree)
+    except RecursionError:
+        raise SettingsError('config.py 結構過深，拒絕載入') from None
+    return literals, skipped, blocked, opaque_unresolved
 
 
 _OPAQUE_CALL_NAMES = frozenset({
