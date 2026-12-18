@@ -437,3 +437,141 @@ def test_detail_price_is_exact_under_low_precision(tmp_path, post):
     post.return_value = response([{"prices": [{"price": "NT$4,012.13"}]}])
     with localcontext(prec=2), DetailProvider(tmp_path, allow_live=True) as provider:
         assert provider.fetch(TASK, DAY, "Ct", NOW)["price_minor"] == 401213
+
+
+@pytest.mark.parametrize("remaining,expected", [(4, 2), (80, 30)])
+def test_timeout_uses_budget_at_post_without_changing_cli(
+    tmp_path, post, monkeypatch, remaining, expected
+):
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(detail.time, "monotonic", clock)
+    generate = scraper.generate_ids
+
+    def prepare():
+        clock.return_value = 100 - remaining
+        return generate()
+
+    monkeypatch.setattr(scraper, "generate_ids", prepare)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.deadline = 100
+        provider.fetch(TASK, DAY, "Ct", NOW)
+    assert post.call_args.kwargs["timeout"] == expected
+    scraper.query_detail(DAY, "Ct", origin="SPK", destination="TPE")
+    assert post.call_args.kwargs["timeout"] == scraper.API_TIMEOUT == 30
+
+
+@pytest.mark.parametrize(
+    "stage,charged",
+    [
+        ("expired", 0),
+        ("pacing", 0),
+        ("guard", 0),
+        ("ledger", 1),
+        ("preparation", 1),
+    ],
+)
+def test_deadline_before_post_stops_and_releases_guard(
+    tmp_path, post, monkeypatch, stage, charged
+):
+    clock = Mock(return_value=90)
+    monkeypatch.setattr(detail.time, "monotonic", clock)
+    if stage == "expired":
+        clock.return_value = 100
+    elif stage == "pacing":
+        monkeypatch.setattr(detail.time, "time", lambda: 1000)
+        (tmp_path / (STATE + ".detail")).write_text('{"last_response_at":1000}')
+        detail.time.sleep.side_effect = lambda delay: setattr(
+            clock, "return_value", 100
+        )
+    else:
+        module, name = {
+            "guard": (detail, "_reserve_request"),
+            "ledger": (request_ledger, "record_attempt"),
+            "preparation": (scraper, "generate_ids"),
+        }[stage]
+        original = getattr(module, name)
+
+        def expire(*args, **kwargs):
+            result = original(*args, **kwargs)
+            clock.return_value = 100
+            return result
+
+        monkeypatch.setattr(module, name, expire)
+
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.deadline = 100
+        with pytest.raises(StopQuery, match="timeout") as stop:
+            provider.fetch(TASK, DAY, "Ct", NOW)
+        assert stop.value.requests == 0
+        with pytest.raises(StopQuery, match="timeout") as stopped:
+            provider.fetch(TASK, DAY, "EzTravel", NOW)
+        assert stopped.value.requests == 0
+    post.assert_not_called()
+    assert (
+        request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == charged
+    )
+    if stage == "pacing":
+        detail.time.sleep.assert_called_once_with(1)
+    if stage in ("expired", "pacing"):
+        assert not (tmp_path / STATE).exists()
+    else:
+        assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+
+
+@pytest.mark.parametrize(
+    "status,reason", [(200, "timeout"), (429, "rate_limited"), (403, "rate_limited")]
+)
+def test_late_response_keeps_pacing_or_cooldown(
+    tmp_path, post, monkeypatch, status, reason
+):
+    clock = Mock(return_value=90)
+    monkeypatch.setattr(detail.time, "monotonic", clock)
+
+    late = response([{"prices": [{"price": 999}]}], status=status)
+
+    def send(*args, **kwargs):
+        clock.return_value = 101
+        return late
+
+    post.side_effect = send
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.deadline = 100
+        with pytest.raises(StopQuery, match=reason) as stop:
+            provider.fetch(TASK, DAY, "Ct", NOW)
+        assert stop.value.requests == 1
+    state = json.loads((tmp_path / STATE).read_text())
+    late.json.assert_not_called()
+    late.close.assert_called_once()
+    if status == 403:
+        assert state["request_blocked"] == "http_403"
+    elif status == 429:
+        assert state["rate_limit_until"] > state["rate_limit_issued_at"]
+    else:
+        cache = json.loads((tmp_path / (STATE + ".detail")).read_text())
+        assert cache["last_response_at"] > 0 and cache["entries"] == {}
+    assert post.call_count == 1
+
+
+def test_deadline_too_short_for_pacing(tmp_path, post, monkeypatch):
+    monkeypatch.setattr(detail.time, "time", lambda: 1000)
+    monkeypatch.setattr(detail.time, "monotonic", lambda: 0)
+    (tmp_path / (STATE + ".detail")).write_text('{"last_response_at":1000}')
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.deadline = 0.5
+        with pytest.raises(StopQuery, match="timeout"):
+            provider.fetch(TASK, DAY, "Ct", NOW)
+    detail.time.sleep.assert_not_called()
+    post.assert_not_called()
+    assert not (tmp_path / request_ledger.LEDGER_FILENAME).exists()
+
+
+def test_expired_cache_read_cannot_supply_a_fare(tmp_path, post, monkeypatch):
+    post.return_value = response([{"prices": [{"price": 999}]}])
+    monkeypatch.setattr(detail.time, "monotonic", lambda: 100)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.fetch(TASK, DAY, "Ct", NOW)
+        provider.deadline = 100
+        with pytest.raises(StopQuery, match="timeout") as stop:
+            provider.fetch(TASK, DAY, "Ct", NOW)
+    assert stop.value.requests == 0
+    post.assert_called_once()

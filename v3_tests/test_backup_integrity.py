@@ -7,7 +7,9 @@ from backend import maintenance
 from backend.database import Database, migrate
 
 
-@pytest.mark.parametrize("revision", ["0001", "0002", "0003", "0004", "0005", "0006"])
+@pytest.mark.parametrize(
+    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007"]
+)
 def test_restore_then_upgrade(tmp_path, revision):
     source, copy = tmp_path / "source", tmp_path / "copy"
     migrate(source, revision)

@@ -1307,9 +1307,11 @@ def _redact_without_config(value, limit):
 
 
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
-                 to_minor=None):
+                 to_minor=None, get_timeout=None, deadline=None):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
 
+    get_timeout 在送出前取得本次連線與讀取逾時秒數，若拋出例外則不送出請求。
+    deadline 使用單調時鐘，仍會先處理拒絕與限流，再略過逾時回應的內容。
     傳入 to_minor 時，每筆價格先精確換算成整數最小貨幣單位再比價，換算失敗計入 causes。
     每次呼叫都重新產生 clientID/transactionID，避免同一日期兩種
     resourceType 或連續查詢共用同一交易識別。
@@ -1352,8 +1354,10 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         'Referer': f'https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/',
         'User-Agent': USER_AGENT,
     }
+    # Keep worker deadline failures outside the HTTP error conversion below.
+    timeout = API_TIMEOUT if get_timeout is None else get_timeout()
     try:
-        response = requests.post(API_URL, headers=headers, json=payload, timeout=API_TIMEOUT, allow_redirects=False, stream=True)
+        response = requests.post(API_URL, headers=headers, json=payload, timeout=timeout, allow_redirects=False, stream=True)
     except requests.RequestException as e:
         return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
     except Exception as e:
@@ -1426,6 +1430,10 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             clock_unavailable=_clock_unavailable,
             redact=redact,
         )
+
+    if deadline is not None and time.monotonic() >= deadline:
+        _close_quietly(response)
+        return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER})
 
     try:
         body = response.json(parse_float=Decimal) if to_minor is not None else response.json()

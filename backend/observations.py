@@ -8,11 +8,13 @@ import re
 from uuid import uuid4
 
 from sqlalchemy import Text, select
+from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
 from .database import Conflict, Database, NotFound, _get, _page, utc
 from .schema import (
     deliveries,
+    detail_progress,
     notification_events as events,
     price_observations as prices,
     runs,
@@ -61,6 +63,18 @@ _PUBLIC_DELIVERY = [col for col in deliveries.c if col.name != "channel_revision
 
 
 class Observations(Database):
+    def detail_cursor(self, task_id, version):
+        with self.engine.connect() as conn:
+            return (
+                conn.scalar(
+                    select(detail_progress.c.next_pair).where(
+                        detail_progress.c.task_id == task_id,
+                        detail_progress.c.task_version == version,
+                    )
+                )
+                or 0
+            )
+
     def record_price(
         self,
         run_id,
@@ -129,6 +143,22 @@ class Observations(Database):
                 return dict(old)
             row = dict(id=uuid4().hex, **values)
             conn.execute(prices.insert().values(row))
+            if spec.mode == "detail":
+                # Persist progress atomically with the observation, before the
+                # separate run counters. Rolling windows rotate by relative day
+                # so even one completed pair per day advances both sources.
+                offset = (departure_date - (spec.start_date or start)).days
+                progress = dict(
+                    task_version=run["task_version"],
+                    next_pair=offset * len(spec.sources)
+                    + spec.sources.index(source)
+                    + 1,
+                )
+                conn.execute(
+                    insert(detail_progress)
+                    .values(task_id=run["task_id"], **progress)
+                    .on_conflict_do_update(index_elements=["task_id"], set_=progress)
+                )
             return row
 
     def list_prices(

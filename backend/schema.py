@@ -142,3 +142,11 @@ pending_evaluations = Table(
     metadata,
     Column("run_id", ForeignKey("runs.id"), primary_key=True),
 )
+
+detail_progress = Table(
+    "detail_progress",
+    metadata,
+    Column("task_id", ForeignKey("monitor_tasks.id"), primary_key=True),
+    Column("task_version", Integer, nullable=False),
+    Column("next_pair", Integer, nullable=False),
+)

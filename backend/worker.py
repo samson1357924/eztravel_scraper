@@ -78,10 +78,14 @@ class Worker:
     @contextmanager
     def _provider(self, spec, start, end, run_id, deadline) -> Iterator[Provider]:
         if spec.mode == "detail":
+            from .detail import DetailProvider
+
             with self.provider_factory(
                 self.data_dir,
                 allow_live=os.environ.get("EZTRAVEL_ALLOW_LIVE") == "1",
             ) as provider:
+                if isinstance(provider, DetailProvider):
+                    provider.deadline = deadline
                 yield provider
             return
 
@@ -119,6 +123,21 @@ class Worker:
                 **provider.metrics(),
             )
 
+    def _pairs(self, run, spec, start, end):
+        pairs = [
+            (start + timedelta(days=offset), source)
+            for offset in range((end - start).days + 1)
+            for source in spec.sources
+        ]
+        if spec.mode == "detail":
+            cursor = self.store.detail_cursor(run["task_id"], run["task_version"])
+            if spec.start_date:
+                # A fixed range can shrink as earlier departures expire.
+                cursor -= (start - spec.start_date).days * len(spec.sources)
+            if 0 < cursor < len(pairs):
+                return pairs[cursor:] + pairs[:cursor]
+        return pairs
+
     def run_one(self, run):
         from .detail import StopQuery
 
@@ -142,49 +161,43 @@ class Worker:
                     error="config",
                 )
             with self._provider(spec, start, end, run_id, deadline) as provider:
-                day = start
-                while day <= end:
-                    for source in spec.sources:
-                        self._heartbeat()
-                        if (
-                            self.stop.is_set()
-                            or self.store.get_run(run_id)["cancel_requested"]
-                        ):
-                            return self.store.finish(
-                                run_id,
-                                "cancelled",
-                                self.now(),
-                                completed=completed,
-                                requests=requests,
-                            )
-                        if time.monotonic() >= deadline:
-                            error = "timeout"
-                            raise TimeoutError()
-                        value = provider.fetch(spec, day, source, self.now())
-                        requests += value.pop("requests")
-                        self.store.record_price(
-                            run_id, day, source, value.pop("observed_at"), **value
+                for day, source in self._pairs(run, spec, start, end):
+                    self._heartbeat()
+                    if (
+                        self.stop.is_set()
+                        or self.store.get_run(run_id)["cancel_requested"]
+                    ):
+                        return self.store.finish(
+                            run_id,
+                            "cancelled",
+                            self.now(),
+                            completed=completed,
+                            requests=requests,
                         )
-                        completed += 1
-                        if value["status"] == "price":
-                            prices += 1
-                            good += 1
-                            errors += not value["complete"]
-                        elif value["status"] == "sold_out" and value["complete"]:
-                            good += 1
-                        else:
-                            errors += 1
-                        self.store.progress(
-                            run_id, completed=completed, requests=requests
-                        )
-                    if day == end:
-                        break
-                    day += timedelta(days=1)
+                    if time.monotonic() >= deadline:
+                        error = "timeout"
+                        raise TimeoutError()
+                    value = provider.fetch(spec, day, source, self.now())
+                    requests += value.pop("requests")
+                    self.store.record_price(
+                        run_id, day, source, value.pop("observed_at"), **value
+                    )
+                    completed += 1
+                    if value["status"] == "price":
+                        prices += 1
+                        good += 1
+                        errors += not value["complete"]
+                    elif value["status"] == "sold_out" and value["complete"]:
+                        good += 1
+                    else:
+                        errors += 1
+                    self.store.progress(run_id, completed=completed, requests=requests)
         except StopQuery as exc:
             requests += exc.requests
             error = (
                 exc.reason
-                if exc.reason in ("rate_limited", "config", "provider", "budget")
+                if exc.reason
+                in ("rate_limited", "config", "provider", "budget", "timeout")
                 else "provider"
             )
             errors += 1
@@ -198,7 +211,7 @@ class Worker:
             return self.store.finish(
                 run_id, "cancelled", self.now(), completed=completed, requests=requests
             )
-        if time.monotonic() >= deadline:
+        if error is None and time.monotonic() >= deadline:
             error, errors = "timeout", errors + 1
         status = (
             ("partial" if good else "config_error" if error == "config" else "failed")
