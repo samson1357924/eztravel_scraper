@@ -110,8 +110,8 @@ export const api = {
   tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),
   task: (id: string) => request<Task>("/tasks/" + key(id)),
   createTask: (spec: TaskSpec) => request<Task>("/tasks", "POST", spec),
-  updateTask: (id: string, spec: TaskSpec, version: number) =>
-    request<Task>("/tasks/" + key(id), "PUT", { spec, version }),
+  updateTask: (id: string, spec: TaskSpec, version: number, expected_next_run_at?: string | null) =>
+    request<Task>("/tasks/" + key(id), "PUT", { spec, version, expected_next_run_at }),
   deleteTask: (id: string, version: number) =>
     request<{ ok: boolean }>(query("/tasks/" + key(id), { version }), "DELETE"),
   enqueue: (id: string, version?: number) => request<Run>(query("/tasks/" + key(id) + "/runs", { version }), "POST"),

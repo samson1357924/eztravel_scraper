@@ -11,7 +11,17 @@ from sqlalchemy import LargeBinary, case, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
-from .database import migrate, utc, Conflict, NotFound, _get, _page, _UNSET
+from .database import (
+    task_query,
+    normalized_due,
+    migrate,
+    utc,
+    Conflict,
+    NotFound,
+    _get,
+    _page,
+    _UNSET,
+)
 from .observations import Observations
 from .schema import price_observations as prices
 from .schema import monitor_tasks as tasks, runs, worker_state, pending_evaluations
@@ -190,7 +200,14 @@ def _updated_schedule(previous, spec, due, now):
         return utc(now)
 
 
+class ScheduleConflict(Conflict):
+    """The worker advanced a schedule since the editor preview."""
+
+
 class Store(Observations):
+    _future_cursor = ""
+    _legacy_swept = False
+
     def create_task(self, spec: TaskSpec, now: datetime):
         spec = TaskSpec.model_validate(spec)
         key, stamp = uuid4().hex, utc(now)
@@ -216,7 +233,7 @@ class Store(Observations):
     def list_tasks(self, limit=50, offset=0, *, include_latest=False):
         with self.engine.connect() as conn:
             query = (
-                select(tasks)
+                task_query()
                 .where(~tasks.c.deleted)
                 .order_by(tasks.c.created_at, tasks.c.id)
             )
@@ -229,25 +246,34 @@ class Store(Observations):
                     .scalar_subquery()
                 )
                 query = query.add_columns(latest.label("latest_status"))
-            return _config_page(conn, query, tasks.c.spec, limit, offset)
+            rows = _config_page(conn, query, tasks.c.spec, limit, offset)
+            for row in rows:
+                row["next_run_at"] = normalized_due(row["next_run_at"])
+            return rows
 
-    def update_task(self, task_id, spec: TaskSpec, version: int, now: datetime):
+    def update_task(
+        self,
+        task_id,
+        spec: TaskSpec,
+        version: int,
+        now: datetime,
+        *,
+        expected_next_run_at=_UNSET,
+    ):
         with self.write() as conn:
             task = _editable_task(conn, task_id, version)
             spec = TaskSpec.model_validate(spec)
+            due = normalized_due(task["raw_due"])
+            if expected_next_run_at is not _UNSET:
+                if expected_next_run_at != _parse_due(due):
+                    raise ScheduleConflict()
+            elif due is None and task["raw_due"] is not None:
+                # Legacy callers repair a damaged slot immediately. Editors
+                # explicitly confirming null use the displayed empty schedule.
+                due = task["raw_due"]
             if not spec.enabled or spec.expired(now):
                 next_run_at = None
             else:
-                raw_due = task["raw_due"]
-                if raw_due is None:
-                    due = None
-                elif isinstance(raw_due, (bytes, bytearray)):
-                    try:
-                        due = bytes(raw_due).decode("utf-8")
-                    except UnicodeDecodeError:
-                        due = raw_due
-                else:
-                    due = raw_due
                 try:
                     previous = TaskSpec.model_validate_json(task["raw_spec"])
                 except (ValueError, TypeError, RecursionError, OverflowError):
@@ -301,32 +327,73 @@ class Store(Observations):
     def enqueue_due(self, now):
         stamp = utc(now)
         with self.write() as conn:
-            due = conn.scalars(
-                select(tasks.c.id)
-                .where(
-                    ~tasks.c.deleted,
-                    tasks.c.next_run_at.is_not(None),
-                    tasks.c.next_run_at <= stamp,
+            # Preserve the indexed UTC due query. Normalize a bounded batch
+            # of legacy offsets first so they cannot be ordered as local time.
+            slot = tasks.c.next_run_at
+            scheduled = (~tasks.c.deleted, slot.is_not(None))
+            # New writes already use UTC. Stop scanning for legacy offsets
+            # once the startup pass is complete, even on an idle worker.
+            swept = self._legacy_swept
+            if not swept:
+                legacy = conn.execute(
+                    select(tasks.c.id, slot.cast(LargeBinary))
+                    .where(*scheduled, slot.bool_op("NOT GLOB")("????-??-??T??:??:??*+00:00"))
+                    .limit(100)
+                ).all()
+                for key, raw in legacy:
+                    conn.execute(
+                        tasks.update()
+                        .where(tasks.c.id == key)
+                        .values(next_run_at=normalized_due(raw))
+                    )
+                swept = len(legacy) < 100
+
+            query = select(
+                tasks.c.id,
+                tasks.c.version,
+                tasks.c.spec.cast(LargeBinary).label("raw_spec"),
+                slot.cast(LargeBinary).label("raw_due"),
+            ).where(*scheduled)
+            due = (
+                conn.execute(
+                    query.where(slot <= stamp).order_by(slot, tasks.c.id).limit(100)
                 )
-                .order_by(tasks.c.next_run_at, tasks.c.id)
-                .limit(100)
-            ).all()
+                .mappings()
+                .all()
+            )
+            # Rotate through future rows without revalidating every task on
+            # every tick. A restart can safely begin the sweep again.
+            future = (
+                conn.execute(
+                    query.where(slot > stamp, tasks.c.id > self._future_cursor)
+                    .order_by(tasks.c.id)
+                    .limit(100)
+                )
+                .mappings()
+                .all()
+            )
             result = []
-            for key in due:
-                # Pause corrupt legacy rows until an edit restores their schedule.
+            for task in [*due, *future]:
+                key = task["id"]
                 next_run_at = None
                 try:
-                    task = _get(conn, tasks, key)
-                    spec = TaskSpec.model_validate(task["spec"])
-                    parsed_due = _parse_due(task["next_run_at"])
+                    spec = TaskSpec.model_validate_json(task["raw_spec"])
+                    parsed_due = _parse_due(normalized_due(task["raw_due"]))
                     if (
                         parsed_due is not None
                         and spec.enabled
                         and not spec.expired(now)
                         and not spec.expired(parsed_due)
                     ):
-                        result.append(_enqueue(conn, task, now, "scheduled", spec))
-                        next_run_at = _next_interval(spec, now)
+                        if parsed_due > now:
+                            if utc(parsed_due).encode() == task["raw_due"]:
+                                continue
+                            next_run_at = utc(parsed_due)
+                        elif len(result) < 100:
+                            result.append(_enqueue(conn, task, now, "scheduled", spec))
+                            next_run_at = _next_interval(spec, now)
+                        else:
+                            next_run_at = utc(parsed_due)
                 except (ValueError, TypeError, RecursionError, OverflowError):
                     logging.getLogger(__name__).warning(
                         "Invalid task or queued run %s", key
@@ -336,38 +403,9 @@ class Store(Observations):
                     .where(tasks.c.id == key)
                     .values(next_run_at=next_run_at)
                 )
-            future = conn.scalars(
-                select(tasks.c.id).where(
-                    ~tasks.c.deleted,
-                    tasks.c.next_run_at.is_not(None),
-                    tasks.c.next_run_at > stamp,
-                )
-            ).all()
-            for key in future:
-                retire = False
-                try:
-                    task = _get(conn, tasks, key)
-                    spec = TaskSpec.model_validate(task["spec"])
-                    parsed_due = _parse_due(task["next_run_at"])
-                    if (
-                        not spec.enabled
-                        or spec.expired(now)
-                        or parsed_due is None
-                        or spec.expired(parsed_due)
-                    ):
-                        retire = True
-                except (ValueError, TypeError, RecursionError, OverflowError):
-                    logging.getLogger(__name__).warning(
-                        "Invalid task or queued run %s", key
-                    )
-                    retire = True
-                if retire:
-                    conn.execute(
-                        tasks.update()
-                        .where(tasks.c.id == key)
-                        .values(next_run_at=None)
-                    )
-            return result
+        self._legacy_swept = swept
+        self._future_cursor = future[-1]["id"] if len(future) == 100 else ""
+        return result
 
     def get_run(self, run_id):
         with self.engine.connect() as conn:

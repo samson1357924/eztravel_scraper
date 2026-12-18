@@ -59,6 +59,7 @@ class TaskUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     spec: TaskSpec
     version: int = Field(strict=True, gt=0)
+    expected_next_run_at: AwareDatetime | None = None
 
 
 class TaskSnapshot(TaskSpec):

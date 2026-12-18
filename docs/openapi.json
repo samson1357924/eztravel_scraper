@@ -1608,6 +1608,18 @@
       "TaskUpdate": {
         "additionalProperties": false,
         "properties": {
+          "expected_next_run_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Next Run At"
+          },
           "spec": {
             "$ref": "#/components/schemas/TaskSpec"
           },

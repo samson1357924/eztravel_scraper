@@ -145,3 +145,13 @@ test("explains 409 conflicts distinctly for /runs vs generic mutations", async (
     message: "任務已更新或仍在執行，請重新整理",
   });
 });
+
+test("sends the displayed schedule including an explicit null", async () => {
+  const fetch = vi.fn(async (url: string, init: RequestInit) => Response.json({ url, method: init.method }));
+  vi.stubGlobal("fetch", fetch);
+  const spec = {} as Parameters<typeof api.updateTask>[1];
+  await api.updateTask("task", spec, 2, null);
+  expect(JSON.parse(fetch.mock.calls[0][1].body as string)).toEqual({ spec, version: 2, expected_next_run_at: null });
+  await api.updateTask("task", spec, 2, "2030-01-01T00:00:00Z");
+  expect(JSON.parse(fetch.mock.calls[1][1].body as string).expected_next_run_at).toBe("2030-01-01T00:00:00Z");
+});

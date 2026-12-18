@@ -471,3 +471,40 @@ test("delivery recovery modal confirms, retains errors across refetch, and polls
   await page.getByRole("button", { name: "確認補送", exact: true }).click();
   await expect(page.getByText("找不到這筆投遞或所屬任務已刪除，無法補送。")).toHaveCount(0);
 });
+
+test("schedule conflict preserves edits and requires confirmation of the refreshed preview", async ({ page, baseURL }) => {
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", { name: "登入", exact: true }).click();
+  await page.getByRole("button", { name: "新增任務", exact: true }).click();
+  await page.getByLabel("任務名稱").fill("測試排程");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("KIX");
+  await page.getByRole("button", { name: "建立任務", exact: true }).click();
+  await expect(page).toHaveURL(/\/tasks\//);
+  await page.getByRole("button", { name: "編輯任務", exact: true }).click();
+  await page.getByLabel("任務名稱").fill("保留的修改");
+  const preview = page.getByText(/排程預覽/);
+  await expect(preview).toContainText("保留原排程");
+  const original = await preview.textContent();
+  const expected: string[] = [];
+  await page.route("**/api/v1/tasks/*", async route => {
+    const request = route.request();
+    if (request.method() === "PUT") {
+      expected.push(request.postDataJSON().expected_next_run_at);
+      // Advance the real schedule after the preview but before the write.
+      if (expected.length === 1) tick(baseURL!);
+    }
+    await route.continue();
+  });
+  const save = page.getByRole("button", { name: "儲存變更", exact: true });
+  await save.click();
+  await expect(page.getByRole("alert")).toContainText("排程已變更");
+  await expect(page.getByLabel("任務名稱")).toHaveValue("保留的修改");
+  await expect(preview).not.toHaveText(original!);
+  expect(expected).toHaveLength(1);
+  await save.click();
+  await expect(page.locator("article")).toContainText("保留的修改");
+  expect(expected).toHaveLength(2);
+  expect(Date.parse(expected[1])).toBeGreaterThan(Date.parse(expected[0]));
+});

@@ -1,7 +1,7 @@
 import { type FormEvent, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
-import { api, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
+import { api, ApiError, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { rules } from "./format"
 import { expired, schedulePreview } from "./schedule"
 import { Modal, Feedback } from "./ui"
@@ -122,8 +122,23 @@ export default function TaskEditor({ task, close }: Props) {
   const client = useQueryClient()
   const save = useMutation({
     mutationFn: (data: TaskSpec) => task
-      ? api.updateTask(task.id, data, task.version)
+      ? api.updateTask(task.id, data, task.version, task.next_run_at)
       : api.createTask(data),
+    onError: async error => {
+      if (task && error instanceof ApiError && error.status === 409) {
+        try {
+          const latest = await api.task(task.id)
+          if (latest.version === task.version) {
+            client.setQueryData(["tasks", task.id], latest)
+            setMessage("排程已變更，請確認更新後的預覽，再次儲存。")
+          } else {
+            setMessage("任務設定已變更，請重新整理後再編輯。")
+          }
+        } catch {
+          setMessage("無法取得最新排程，請稍後再試。")
+        }
+      }
+    },
     onSuccess: async result => {
       client.setQueryData(["tasks", result.id], result)
       await client.invalidateQueries({queryKey: ["tasks"]})

@@ -343,3 +343,59 @@ def test_fixed_task_extreme_utc_next_run_at_overflowing_task_tz_repaired(store):
         key, FIXED.model_copy(update={"name": "repaired"}), 1, NOW
     )
     assert repaired["next_run_at"] == utc(NOW)
+
+
+def test_invalid_text_does_not_roll_back_healthy_run(store):
+    bad = store.create_task(ROLLING, NOW)["id"]
+    good = store.create_task(ROLLING, NOW)["id"]
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET next_run_at = CAST(X'FF' AS TEXT) WHERE id = ?", (bad,)
+        )
+    assert [run["task_id"] for run in store.enqueue_due(NOW)] == [good]
+    assert store.enqueue_due(NOW) == []
+    with store.engine.connect() as conn:
+        assert conn.exec_driver_sql(
+            "SELECT next_run_at IS NULL FROM monitor_tasks WHERE id = ?", (bad,)
+        ).scalar()
+
+
+@pytest.mark.parametrize("offset", ["+08:00", "-08:00"])
+def test_legacy_offset_uses_actual_instant(store, offset):
+    key = store.create_task(ROLLING, NOW)["id"]
+    local = "23:30" if offset == "+08:00" else "07:30"
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET next_run_at = ? WHERE id = ?",
+            (f"2028-02-29T{local}:00{offset}", key),
+        )
+    if offset == "-08:00":
+        assert store.enqueue_due(NOW - timedelta(minutes=1)) == []
+    assert [run["task_id"] for run in store.enqueue_due(NOW)] == [key]
+
+
+def test_future_sweep_is_bounded_and_advances(store):
+    from backend.schema import monitor_tasks
+    from sqlalchemy import event
+
+    with store.write() as conn:
+        conn.execute(monitor_tasks.insert(), [
+            dict(id=str(i), version=1, created_at=utc(NOW), updated_at=utc(NOW),
+                 next_run_at=utc(MIDNIGHT), spec=FIXED.model_dump(mode="json"))
+            for i in range(101)
+        ])
+
+    queries = []
+
+    @event.listens_for(store.engine, "before_cursor_execute")
+    def count_selects(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith("SELECT"):
+            queries.append(statement)
+
+    assert store.enqueue_due(NOW) == []
+    assert len(queries) <= 3
+    assert sum(t["next_run_at"] is not None for t in store.list_tasks(limit=200)) == 1
+    queries.clear()
+    assert store.enqueue_due(NOW) == []
+    assert len(queries) == 2
+    assert all(t["next_run_at"] is None for t in store.list_tasks(limit=200))

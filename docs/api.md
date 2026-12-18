@@ -104,6 +104,10 @@ python -m scripts.export_openapi
 python -m pytest v3_tests/test_api.py v3_tests/test_auth.py -q
 ```
 
+PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時間或明確的 `null`）。伺服器在寫入交易內比對時間，排程已變更則回傳 HTTP 409 `schedule_conflict`，並保留原設定。請重新取得任務並確認預覽。省略欄位時只核對版本。無效的舊排程時間在清單與單筆讀取中顯示為 `null`。
+
+若排隊期間所有出發日都已過，Worker 會將該輪標記為 `cancelled` 並記錄 `run_window_expired`，不查價也不觸發故障通知。
+
 手動入隊、日曆、日曆匯入狀態（`calendar-status`）及歷史票價查詢可帶入任務的 `version`。工作台會在設定變更後拒絕舊版本的操作（HTTP 409），請先重新取得任務資料。
 
 每個 API 程序同時只執行一次資料庫就緒檢查。重疊的 `/readyz` 請求立即回傳 503，下一次探測會重新讀取狀態。請為反向代理設定探測頻率上限，並避免將多個探測器排在同一時間。僅確認程序存活請用 `/healthz`。
