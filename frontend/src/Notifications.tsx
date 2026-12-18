@@ -147,6 +147,16 @@ export function EventRow({
     else setLocalErrors(prev => updateRecoveryErrors(prev, deliveryId, error))
   }
   const {payload, deliveries} = event
+  if (!payload || !event.created_at) return <li className="event">
+    <div><p className="warning">通知紀錄資料無效，無法顯示內容。</p>
+      <p className="muted">請以投遞 ID 核對紀錄。</p></div>
+    <div>
+      {!deliveries.length && <span className="muted">無傳送紀錄</span>}
+      {deliveries.map(delivery => <p key={delivery.id}>
+        投遞 ID {delivery.id} · {channelNames[delivery.channel]} · {status[delivery.status]}
+      </p>)}
+    </div>
+  </li>
   return <li className="event">
     <div>
       <Link to={"/tasks/" + event.task_id}>{payload.origin} → {payload.destination}&emsp;{payload.departure_date}</Link>
@@ -161,6 +171,7 @@ export function EventRow({
       {deliveries.length > 0 && deliveries.every(d => d.status === "failed") && <p className="warning">所有管道均投遞失敗</p>}
       {deliveries.map(delivery => <div key={delivery.id}>
         <p className={delivery.status === "failed" ? "warning" : ""}>{channelNames[delivery.channel]}&emsp;{status[delivery.status]}</p>
+        {delivery.status === "failed" && !delivery.failure_reason && <p className="muted">投遞 ID {delivery.id}</p>}
         {delivery.failure_reason && <p className="warning">{failureReasons[delivery.failure_reason]}</p>}
         {delivery.recovered_at && <p className="muted">已申請補送 {stamp(delivery.recovered_at, true)}</p>}
         {delivery.status === "failed" && delivery.failure_reason === "exhausted" && !delivery.recovered_at &&

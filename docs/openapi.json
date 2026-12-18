@@ -456,9 +456,16 @@
       "Event": {
         "properties": {
           "created_at": {
-            "format": "date-time",
-            "title": "Created At",
-            "type": "string"
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
           },
           "dedupe_key": {
             "title": "Dedupe Key",
@@ -476,7 +483,14 @@
             "type": "string"
           },
           "payload": {
-            "$ref": "#/components/schemas/EventPayload"
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EventPayload"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "rule": {
             "title": "Rule",

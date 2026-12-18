@@ -1430,3 +1430,61 @@ def test_invalid_utf8_does_not_block_next_delivery(store):
     failed, sent = deliver_due(store, NOW + HOUR, lambda *args: True)
     assert (failed["status"], failed["attempts"]) == ("failed", 0)
     assert (sent["status"], sent["attempts"]) == ("sent", 1)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"price_minor": -1},
+        {"price_minor": 0},
+        {"price_minor": True},
+        {"price_minor": 2**63},
+        {"baseline_minor": 0},
+        {"verified": "false"},
+        {"currency": "USD"},
+        {"reasons": []},
+        {"origin": "TPE/path"},
+        {"destination": "NRT"},
+        {"mode": "calendar"},
+        {"task_version": 2},
+        {"summary_count": 1, "summary_date": "2027-01-01"},
+        {"task_id": "\ud800"},
+    ],
+)
+def test_invalid_stored_alert_isolated_before_send(store, changes):
+    bad = task(store, notify_first=True, target_price_minor=500000)
+    good = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, bad, 0, 400000)
+    collect(store, good, 1, 300000)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE notification_events SET payload=? WHERE id=?",
+            (json.dumps({**event["payload"], **changes}), event["id"]),
+        )
+    messages = []
+
+    def send(channel, text):
+        messages.append(text)
+        return True
+
+    failed, sent = deliver_due(store, NOW + HOUR, send)
+    assert (failed["status"], failed["failure_reason"], failed["attempts"]) == (
+        "failed", None, 0
+    )
+    assert (sent["status"], sent["attempts"]) == ("sent", 1)
+    assert len(messages) == 1 and "TWD 3,000.00" in messages[0]
+
+
+def test_summary_delivery_keeps_exact_sqlite_integer_amount(store):
+    key = task(store, notify_first=True, daily_summary=True)
+    collect(store, key, 0, 2**63 - 1)
+    messages = []
+
+    def send(channel, text):
+        messages.append(text)
+        return True
+
+    (result,) = deliver_due(store, NOW, send)
+    assert result["status"] == "sent"
+    assert "每日摘要" in messages[0]
+    assert "TWD 92,233,720,368,547,758.07" in messages[0]

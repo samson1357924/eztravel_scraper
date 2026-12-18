@@ -30,6 +30,7 @@ it("keeps polling while empty and speeds up when a new pending notification arri
 it("only offers recovery for exhausted deliveries without a previous recovery", () => {
   function render(status: "failed" | "sent", recovered = false) {
     const event = {
+      created_at: "2028-01-01T00:00:00Z",
       payload: { reasons: [] },
       deliveries: [
         { id: "a", channel: "email", status: "failed", failure_reason: "expired" },
@@ -81,4 +82,19 @@ it("handles null failure_reason, retry with recovered_at, and retained recovery 
   expect(html).toContain("已申請補送")
   expect(html).toContain("下次重試")
   expect(html).toContain("無法補送，請確認通知尚未過期")
+})
+
+
+it("shows invalid event delivery summaries without a recovery action", () => {
+  for (const [payload, created_at] of [[null, "2028-01-01T00:00:00Z"], [{ reasons: [] }, null]]) {
+    const event = { payload, created_at, deliveries: [
+      { id: "delivery-123", channel: "telegram", status: "failed", failure_reason: "exhausted", recovered_at: null },
+    ] } as unknown as AlertEvent
+    const html = renderToStaticMarkup(<MemoryRouter><EventRow event={event}/></MemoryRouter>)
+    expect(html).toContain("通知紀錄資料無效")
+    expect(html).toContain("delivery-123")
+    expect(html).toContain("Telegram")
+    expect(html).toContain("失敗")
+    expect(html).not.toContain("補送一次")
+  }
 })

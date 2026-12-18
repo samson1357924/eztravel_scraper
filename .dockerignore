@@ -12,6 +12,7 @@
 !settings_loader.py
 !state_util.py
 !backend/__init__.py
+!backend/alert_payload.py
 !backend/alerts.py
 !backend/api.py
 !backend/auth.py

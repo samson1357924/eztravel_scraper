@@ -240,10 +240,10 @@ class Event(BaseModel):
     id: str
     task_id: str
     run_id: str
-    created_at: AwareDatetime
+    created_at: AwareDatetime | None
     dedupe_key: str
     rule: str
-    payload: EventPayload
+    payload: EventPayload | None
     deliveries: list[Delivery]
 
 

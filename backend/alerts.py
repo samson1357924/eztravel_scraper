@@ -4,7 +4,6 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-import json
 import logging
 import sqlite3
 from zoneinfo import ZoneInfo
@@ -15,6 +14,7 @@ from sqlalchemy.exc import OperationalError
 from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
+from .alert_payload import parse_alert_payload, validate_delivery
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import utc
@@ -400,6 +400,9 @@ def deliver_due(
             events.c.payload.cast(LargeBinary).label("payload"),
             events.c.created_at.cast(LargeBinary).label("created_at"),
             runs.c.snapshot.cast(LargeBinary).label("snapshot"),
+            runs.c.task_id,
+            runs.c.task_version,
+            events.c.task_id.label("event_task_id"),
         )
         .join(events, d.event_id == events.c.id)
         .join(runs, runs.c.id == events.c.run_id)
@@ -418,8 +421,10 @@ def deliver_due(
         try:
             # Decode inside the per-delivery guard, even for invalid SQLite TEXT.
             created_at = row["created_at"].decode("utf-8")
-            payload = json.loads(row["payload"].decode("utf-8"))
-            spec = TaskSpec.model_validate_json(row["snapshot"])
+            payload = parse_alert_payload(row["payload"])
+            if payload["task_id"] != row["event_task_id"]:
+                raise ValueError("event task mismatch")
+            spec = validate_delivery(payload, row)
             spec.alert_times(payload, created_at)
             text = format_alert(payload)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):

@@ -545,18 +545,15 @@ export interface components {
         };
         /** Event */
         Event: {
-            /**
-             * Created At
-             * Format: date-time
-             */
-            created_at: string;
+            /** Created At */
+            created_at: string | null;
             /** Dedupe Key */
             dedupe_key: string;
             /** Deliveries */
             deliveries: components["schemas"]["Delivery"][];
             /** Id */
             id: string;
-            payload: components["schemas"]["EventPayload"];
+            payload: components["schemas"]["EventPayload"] | null;
             /** Rule */
             rule: string;
             /** Run Id */

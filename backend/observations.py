@@ -7,9 +7,10 @@ import json
 import re
 from uuid import uuid4
 
-from sqlalchemy import Text, select
+from sqlalchemy import LargeBinary, select
 from sqlalchemy.dialects.sqlite import insert
 
+from .alert_payload import parse_alert_payload, validate_delivery
 from .contracts import TaskSpec
 from .database import Conflict, Database, NotFound, _get, _page, utc
 from .history import history_query
@@ -338,13 +339,48 @@ class Observations(Database):
     def list_events(
         self, task_id=None, limit=50, offset=0, *, include_deliveries=False
     ):
-        query = select(events).order_by(events.c.created_at.desc(), events.c.id)
+        # Read untrusted TEXT as bytes so one invalid UTF-8 value cannot
+        # abort SQLite's fetch or displace other records in this page.
+        query = select(
+            events.c.id,
+            events.c.task_id,
+            events.c.run_id,
+            events.c.rule,
+            events.c.dedupe_key,
+            events.c.created_at.cast(LargeBinary).label("created_at"),
+            events.c.payload.cast(LargeBinary).label("payload"),
+            runs.c.task_id.label("run_task_id"),
+            runs.c.task_version,
+            runs.c.snapshot.cast(LargeBinary).label("snapshot"),
+        ).outerjoin(runs, runs.c.id == events.c.run_id).order_by(
+            events.c.created_at.desc(), events.c.id
+        )
         if task_id is not None:
             query = query.where(events.c.task_id == task_id)
         with self.engine.connect() as conn:
             if include_deliveries:
                 conn.exec_driver_sql("BEGIN")
             page = _page(conn, query, limit, offset)
+            for event in page:
+                run = {
+                    "task_id": event.pop("run_task_id"),
+                    "task_version": event.pop("task_version"),
+                    "snapshot": event.pop("snapshot"),
+                }
+                try:
+                    event["created_at"] = utc(
+                        datetime.fromisoformat(event["created_at"].decode("utf-8"))
+                    )
+                except (ValueError, OverflowError):
+                    event["created_at"] = None
+                try:
+                    payload = parse_alert_payload(event["payload"])
+                    if payload["task_id"] != event["task_id"]:
+                        raise ValueError("event task mismatch")
+                    validate_delivery(payload, run)
+                    event["payload"] = payload
+                except (ValueError, RecursionError):
+                    event["payload"] = None
             if page and include_deliveries:
                 # Paginate events first, then read their deliveries in one snapshot.
                 grouped = {event["id"]: [] for event in page}
@@ -396,8 +432,8 @@ class Observations(Database):
                         events.c.id,
                         events.c.task_id,
                         events.c.run_id,
-                        events.c.created_at,
-                        events.c.payload.cast(Text).label("payload"),
+                        events.c.created_at.cast(LargeBinary).label("created_at"),
+                        events.c.payload.cast(LargeBinary).label("payload"),
                     ).where(events.c.id == row["event_id"])
                 )
                 .mappings()
@@ -415,7 +451,9 @@ class Observations(Database):
                 conn.execute(
                     select(
                         runs.c.id,
-                        runs.c.snapshot.cast(Text).label("snapshot"),
+                        runs.c.task_id,
+                        runs.c.task_version,
+                        runs.c.snapshot.cast(LargeBinary).label("snapshot"),
                     ).where(runs.c.id == event["run_id"])
                 )
                 .mappings()
@@ -437,12 +475,12 @@ class Observations(Database):
             ):
                 raise Conflict("delivery cannot be recovered")
             try:
-                payload = json.loads(event["payload"])
-                if not isinstance(payload, dict):
-                    raise ValueError("invalid payload")
-                spec = TaskSpec.model_validate_json(run["snapshot"])
+                payload = parse_alert_payload(event["payload"])
+                if payload["task_id"] != event["task_id"]:
+                    raise ValueError("event task mismatch")
+                spec = validate_delivery(payload, run)
                 fresh = spec.alert_fresh(
-                    payload, now, created_at=event["created_at"]
+                    payload, now, created_at=event["created_at"].decode("utf-8")
                 )
             except (ValueError, TypeError, KeyError, RecursionError):
                 raise Conflict("delivery cannot be recovered") from None

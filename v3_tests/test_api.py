@@ -607,7 +607,7 @@ def test_missing_delivery_with_corrupt_channels_returns_404(client, data, capsys
 
 @pytest.mark.parametrize(
     "corrupt_target",
-    ["snapshot", "payload", "legacy_null_reason"],
+    ["snapshot", "payload", "mismatched_route", "legacy_null_reason"],
 )
 def test_corrupt_snapshot_payload_and_legacy_null_reason_return_409(
     client, exhausted_delivery, corrupt_target
@@ -627,6 +627,11 @@ def test_corrupt_snapshot_payload_and_legacy_null_reason_return_409(
         if corrupt_target == "snapshot":
             conn.exec_driver_sql(
                 "UPDATE runs SET snapshot = '{' WHERE id = ?", (run_id,)
+            )
+        elif corrupt_target == "mismatched_route":
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET payload=json_set(payload, '$.origin', 'KHH') WHERE id=?",
+                (event_id,),
             )
         elif corrupt_target == "payload":
             conn.exec_driver_sql(
@@ -715,3 +720,38 @@ def test_corrupt_slot_readable_before_worker_starts(client, data):
     assert client.get(API + "/tasks").json()[0]["next_run_at"] is None
     repaired = client.put(path, json=dict(spec=SPEC, version=1, expected_next_run_at=None))
     assert repaired.json()["next_run_at"]
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "payload=CAST(X'FF' AS TEXT)",
+        "payload='{'",
+        "payload=json_set(payload, '$.price_minor', -1)",
+        "payload=json_set(payload, '$.origin', 'KHH')",
+        "created_at=CAST(X'FF' AS TEXT)",
+        "created_at='2031-04-01T00:00:00'",
+    ],
+)
+def test_invalid_event_preserves_delivery_summary_and_page(client, exhausted_delivery, damage):
+    store = client.app.state.monitor
+    events = API + "/events"
+    original = client.get(events).json()[0]
+    run = store.enqueue(original["task_id"], NOW)
+    store.claim(NOW)
+    price = store.record_price(run["id"], NOW.date(), "Ct", NOW, "price", 210000)
+    store.finish(run["id"], "partial", NOW, completed=1)
+    good = store.queue_event(price["id"], ["target"], ["email"], NOW)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            f"UPDATE notification_events SET {damage} WHERE id=?", (original["id"],)
+        )
+    page = client.get(events).json()
+    assert len(page) == 2
+    lookup = {event["id"]: event for event in page}
+    bad = lookup[original["id"]]
+    assert bad[damage.split("=")[0]] is None
+    assert bad["deliveries"] == original["deliveries"]
+    assert lookup[good["id"]]["payload"]["price_minor"] == 210000
+    assert client.get(events + "?limit=1&offset=1").json() == page[1:]
+    error(client.post(API + f"/deliveries/{exhausted_delivery}/recover", json={"confirm": True}), 409)
