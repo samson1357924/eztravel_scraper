@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ChevronLeft, ChevronRight } from "lucide-react"
 import { api, ApiError, type CalendarRow, type Run, type Task } from "./api"
 import { money, stamp, taskToday } from "./format"
-import { calendarView, dayInfo, hasCoverageGap, monthDays, monthStart, shiftMonth } from "./prices-data"
+import { calendarView, dayInfo, groupDays, hasCoverageGap, monthDays, monthStart, shiftMonth } from "./prices-data"
 import { Feedback } from "./ui"
 import History from "./History"
 
@@ -55,9 +55,11 @@ export default function Prices({task,start,end,latest}: {task:Task,start:string,
   })
   const rows = (calendar.error ? undefined : calendar.data)?.filter(row => !source || row.source === source) ?? []
   const today = taskToday(spec.timezone)
-  const {days, updated, stale, low} = calendarView(rows, spec.interval_minutes, today)
+  const view = calendarView(rows, spec.interval_minutes, today)
+  const {days, updated, stale, low} = view
   const day = selected || start
   const count = source ? 1 : spec.sources.length
+  const coverageGap = rows.length > 0 && hasCoverageGap(groupDays(rows), start, end, count)
   const props = {start,end,days,low:low?.price_minor,today,count,selected:day,choose:setSelected}
 
   return <>
@@ -81,7 +83,7 @@ export default function Prices({task,start,end,latest}: {task:Task,start:string,
           setMonth(monthStart(low.departure_date))
           setSelected(low.departure_date)
         }}>已取得完整紀錄中的最低價&emsp;{low.departure_date.slice(5)}&emsp;{money(low.price_minor)}</button>
-          : !calendar.isPending && !calendar.error && <span>{rows.length ? "尚無完整票價" : "尚無票價紀錄"}</span>}
+          : !calendar.isPending && !calendar.error && <span>{rows.length ? (coverageGap ? "尚無完整票價" : "目前無符合條件的票價") : "尚無票價紀錄"}</span>}
       </div>
       <Feedback pending={calendar.isPending} error={calendar.error}/>
       {calendar.error && <button onClick={async () => {
@@ -93,14 +95,14 @@ export default function Prices({task,start,end,latest}: {task:Task,start:string,
         {next && <Month {...props} month={next}/>}
       </div>}
       {!calendar.error && <div className="notes">
-        <span>{spec.mode === "calendar" && "日曆僅供參考，可能與明細不同。"}票價以訂票頁為準。各日期與來源可能來自不同執行，請查看個別觀測時間。{rows.some(row => !row.verified && row.price_minor != null) && "含未驗證票價。"}</span>
+        <span>{spec.mode === "calendar" && "日曆僅供參考，可能與明細不同。"}票價以訂票頁為準。各日期與來源可能來自不同執行，請查看個別觀測時間。{view.rows.some(row => !row.verified && row.price_minor != null) && "含未驗證票價。"}</span>
         <span>觀測時間依瀏覽器時區（{Intl.DateTimeFormat().resolvedOptions().timeZone}）顯示。{updated && <>最新觀測 {stamp(updated,true)}</>}</span>
       </div>}
       {!spec.enabled && <p className="warning">排程已停用，票價不會自動更新。</p>}
       {!today && <p className="warning">無法判定任務當地日期，暫不計算區間最低價。</p>}
       {today && start < today && <p className="muted">已過出發日的紀錄僅供回顧，不計入區間最低價。</p>}
       {stale > 0 && <p className="warning">{stale} 筆資料過期或時間異常，已排除於區間最低價。{spec.mode === "calendar" ? "日曆有效期為七天。" : `明細超過排程間隔（${spec.interval_minutes} 分鐘）即視為過期。`}</p>}
-      {!calendar.error && calendar.data && hasCoverageGap(days,start,end,count) &&
+      {!calendar.error && calendar.data && coverageGap &&
         <p className="warning">* 部分日期或來源資料缺漏，最低價只採用有效且完整的來源紀錄。</p>}
     </section>
     {!calendar.error && <History key={day+source} task={task} day={day} rows={rows.filter(row => row.departure_date === day)} source={source} revision={revision}/>}

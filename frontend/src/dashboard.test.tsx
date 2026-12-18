@@ -2,8 +2,9 @@ import { QueryClient, QueryClientProvider, type UseMutationOptions } from "@tans
 import { expect, it, vi } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
 import { CalendarCheck, ImportSummary, PreviousRun } from "./Dashboard"
-import { Trend } from "./History"
+import History, { Trend } from "./History"
 import { ApiError, type Price, type Run, type Task } from "./api"
+import { stamp } from "./format"
 
 const captured: UseMutationOptions<unknown, Error, void>[] = []
 vi.mock("@tanstack/react-query", async () => {
@@ -87,4 +88,161 @@ it("plots only eligible prices by default and positions adjacent 64-bit values e
   const candidates = renderToStaticMarkup(<Trend rows={rows} sources={["Ct"]} candidates/>)
   expect(candidates.match(/<circle/g)).toHaveLength(3)
   expect(candidates).toContain("不可比較")
+})
+
+function makePrice(overrides: Partial<Price>): Price {
+  return {
+    id: "p1",
+    task_id: "t1",
+    run_id: "r1",
+    origin: "TPE",
+    destination: "KIX",
+    source: "Ct",
+    mode: "detail",
+    departure_date: "2028-02-01",
+    observed_at: "2028-01-01T00:00:00Z",
+    currency: "TWD",
+    verified: true,
+    status: "price",
+    price_minor: 100000,
+    complete: true,
+    run_status: "succeeded",
+    comparison_eligible: true,
+    ...overrides,
+  }
+}
+
+it("preserves Trend path across repeated same-timestamp and ineligible rows while breaking on sold_out", () => {
+  const t3 = "2028-01-03T00:00:00Z"
+  const t2 = "2028-01-02T00:00:00Z"
+  const t1 = "2028-01-01T00:00:00Z"
+  const baseRows = [
+    makePrice({ id: "newest", observed_at: t3, price_minor: 300000 }),
+    makePrice({ id: "dup-a", observed_at: t2, price_minor: 250000, comparison_eligible: false }),
+    makePrice({ id: "elig-2", observed_at: t2, price_minor: 200000, comparison_eligible: true }),
+    makePrice({ id: "cancelled", observed_at: "2028-01-01T12:00:00Z", price_minor: 150000, comparison_eligible: false, run_status: "cancelled" }),
+    makePrice({ id: "oldest", observed_at: t1, price_minor: 100000 }),
+  ]
+  const reversedSameTs = [
+    baseRows[0],
+    baseRows[2],
+    baseRows[1],
+    baseRows[3],
+    baseRows[4],
+  ]
+  for (const variant of [baseRows, reversedSameTs]) {
+    const html = renderToStaticMarkup(<Trend rows={variant} sources={["Ct"]}/>)
+    expect(html.match(/<path/g)).toHaveLength(2)
+    expect(html.match(/<circle/g)).toHaveLength(3)
+
+    const withCandidates = renderToStaticMarkup(<Trend rows={variant} sources={["Ct"]} candidates/>)
+    expect(withCandidates.match(/<path/g)).toHaveLength(2)
+    expect(withCandidates.match(/<circle/g)).toHaveLength(5)
+    // Eligible circles render after ineligible ones so tooltips are not obscured.
+    expect(withCandidates.indexOf('opacity="0.5"')).toBeLessThan(withCandidates.indexOf('opacity="1"'))
+    expect(withCandidates).toContain(`${stamp(t2, true)} (${t2})`)
+  }
+
+  const withSoldOut = [
+    makePrice({ id: "n", observed_at: t3, price_minor: 300000 }),
+    makePrice({ id: "s", observed_at: t2, status: "sold_out", price_minor: null, comparison_eligible: false, run_status: "empty" }),
+    makePrice({ id: "o", observed_at: t1, price_minor: 100000 }),
+  ]
+  const broken = renderToStaticMarkup(<Trend rows={withSoldOut} sources={["Ct"]} candidates/>)
+  expect(broken.match(/<path/g)).toBeNull()
+  expect(broken.match(/<circle/g)).toHaveLength(2)
+})
+
+it("handles Trend aggregate 1-point-per-source, duration=0 centering, negative duration, and source filtering", () => {
+  const singleTs = [
+    makePrice({ id: "ez", source: "EzTravel", observed_at: "2028-01-01T00:00:00Z", price_minor: 200000 }),
+    makePrice({ id: "ct", source: "Ct", observed_at: "2028-01-01T00:00:00Z", price_minor: 100000 }),
+  ]
+  const agg = renderToStaticMarkup(<Trend rows={singleTs} sources={["Ct", "EzTravel"]} aggregate/>)
+  expect(agg.match(/<circle/g)).toHaveLength(2)
+  expect(agg).toContain('cx="300" cy="8"')
+  expect(agg).toContain('cx="300" cy="102"')
+  expect(agg).not.toContain("NaN")
+
+  const filtered = renderToStaticMarkup(<Trend rows={[
+    makePrice({ id: "ignored", source: "EzTravel", observed_at: "2028-01-05T00:00:00Z", price_minor: 900000 }),
+    ...singleTs.slice(1),
+  ]} sources={["Ct"]} aggregate/>)
+  expect(filtered.match(/<circle/g)).toHaveLength(1)
+  expect(filtered).toContain('cx="300" cy="55"')
+  expect(filtered).not.toContain("9,000")
+
+  const sameTsCandidate = [
+    makePrice({ id: "orig", observed_at: "2028-01-01T00:00:00Z", price_minor: 100000, comparison_eligible: true }),
+    makePrice({ id: "cand", observed_at: "2028-01-01T00:00:00Z", price_minor: 200000, comparison_eligible: false }),
+  ]
+  const centered = renderToStaticMarkup(<Trend rows={sameTsCandidate} sources={["Ct"]} candidates/>)
+  expect(centered.match(/<circle/g)).toHaveLength(2)
+  expect(centered).toContain('cx="300" cy="8"')
+  expect(centered).toContain('cx="300" cy="102"')
+
+  // Single point in !aggregate returns null; in aggregate renders centered.
+  expect(renderToStaticMarkup(<Trend rows={[singleTs[1]]} sources={["Ct"]}/>)).toBe("")
+  expect(renderToStaticMarkup(<Trend rows={[singleTs[1]]} sources={["Ct"]} aggregate/>)).toContain('cx="300" cy="55"')
+
+  // Negative duration (misordered rows) returns null rather than plotting inverted coordinates.
+  const inverted = [
+    makePrice({ id: "older", observed_at: "2028-01-01T00:00:00Z", price_minor: 100000 }),
+    makePrice({ id: "newer", observed_at: "2028-01-02T00:00:00Z", price_minor: 200000 }),
+  ]
+  expect(renderToStaticMarkup(<Trend rows={inverted} sources={["Ct"]}/>)).toBe("")
+})
+
+it("renders History missing cells, non-warning valid sold_out, observed_since banner, and trend empty state", () => {
+  const client = new QueryClient()
+  const task = {
+    id: "task-h",
+    version: 1,
+    spec: {
+      origin: "TPE",
+      destination: "KIX",
+      mode: "detail",
+      sources: ["Ct"],
+      timezone: "Asia/Taipei",
+      interval_minutes: 60,
+    },
+  } as Task
+  const day = "2028-02-01"
+  const revision = "1,,"
+  try {
+    client.setQueryData(["prices", task.id, day, "", 0, revision, false, undefined], [
+      makePrice({ id: "m1", status: "missing", price_minor: null, complete: false, comparison_eligible: false, run_status: "failed" }),
+      makePrice({ id: "s1", status: "sold_out", price_minor: null, complete: true, comparison_eligible: false, run_status: "empty" }),
+    ])
+    const tableHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[]} source="" revision={revision}/>
+      </QueryClientProvider>,
+    )
+    expect(tableHtml).toContain("<td>—</td>")
+    expect(tableHtml).toContain('<td class="">完整<small class="block">不可比較</small></td>')
+    expect(tableHtml).toContain('<td class="warning">不完整<small class="block">不可比較</small></td>')
+    expect(tableHtml).toContain("圖表包含不可比較票價")
+
+    const since = "2028-01-15T00:00:00Z"
+    client.setQueryData(["prices", task.id, day, "", 0, revision, false, since], [])
+    const sinceHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[]} source="" revision={revision} defaultRange="7" defaultSince={since}/>
+      </QueryClientProvider>,
+    )
+    expect(sinceHtml).toContain(`自 ${stamp(since, true)} 起。`)
+    expect(sinceHtml).toContain("此範圍尚無票價紀錄")
+
+    client.setQueryData(["prices", task.id, day, "", 0, revision, true, undefined], [])
+    const trendEmptyHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[]} source="" revision={revision} defaultRange="trend"/>
+      </QueryClientProvider>,
+    )
+    expect(trendEmptyHtml).toContain("尚無可比較票價")
+    expect(trendEmptyHtml).not.toContain("圖表包含不可比較票價")
+  } finally {
+    client.clear()
+  }
 })

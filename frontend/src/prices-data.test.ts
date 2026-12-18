@@ -24,14 +24,45 @@ describe("calendar", () => {
     expect(best(rows)).toBe(rows[2])
     expect(best([...rows,quote])).toBe(quote)
   })
-  it("checks inclusive calendar and detail freshness separately", () => {
+  it("formats zero, whole, fractional, and negative minor units", () => {
+    expect(money(0)).toBe("0")
+    expect(money(400000)).toBe("4,000")
+    expect(money(400010)).toBe("4,000.10")
+    expect(money(-50)).toBe("-0.50")
+    expect(money(-105)).toBe("-1.05")
+  })
+  it("checks inclusive calendar and detail freshness with minor clock-skew tolerance", () => {
     const time = Date.parse(quote.observed_at)
     expect(isStale(quote,60,time + 3600000)).toBe(false)
     expect(isStale(quote,60,time + 3600001)).toBe(true)
-    expect(isStale(quote,60,time - 1)).toBe(true)
+    expect(isStale(quote,60,time - 500)).toBe(false)
+    expect(isStale(quote,60,time - 60000)).toBe(false)
+    expect(isStale(quote,60,time - 60001)).toBe(true)
+    expect(isStale(quote,60,time - 5 * 60000)).toBe(true)
     const calendar: CalendarRow = {...quote,mode:"calendar"}
     expect(isStale(calendar,60,time + 7 * 86400000)).toBe(false)
     expect(isStale(calendar,60,time + 7 * 86400000 + 1)).toBe(true)
+  })
+  it("allows minor clock skew in updated while flagging far-future timestamps", () => {
+    const time = Date.parse(quote.observed_at)
+    const slightFuture = calendarView([quote], 60, "2028-02-28", time - 500)
+    expect(slightFuture.stale).toBe(0)
+    expect(slightFuture.updated).toBe(quote.observed_at)
+    expect(slightFuture.low).toBe(quote)
+    const farFuture = calendarView([quote], 60, "2028-02-28", time - 5 * 60000)
+    expect(farFuture.stale).toBe(1)
+    expect(farFuture.updated).toBeNull()
+    expect(farFuture.low).toBeUndefined()
+  })
+  it("preserves past-date review prices without counting them as stale or interval low", () => {
+    const pastRow: CalendarRow = {...quote, departure_date:"2028-02-27", observed_at:"2027-11-01T00:00:00Z"}
+    const now = Date.parse("2028-02-28T00:00:00Z")
+    const view = calendarView([pastRow], 60, "2028-02-28", now)
+    expect(view.stale).toBe(0)
+    expect(view.low).toBeUndefined()
+    const dayRows = view.days.get("2028-02-27")!
+    expect(dayRows[0].price_minor).toBe(402005)
+    expect(dayInfo(dayRows, 1).label).toBe("4,020.05")
   })
   it("marks expired rows without mutating history and ignores synthetic timestamps", () => {
     const fresh: CalendarRow = {...quote,source:"EzTravel",price_minor:500000,observed_at:"2027-12-01T02:00:00Z"}
@@ -137,4 +168,68 @@ it("marks only upcoming lowest fares when the task zone has crossed midnight", (
     client.clear()
     vi.useRealTimers()
   }
+})
+
+function renderPrices(rows: CalendarRow[], opts?: {start?:string, end?:string, sources?:string[], now?:string}) {
+  vi.useFakeTimers()
+  const client = new QueryClient()
+  try {
+    const now = opts?.now ?? "2028-02-28T00:00:00Z"
+    vi.setSystemTime(new Date(now))
+    const start = opts?.start ?? "2028-02-28"
+    const end = opts?.end ?? "2028-02-28"
+    const sources = opts?.sources ?? ["Ct"]
+    const task = {id:"task",version:1,spec:{
+      origin:"TPE",destination:"KIX",mode:"detail",sources,enabled:true,
+      timezone:"UTC",interval_minutes:60,start_date:start,end_date:end,
+    }} as Task
+    client.setQueryData(["calendar",task.id,start,end,"1,,"], rows)
+    return renderToStaticMarkup(createElement(QueryClientProvider, {client},
+      createElement(Prices,{task,start,end})))
+  } finally {
+    client.clear()
+    vi.useRealTimers()
+  }
+}
+
+it("separates stale-only, missing-source, combined, and empty-task warnings in Prices", () => {
+  const freshNow = "2028-02-28T02:00:00Z"
+  const staleRow: CalendarRow = {
+    ...quote, departure_date:"2028-02-28", observed_at:"2028-02-28T00:00:00Z", verified:false,
+  }
+  const staleOnly = renderPrices([staleRow], {now: freshNow})
+  expect(staleOnly).toContain("1 筆資料過期或時間異常")
+  expect(staleOnly).toContain("目前無符合條件的票價")
+  expect(staleOnly).not.toContain("部分日期或來源資料缺漏")
+  expect(staleOnly).not.toContain("含未驗證票價。")
+
+  const missingSource = renderPrices([
+    {...quote, departure_date:"2028-02-28", observed_at:freshNow, complete:true},
+  ], {sources:["Ct", "EzTravel"], now: freshNow})
+  expect(missingSource).toContain("部分日期或來源資料缺漏")
+  expect(missingSource).not.toContain("過期或時間異常")
+
+  const incompleteOnly = renderPrices([
+    {...quote, departure_date:"2028-02-28", observed_at:freshNow, complete:false},
+  ], {now: freshNow})
+  expect(incompleteOnly).toContain("尚無完整票價")
+  expect(incompleteOnly).toContain("部分日期或來源資料缺漏")
+
+  const both = renderPrices([staleRow], {sources:["Ct", "EzTravel"], now: freshNow})
+  expect(both).toContain("1 筆資料過期或時間異常")
+  expect(both).toContain("部分日期或來源資料缺漏")
+
+  const empty = renderPrices([], {sources:["Ct", "EzTravel"], now: freshNow})
+  expect(empty).toContain("尚無票價紀錄")
+  expect(empty).not.toContain("部分日期或來源資料缺漏")
+  expect(empty).not.toContain("過期或時間異常")
+
+  const pastReview = renderPrices([
+    {...quote, departure_date:"2028-02-27", observed_at:"2028-02-27T00:00:00Z"},
+  ], {start:"2028-02-27", end:"2028-02-27", now: freshNow})
+  expect(pastReview).toContain("4,020.05")
+  expect(pastReview).toContain("已過出發日的紀錄僅供回顧")
+  expect(pastReview).toContain("目前無符合條件的票價")
+  expect(pastReview).not.toContain("筆資料過期或時間異常")
+  expect(pastReview).not.toContain("部分日期或來源資料缺漏")
 })

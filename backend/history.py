@@ -14,6 +14,7 @@ def stable_observation():
     p, r = price_observations.c, runs.c
     return and_(
         p.complete,
+        r.finished_at.is_not(None),
         p.observed_at <= r.finished_at,
         (
             (p.status == "price")
@@ -58,6 +59,7 @@ def history_query(query, *, observed_since=None, trend=False):
         query.order_by(None)
         .join(runs, r.id == p.run_id)
         .add_columns(
+            RUN_SEQUENCE.label("sequence"),
             r.status.label("run_status"),
             stable_observation().label("stable"),
             _previous_time(keys).label("previous"),
@@ -77,7 +79,7 @@ def history_query(query, *, observed_since=None, trend=False):
             raise ValueError("time outside supported range") from exc
     if trend:
         return _trend_query(history.where(_eligible(c)).subquery())
-    return history.order_by(c.observed_at.desc(), c.id)
+    return history.order_by(c.observed_at.desc(), c.sequence.desc(), c.id)
 
 
 def _trend_query(rows):
@@ -94,7 +96,14 @@ def _trend_query(rows):
 
     def rank(amount):
         return func.row_number().over(
-            partition_by=(b.source, b.bucket),
+            partition_by=(
+                b.origin,
+                b.destination,
+                b.mode,
+                b.source,
+                b.currency,
+                b.bucket,
+            ),
             order_by=(amount, b.observed_at, b.id),
         )
 

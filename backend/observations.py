@@ -204,7 +204,16 @@ class Observations(Database):
             if value is not None:
                 query = query.where(column == value)
         if audit or trend or observed_since is not None:
-            if run_id is not None or (trend and (start is None or start != end)):
+            if run_id is not None or (
+                trend
+                and (
+                    start is None
+                    or start != end
+                    or origin is None
+                    or destination is None
+                    or mode is None
+                )
+            ):
                 raise ValueError("history requires complete series")
             query = history_query(query, observed_since=observed_since, trend=trend)
         with self.engine.connect() as conn:

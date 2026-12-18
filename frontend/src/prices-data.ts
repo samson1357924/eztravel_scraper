@@ -18,6 +18,8 @@ export function monthDays(month: string) {
   return Array.from({length: last.getUTCDate()}, (_, i) => month.slice(0,8) + String(i + 1).padStart(2,"0"))
 }
 
+export const CLOCK_SKEW_MS = 60_000
+
 export function hasObservation(row: CalendarRow) {
   // Missing days may carry the time of a failed run or a local scan.
   return row.status !== "missing" && !row.id.startsWith("missing:")
@@ -27,7 +29,17 @@ export function isStale(row: CalendarRow, intervalMinutes: number, now = Date.no
   if (!hasObservation(row)) return false
   const age = now - Date.parse(row.observed_at)
   const minutes = row.mode === "calendar" ? 7 * 24 * 60 : intervalMinutes
-  return row.status === "stale" || !(age >= 0 && age <= minutes * 60000)
+  return row.status === "stale" || !(age >= -CLOCK_SKEW_MS && age <= minutes * 60000)
+}
+
+export function groupDays(rows: CalendarRow[]) {
+  const days = new Map<string, CalendarRow[]>()
+  for (const row of rows) {
+    const group = days.get(row.departure_date) ?? []
+    group.push(row)
+    days.set(row.departure_date, group)
+  }
+  return days
 }
 
 export function calendarView(rows: CalendarRow[], intervalMinutes: number, today: string | null, now = Date.now()) {
@@ -35,9 +47,10 @@ export function calendarView(rows: CalendarRow[], intervalMinutes: number, today
   let updated: string | null = null
   let stale = 0
   const current = rows.map(row => {
-    if (hasObservation(row) && Date.parse(row.observed_at) <= now &&
+    if (hasObservation(row) && Date.parse(row.observed_at) <= now + CLOCK_SKEW_MS &&
         (!updated || Date.parse(row.observed_at) > Date.parse(updated))) updated = row.observed_at
-    const expired = isStale(row, intervalMinutes, now)
+    const past = Boolean(today && row.departure_date < today)
+    const expired = !past && isStale(row, intervalMinutes, now)
     if (expired) stale++
     // Only the calendar projection changes. Preserve the raw row for History.
     const item: CalendarRow = expired ? {...row, status:"stale", complete:false, price_minor:null} : row
@@ -47,7 +60,7 @@ export function calendarView(rows: CalendarRow[], intervalMinutes: number, today
     return item
   })
   const low = today ? best(current.filter(row => row.departure_date >= today)) : undefined
-  return {days, updated, stale, low}
+  return {days, rows: current, updated, stale, low}
 }
 
 function incompleteDay(rows: CalendarRow[], sources: number) {

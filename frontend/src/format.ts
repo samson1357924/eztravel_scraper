@@ -15,8 +15,10 @@ export function money(value: number | string | bigint | null) {
   if (value == null) return "—"
   // Even safe integer cents can round incorrectly after floating-point division.
   const minor = BigInt(value)
-  const cents = minor % 100n
-  return number.format(minor / 100n) + (cents ? "." + cents.toString().padStart(2, "0") : "")
+  const sign = minor < 0n ? "-" : ""
+  const abs = minor < 0n ? -minor : minor
+  const cents = abs % 100n
+  return sign + number.format(abs / 100n) + (cents ? "." + cents.toString().padStart(2, "0") : "")
 }
 
 export function firstDay(spec: TaskSpec) {

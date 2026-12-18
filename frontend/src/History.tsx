@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { type ReactNode, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight } from "lucide-react"
 import { api, ApiError, type CalendarRow, type Price, type Task } from "./api"
@@ -9,15 +9,15 @@ import { Feedback, Pager } from "./ui"
 export function Trend({rows,sources,aggregate=false,candidates=false}: {
   rows:Price[], sources:string[], aggregate?:boolean, candidates?:boolean
 }) {
-  const priced = rows.filter(row => row.price_minor !== null && (row.comparison_eligible || candidates))
-  if (!sources.some(source => priced.filter(row => row.source === source).length > 1)) return null
+  const priced = rows.filter(row => sources.includes(row.source) && row.price_minor !== null && (row.comparison_eligible || candidates))
+  if (!priced.length || (!aggregate && priced.length < 2)) return null
   const values = priced.map(row => BigInt(row.price_minor!))
   const low = values.reduce((a,b) => a < b ? a : b)
   const high = values.reduce((a,b) => a > b ? a : b)
   const first = priced[priced.length-1].observed_at
   const last = priced[0].observed_at
   const duration = Date.parse(last)-Date.parse(first)
-  if (!duration) return null
+  if (!(duration >= 0)) return null
 
   return <figure className="trend">
     <figcaption>{aggregate ? "全期高低點" : candidates ? "本頁走勢（含不可比較票價）" : "本頁可比較票價走勢"}
@@ -29,25 +29,32 @@ export function Trend({rows,sources,aggregate=false,candidates=false}: {
         {sources.map(source => {
           const series = rows.filter(row => row.source === source).reverse()
           let previous = ""
-          return <g key={source} className={source}>
-            {series.map(row => {
-              if ((!row.comparison_eligible && !candidates) || row.price_minor == null) {
-                previous = ""
-                return null
+          const lines: ReactNode[] = []
+          const ineligible: ReactNode[] = []
+          const eligible: ReactNode[] = []
+          for (const row of series) {
+            if (row.price_minor == null) {
+              previous = ""
+              continue
+            }
+            const x = duration === 0 ? 300 : 6 + (Date.parse(row.observed_at)-Date.parse(first)) / duration * 588
+            const y = high === low ? 55 : 102 - Number(BigInt(row.price_minor)-low)/Number(high-low)*94
+            const point = x + "," + y
+            const title = `${source} · ${stamp(row.observed_at,true)} (${row.observed_at}) · ${money(row.price_minor)}${row.comparison_eligible ? "" : " · 不可比較"}`
+            if (row.comparison_eligible) {
+              if (!aggregate && previous) {
+                lines.push(<path key={"line-" + row.id} d={"M" + previous + "L" + point} strokeWidth="2" fill="none"/>)
               }
-              const x = 6 + (Date.parse(row.observed_at)-Date.parse(first)) / duration * 588
-              const y = high === low ? 55 : 102 - Number(BigInt(row.price_minor)-low)/Number(high-low)*94
-              const point = x + "," + y
-              const line = !aggregate && previous && row.comparison_eligible && <path d={"M" + previous + "L" + point} strokeWidth="2" fill="none"/>
-              previous = row.comparison_eligible ? point : ""
-              return <g key={row.id}>{line}<circle cx={x} cy={y} r={row.comparison_eligible ? 3 : 5} opacity={row.comparison_eligible ? 1 : 0.5}>
-                <title>{source} · {row.observed_at} · {money(row.price_minor)}{!row.comparison_eligible && " · 不可比較"}</title>
-              </circle></g>
-            })}
-          </g>
+              previous = point
+              eligible.push(<circle key={row.id} cx={x} cy={y} r={3} opacity={1}><title>{title}</title></circle>)
+            } else if (candidates) {
+              ineligible.push(<circle key={row.id} cx={x} cy={y} r={5} opacity={0.5}><title>{title}</title></circle>)
+            }
+          }
+          return <g key={source} className={source}>{lines}{ineligible}{eligible}</g>
         })}
       </svg>
-      <div className="row flex-wrap col-start-2"><span>{stamp(first,true)}</span><span>{stamp(last,true)}</span></div>
+      <div className="row flex-wrap col-start-2"><span>{stamp(first,true)}</span>{duration > 0 && <span>{stamp(last,true)}</span>}</div>
     </div>
   </figure>
 }
@@ -58,12 +65,14 @@ interface Props {
   rows:CalendarRow[]
   source:string
   revision:string
+  defaultRange?:string
+  defaultSince?:string
 }
 
-export default function History({task,day,rows,source,revision}: Props) {
+export default function History({task,day,rows,source,revision,defaultRange="",defaultSince}: Props) {
   const [offset,setOffset] = useState(0)
-  const [range,setRange] = useState("")
-  const [since,setSince] = useState<string>()
+  const [range,setRange] = useState(defaultRange)
+  const [since,setSince] = useState<string | undefined>(defaultSince)
   const [candidates,setCandidates] = useState(false)
   const aggregate = range === "trend"
   const client = useQueryClient()
@@ -113,14 +122,17 @@ export default function History({task,day,rows,source,revision}: Props) {
       <div className="overflow-x-auto">
       <table aria-label="票價歷史">
         <thead><tr><th>資料時間</th><th>來源與輪次</th><th>完整性與資格</th><th>票價</th></tr></thead>
-        <tbody>{data.map(row => <tr key={row.id}>
-          <td>{row.status === "missing" ? "—" : <time dateTime={row.observed_at} title={row.observed_at}>{stamp(row.observed_at,true)}</time>}</td>
-          <td>{row.source}<small className="block">{status[row.run_status]}</small></td>
-          <td className={row.comparison_eligible ? "" : "warning"}>{row.complete ? "完整" : "不完整"}
-            <small className="block">{row.comparison_eligible ? "可比較" : "不可比較"}</small>
-            {!row.verified && row.price_minor !== null && <small className="block">未驗證</small>}</td>
-          <td>{row.price_minor == null ? status[row.status] : money(row.price_minor)}</td>
-        </tr>)}</tbody>
+        <tbody>{data.map(row => {
+          const validSoldOut = row.status === "sold_out" && row.complete && ["succeeded", "partial", "empty"].includes(row.run_status)
+          return <tr key={row.id}>
+            <td>{row.status === "missing" ? "—" : <time dateTime={row.observed_at} title={row.observed_at}>{stamp(row.observed_at,true)}</time>}</td>
+            <td>{row.source}<small className="block">{status[row.run_status]}</small></td>
+            <td className={row.comparison_eligible || validSoldOut ? "" : "warning"}>{row.complete ? "完整" : "不完整"}
+              <small className="block">{row.comparison_eligible ? "可比較" : "不可比較"}</small>
+              {!row.verified && row.price_minor !== null && <small className="block">未驗證</small>}</td>
+            <td>{row.price_minor == null ? status[row.status] : money(row.price_minor)}</td>
+          </tr>
+        })}</tbody>
       </table>
       </div>
     </>}
