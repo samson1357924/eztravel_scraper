@@ -5,10 +5,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import json
+import logging
 import sqlite3
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Text, literal_column, select
+from sqlalchemy import LargeBinary, literal_column, select
 from sqlalchemy.exc import OperationalError
 
 from domain_models import PriceObservation, SearchCriteria
@@ -396,9 +397,9 @@ def deliver_due(
     query = (
         select(
             deliveries,
-            events.c.payload.cast(Text).label("payload"),
-            events.c.created_at,
-            runs.c.snapshot.cast(Text).label("snapshot"),
+            events.c.payload.cast(LargeBinary).label("payload"),
+            events.c.created_at.cast(LargeBinary).label("created_at"),
+            runs.c.snapshot.cast(LargeBinary).label("snapshot"),
         )
         .join(events, d.event_id == events.c.id)
         .join(runs, runs.c.id == events.c.run_id)
@@ -415,10 +416,16 @@ def deliver_due(
     for row in due:
         reason = None
         try:
-            payload = json.loads(row["payload"])
+            # Decode inside the per-delivery guard, even for invalid SQLite TEXT.
+            created_at = row["created_at"].decode("utf-8")
+            payload = json.loads(row["payload"].decode("utf-8"))
             spec = TaskSpec.model_validate_json(row["snapshot"])
+            spec.alert_times(payload, created_at)
             text = format_alert(payload)
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            logging.getLogger(__name__).warning(
+                "alert_invalid_data delivery_id=%s", row["id"]
+            )
             results.append(
                 store.record_delivery(row["id"], "failed", now, failure_reason=None)
             )
@@ -426,7 +433,7 @@ def deliver_due(
                 heartbeat()
             continue
 
-        def fresh(payload=payload, spec=spec, created_at=row["created_at"]):
+        def fresh(payload=payload, spec=spec, created_at=created_at):
             if clock:
                 try:
                     current = clock()

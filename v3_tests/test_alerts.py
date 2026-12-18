@@ -1393,3 +1393,40 @@ def test_corrupt_payload_non_string_origin_fails_without_raising(store):
     assert result["status"] == "failed"
     assert result["failure_reason"] is None
     assert result["attempts"] == 0
+
+
+@pytest.mark.parametrize("field", ["departure_date", "observed_at", "created_at"])
+def test_invalid_alert_time_is_diagnosed_without_leaking_data(store, caplog, field):
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000)
+    value = "private-invalid-date" if field == "departure_date" else "2027-01-01T00:00:00"
+    with store.write() as conn:
+        if field == "created_at":
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET created_at=? WHERE id=?",
+                (value, event["id"]),
+            )
+        else:
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET payload=? WHERE id=?",
+                (json.dumps({**event["payload"], field: value}), event["id"]),
+            )
+    (row,) = deliver_due(store, NOW, lambda *a: pytest.fail("invalid alert sent"))
+    assert (row["status"], row["failure_reason"], row["attempts"]) == ("failed", None, 0)
+    assert f"alert_invalid_data delivery_id={row['id']}" in caplog.text
+    assert value not in caplog.text
+
+
+def test_invalid_utf8_does_not_block_next_delivery(store):
+    bad = task(store, notify_first=True, target_price_minor=500000)
+    good = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, bad, 0, 400000)
+    collect(store, good, 1, 400000)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE notification_events SET payload=CAST(X'FF' AS TEXT) WHERE id=?",
+            (event["id"],),
+        )
+    failed, sent = deliver_due(store, NOW + HOUR, lambda *args: True)
+    assert (failed["status"], failed["attempts"]) == ("failed", 0)
+    assert (sent["status"], sent["attempts"]) == ("sent", 1)
