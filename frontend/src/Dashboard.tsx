@@ -74,6 +74,12 @@ export function CalendarCheck({ task }: { task: Task }) {
   </section>
 }
 
+export function liveEditorTask(editor: Task, task: Task): Task {
+  return task.version === editor.version
+    ? { ...editor, next_run_at: task.next_run_at }
+    : editor
+}
+
 function Detail({ task }: { task: Task }) {
   const { id, spec } = task
   const [editor, setEditor] = useState<Task>()
@@ -125,7 +131,7 @@ function Detail({ task }: { task: Task }) {
       : !end ? <p role="alert">日期超出支援範圍，請編輯任務並縮短查詢天數。</p>
         : <Prices key={[id,task.version,start].join()} task={task} start={start} end={end} latest={latest}/>}
     <Events taskId={id} compact/>
-    {editor && <TaskEditor task={editor} close={() => setEditor(undefined)}/>}
+    {editor && <TaskEditor task={liveEditorTask(editor, task)} close={() => setEditor(undefined)}/>}
     {toggle && <TaskAction task={toggle} close={() => setToggle(undefined)}/>}
   </article>
 }

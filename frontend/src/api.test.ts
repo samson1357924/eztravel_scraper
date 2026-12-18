@@ -126,3 +126,22 @@ test("filters raw observations separately from all-time extrema", async () => {
     expect.anything(),
   );
 });
+
+test("explains 409 conflicts distinctly for /runs vs generic mutations", async () => {
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 409 }));
+  const expectedRuns = "無法執行：任務已更新、仍在執行，或出發日皆已過期，請重新整理。";
+  await expect(api.enqueue("task/1")).rejects.toMatchObject({
+    status: 409,
+    message: expectedRuns,
+  });
+  await expect(api.enqueue("task/1", 2)).rejects.toMatchObject({
+    status: 409,
+    message: expectedRuns,
+  });
+  await expect(
+    api.updateTask("task/1", { name: "x", origin: "TPE", destination: "KIX", rolling_days: 2 } as Parameters<typeof api.updateTask>[1], 1),
+  ).rejects.toMatchObject({
+    status: 409,
+    message: "任務已更新或仍在執行，請重新整理",
+  });
+});

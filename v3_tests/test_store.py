@@ -485,7 +485,7 @@ def test_broken_snapshot_does_not_rollback_other_schedules(store):
         conn.exec_driver_sql("UPDATE runs SET snapshot='{'")
     assert [r["task_id"] for r in store.enqueue_due(LATER)] == [healthy]
     assert store.claim(LATER)["task_id"] == healthy
-    assert store.get_task(key)["next_run_at"] == utc(LATER + timedelta(hours=1))
+    assert store.get_task(key)["next_run_at"] is None
 
 
 @pytest.mark.parametrize("status", ["price", "sold_out"])

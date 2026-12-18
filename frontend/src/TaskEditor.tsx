@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { api, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { rules } from "./format"
-import { schedulePreview } from "./schedule"
+import { expired, schedulePreview } from "./schedule"
 import { Modal, Feedback } from "./ui"
 
 type Props = { task?: Task, close: () => void }
@@ -14,6 +14,7 @@ export function TaskAction({ task, close, remove = false, done }: Required<Props
   const navigate = useNavigate()
   const client = useQueryClient()
   const enabled = task.spec.enabled
+  const cannotEnable = !remove && !enabled && expired(task.spec)
   const action = remove ? "刪除" : enabled ? "停用" : "啟用"
   const mutation = useMutation({
     mutationFn: async () => {
@@ -43,7 +44,7 @@ export function TaskAction({ task, close, remove = false, done }: Required<Props
     <Feedback error={mutation.error}/>
     <div className="actions">
       <button onClick={close}>返回</button>
-      <button className={remove || enabled ? "danger" : "primary"} disabled={mutation.isPending}
+      <button className={remove || enabled ? "danger" : "primary"} disabled={mutation.isPending || cannotEnable}
         onClick={() => mutation.mutate()}>確認{action}</button>
     </div>
   </Modal>
@@ -114,6 +115,9 @@ export default function TaskEditor({ task, close }: Props) {
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
   const valid = length >= 1 && length <= limit && (calendar || sources.length > 0)
+  const preview = valid && Number.isInteger(interval) && interval >= 60 && interval <= 525600
+    ? schedulePreview({timezone:timezone.trim(), enabled, interval_minutes:interval, end_date:rolling ? null : end}, task)
+    : null
   const navigate = useNavigate()
   const client = useQueryClient()
   const save = useMutation({
@@ -187,10 +191,9 @@ export default function TaskEditor({ task, close }: Props) {
         <label>間隔（分鐘）<input required type="number" min="60" max="525600" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
         {!task && <label><input type="checkbox" name="enabled" checked={enabled} onChange={e => setEnabled(e.target.checked)}/>啟用排程</label>}
         <div className="muted col-span-full">
-          {valid && Number.isInteger(interval) && interval >= 60 && interval <= 525600 &&
-            <p aria-live="polite">排程預覽 · {schedulePreview({timezone:timezone.trim(), enabled, interval_minutes:interval, end_date:rolling ? null : end}, task)}
-              {task && "已排隊或執行中的工作仍用原設定。"}
-            </p>}
+          {preview && <p aria-live="polite">排程預覽 · {preview}
+            {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
+          </p>}
           最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid &&
             <DetailEstimate pairs={length * sources.length} interval={interval} health={health}/>}
         </div>

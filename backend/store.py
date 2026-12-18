@@ -123,7 +123,7 @@ def _editable_task(conn, task_id, version):
         conn.execute(
             select(
                 tasks.c.version,
-                tasks.c.next_run_at,
+                tasks.c.next_run_at.cast(LargeBinary).label("raw_due"),
                 tasks.c.spec.cast(LargeBinary).label("raw_spec"),
             ).where(tasks.c.id == task_id, ~tasks.c.deleted)
         )
@@ -137,37 +137,51 @@ def _editable_task(conn, task_id, version):
     return task
 
 
-def _next_interval(spec, now):
-    # Intervals measure elapsed time even across daylight-saving transitions.
-    due = now.astimezone(UTC) + timedelta(minutes=spec.interval_minutes)
-    return None if spec.expired(due) else utc(due)
-
-
-def _updated_schedule(task, spec, now):
-    if not spec.enabled or spec.expired(now):
+def _parse_due(value):
+    if not isinstance(value, str):
         return None
     try:
-        previous = TaskSpec.model_validate_json(task["raw_spec"])
-    except (ValueError, TypeError, RecursionError, OverflowError):
-        return utc(now)  # A repaired task starts a new schedule.
-    due = task["next_run_at"]
+        parsed = datetime.fromisoformat(value)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return (
+        parsed
+        if parsed.tzinfo is not None and parsed.utcoffset() is not None
+        else None
+    )
+
+
+def _next_interval(spec, now):
+    # Intervals measure elapsed time even across daylight-saving transitions.
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    try:
+        due = now.astimezone(UTC) + timedelta(minutes=spec.interval_minutes)
+        return None if spec.expired(due) else utc(due)
+    except OverflowError as exc:
+        raise ValueError("schedule time outside supported range") from exc
+
+
+def _updated_schedule(previous, spec, due, now):
+    if not spec.enabled or spec.expired(now):
+        return None
     if not previous.enabled or previous.expired(now):
         return utc(now)
-    if (
-        due is None
-        and previous.end_date
-        and (
-            spec.end_date is None
-            or spec.end_date > previous.end_date
-            or spec.timezone != previous.timezone
-        )
+    parsed = _parse_due(due) if due is not None else None
+    if due is not None and parsed is None:
+        return utc(now)
+    if parsed is not None and previous.expired(parsed):
+        parsed = None
+    if parsed is None and (
+        previous.end_date is None
+        or spec.end_date is None
+        or spec.end_date > previous.end_date
+        or spec.timezone != previous.timezone
     ):
         return utc(now)
     if previous.interval_minutes != spec.interval_minutes:
         return _next_interval(spec, now)
-    if due is not None and spec.expired(datetime.fromisoformat(due)):
-        return None
-    return due
+    return None if parsed is None or spec.expired(parsed) else utc(parsed)
 
 
 class Store(Observations):
@@ -215,6 +229,25 @@ class Store(Observations):
         with self.write() as conn:
             task = _editable_task(conn, task_id, version)
             spec = TaskSpec.model_validate(spec)
+            if not spec.enabled or spec.expired(now):
+                next_run_at = None
+            else:
+                raw_due = task["raw_due"]
+                if raw_due is None:
+                    due = None
+                elif isinstance(raw_due, (bytes, bytearray)):
+                    try:
+                        due = bytes(raw_due).decode("utf-8")
+                    except UnicodeDecodeError:
+                        due = raw_due
+                else:
+                    due = raw_due
+                try:
+                    previous = TaskSpec.model_validate_json(task["raw_spec"])
+                except (ValueError, TypeError, RecursionError, OverflowError):
+                    next_run_at = utc(now)  # A repaired task starts a new schedule.
+                else:
+                    next_run_at = _updated_schedule(previous, spec, due, now)
             conn.execute(
                 tasks.update()
                 .where(tasks.c.id == task_id)
@@ -222,7 +255,7 @@ class Store(Observations):
                     version=version + 1,
                     updated_at=utc(now),
                     spec=spec.model_dump(mode="json"),
-                    next_run_at=_updated_schedule(task, spec, now),
+                    next_run_at=next_run_at,
                 )
             )
             return _get(conn, tasks, task_id)
@@ -260,10 +293,15 @@ class Store(Observations):
             return run
 
     def enqueue_due(self, now):
+        stamp = utc(now)
         with self.write() as conn:
             due = conn.scalars(
                 select(tasks.c.id)
-                .where(~tasks.c.deleted, tasks.c.next_run_at <= utc(now))
+                .where(
+                    ~tasks.c.deleted,
+                    tasks.c.next_run_at.is_not(None),
+                    tasks.c.next_run_at <= stamp,
+                )
                 .order_by(tasks.c.next_run_at, tasks.c.id)
                 .limit(100)
             ).all()
@@ -274,9 +312,15 @@ class Store(Observations):
                 try:
                     task = _get(conn, tasks, key)
                     spec = TaskSpec.model_validate(task["spec"])
-                    if spec.enabled and not spec.expired(now):
-                        next_run_at = _next_interval(spec, now)
+                    parsed_due = _parse_due(task["next_run_at"])
+                    if (
+                        parsed_due is not None
+                        and spec.enabled
+                        and not spec.expired(now)
+                        and not spec.expired(parsed_due)
+                    ):
                         result.append(_enqueue(conn, task, now, "scheduled", spec))
+                        next_run_at = _next_interval(spec, now)
                 except (ValueError, TypeError, RecursionError, OverflowError):
                     logging.getLogger(__name__).warning(
                         "Invalid task or queued run %s", key
@@ -286,6 +330,37 @@ class Store(Observations):
                     .where(tasks.c.id == key)
                     .values(next_run_at=next_run_at)
                 )
+            future = conn.scalars(
+                select(tasks.c.id).where(
+                    ~tasks.c.deleted,
+                    tasks.c.next_run_at.is_not(None),
+                    tasks.c.next_run_at > stamp,
+                )
+            ).all()
+            for key in future:
+                retire = False
+                try:
+                    task = _get(conn, tasks, key)
+                    spec = TaskSpec.model_validate(task["spec"])
+                    parsed_due = _parse_due(task["next_run_at"])
+                    if (
+                        not spec.enabled
+                        or spec.expired(now)
+                        or parsed_due is None
+                        or spec.expired(parsed_due)
+                    ):
+                        retire = True
+                except (ValueError, TypeError, RecursionError, OverflowError):
+                    logging.getLogger(__name__).warning(
+                        "Invalid task or queued run %s", key
+                    )
+                    retire = True
+                if retire:
+                    conn.execute(
+                        tasks.update()
+                        .where(tasks.c.id == key)
+                        .values(next_run_at=None)
+                    )
             return result
 
     def get_run(self, run_id):
@@ -344,9 +419,43 @@ class Store(Observations):
                 )
             )
 
-    def health(self):
+    def health(self, now=None):
+        current = datetime.now(UTC) if now is None else now
+        utc(current)
         with self.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
+            rows = conn.execute(
+                select(
+                    tasks.c.spec.cast(LargeBinary).label("raw_spec"),
+                    tasks.c.next_run_at.cast(LargeBinary).label("raw_due"),
+                ).where(~tasks.c.deleted, tasks.c.next_run_at.is_not(None))
+            ).all()
+            valid_dues = []
+            for row in rows:
+                try:
+                    raw_spec, raw_due = row.raw_spec, row.raw_due
+                    if not isinstance(raw_spec, (bytes, bytearray)) or not isinstance(
+                        raw_due, (bytes, bytearray)
+                    ):
+                        continue
+                    spec = TaskSpec.model_validate_json(raw_spec)
+                    parsed = _parse_due(bytes(raw_due).decode("utf-8"))
+                    if (
+                        not spec.enabled
+                        or spec.expired(current)
+                        or parsed is None
+                        or spec.expired(parsed)
+                    ):
+                        continue
+                    valid_dues.append(parsed)
+                except (
+                    ValueError,
+                    TypeError,
+                    RecursionError,
+                    OverflowError,
+                    UnicodeDecodeError,
+                ):
+                    continue
             return {
                 "heartbeat_at": conn.scalar(select(worker_state.c.heartbeat_at)),
                 "queue_depth": conn.scalar(
@@ -354,7 +463,7 @@ class Store(Observations):
                     .select_from(runs)
                     .where(runs.c.status == "queued")
                 ),
-                "next_run_at": conn.scalar(select(func.min(tasks.c.next_run_at))),
+                "next_run_at": utc(min(valid_dues)) if valid_dues else None,
                 "last_success_at": conn.scalar(
                     select(func.max(runs.c.finished_at)).where(
                         runs.c.status.in_(("succeeded", "empty"))

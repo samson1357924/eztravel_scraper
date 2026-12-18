@@ -149,3 +149,135 @@ def test_new_interval_may_end_schedule_before_last_departure(store):
     slow = FIXED.model_copy(update={"interval_minutes": 120})
     assert store.update_task(key, slow, 1, earlier)["next_run_at"] is None
     assert store.update_task(key, FIXED, 2, earlier)["next_run_at"] == utc(NOW)
+
+
+def test_pre_upgrade_stale_future_next_run_at_is_retired_and_hidden(store):
+    from backend.schema import monitor_tasks
+
+    stale_future = utc(MIDNIGHT + timedelta(minutes=30))
+    stale_id = store.create_task(FIXED, NOW)["id"]
+    valid_future_spec = FIXED.model_copy(
+        update={"end_date": NOW.date() + timedelta(days=2)}
+    )
+    valid_id = store.create_task(valid_future_spec, NOW)["id"]
+    valid_future_due = utc(NOW + timedelta(hours=2))
+    with store.write() as conn:
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == stale_id)
+            .values(next_run_at=stale_future)
+        )
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == valid_id)
+            .values(next_run_at=valid_future_due)
+        )
+
+    # health() ignores stale future timestamps on fixed tasks.
+    assert store.health(NOW)["next_run_at"] == valid_future_due
+
+    # Rename keeps no remaining valid slot (clears stale slot to None).
+    renamed = FIXED.model_copy(update={"name": "renamed"})
+    assert store.update_task(stale_id, renamed, 1, NOW)["next_run_at"] is None
+
+    # Extending dates or changing window reactivates stale slot to utc(now).
+    with store.write() as conn:
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == stale_id)
+            .values(next_run_at=stale_future)
+        )
+    extended = renamed.model_copy(
+        update={"end_date": NOW.date() + timedelta(days=1)}
+    )
+    assert store.update_task(stale_id, extended, 2, NOW)["next_run_at"] == utc(NOW)
+
+    # enqueue_due retires stale future slots without touching valid future ones.
+    with store.write() as conn:
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == stale_id)
+            .values(spec=FIXED.model_dump(mode="json"), next_run_at=stale_future)
+        )
+    assert store.enqueue_due(NOW) == []
+    assert store.get_task(stale_id)["next_run_at"] is None
+    assert store.get_task(valid_id)["next_run_at"] == valid_future_due
+    assert store.list_runs(stale_id) == []
+
+
+@pytest.mark.parametrize(
+    "bad_due",
+    ["not-a-timestamp", "2028-02-29T15:30:00", "2028-02-29", b"\xff"],
+)
+def test_corrupt_or_naive_next_run_at_repaired_and_hidden(store, bad_due):
+    key = store.create_task(FIXED, NOW)["id"]
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET next_run_at = ? WHERE id = ?", (bad_due, key)
+        )
+    assert store.health(NOW)["next_run_at"] is None
+    updated = store.update_task(key, FIXED.model_copy(update={"name": "repaired"}), 1, NOW)
+    assert updated["next_run_at"] == utc(NOW)
+
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET next_run_at = ? WHERE id = ?", (bad_due, key)
+        )
+    assert store.enqueue_due(NOW) == []
+    assert store.get_task(key)["next_run_at"] is None
+
+
+def test_non_utc_aware_next_run_at_normalized_on_update(store):
+    from backend.schema import monitor_tasks
+
+    key = store.create_task(FIXED, NOW)["id"]
+    with store.write() as conn:
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == key)
+            .values(next_run_at="2028-02-29T23:45:00+08:00")
+        )
+    updated = store.update_task(key, FIXED.model_copy(update={"name": "utc"}), 1, NOW)
+    assert updated["next_run_at"] == "2028-02-29T15:45:00+00:00"
+
+
+def test_enabled_rolling_task_with_null_next_run_at_reactivates_on_edit(store):
+    from backend.schema import monitor_tasks
+
+    key = store.create_task(ROLLING, NOW)["id"]
+    with store.write() as conn:
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == key)
+            .values(next_run_at=None)
+        )
+    edited = ROLLING.model_copy(update={"name": "reactivated"})
+    assert store.update_task(key, edited, 1, NOW)["next_run_at"] == utc(NOW)
+
+
+def test_interval_is_elapsed_during_spring_forward(store):
+    now = datetime(2028, 3, 12, 1, 30, tzinfo=ZoneInfo("America/New_York"))
+    key = store.create_task(ROLLING, now)["id"]
+    store.enqueue_due(now)
+    expected = datetime(2028, 3, 12, 3, 30, tzinfo=ZoneInfo("America/New_York"))
+    assert store.get_task(key)["next_run_at"] == utc(expected)
+
+
+def test_next_interval_rejects_naive_and_overflow():
+    from backend.store import _next_interval
+
+    with pytest.raises(ValueError, match="timezone-aware"):
+        _next_interval(ROLLING, datetime(2028, 1, 1, 0, 0))
+    with pytest.raises(ValueError, match="supported range"):
+        _next_interval(ROLLING, datetime(9999, 12, 31, 23, 59, tzinfo=UTC))
+
+
+def test_enqueue_due_pauses_task_when_enqueue_raises_value_error(store, monkeypatch):
+    key = store.create_task(ROLLING, NOW)["id"]
+
+    def broken_enqueue(*args, **kwargs):
+        raise ValueError("enqueue failed")
+
+    monkeypatch.setattr("backend.store._enqueue", broken_enqueue)
+    assert store.enqueue_due(NOW) == []
+    assert store.get_task(key)["next_run_at"] is None

@@ -277,7 +277,14 @@ def create_app(
 
     @routes.post("/tasks/{id}/runs", response_model=dto.Run)
     def enqueue(id: str, service: Service, version: Version = None):
-        return service.enqueue(id, datetime.now(UTC), version=version)
+        try:
+            return service.enqueue(id, datetime.now(UTC), version=version)
+        except Conflict:
+            return _error(
+                409,
+                "conflict",
+                "任務版本已變更、仍在執行，或出發日皆已過期，請重新整理並確認日期。",
+            )
 
     @routes.post("/runs/{id}/cancel", response_model=dto.Run)
     def cancel(id: str, service: Service):

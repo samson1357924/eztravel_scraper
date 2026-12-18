@@ -107,3 +107,69 @@ def test_legacy_options_cannot_change_json_task(tmp_path, legacy):
     for option in ("--dry-run", "--notify-first", "--no-notify-first"):
         assert main(legacy[:3] + ["--json", str(file), option]) == 1
     assert not Store(path).list_tasks()
+
+
+def test_legacy_preview_expired_and_default_timezone_notes(tmp_path, legacy, capsys):
+    config = tmp_path / "config.py"
+    assert main(legacy + ["--dry-run"]) == 0
+    valid_preview = json.loads(capsys.readouterr().out)
+    assert any("預設時區為 Asia/Taipei" in note for note in valid_preview["notes"])
+
+    config.write_text(
+        "FROM_CITY='TPE'\nTO_CITY='NRT'\nSTART_DATE='2029-01-01'\nEND_DATE='2029-01-02'\n"
+    )
+    assert main(legacy + ["--dry-run"]) == 0
+    expired_preview = json.loads(capsys.readouterr().out)
+    assert expired_preview["expired"] is True
+    notes_text = "\n".join(expired_preview["notes"])
+    assert "Asia/Taipei" in notes_text
+    assert "next_run_at = null" in notes_text
+    assert "無法手動執行" in notes_text
+    assert "匯入後排程預設啟用" not in notes_text
+
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    assert main(legacy) == 0
+    created = json.loads(capsys.readouterr().out)
+    assert created["next_run_at"] is None
+
+
+@pytest.mark.parametrize(
+    "snippet",
+    [
+        "if True:\n    TARGET_PRICE = 1000\n",
+        "RESOURCE_TYPES = ['Ct']\nRESOURCE_TYPES.append('EzTravel')\n",
+        "TARGET_PRICE = 1000\ndel TARGET_PRICE\n",
+        "from other import *\n",
+    ],
+)
+def test_legacy_rejects_conditional_mutating_and_opaque_config(
+    tmp_path, legacy, snippet
+):
+    config = tmp_path / "config.py"
+    base = (
+        "FROM_CITY='TPE'\nTO_CITY='NRT'\nSTART_DATE='2030-03-04'\nEND_DATE='2030-03-04'\n"
+    )
+    config.write_text(base + snippet)
+    assert main(legacy + ["--dry-run"]) == 1
+    assert not (tmp_path / "monitor.sqlite3").exists()
+
+
+@pytest.mark.parametrize("notify_first", [False, True])
+def test_legacy_without_target_price_notes(tmp_path, legacy, capsys, notify_first):
+    config = tmp_path / "config.py"
+    config.write_text(
+        "FROM_CITY='TPE'\nTO_CITY='NRT'\nSTART_DATE='2030-03-04'\nEND_DATE='2030-03-04'\n"
+    )
+    flags = ["--notify-first"] if notify_first else []
+    assert main(legacy + flags + ["--dry-run"]) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert preview["spec"]["target_price_minor"] is None
+    assert preview["spec"]["notify_first"] is notify_first
+    notes_text = "\n".join(preview["notes"])
+    assert "未設定門檻，只記錄票價" in notes_text
+    if notify_first:
+        assert "notify_first=true" in notes_text
+        assert "目前尚無有效門檻" in notes_text
+    else:
+        assert "notify_first=true" not in notes_text

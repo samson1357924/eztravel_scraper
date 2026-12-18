@@ -674,7 +674,9 @@ def test_expired_task_keeps_history_access_but_rejects_new_run(client):
     task = client.post(API + "/tasks", json=spec).json()
     assert task["next_run_at"] is None
     base = API + "/tasks/" + task["id"]
-    error(client.post(base + "/runs"), 409)
+    rejected = client.post(base + "/runs")
+    error(rejected, 409)
+    assert "出發日皆已過期" in rejected.json()["error"]["message"]
     assert client.get(base + "/prices").json() == []
     updated = client.put(base, json={"spec": SPEC, "version": task["version"]}).json()
     assert updated["next_run_at"]
