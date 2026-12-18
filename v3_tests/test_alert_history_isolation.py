@@ -120,8 +120,31 @@ def test_damaged_snapshot_does_not_suppress_unrelated_future_summaries(store):
     (first,) = collect(store, key, 0, 480000)
     with store.write() as conn:
         conn.exec_driver_sql(
-            "UPDATE runs SET snapshot=CAST(X'FF' AS TEXT) WHERE id=?", (first["run_id"],)
+            "UPDATE runs SET snapshot=CAST(X'FF' AS TEXT) WHERE id=?",
+            (first["run_id"],),
         )
     assert not collect(store, key, 1, 480000)
     (next_summary,) = collect(store, key, 48, 480000)
     assert next_summary["payload"]["summary_date"] == "2027-01-03"
+
+
+@pytest.mark.parametrize("rule", ["utf8", "unknown", "mismatched"])
+def test_damaged_merged_summary_rule_does_not_duplicate_same_day(store, rule):
+    key = task(store, notify_first=True, daily_summary=True, target_price_minor=500000)
+    (first,) = collect(store, key, 2, 480000)
+    assert "summary" in first["payload"]["reasons"]
+    assert "target" in first["payload"]["reasons"]
+    with store.write() as conn:
+        value = {
+            "utf8": "CAST(X'FF' AS TEXT)",
+            "unknown": "'unknown-rule'",
+            "mismatched": "'target'",
+        }[rule]
+        conn.exec_driver_sql(
+            f"UPDATE notification_events SET rule={value} WHERE id=?", (first["id"],)
+        )
+    (lower,) = collect(store, key, 3, 450000)
+    assert "summary" not in lower["payload"]["reasons"]
+    (next_day,) = collect(store, key, 26, 450000)
+    assert "summary" in next_day["payload"]["reasons"]
+    assert next_day["payload"]["summary_date"] != first["payload"]["summary_date"]

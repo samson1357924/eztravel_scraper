@@ -143,10 +143,10 @@ def _history(conn, run, criteria, spec, today):
         payload = event["payload"]
         if payload is None:
             run_key = raw["stored_run_id"]
-            rule = raw["stored_rule"]
-            if rule != b"summary":
+            rule = event["rule"]
+            if rule != "summary":
                 damaged_runs.add(run_key)
-            if spec.daily_summary and (not rule or b"summary" in rule):
+            if spec.daily_summary and (not rule or "summary" in rule.split(",")):
                 summarized.update(
                     _possible_summary_sources(conn, raw, today, spec.sources)
                 )

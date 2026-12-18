@@ -109,11 +109,17 @@ def decode_event(raw):
             event[name] = value.decode("utf-8") if value else ""
         except UnicodeDecodeError:
             event[name] = ""
+    # An unreadable or unrecognized rule cannot exclude a merged summary.
+    if not set(event["rule"].split(",")) <= RULES:
+        event["rule"] = ""
     event["created_at"] = normalized_due(raw["stored_created_at"])
     try:
         if not all(event[name] for name in _EVENT_FIELDS):
             raise ValueError("invalid event metadata")
         payload = parse_alert_payload(raw["stored_payload"])
+        if event["rule"] != ",".join(sorted(payload["reasons"])):
+            event["rule"] = ""
+            raise ValueError("event rule mismatch")
         if payload["task_id"] != event["task_id"]:
             raise ValueError("event task mismatch")
         spec = validate_delivery(
