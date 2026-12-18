@@ -142,13 +142,11 @@ def _parse_due(value):
         return None
     try:
         parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(UTC)
     except (ValueError, TypeError, OverflowError):
         return None
-    return (
-        parsed
-        if parsed.tzinfo is not None and parsed.utcoffset() is not None
-        else None
-    )
 
 
 def _next_interval(spec, now):
@@ -170,8 +168,11 @@ def _updated_schedule(previous, spec, due, now):
     parsed = _parse_due(due) if due is not None else None
     if due is not None and parsed is None:
         return utc(now)
-    if parsed is not None and previous.expired(parsed):
-        parsed = None
+    try:
+        if parsed is not None and previous.expired(parsed):
+            parsed = None
+    except OverflowError:
+        return utc(now)
     if parsed is None and (
         previous.end_date is None
         or spec.end_date is None
@@ -181,7 +182,12 @@ def _updated_schedule(previous, spec, due, now):
         return utc(now)
     if previous.interval_minutes != spec.interval_minutes:
         return _next_interval(spec, now)
-    return None if parsed is None or spec.expired(parsed) else utc(parsed)
+    if parsed is None:
+        return None
+    try:
+        return None if spec.expired(parsed) else utc(parsed)
+    except OverflowError:
+        return utc(now)
 
 
 class Store(Observations):
@@ -447,7 +453,7 @@ class Store(Observations):
                         or spec.expired(parsed)
                     ):
                         continue
-                    valid_dues.append(parsed)
+                    valid_dues.append(parsed.astimezone(UTC))
                 except (
                     ValueError,
                     TypeError,

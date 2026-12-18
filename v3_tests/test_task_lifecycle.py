@@ -281,3 +281,65 @@ def test_enqueue_due_pauses_task_when_enqueue_raises_value_error(store, monkeypa
     monkeypatch.setattr("backend.store._enqueue", broken_enqueue)
     assert store.enqueue_due(NOW) == []
     assert store.get_task(key)["next_run_at"] is None
+
+
+@pytest.mark.parametrize(
+    "extreme_due",
+    ["9999-12-31T23:59:59-12:00", "0001-01-01T00:00:00+08:00"],
+)
+def test_rolling_task_extreme_non_utc_next_run_at_skipped_and_repaired(
+    store, extreme_due
+):
+    from backend.schema import monitor_tasks
+
+    corrupt_id = store.create_task(ROLLING, NOW)["id"]
+    with store.write() as conn:
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == corrupt_id)
+            .values(next_run_at=extreme_due)
+        )
+
+    assert store.health(NOW)["next_run_at"] is None
+
+    valid_due = utc(NOW + timedelta(hours=2))
+    valid_id = store.create_task(ROLLING, NOW)["id"]
+    with store.write() as conn:
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == valid_id)
+            .values(next_run_at=valid_due)
+        )
+    assert store.health(NOW)["next_run_at"] == valid_due
+
+    repaired = store.update_task(
+        corrupt_id, ROLLING.model_copy(update={"name": "repaired"}), 1, NOW
+    )
+    assert repaired["next_run_at"] == utc(NOW)
+
+    with store.write() as conn:
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == corrupt_id)
+            .values(next_run_at=extreme_due)
+        )
+    assert store.enqueue_due(NOW) == []
+    assert store.get_task(corrupt_id)["next_run_at"] is None
+    assert store.list_runs(corrupt_id) == []
+
+
+def test_fixed_task_extreme_utc_next_run_at_overflowing_task_tz_repaired(store):
+    from backend.schema import monitor_tasks
+
+    key = store.create_task(FIXED, NOW)["id"]
+    with store.write() as conn:
+        conn.execute(
+            monitor_tasks.update()
+            .where(monitor_tasks.c.id == key)
+            .values(next_run_at="9999-12-31T23:00:00+00:00")
+        )
+    assert store.health(NOW)["next_run_at"] is None
+    repaired = store.update_task(
+        key, FIXED.model_copy(update={"name": "repaired"}), 1, NOW
+    )
+    assert repaired["next_run_at"] == utc(NOW)
