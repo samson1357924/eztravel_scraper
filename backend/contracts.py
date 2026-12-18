@@ -138,6 +138,15 @@ class TaskSpec(BaseModel):
             return True
         return observed <= created and timedelta(0) <= now - created < ttl
 
+    def expired(self, now: datetime) -> bool:
+        """The final departure remains valid through its local calendar day."""
+        if now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        return (
+            self.end_date is not None
+            and now.astimezone(ZoneInfo(self.timezone)).date() > self.end_date
+        )
+
     def dates(self, now: datetime) -> tuple[date, date]:
         if now.tzinfo is None or now.utcoffset() is None:
             raise ValueError("now must be timezone-aware")

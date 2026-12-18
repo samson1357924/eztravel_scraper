@@ -1,10 +1,22 @@
+import type { ReactNode } from "react"
 import { QueryClient, QueryClientProvider, type UseMutationOptions } from "@tanstack/react-query"
 import { expect, it, vi } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
-import { CalendarCheck, ImportSummary, PreviousRun } from "./Dashboard"
+import { MemoryRouter } from "react-router-dom"
+import { CalendarCheck, ImportSummary, liveEditorTask, PreviousRun } from "./Dashboard"
 import History, { Trend } from "./History"
+import TaskEditor, { TaskAction } from "./TaskEditor"
 import { ApiError, type Price, type Run, type Task } from "./api"
 import { stamp } from "./format"
+
+vi.mock("@radix-ui/react-dialog", () => ({
+  Root: ({ children }: { children: ReactNode }) => <>{children}</>,
+  Portal: ({ children }: { children: ReactNode }) => <>{children}</>,
+  Overlay: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  Content: ({ children }: { children: ReactNode }) => <div>{children}</div>,
+  Title: ({ children }: { children: ReactNode }) => <h2>{children}</h2>,
+  Close: ({ children, ...props }: { children: ReactNode }) => <button {...props}>{children}</button>,
+}))
 
 const captured: UseMutationOptions<unknown, Error, void>[] = []
 vi.mock("@tanstack/react-query", async () => {
@@ -242,6 +254,141 @@ it("renders History missing cells, non-warning valid sold_out, observed_since ba
     )
     expect(trendEmptyHtml).toContain("尚無可比較票價")
     expect(trendEmptyHtml).not.toContain("圖表包含不可比較票價")
+  } finally {
+    client.clear()
+  }
+})
+
+it("syncs live next_run_at into TaskEditor at same version and omits disclaimer on unknown timezone", () => {
+  const editorTask = {
+    id: "task-live",
+    version: 3,
+    next_run_at: null,
+    created_at: "2028-01-01T00:00:00Z",
+    updated_at: "2028-01-01T00:00:00Z",
+    deleted: false,
+    spec: {
+      name: "關西",
+      origin: "TPE",
+      destination: "KIX",
+      enabled: true,
+      mode: "detail",
+      start_date: null,
+      end_date: null,
+      rolling_days: 7,
+      timezone: "Asia/Taipei",
+      interval_minutes: 60,
+      sources: ["Ct"],
+      target_price_minor: null,
+      history_low: false,
+      range_lowest: false,
+      daily_summary: false,
+      min_drop_minor: null,
+      relative_drop_pct: null,
+      rearm_pct: null,
+      cooldown_minutes: 0,
+      alert_ttl_minutes: 1440,
+      notify_first: false,
+    },
+  } as Task
+
+  const nextDue = "2099-01-01T00:00:00Z"
+  const sameVersionTask = { ...editorTask, next_run_at: nextDue }
+  const synced = liveEditorTask(editorTask, sameVersionTask)
+  expect(synced.next_run_at).toBe(nextDue)
+  expect(liveEditorTask(editorTask, { ...sameVersionTask, version: 4 }).next_run_at).toBeNull()
+
+  const client = new QueryClient()
+  try {
+    const syncedHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <TaskEditor task={synced} close={vi.fn()}/>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    expect(syncedHtml).toContain(`保留原排程 ${stamp(nextDue, true)}`)
+    expect(syncedHtml).toContain("已排隊或執行中的工作仍用原設定。")
+
+    const badTzTask = { ...synced, spec: { ...synced.spec, timezone: "Mars/Olympus" } }
+    const badTzHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <TaskEditor task={badTzTask} close={vi.fn()}/>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    expect(badTzHtml).toContain("請確認任務時區。")
+    expect(badTzHtml).not.toContain("已排隊或執行中的工作仍用原設定。")
+  } finally {
+    client.clear()
+  }
+})
+
+it("disables TaskAction confirm button when trying to enable an expired task", () => {
+  const client = new QueryClient()
+  const baseTask = {
+    id: "task-exp",
+    version: 1,
+    next_run_at: null,
+    created_at: "2028-01-01T00:00:00Z",
+    updated_at: "2028-01-01T00:00:00Z",
+    deleted: false,
+    spec: {
+      name: "已過期任務",
+      origin: "TPE",
+      destination: "KIX",
+      enabled: false,
+      mode: "detail",
+      start_date: "2000-01-01",
+      end_date: "2000-01-02",
+      rolling_days: null,
+      timezone: "Asia/Taipei",
+      interval_minutes: 60,
+      sources: ["Ct"],
+      target_price_minor: null,
+      history_low: false,
+      range_lowest: false,
+      daily_summary: false,
+      min_drop_minor: null,
+      relative_drop_pct: null,
+      rearm_pct: null,
+      cooldown_minutes: 0,
+      alert_ttl_minutes: 1440,
+      notify_first: false,
+    },
+  } as Task
+  try {
+    const expiredEnableHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <TaskAction task={baseTask} close={vi.fn()}/>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    expect(expiredEnableHtml).toMatch(/<button[^>]*disabled=""[^>]*>確認啟用<\/button>/)
+
+    const expiredRemoveHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <TaskAction task={baseTask} remove close={vi.fn()}/>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    expect(expiredRemoveHtml).toMatch(/<button class="danger">確認刪除<\/button>/)
+
+    const activeRollingTask = {
+      ...baseTask,
+      spec: { ...baseTask.spec, start_date: null, end_date: null, rolling_days: 7 },
+    } as Task
+    const rollingEnableHtml = renderToStaticMarkup(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <TaskAction task={activeRollingTask} close={vi.fn()}/>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+    expect(rollingEnableHtml).toMatch(/<button class="primary">確認啟用<\/button>/)
   } finally {
     client.clear()
   }

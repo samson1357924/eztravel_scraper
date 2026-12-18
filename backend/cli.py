@@ -12,10 +12,10 @@ from .maintenance import legacy_price_minor
 from .store import Store, migrate
 
 
-def legacy_spec(path):
-    from settings_loader import extract_config_literals
+def legacy_spec(path, *, notify_first=False):
+    from settings_loader import scan_config_literals
 
-    values, skipped = extract_config_literals(path)
+    values, skipped, blocked, opaque_unresolved = scan_config_literals(path)
     relevant = {
         "FROM_CITY",
         "TO_CITY",
@@ -25,7 +25,7 @@ def legacy_spec(path):
         "RESOURCE_TYPES",
         "TARGET_PRICE",
     }
-    if relevant.intersection(skipped):
+    if opaque_unresolved or (relevant & (set(skipped) | set(blocked))):
         raise ValueError("legacy fields must be literals")
     target = values.get("TARGET_PRICE")
     if target is not None:
@@ -39,8 +39,41 @@ def legacy_spec(path):
         interval_minutes=values.get("SCHEDULE_INTERVAL_MINUTES", 60),
         sources=values.get("RESOURCE_TYPES", ["Ct", "EzTravel"]),
         target_price_minor=target,
+        notify_first=notify_first,
     )
     return TaskSpec.model_validate(candidate)
+
+
+def _legacy_preview(spec, now):
+    if spec.target_price_minor is None:
+        policy = (
+            "未設定門檻，只記錄票價；已保存 notify_first=true，目前尚無有效門檻，日後新增門檻時將會套用。"
+            if spec.notify_first
+            else "未設定門檻，只記錄票價。"
+        )
+    elif spec.notify_first:
+        policy = "各來源、各出發日的首筆有效票價若不高於門檻，即可提醒。"
+    else:
+        policy = "各來源、各出發日的首筆有效票價只建立基準。加上 --notify-first 可允許首筆達標提醒。"
+    expired = spec.expired(now)
+    schedule_note = (
+        "警告：依 Asia/Taipei 時區判定，所有出發日皆已過期；直接匯入後 next_run_at = null，且更新日期前無法手動執行。明細查價須獲准並在 Worker 設定 EZTRAVEL_ALLOW_LIVE=1。"
+        if expired
+        else "匯入後排程預設啟用。明細查價須獲准並在 Worker 設定 EZTRAVEL_ALLOW_LIVE=1。"
+    )
+    return {
+        "dry_run": True,
+        "spec": spec.model_dump(mode="json"),
+        "expired": expired,
+        "notes": [
+            "僅讀取字面量。請核對航線、來源、頻率、日期、預設時區為 Asia/Taipei 與以分為單位的門檻。",
+            "轉入固定出發日期，略過已過日期，不會每天滾動延長。",
+            "舊版依同日最低價判斷門檻，V3 各來源分開判斷與去重。",
+            policy,
+            "不轉入通知憑證或歷史基準。請另行設定管道並核對曾送達的通知。",
+            schedule_note,
+        ],
+    }
 
 
 def main(argv=None):
@@ -64,7 +97,17 @@ def main(argv=None):
     sub.add_parser("channels")
     p = sub.add_parser("test-channel")
     p.add_argument("channel", choices=("line", "telegram", "email"))
-    p = sub.add_parser("add")
+    p = sub.add_parser("add", allow_abbrev=False)
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview --legacy without opening the database",
+    )
+    p.add_argument(
+        "--notify-first",
+        action=argparse.BooleanOptionalAction,
+        help="Allow first eligible legacy price to trigger the target rule",
+    )
     group = p.add_mutually_exclusive_group(required=True)
     group.add_argument("--json", type=Path)
     group.add_argument("--legacy", type=Path)
@@ -74,6 +117,21 @@ def main(argv=None):
         if args.command == "init":
             migrate(path)
             result = {"initialized": True}
+        elif args.command == "add":
+            if args.legacy:
+                spec = legacy_spec(args.legacy, notify_first=args.notify_first is True)
+            else:
+                if args.dry_run or args.notify_first is not None:
+                    raise ValueError("legacy options require --legacy")
+                spec = TaskSpec.model_validate_json(
+                    args.json.read_text(encoding="utf-8")
+                )
+            now = datetime.now(timezone.utc)
+            result = (
+                _legacy_preview(spec, now)
+                if args.dry_run
+                else Store(path).create_task(spec, now)
+            )
         elif args.command == "import-calendar":
             from .calendar_import import import_calendar
 
@@ -109,15 +167,6 @@ def main(argv=None):
                         args.task_id, args.limit, args.offset, include_deliveries=True
                     )
                 ]
-            elif args.command == "add":
-                spec = (
-                    legacy_spec(args.legacy)
-                    if args.legacy
-                    else TaskSpec.model_validate_json(
-                        args.json.read_text(encoding="utf-8")
-                    )
-                )
-                result = store.create_task(spec, now)
             elif args.command == "enqueue":
                 result = store.enqueue(args.id, now, "cli")
             elif args.command == "cancel":

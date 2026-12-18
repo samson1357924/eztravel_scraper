@@ -152,13 +152,14 @@ class Worker:
                 datetime.fromisoformat(run["started_at"]),
             )
             if end < start:
+                # The entire frozen window elapsed while waiting in the queue.
+                _log("run_window_expired", run_id=run_id)
                 return self.store.finish(
                     run_id,
-                    "config_error",
+                    "cancelled",
                     self.now(),
                     completed=0,
                     requests=0,
-                    error="config",
                 )
             with self._provider(spec, start, end, run_id, deadline) as provider:
                 for day, source in self._pairs(run, spec, start, end):

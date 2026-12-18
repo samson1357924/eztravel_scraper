@@ -26,10 +26,22 @@ export function firstDay(spec: TaskSpec) {
   return taskToday(spec.timezone)
 }
 
-export function taskToday(timezone: string) {
+const dayFormatters = new Map<string, Intl.DateTimeFormat>()
+const MAX_FORMATTERS = 64
+
+export function taskToday(timezone: string, at = new Date()) {
   // The server may know timezone names that the browser's Intl does not.
   try {
-    return new Intl.DateTimeFormat("sv-SE", {timeZone: timezone}).format(new Date())
+    let formatter = dayFormatters.get(timezone)
+    if (!formatter) {
+      formatter = new Intl.DateTimeFormat("sv-SE", { timeZone: timezone })
+      if (dayFormatters.size >= MAX_FORMATTERS) {
+        const oldest = dayFormatters.keys().next().value
+        if (oldest !== undefined) dayFormatters.delete(oldest)
+      }
+      dayFormatters.set(timezone, formatter)
+    }
+    return formatter.format(at)
   } catch (error) {
     if (error instanceof RangeError) return null
     throw error

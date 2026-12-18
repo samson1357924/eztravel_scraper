@@ -126,3 +126,32 @@ test("filters raw observations separately from all-time extrema", async () => {
     expect.anything(),
   );
 });
+
+test("explains 409 conflicts distinctly for /runs vs generic mutations", async () => {
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 409 }));
+  const expectedRuns = "無法執行：任務已更新、仍在執行，或出發日皆已過期，請重新整理。";
+  await expect(api.enqueue("task/1")).rejects.toMatchObject({
+    status: 409,
+    message: expectedRuns,
+  });
+  await expect(api.enqueue("task/1", 2)).rejects.toMatchObject({
+    status: 409,
+    message: expectedRuns,
+  });
+  await expect(
+    api.updateTask("task/1", { name: "x", origin: "TPE", destination: "KIX", rolling_days: 2 } as Parameters<typeof api.updateTask>[1], 1),
+  ).rejects.toMatchObject({
+    status: 409,
+    message: "任務已更新或仍在執行，請重新整理",
+  });
+});
+
+test("sends the displayed schedule including an explicit null", async () => {
+  const fetch = vi.fn(async (url: string, init: RequestInit) => Response.json({ url, method: init.method }));
+  vi.stubGlobal("fetch", fetch);
+  const spec = {} as Parameters<typeof api.updateTask>[1];
+  await api.updateTask("task", spec, 2, null);
+  expect(JSON.parse(fetch.mock.calls[0][1].body as string)).toEqual({ spec, version: 2, expected_next_run_at: null });
+  await api.updateTask("task", spec, 2, "2030-01-01T00:00:00Z");
+  expect(JSON.parse(fetch.mock.calls[1][1].body as string).expected_next_run_at).toBe("2030-01-01T00:00:00Z");
+});

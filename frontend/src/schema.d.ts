@@ -972,6 +972,8 @@ export interface components {
         };
         /** TaskUpdate */
         TaskUpdate: {
+            /** Expected Next Run At */
+            expected_next_run_at?: string | null;
             spec: components["schemas"]["TaskSpec"];
             /** Version */
             version: number;

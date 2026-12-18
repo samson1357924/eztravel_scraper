@@ -4,6 +4,7 @@ import { Link, useParams } from "react-router-dom"
 import { ArrowRight, Pencil, Play, Plus } from "lucide-react"
 import { api, ApiError, type CalendarStatus, type Run, type Task, type TaskListItem } from "./api"
 import { active, addDays, firstDay, intervalLabel, rules, runLabel, stamp, status } from "./format"
+import { expired, scheduleLabel } from "./schedule"
 import { Feedback, Pager } from "./ui"
 import TaskEditor, { TaskAction } from "./TaskEditor"
 import { CancelRun, RunStatus, useRuns } from "./Runs"
@@ -20,10 +21,10 @@ function TaskList({ tasks, selected }: { tasks: TaskListItem[], selected?: strin
         <Link to={"/tasks/" + id} aria-current={id === selected ? "page" : undefined}>
           <div className="row">
             <strong>{spec.origin} → {spec.destination}</strong>
-            <small>{label || (spec.enabled ? "排程啟用" : "已停用")}</small>
+            <small>{label || "尚未執行"}</small>
           </div>
           <p className="truncate">{spec.name}</p>
-          <p className="muted">{next_run_at ? "下次 " + stamp(next_run_at) : "排程暫停"}</p>
+          <p className="muted">{scheduleLabel({spec,next_run_at})}</p>
         </Link>
       </li>
     })}
@@ -73,6 +74,12 @@ export function CalendarCheck({ task }: { task: Task }) {
   </section>
 }
 
+export function liveEditorTask(editor: Task, task: Task): Task {
+  return task.version === editor.version
+    ? { ...editor, next_run_at: task.next_run_at }
+    : editor
+}
+
 function Detail({ task }: { task: Task }) {
   const { id, spec } = task
   const [editor, setEditor] = useState<Task>()
@@ -84,8 +91,7 @@ function Detail({ task }: { task: Task }) {
     mutationFn: () => api.enqueue(id, task.version),
     onSuccess: () => client.invalidateQueries({queryKey: ["runs"]}),
   })
-  const [, setNow] = useState(Date.now())
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 60000); return () => clearInterval(timer) }, [])
+  const ended = expired(spec)
   const start = firstDay(spec)
   const end = spec.end_date ?? (start && addDays(start, (spec.rolling_days ?? 1) - 1))
 
@@ -95,7 +101,7 @@ function Detail({ task }: { task: Task }) {
       <div className="flex gap-2">
         <button onClick={() => setEditor(task)}><Pencil/>編輯任務</button>
         {latest && active(latest) ? <CancelRun run={latest}/> :
-          <button className="primary" disabled={enqueue.isPending || runs.isPending || !!runs.error} onClick={() => enqueue.mutate()}>
+          <button className="primary" disabled={ended || enqueue.isPending || runs.isPending || !!runs.error} onClick={() => enqueue.mutate()}>
             <Play/>立即執行
           </button>}
       </div>
@@ -104,8 +110,9 @@ function Detail({ task }: { task: Task }) {
     <p className="muted">{spec.mode === "calendar" ? "日曆參考價" : "明細票價"} · {spec.sources.join("、")} · {rules(spec)}</p>
     <div className="schedule">
       <div>
-        {spec.enabled ? <>{intervalLabel(spec.interval_minutes)}&emsp;下次 {stamp(task.next_run_at)}</> : "排程已停用"}
-        <button className="plain" onClick={() => setToggle(task)}>{spec.enabled ? "停用" : "啟用"}</button>
+        {spec.enabled && !ended && <>{intervalLabel(spec.interval_minutes)}&emsp;</>}
+        {scheduleLabel(task)}
+        <button className="plain" disabled={ended && !spec.enabled} onClick={() => setToggle(task)}>{spec.enabled ? "停用" : "啟用"}</button>
       </div>
       <div>
         {latest ? <>
@@ -116,6 +123,7 @@ function Detail({ task }: { task: Task }) {
         <Link to={"/runs?task=" + id}>查看紀錄</Link>
       </div>
     </div>
+    {ended && <p className="muted">歷史紀錄仍可查閱。請編輯出發日期{spec.enabled ? "以恢復排程" : "後再啟用排程"}。</p>}
     <Feedback error={runs.error || enqueue.error}/>
     {runs.error && <button onClick={() => runs.refetch()}>重新載入執行紀錄</button>}
     {spec.mode === "calendar" && <CalendarCheck key={task.version} task={task}/>}
@@ -123,12 +131,14 @@ function Detail({ task }: { task: Task }) {
       : !end ? <p role="alert">日期超出支援範圍，請編輯任務並縮短查詢天數。</p>
         : <Prices key={[id,task.version,start].join()} task={task} start={start} end={end} latest={latest}/>}
     <Events taskId={id} compact/>
-    {editor && <TaskEditor task={editor} close={() => setEditor(undefined)}/>}
+    {editor && <TaskEditor task={liveEditorTask(editor, task)} close={() => setEditor(undefined)}/>}
     {toggle && <TaskAction task={toggle} close={() => setToggle(undefined)}/>}
   </article>
 }
 
 export default function Dashboard() {
+  const [, setNow] = useState(Date.now())
+  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 60000); return () => clearInterval(timer) }, [])
   const {id} = useParams()
   const [adding, setAdding] = useState(false)
   const [offset, setOffset] = useState(0)
