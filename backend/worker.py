@@ -211,7 +211,7 @@ class Worker:
             return self.store.finish(
                 run_id, "cancelled", self.now(), completed=completed, requests=requests
             )
-        if error is None and time.monotonic() >= deadline:
+        if error is None and completed < run["planned"] and time.monotonic() >= deadline:
             error, errors = "timeout", errors + 1
         status = (
             ("partial" if good else "config_error" if error == "config" else "failed")

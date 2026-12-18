@@ -650,7 +650,13 @@ def test_downgrade_0005_rejects_pending_or_retry_and_clean_succeeds(tmp_path, re
     path = tmp_path / "v5.sqlite3"
     migrate(path, "0005")
     old = Store(path)
-    key = task(old, notify_first=True, target_price_minor=500000)
+    key = task(
+        old,
+        mode="calendar",
+        sources=["EzTravel"],
+        notify_first=True,
+        target_price_minor=500000,
+    )
     collect(old, key, 0, 400000, channels={"line": "a" * 32})
     if retry:
         with old.write() as conn:

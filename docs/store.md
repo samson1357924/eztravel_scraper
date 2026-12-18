@@ -15,6 +15,7 @@ Alembic migrations 管理 schema；部署時明確執行 `backend.database.migra
 | `pending_evaluations` | 完成執行但尚未處理完價格規則的 run ID，Worker 重啟後接續處理。 |
 | `worker_state` | 單一 worker heartbeat。 |
 | `legacy_baselines` | 舊通知價格基線。只有經確認為單一來源的資料才用來抑制相同來源的目標價提醒。 |
+| `detail_progress` | 明細任務各版本的輪替起始位置，在寫入明細觀測時同交易更新。 |
 
 任務規格由 `TaskSpec` 驗證：detail 最長 62 日、calendar 最長 366 日；calendar 只接受 EzTravel。任務門檻和日曆匯出上限為 2,147,483,647 分，資料庫保留 SQLite 有號 64 位整數的容量，供明細與舊紀錄轉入。價格以正整數最小貨幣單位（通常分）保存；僅 `status='price'` 可有正價格，無票、失敗、未知等狀態價格必為 NULL，不能以 0 代表。幣別與來源需隨觀測解讀，日曆參考價和明細價屬不同模式。時間以含時區 ISO 字串保存，`utc()` 將其正規化為 UTC。
 

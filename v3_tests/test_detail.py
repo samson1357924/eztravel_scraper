@@ -575,3 +575,102 @@ def test_expired_cache_read_cannot_supply_a_fare(tmp_path, post, monkeypatch):
             provider.fetch(TASK, DAY, "Ct", NOW)
     assert stop.value.requests == 0
     post.assert_called_once()
+
+
+@pytest.mark.parametrize("where", ["post", "json"])
+@pytest.mark.parametrize("exc_kind", ["read_timeout", "builtin_timeout", "urllib3_wrapped"])
+def test_clamped_timeout_stops_without_caching_error(
+    tmp_path, post, monkeypatch, where, exc_kind
+):
+    import urllib3
+
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(detail.time, "monotonic", clock)
+    monkeypatch.setattr(scraper.time, "monotonic", clock)
+
+    if exc_kind == "read_timeout":
+        exc = requests.ReadTimeout("clamped")
+    elif exc_kind == "builtin_timeout":
+        exc = TimeoutError("clamped")
+    else:
+        exc = requests.ConnectionError(urllib3.exceptions.ReadTimeoutError(None, "", "clamped"))
+
+    if where == "post":
+        post.side_effect = exc
+    else:
+        resp = response([{"prices": [{"price": 999}]}])
+        resp.json.side_effect = exc
+        post.return_value = resp
+
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.deadline = 103
+        with pytest.raises(StopQuery, match="timeout") as stop:
+            provider.fetch(TASK, DAY, "Ct", NOW)
+        assert stop.value.requests == 1
+        with pytest.raises(StopQuery, match="timeout") as subsequent:
+            provider.fetch(TASK, DAY, "EzTravel", NOW)
+        assert subsequent.value.requests == 0
+
+    assert post.call_args.kwargs["timeout"] == 1.5
+    cache = json.loads((tmp_path / (STATE + ".detail")).read_text())
+    assert cache["entries"] == {}
+    assert cache["last_response_at"] > 0
+    assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    if where == "json":
+        post.return_value.close.assert_called_once()
+
+
+@pytest.mark.parametrize("where", ["post", "json"])
+def test_unclamped_read_timeout_records_error(tmp_path, post, monkeypatch, where):
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(detail.time, "monotonic", clock)
+    monkeypatch.setattr(scraper.time, "monotonic", clock)
+    if where == "post":
+        post.side_effect = requests.ReadTimeout("upstream slow")
+    else:
+        resp = response([{"prices": [{"price": 999}]}])
+        resp.json.side_effect = requests.ReadTimeout("body slow")
+        post.return_value = resp
+
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.deadline = 180
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+
+    assert post.call_args.kwargs["timeout"] == 30
+    assert row["status"] == "error"
+    assert row["complete"] is False
+    assert row["price_minor"] is None
+    assert row["requests"] == 1
+    cache = json.loads((tmp_path / (STATE + ".detail")).read_text())
+    assert len(cache["entries"]) == 1
+    assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+
+
+def test_body_read_crossing_deadline_discards_price_and_preserves_throttle(
+    tmp_path, post, monkeypatch
+):
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(detail.time, "monotonic", clock)
+    monkeypatch.setattr(scraper.time, "monotonic", clock)
+
+    resp = response([{"prices": [{"price": 999}]}])
+
+    def slow_json(**kwargs):
+        clock.return_value = 181
+        return {"head": {"code": 0}, "data": {"routings": [{"prices": [{"price": 999}]}]}}
+
+    resp.json.side_effect = slow_json
+    post.return_value = resp
+
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.deadline = 180
+        with pytest.raises(StopQuery, match="timeout") as stop:
+            provider.fetch(TASK, DAY, "Ct", NOW)
+        assert stop.value.requests == 1
+
+    cache = json.loads((tmp_path / (STATE + ".detail")).read_text())
+    assert cache["entries"] == {}
+    assert cache["last_response_at"] > 0
+    assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1

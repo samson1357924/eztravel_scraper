@@ -15,6 +15,10 @@ def upgrade():
         ),
         sa.Column("task_version", sa.Integer(), nullable=False),
         sa.Column("next_pair", sa.Integer(), nullable=False),
+        sa.CheckConstraint(
+            "typeof(task_version) = 'integer' AND task_version > 0 AND typeof(next_pair) = 'integer' AND next_pair >= 0",
+            name="ck_detail_progress_bounds",
+        ),
     )
 
 

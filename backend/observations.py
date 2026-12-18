@@ -65,15 +65,13 @@ _PUBLIC_DELIVERY = [col for col in deliveries.c if col.name != "channel_revision
 class Observations(Database):
     def detail_cursor(self, task_id, version):
         with self.engine.connect() as conn:
-            return (
-                conn.scalar(
-                    select(detail_progress.c.next_pair).where(
-                        detail_progress.c.task_id == task_id,
-                        detail_progress.c.task_version == version,
-                    )
+            value = conn.scalar(
+                select(detail_progress.c.next_pair).where(
+                    detail_progress.c.task_id == task_id,
+                    detail_progress.c.task_version == version,
                 )
-                or 0
             )
+            return value if type(value) is int and value > 0 else 0
 
     def record_price(
         self,

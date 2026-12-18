@@ -876,14 +876,45 @@ class _QueryResult(tuple):
     契約不變），causes 僅供主流程彙總多原因，不得作為對外新欄位依賴。
     """
 
-    def __new__(cls, ok, price, error, causes=()):
+    def __new__(cls, ok, price, error=None, causes=(), deadline_timed_out=False):
         self = super().__new__(cls, (ok, price, error))
         self._causes = frozenset(causes)
+        self._deadline_timed_out = bool(deadline_timed_out)
         return self
 
     @property
     def causes(self):
         return self._causes
+
+    @property
+    def deadline_timed_out(self):
+        return self._deadline_timed_out
+
+
+try:
+    import urllib3.exceptions as _urllib3_exceptions
+    _TIMEOUT_ERRORS = (requests.Timeout, TimeoutError, _urllib3_exceptions.TimeoutError)
+except ImportError:
+    _TIMEOUT_ERRORS = (requests.Timeout, TimeoutError)
+
+
+def _is_timeout_error(exc):
+    pending = [exc]
+    seen = set()
+    while pending:
+        cur = pending.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, _TIMEOUT_ERRORS):
+            return True
+        if isinstance(cur, BaseException):
+            pending.append(cur.__cause__)
+            pending.append(cur.__context__)
+            for arg in getattr(cur, "args", ()):
+                if isinstance(arg, BaseException):
+                    pending.append(arg)
+    return False
 
 
 def _fallback_causes(error):
@@ -1356,13 +1387,20 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     }
     # Keep worker deadline failures outside the HTTP error conversion below.
     timeout = API_TIMEOUT if get_timeout is None else get_timeout()
+    clamped = get_timeout is not None and timeout < API_TIMEOUT
     try:
         response = requests.post(API_URL, headers=headers, json=payload, timeout=timeout, allow_redirects=False, stream=True)
     except requests.RequestException as e:
+        if clamped and _is_timeout_error(e):
+            _close_quietly(getattr(e, "response", None))
+            return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
     except Exception as e:
         # 廣義例外契約：header 驗證 ValueError、RecursionError 等都不得中斷整個執行流程
         # （BaseException 如 KeyboardInterrupt 不在此攔截範圍）
+        if clamped and _is_timeout_error(e):
+            _close_quietly(getattr(e, "response", None))
+            return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
 
     try:
@@ -1433,11 +1471,14 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
 
     if deadline is not None and time.monotonic() >= deadline:
         _close_quietly(response)
-        return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER})
+        return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
 
     try:
         body = response.json(parse_float=Decimal) if to_minor is not None else response.json()
-    except ValueError:
+    except ValueError as e:
+        if clamped and _is_timeout_error(e):
+            _close_quietly(response)
+            return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         try:
             body_snippet = _one_line(redact(response.text, 200), 200)
         except Exception:
@@ -1446,6 +1487,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return _QueryResult(False, None, f"HTTP {_status if _status is not None else '?'}，回應不是 JSON（前 200 字: {body_snippet}）", {_CAUSE_OTHER})
     except Exception as e:
         _close_quietly(response)
+        if clamped and _is_timeout_error(e):
+            return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
 
     try:

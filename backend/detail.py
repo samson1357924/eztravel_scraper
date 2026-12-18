@@ -258,11 +258,11 @@ class DetailProvider:
             raise StopQuery("rate_limited", 1) from None
 
         # Keep pacing durable even when a late response cannot supply a fare.
-        if self._remaining():
+        if result.deadline_timed_out or not self._remaining():
+            row = None
+        else:
             row = _observation(result, now)
             entries[key] = dict(row, observed_at=now.isoformat())
-        else:
-            row = None
         state_util.atomic_write_json(
             self._cache,
             dict(last_response_at=time.time(), entries=entries),

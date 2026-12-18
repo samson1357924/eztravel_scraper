@@ -44,6 +44,8 @@ def _mask_uncollected(conn, task_id, rows):
         select(
             RUN_SEQUENCE.label("sequence"),
             r.id,
+            r.status,
+            r.error,
             r.created_at,
             r.started_at,
             r.finished_at,
@@ -66,6 +68,8 @@ def _mask_uncollected(conn, task_id, rows):
             )
         except (ValueError, TypeError, OverflowError):
             continue  # A corrupt legacy snapshot cannot identify a window.
+        if spec.mode == "detail" and run.status == "partial" and run.error == "timeout":
+            continue
         for key, row in list(remaining.items()):
             if sequence[key] >= run.sequence:
                 del remaining[key]
