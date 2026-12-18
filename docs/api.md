@@ -81,7 +81,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 任務、執行、歷史觀測與事件清單回傳陣列，預設 `limit=50&offset=0`，limit 為 1 至 500。未指定的篩選條件請省略。日期使用 YYYY-MM-DD，時間戳使用 UTC，金額為新台幣的百分之一元。缺價不等於零元，[日曆](calendar.md)價格只供參考。
 
-錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘。
+錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘，503 表示服務尚未就緒或日曆無法安全讀取（`calendar_unavailable`）。
 
 ## 契約與離線驗證
 
@@ -93,6 +93,6 @@ python -m scripts.export_openapi
 python -m pytest v3_tests/test_api.py v3_tests/test_auth.py -q
 ```
 
-手動入隊、日曆及歷史票價查詢可帶入任務的 `version`。工作台會在設定變更後拒絕舊版本的操作（HTTP 409），請先重新取得任務資料。
+手動入隊、日曆、日曆匯入狀態（`calendar-status`）及歷史票價查詢可帶入任務的 `version`。工作台會在設定變更後拒絕舊版本的操作（HTTP 409），請先重新取得任務資料。
 
 每個 API 程序同時只執行一次資料庫就緒檢查。重疊的 `/readyz` 請求立即回傳 503，下一次探測會重新讀取狀態。請為反向代理設定探測頻率上限，並避免將多個探測器排在同一時間。僅確認程序存活請用 `/healthz`。

@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useParams } from "react-router-dom"
 import { ArrowRight, Pencil, Play, Plus } from "lucide-react"
-import { api, type CalendarStatus, type Run, type Task, type TaskListItem } from "./api"
+import { api, ApiError, type CalendarStatus, type Run, type Task, type TaskListItem } from "./api"
 import { active, addDays, firstDay, intervalLabel, rules, runLabel, stamp, status } from "./format"
 import { Feedback, Pager } from "./ui"
 import TaskEditor, { TaskAction } from "./TaskEditor"
@@ -41,9 +41,12 @@ export function ImportSummary({ data }: { data: CalendarStatus }) {
     <p className="muted">檢查時間 {stamp(data.checked_at,true)} · 此版本上次成功讀取（含部分成功）{stamp(data.last_success_at,true)} · 瀏覽器時間</p>
     {data.total_days ? <p>有價或售罄 {data.fresh_days} / {data.total_days} 天 · 過期 {data.stale_days} 天</p>
       : <p>出發日期已過，請編輯任務。</p>}
-    {data.windows.map(item => <p key={item.first_month}>
-      {item.first_month.slice(0,7)} 起雙月 · 觀測 {stamp(item.observed_at,true)} · 有效至 {stamp(item.valid_until,true)}
-    </p>)}
+    {data.windows.map(item => {
+      const expired = Date.parse(item.valid_until) <= Date.parse(data.checked_at)
+      return <p key={item.first_month} className={expired ? "warning" : undefined}>
+        {item.first_month.slice(0,7)} 起雙月 · 觀測 {stamp(item.observed_at,true)} · 有效至 {stamp(item.valid_until,true)}{expired && "（已過期）"}
+      </p>
+    })}
     {!!data.skipped_files && <p className="warning">略過 {data.skipped_files} 份無法使用的匯出檔。</p>}
     {!!data.missing_dates.length && <details>
       <summary>待匯入 {data.missing_dates.length} 天（含過期）</summary>
@@ -52,8 +55,16 @@ export function ImportSummary({ data }: { data: CalendarStatus }) {
   </div>
 }
 
-function CalendarCheck({ task }: { task: Task }) {
-  const check = useMutation({mutationFn: () => api.calendarStatus(task.id, task.version)})
+export function CalendarCheck({ task }: { task: Task }) {
+  const client = useQueryClient()
+  const check = useMutation({
+    mutationFn: () => api.calendarStatus(task.id, task.version),
+    onError: error => {
+      if (error instanceof ApiError && error.status === 409) {
+        void client.invalidateQueries({ queryKey: ["tasks", task.id], exact: true })
+      }
+    },
+  })
   return <section className="mt-4" aria-label="日曆匯入狀態">
     <button onClick={() => check.mutate()} disabled={check.isPending}>檢查日曆匯入狀態</button>
     <p className="muted mt-2">僅檢查本機檔案。匯入新檔後請重新檢查，執行任務才會更新下方票價。</p>

@@ -71,6 +71,9 @@ async function request<T>(
       429: path.endsWith("/test")
         ? "測試通知每分鐘限一次，請稍後再試"
         : "操作太頻繁，請稍後再試",
+      503: path.split("?")[0].endsWith("/calendar-status")
+        ? "日曆忙碌或無法讀取，請核對匯入檔後再試。"
+        : "暫時無法完成操作，請稍後再試",
     };
     throw new ApiError(
       response.status,

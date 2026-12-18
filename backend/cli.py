@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 
+from .calendar_import import PublishedDurabilityUnknown
 from .contracts import TaskSpec
 from .maintenance import legacy_price_minor
 from .store import Store, migrate
@@ -129,6 +130,13 @@ def main(argv=None):
                 }
         print(json.dumps(result, default=str, ensure_ascii=False))
         return 0
+    except PublishedDurabilityUnknown:
+        print(
+            "PublishedDurabilityUnknown: export published but directory sync failed; "
+            "inspect storage and re-preview before retrying",
+            file=sys.stderr,
+        )
+        return 1
     except Exception as exc:
         print(
             f"{type(exc).__name__}: operation failed; check input and permissions",

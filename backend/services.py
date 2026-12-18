@@ -6,18 +6,19 @@ import stat
 from threading import Lock
 import time
 
-from sqlalchemy import literal_column, select
+from sqlalchemy import select
 
 import cli_policy
 import request_ledger
 import state_util
 
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
-from .contracts import TaskSpec
-from .schema import runs
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
+from .contracts import TaskSpec
+from .database import _get
 from .history import calendar_rows
-from .store import Conflict, NotFound, Store
+from .schema import monitor_tasks as tasks, runs
+from .store import RUN_ORDER, Conflict, NotFound, Store
 
 __all__ = ["ChannelTestCooldown", "Conflict", "MonitorService", "NotFound"]
 
@@ -88,19 +89,11 @@ class MonitorService(Store):
         return self.recover_delivery(delivery_id, datetime.now(UTC), revisions)
 
     def _scan_calendar(self, criteria, start, end, now, max_age):
-        directory = self.path.parent / "calendar"
-        try:
-            directory.lstat()
-        except FileNotFoundError:
-            return [
-                Result(start + timedelta(days=i), "missing")
-                for i in range((end - start).days + 1)
-            ], 0
-
         # The shared parsed-export cache is single-reader. Never let a slow
         # directory occupy the API thread pool or hold an open DB connection.
         if not self._calendar_lock.acquire(blocking=False):
             raise OSError("calendar busy")
+        directory = self.path.parent / "calendar"
         try:
             deadline = time.monotonic() + 2
 
@@ -108,8 +101,15 @@ class MonitorService(Store):
                 if time.monotonic() >= deadline:
                     raise TimeoutError
 
-            calendar = OfflineCalendar(directory, max_age, exports=self._exports)
-            skipped = calendar.scan(criteria, start, end, now, checkpoint)
+            try:
+                directory.lstat()
+                calendar = OfflineCalendar(directory, max_age, exports=self._exports)
+                skipped = calendar.scan(criteria, start, end, now, checkpoint)
+            except FileNotFoundError:
+                return [
+                    Result(start + timedelta(days=i), "missing")
+                    for i in range((end - start).days + 1)
+                ], 0
             rows = calendar.query(criteria, start, end, now, checkpoint=checkpoint)
             return rows, skipped
         except (ValueError, OverflowError):
@@ -144,11 +144,12 @@ class MonitorService(Store):
                     runs.c.task_id == task_id,
                     runs.c.task_version == task["version"],
                     runs.c.status.in_(("succeeded", "empty", "partial")),
+                    runs.c.finished_at.is_not(None),
                 )
-                .order_by(literal_column("runs.rowid").desc())
+                .order_by(*RUN_ORDER)
                 .limit(1)
             )
-        self.get_task(task_id, version=task["version"])
+            _get(conn, tasks, task_id, task["version"])
         return dict(
             source=criteria.source,
             checked_at=now,
