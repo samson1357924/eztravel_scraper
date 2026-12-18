@@ -84,9 +84,19 @@ EVENT_COLUMNS = (
 )
 
 
-def _event_query():
+def event_query():
     return select(*EVENT_COLUMNS).select_from(
         events.outerjoin(runs, runs.c.id == events.c.run_id)
+    )
+
+
+def delivery_query():
+    """Read the same delivery, event and run fields for dispatch and recheck."""
+    return (
+        select(*DELIVERY_COLUMNS, *EVENT_COLUMNS)
+        .select_from(deliveries)
+        .outerjoin(events, deliveries.c.event_id == events.c.id)
+        .outerjoin(runs, runs.c.id == events.c.run_id)
     )
 
 
@@ -414,7 +424,7 @@ class Observations(Database):
                 )
             key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
             old = (
-                conn.execute(_event_query().where(events.c.dedupe_key == key))
+                conn.execute(event_query().where(events.c.dedupe_key == key))
                 .mappings()
                 .first()
             )
@@ -476,7 +486,7 @@ class Observations(Database):
     def list_events(
         self, task_id=None, limit=50, offset=0, *, include_deliveries=False
     ):
-        query = _event_query().order_by(events.c.created_at.desc(), events.c.id)
+        query = event_query().order_by(events.c.created_at.desc(), events.c.id)
         if task_id is not None:
             query = query.where(events.c.task_id == task_id)
         with self.engine.connect() as conn:
@@ -538,7 +548,7 @@ class Observations(Database):
             except (ValueError, OverflowError):
                 raise Conflict("delivery cannot be recovered") from None
             stored = conn.execute(
-                _event_query().where(events.c.id == row["event_id"])
+                event_query().where(events.c.id == row["event_id"])
             ).mappings().first()
             if not stored:
                 raise NotFound("resource not found")
@@ -592,7 +602,7 @@ class Observations(Database):
         condition = _DELIVERY_ROWID == raw["delivery_rowid"]
         with self.write() as conn:
             current = (
-                conn.execute(select(*DELIVERY_COLUMNS).where(condition))
+                conn.execute(delivery_query().where(condition))
                 .mappings()
                 .first()
             )

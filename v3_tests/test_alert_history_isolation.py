@@ -91,3 +91,37 @@ def test_replay_does_not_replace_unreadable_intent(store):
     damage_payload(store, first, "utf8")
     assert evaluate_run(store, first["run_id"], NOW, ["line"]) == []
     assert [event["id"] for event in store.list_events(key)] == [first["id"]]
+
+
+def test_forged_history_source_does_not_suppress_other_source_summary(store):
+    import json
+    from backend.contracts import TaskSpec
+
+    key = task(store, notify_first=True, daily_summary=True, sources=("EzTravel",))
+    (first,) = collect(store, key, 2, 480000, source="EzTravel")
+    assert "summary" in first["payload"]["reasons"]
+    forged = {**first["payload"], "source": "Ct"}
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE notification_events SET payload=? WHERE id=?",
+            (json.dumps(forged), first["id"]),
+        )
+    spec = store.get_task(key)["spec"]
+    spec["sources"] = ["EzTravel", "Ct"]
+    store.update_task(key, TaskSpec(**spec), 1, NOW + 2 * HOUR)
+    (event,) = collect(store, key, 3, 450000, source="Ct")
+    assert event["payload"]["source"] == "Ct"
+    assert "summary" in event["payload"]["reasons"]
+    assert event["payload"]["summary_date"] == first["payload"]["summary_date"]
+
+
+def test_damaged_snapshot_does_not_suppress_unrelated_future_summaries(store):
+    key = task(store, notify_first=True, daily_summary=True)
+    (first,) = collect(store, key, 0, 480000)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE runs SET snapshot=CAST(X'FF' AS TEXT) WHERE id=?", (first["run_id"],)
+        )
+    assert not collect(store, key, 1, 480000)
+    (next_summary,) = collect(store, key, 48, 480000)
+    assert next_summary["payload"]["summary_date"] == "2027-01-03"

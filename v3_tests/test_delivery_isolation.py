@@ -93,6 +93,51 @@ def test_stale_invalid_row_does_not_overwrite_or_log(batch, monkeypatch):
     assert (result["status"], result["attempts"]) == ("sent", 1)
 
 
+@pytest.mark.parametrize(
+    "table,field", [("notification_events", "payload"), ("runs", "snapshot")]
+)
+def test_repaired_event_data_is_not_retired_or_logged(batch, monkeypatch, table, field):
+    store, delivery = batch
+    with store.engine.connect() as conn:
+        row_id = (
+            delivery["event_id"]
+            if table == "notification_events"
+            else conn.exec_driver_sql(
+                "SELECT run_id FROM notification_events WHERE id=?",
+                (delivery["event_id"],),
+            ).scalar_one()
+        )
+        original = conn.exec_driver_sql(
+            f"SELECT {field} FROM {table} WHERE id=?", (row_id,)
+        ).scalar_one()
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            f"UPDATE {table} SET {field}=CAST(X'FF' AS TEXT) WHERE id=?", (row_id,)
+        )
+
+    retire = store.fail_invalid_delivery
+    diagnosed = []
+
+    def repair_then_retire(raw, now):
+        with store.write() as conn:
+            conn.exec_driver_sql(
+                f"UPDATE {table} SET {field}=? WHERE id=?",
+                (original, row_id),
+            )
+        result = retire(raw, now)
+        assert result is None
+        return result
+
+    monkeypatch.setattr(store, "fail_invalid_delivery", repair_then_retire)
+    assert deliver_due(store, NOW, pytest.fail, on_invalid=diagnosed.append) == []
+    assert diagnosed == []
+    (pending,) = store.list_deliveries(delivery["event_id"])
+    assert pending["status"] == "pending"
+    monkeypatch.setattr(store, "fail_invalid_delivery", retire)
+    sent = deliver_due(store, NOW, lambda *args: True)
+    assert len(sent) == 1 and sent[0]["status"] == "sent"
+
+
 @pytest.mark.parametrize("offset", [-8, 8])
 def test_retry_time_uses_actual_instant_before_batch_limit(batch, offset):
     from datetime import timedelta, timezone

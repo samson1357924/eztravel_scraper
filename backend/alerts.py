@@ -13,15 +13,14 @@ from sqlalchemy.exc import OperationalError
 from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
-from .alert_payload import parse_alert_payload
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import normalized_due, utc
 from .history import RUN_SEQUENCE, stable_observation
 from .observations import (
     CHANNELS,
-    DELIVERY_COLUMNS,
-    EVENT_COLUMNS,
+    delivery_query,
+    event_query,
     UnreadableIntent,
     decode_delivery,
     decode_event,
@@ -89,22 +88,35 @@ class _Series:
             self.peak = max(self.peak, obs.amount_minor)
 
 
-def _possible_summary_sources(conn, run_key, finished, snapshot, today, sources):
-    """A merged summary may use a price key. Reconstruct its local day and sources."""
+def _possible_summary_sources(conn, raw, today, sources):
+    """A merged summary may use a price key. Bound its local date even if the zone is lost."""
+    finished = normalized_due(raw["finished_at"])
+    stamp = finished or normalized_due(raw["stored_created_at"])
+    if stamp:
+        # Creation may be delayed. It bounds the latest possible summary
+        # date, while only the run's finish time gives a lower bound.
+        difference = (
+            date.fromisoformat(today) - datetime.fromisoformat(stamp).date()
+        ).days
+        if difference > 1 or (finished and difference < -1):
+            return set()
     try:
-        original = TaskSpec.model_validate_json(snapshot)
-        stamp = datetime.fromisoformat(normalized_due(finished))
-        day = stamp.astimezone(ZoneInfo(original.timezone)).date()
+        original = TaskSpec.model_validate_json(raw["snapshot"])
+        day = (
+            datetime.fromisoformat(finished)
+            .astimezone(ZoneInfo(original.timezone))
+            .date()
+        )
         if day.isoformat() != today:
             return set()
-        run_id = run_key.decode("utf-8")
+        run_id = raw["stored_run_id"].decode("utf-8")
     except (TypeError, ValueError, AttributeError, OverflowError, RecursionError):
-        return set(sources)  # No reliable way to rule out a prior summary.
+        return set(sources)
     p = prices.c
     candidates = conn.scalars(
-        select(p.source.cast(LargeBinary)).where(
-            p.run_id == run_id, p.complete, p.status == "price"
-        ).distinct()
+        select(p.source.cast(LargeBinary))
+        .where(p.run_id == run_id, p.complete, p.status == "price")
+        .distinct()
     )
     known = {source.encode(): source for source in original.sources}
     return {known[key] for key in candidates if key in known} or set(original.sources)
@@ -121,30 +133,22 @@ def _history(conn, run, criteria, spec, today):
     # JSON extraction in SQLite aborts the whole query on malformed history.
     # Stream bytes and retain the original event keys, including failed sends.
     history = (
-        select(
-            e.payload.cast(LargeBinary),
-            e.run_id.cast(LargeBinary),
-            e.rule.cast(LargeBinary),
-            runs.c.finished_at.cast(LargeBinary),
-            runs.c.snapshot.cast(LargeBinary),
-        )
-        .outerjoin(runs, e.run_id == runs.c.id)
+        event_query()
+        .add_columns(runs.c.finished_at.cast(LargeBinary).label("finished_at"))
         .where(e.task_id == task_id)
         .order_by(literal_column("notification_events.rowid").desc())
     )
-    for raw, run_key, rule, finished, snapshot in conn.execute(history):
-        try:
-            payload = parse_alert_payload(raw)
-            if payload["task_id"] != task_id:
-                raise ValueError("event task mismatch")
-        except (ValueError, TypeError, RecursionError, OverflowError):
+    for raw in conn.execute(history).mappings():
+        event, _ = decode_event(raw)
+        payload = event["payload"]
+        if payload is None:
+            run_key = raw["stored_run_id"]
+            rule = raw["stored_rule"]
             if rule != b"summary":
                 damaged_runs.add(run_key)
             if spec.daily_summary and (not rule or b"summary" in rule):
                 summarized.update(
-                    _possible_summary_sources(
-                        conn, run_key, finished, snapshot, today, spec.sources
-                    )
+                    _possible_summary_sources(conn, raw, today, spec.sources)
                 )
             continue
         if payload.get("summary_date") == today:
@@ -466,10 +470,7 @@ def deliver_due(
     d = deliveries.c
     due_time = delivery_due_time()
     query = (
-        select(*DELIVERY_COLUMNS, *EVENT_COLUMNS)
-        .select_from(deliveries)
-        .outerjoin(events, d.event_id == events.c.id)
-        .outerjoin(runs, runs.c.id == events.c.run_id)
+        delivery_query()
         .where(
             d.status.in_(("pending", "retry")),
             due_time <= utc(now),
