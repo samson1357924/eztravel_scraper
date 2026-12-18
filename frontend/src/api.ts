@@ -61,7 +61,9 @@ async function request<T>(
       401: "請確認管理密碼",
       403: "請重新登入",
       404: "找不到這筆資料",
-      409: "任務已更新或仍在執行，請重新整理",
+      409: path.endsWith("/recover")
+        ? "無法補送，請確認通知尚未過期、尚未補送且原收件設定仍啟用並未變更。"
+        : "任務已更新或仍在執行，請重新整理",
       422: "請檢查欄位、格式及日期範圍",
       429: path.endsWith("/test")
         ? "測試通知每分鐘限一次，請稍後再試"
@@ -125,6 +127,8 @@ export const api = {
     ),
   events: (task_id?: string, offset = 0) =>
     request<AlertEvent[]>(query("/events", { task_id, offset })),
+  recoverDelivery: (id: string) =>
+    request<Delivery>("/deliveries/" + key(id) + "/recover", "POST", { confirm: true }),
   channels: () => request<Channel[]>("/channels"),
   updateChannel: (
     channel: ChannelName,

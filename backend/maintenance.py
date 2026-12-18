@@ -221,7 +221,7 @@ def retain_observations(store, before) -> int:
     """Keep calendar results and the observations needed by future alerts."""
     from datetime import UTC, datetime, timedelta
 
-    from sqlalchemy import case, func, select
+    from sqlalchemy import case, func, literal_column, select
 
     from backend.database import utc
     from backend.history import RUN_SEQUENCE, stable_observation
@@ -273,7 +273,7 @@ def retain_observations(store, before) -> int:
             e.rule != "summary",
             *(e.payload[name].as_string() == p[name] for name in dimensions),
         )
-        .order_by(e.created_at.desc())
+        .order_by(literal_column("notification_events.rowid").desc())
         .limit(1)
         .correlate(price_observations)
         .scalar_subquery()

@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useSearchParams } from "react-router-dom"
-import { api, type AlertEvent, type Channel } from "./api"
+import { api, type AlertEvent, type Channel, type Delivery } from "./api"
 import { channelNames, money, stamp, status } from "./format"
 import { Feedback, Modal, Pager } from "./ui"
 
@@ -63,6 +63,28 @@ function ChannelSettings({ item }: { item: Channel }) {
   </li>
 }
 
+const failureReasons = {
+  expired: "通知已過期",
+  recipient_changed: "收件設定已變更",
+  exhausted: "已用完重試次數",
+}
+
+function RecoverDelivery({ delivery }: { delivery: Delivery }) {
+  const client = useQueryClient()
+  const recovery = useMutation({
+    mutationFn: () => api.recoverDelivery(delivery.id),
+    onSettled: () => client.invalidateQueries({queryKey:["events"]}),
+  })
+  return <>
+    <button disabled={recovery.isPending || recovery.isSuccess} onClick={() => {
+      if (window.confirm(`確認 ${channelNames[delivery.channel]} 原收件設定未變更，並補送一次？僅限有效通知，收件人可能收到重複訊息。`)) {
+        recovery.mutate()
+      }
+    }}>{recovery.isSuccess ? "已排入補送" : "補送一次"}</button>
+    <Feedback error={recovery.error}/>
+  </>
+}
+
 export function EventRow({ event }: { event: AlertEvent }) {
   const {payload, deliveries} = event
   return <li className="event">
@@ -76,8 +98,13 @@ export function EventRow({ event }: { event: AlertEvent }) {
     </div>
     <div>
       {!deliveries.length && <span className="muted">無傳送紀錄</span>}
+      {deliveries.length > 0 && deliveries.every(d => d.status === "failed") && <p className="warning">所有管道均投遞失敗</p>}
       {deliveries.map(delivery => <div key={delivery.id}>
         <p className={delivery.status === "failed" ? "warning" : ""}>{channelNames[delivery.channel]}&emsp;{status[delivery.status]}</p>
+        {delivery.failure_reason && <p className="warning">{failureReasons[delivery.failure_reason]}</p>}
+        {delivery.recovered_at && <p className="muted">已申請補送 {stamp(delivery.recovered_at, true)}</p>}
+        {delivery.status === "failed" && delivery.failure_reason === "exhausted" && !delivery.recovered_at &&
+          <RecoverDelivery delivery={delivery}/>}
         {delivery.status === "retry" && <p className="muted">下次重試 {stamp(delivery.next_attempt_at)}</p>}
       </div>)}
     </div>

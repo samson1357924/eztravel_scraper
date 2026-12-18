@@ -332,7 +332,50 @@ class Observations(Database):
                 .values(next_attempt_at=retry, updated_at=stamp)
             )
 
-    def record_delivery(self, delivery_id, status, now, *, retry_at=None):
+    def recover_delivery(self, delivery_id, now, revisions):
+        """Reserve a single extra attempt. The worker rechecks binding before I/O."""
+        stamp = utc(now)
+        with self.write() as conn:
+            row = _get(conn, deliveries, delivery_id)
+            if (
+                row["status"] != "failed"
+                or row["failure_reason"] != "exhausted"
+                or row["recovered_at"] is not None
+                or not row["channel_revision"]
+                or revisions.get(row["channel"]) != row["channel_revision"]
+            ):
+                raise Conflict("delivery cannot be recovered")
+            event = _get(conn, events, row["event_id"])
+            _get(conn, tasks, event["task_id"])
+            run = _get(conn, runs, event["run_id"])
+            spec = TaskSpec.model_validate(run["snapshot"])
+            if not spec.alert_fresh(
+                event["payload"], now, created_at=event["created_at"]
+            ):
+                raise Conflict("alert expired")
+            conn.execute(
+                deliveries.update()
+                .where(deliveries.c.id == delivery_id)
+                .values(
+                    status="retry",
+                    next_attempt_at=stamp,
+                    updated_at=stamp,
+                    recovered_at=stamp,
+                    failure_reason=None,
+                )
+            )
+            result = _get(conn, deliveries, delivery_id)
+            result.pop("channel_revision")
+            return result
+
+    def record_delivery(
+        self, delivery_id, status, now, *, retry_at=None, failure_reason=None
+    ):
+        if failure_reason is not None and (
+            status != "failed"
+            or failure_reason not in ("expired", "recipient_changed", "exhausted")
+        ):
+            raise ValueError("invalid failure reason")
         if status not in ("sent", "failed", "retry") or (status == "retry") != (
             retry_at is not None
         ):
@@ -356,7 +399,9 @@ class Observations(Database):
                 .where(deliveries.c.id == delivery_id)
                 .values(
                     status=status,
-                    attempts=row["attempts"] + 1,
+                    failure_reason=failure_reason,
+                    attempts=row["attempts"]
+                    + int(failure_reason not in ("expired", "recipient_changed")),
                     updated_at=stamp,
                     next_attempt_at=retry,
                 )

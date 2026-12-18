@@ -215,6 +215,22 @@
             "title": "Event Id",
             "type": "string"
           },
+          "failure_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "expired",
+                  "recipient_changed",
+                  "exhausted"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Failure Reason"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -230,6 +246,18 @@
               }
             ],
             "title": "Next Attempt At"
+          },
+          "recovered_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Recovered At"
           },
           "status": {
             "enum": [
@@ -253,10 +281,27 @@
           "channel",
           "status",
           "attempts",
+          "failure_reason",
+          "recovered_at",
           "next_attempt_at",
           "updated_at"
         ],
         "title": "Delivery",
+        "type": "object"
+      },
+      "DeliveryRecovery": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm": {
+            "const": true,
+            "title": "Confirm",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "confirm"
+        ],
+        "title": "DeliveryRecovery",
         "type": "object"
       },
       "Error": {
@@ -999,6 +1044,13 @@
       "TaskSnapshot": {
         "additionalProperties": false,
         "properties": {
+          "alert_ttl_minutes": {
+            "default": 1440,
+            "maximum": 10080.0,
+            "minimum": 1.0,
+            "title": "Alert Ttl Minutes",
+            "type": "integer"
+          },
           "cooldown_minutes": {
             "default": 0,
             "maximum": 525600.0,
@@ -1193,6 +1245,7 @@
           "relative_drop_pct",
           "rearm_pct",
           "cooldown_minutes",
+          "alert_ttl_minutes",
           "notify_first"
         ],
         "title": "TaskSnapshot",
@@ -1201,6 +1254,13 @@
       "TaskSpec": {
         "additionalProperties": false,
         "properties": {
+          "alert_ttl_minutes": {
+            "default": 1440,
+            "maximum": 10080.0,
+            "minimum": 1.0,
+            "title": "Alert Ttl Minutes",
+            "type": "integer"
+          },
           "cooldown_minutes": {
             "default": 0,
             "maximum": 525600.0,
@@ -1937,6 +1997,188 @@
           }
         ],
         "summary": "Test Channel"
+      }
+    },
+    "/api/v1/deliveries/{id}/recover": {
+      "post": {
+        "operationId": "recover_delivery_api_v1_deliveries__id__recover_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "title": "Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DeliveryRecovery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Delivery"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "411": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Length Required"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Recover Delivery"
       }
     },
     "/api/v1/events": {

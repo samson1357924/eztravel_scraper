@@ -64,7 +64,8 @@ const saved = await fetch(api + "/tasks/" + task.id)
 | POST /runs/{id}/cancel | 取消排隊或要求執行中的工作在安全位置停止。請輪詢狀態確認結果。 |
 | GET /tasks/{id}/calendar | 必填 start、end，含首尾最多 366 天。依目前航線、模式與來源列出各日最新觀測。low_minor 只採計完整觀測。 |
 | GET /tasks/{id}/prices | 依目前航線、模式與來源篩選後再分頁。指定已移除的來源會得到空陣列。可選 start、end、source（Ct 或 EzTravel）。 |
-| GET /events | 依建立時間由新到舊列出提醒與各管道 deliveries。可帶 task_id。 |
+| GET /events | 依建立時間由新到舊列出提醒與各管道 deliveries。可帶 task_id。每筆投遞含 failure_reason 和 recovered_at，未發生時為 null。 |
+| POST /deliveries/{id}/recover | 傳入 `{"confirm":true}` 將仍有效且收件設定未變的 exhausted 投遞排入一次補送。回傳 Delivery。重複操作或不符條件回傳 409，找不到投遞或任務已刪除回傳 404。 |
 | GET /channels | 只提供管道名稱、是否已設定、是否啟用及測試狀態。 |
 | PUT /channels/{channel} | `{"enabled":false}` 保留原有憑證。新增或更換憑證需附完整 values 物件。 |
 | POST /channels/{channel}/test | 對已啟用的管道排入測試通知。成功僅代表已受理，請再讀取管道狀態。 |

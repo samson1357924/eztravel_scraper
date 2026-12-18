@@ -496,3 +496,68 @@ def test_concurrent_readiness_does_not_queue_database_probes(data, monkeypatch):
             release.set()
         assert pending.result().status_code == 200
         assert c.get("/readyz").status_code == 200
+
+
+@pytest.fixture
+def exhausted_delivery(client, monkeypatch):
+    from backend.alerts import deliver_due
+    from datetime import timedelta
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return NOW + timedelta(minutes=7)
+
+    monkeypatch.setattr("backend.services.datetime", Clock)
+    store = client.app.state.monitor
+    store.configure_channel(
+        "line", True, {"LINE_CHANNEL_ACCESS_TOKEN": "private", "LINE_USER_ID": "target"}
+    )
+    task = client.post(
+        API + "/tasks",
+        json=dict(name="trip", origin="TPE", destination="KIX", start_date=DAY, end_date=DAY),
+    ).json()
+    rid = store.enqueue(task["id"], NOW)["id"]
+    store.claim(NOW)
+    price = store.record_price(rid, NOW.date(), "Ct", NOW, "price", 123400)
+    store.finish(rid, "partial", NOW, completed=1)
+    store.queue_event(price["id"], ["target"], store.channels.enabled_revisions(), NOW)
+    for minutes in (0, 1, 6):
+        deliver_due(store, NOW + timedelta(minutes=minutes), lambda *a: False)
+    delivery = client.get(API + "/events").json()[0]["deliveries"][0]
+    assert delivery["failure_reason"] == "exhausted"
+    assert "channel_revision" not in delivery
+    return delivery["id"]
+
+
+def test_http_recovery_needs_confirmation_and_current_binding(client, exhausted_delivery):
+    url = API + f"/deliveries/{exhausted_delivery}/recover"
+    body = {"confirm": True}
+    error(client.post(url, json=body, headers={"X-CSRF-Token": "bad"}), 403)
+    for invalid in ({}, {"confirm": 1}, {"confirm": False}, body | {"revision": "bad"}):
+        error(client.post(url, json=invalid), 422)
+    settings = client.app.state.monitor.channels.path
+    saved = settings.read_bytes()
+    settings.write_bytes(b"{")
+    error(client.post(url, json=body), 409)
+    settings.write_bytes(saved)
+    response = client.post(url, json=body)
+    response.raise_for_status()
+    delivery = response.json()
+    assert delivery["status"] == "retry"
+    assert delivery["recovered_at"] and delivery["attempts"] == 3
+    assert "channel_revision" not in delivery and "private" not in response.text
+    error(client.post(url, json=body), 409)
+
+
+def test_cli_recovery_requires_explicit_confirmation(data, exhausted_delivery, capsys):
+    from backend.cli import main
+
+    args = ["--data-dir", str(data), "recover-delivery", exhausted_delivery]
+    with pytest.raises(SystemExit):
+        main(args)
+    assert main(args + ["--confirm"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["recovered_at"] and result["status"] == "retry"
+    assert "channel_revision" not in result
+    assert main(args + ["--confirm"]) == 1

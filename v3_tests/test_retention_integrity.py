@@ -88,7 +88,7 @@ def test_pending_protects_earlier_baseline(store):
     pending = record(store, key, 1, 9000, pending=True)
     record(store, key, 2, 8000, pending=True)
     assert retain_observations(store, CUTOFF) == 0
-    (event,) = evaluate_run(store, pending, CUTOFF, ["line"])
+    (event,) = evaluate_run(store, pending, START + timedelta(hours=3), ["line"])
     assert event["rule"] == "history_low"
 
 

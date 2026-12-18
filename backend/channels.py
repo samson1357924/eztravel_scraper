@@ -22,6 +22,10 @@ FIELDS = {
 TEST_TEXT = "機票監控測試通知。收到這封訊息表示此管道可以送達。"
 
 
+class AlertExpired(Exception):
+    """The price is no longer current at the final send gate."""
+
+
 class RecipientChanged(Exception):
     """A queued delivery no longer has a matching destination."""
 
@@ -289,13 +293,13 @@ class Channels:
             raise RecipientChanged
         return row
 
-    def send_bound(self, channel, text, *, revision):
+    def send_bound(self, channel, text, *, revision, fresh=None):
         if not _bound(revision):
             raise RecipientChanged
         self._recipient(channel, revision)
-        return self.send(channel, text, revision=revision)
+        return self.send(channel, text, revision=revision, fresh=fresh)
 
-    def send(self, channel, text, *, revision=None):
+    def send(self, channel, text, *, revision=None, fresh=None):
         blocked = None
 
         def gate():
@@ -304,7 +308,9 @@ class Channels:
             nonlocal blocked
             try:
                 self._recipient(channel, row["binding"])
-            except (ConfigUnavailable, RecipientChanged) as exc:
+                if fresh and not fresh():
+                    raise AlertExpired
+            except (ConfigUnavailable, RecipientChanged, AlertExpired) as exc:
                 blocked = exc
                 return False
             return True
@@ -318,7 +324,7 @@ class Channels:
             if blocked:
                 raise blocked
             return getattr(result, channel) == "sent"
-        except (ConfigUnavailable, RecipientChanged):
+        except (ConfigUnavailable, RecipientChanged, AlertExpired):
             if revision is not None:
                 raise
             return False

@@ -380,7 +380,7 @@ def test_worker_recovers_evaluation_and_retries_after_completion(
     settings.path.write_bytes(data)
     calls = []
 
-    def slow(channel, text, *, revision):
+    def slow(channel, text, *, revision, fresh):
         nonlocal now
         calls.append(revision)
         now += 2 * MINUTE
@@ -728,3 +728,136 @@ def test_legacy_revision_cannot_authorize_a_send(store, tmp_path, monkeypatch):
     assert settings.enabled_revisions()["line"] != previous
     settings.queue_test("line")
     assert settings.summary()[0]["test"] == "pending"
+
+
+def test_deferred_stale_price_is_only_a_baseline(store):
+    key = task(store, notify_first=True, history_low=True, daily_summary=True)
+    collect(store, key, 0, 500000, channels=[])
+    (rid,) = store.unfinished_evaluations()
+    assert not evaluate_run(store, rid, NOW + 72 * HOUR, ["line"])
+    assert not store.list_events()
+    (event,) = collect(store, key, 73, 490000)
+    assert "history_low" in event["payload"]["reasons"]
+    assert event["payload"]["baseline_minor"] == 500000
+
+
+def test_original_age_and_expiration_in_slow_batch(store):
+    from unittest.mock import Mock
+
+    key = task(
+        store, notify_first=True, target_price_minor=500000, alert_ttl_minutes=61
+    )
+    collect(store, key, 1, 400000, observed=NOW, channels=["line", "email"])
+    clock = Mock(return_value=NOW + HOUR)
+
+    def slow(*args):
+        clock.return_value += MINUTE
+        return True
+
+    sent, skipped = deliver_due(store, NOW + HOUR, slow, clock=clock)
+    assert sent["status"] == "sent"
+    assert (skipped["status"], skipped["failure_reason"], skipped["attempts"]) == (
+        "failed",
+        "expired",
+        0,
+    )
+
+
+def test_expiry_at_final_send_gate(store, tmp_path, monkeypatch):
+    from backend.channels import Channels
+    from types import SimpleNamespace
+
+    key = task(store, notify_first=True, target_price_minor=500000, alert_ttl_minutes=5)
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    )
+    collect(store, key, 0, 400000, channels=settings.enabled_revisions())
+    now = NOW
+
+    def slow(provider, text, *, subject, send_gate):
+        nonlocal now
+        now += 5 * MINUTE
+        assert not send_gate()
+        return SimpleNamespace(line="failed")
+
+    monkeypatch.setattr("backend.channels.send_notification", slow)
+    (result,) = deliver_due(store, NOW, settings, clock=lambda: now)
+    assert result["failure_reason"] == "expired"
+    assert result["attempts"] == 0
+
+
+def test_departure_uses_snapshot_timezone(store):
+    key = task(store, notify_first=True, target_price_minor=500000)
+    at = (DAY - NOW.date()).days * 24
+    collect(store, key, at, 400000)
+    spec = store.get_task(key)["spec"]
+    store.update_task(key, TaskSpec(**{**spec, "timezone": "UTC"}), 1, NOW + at * HOUR)
+    (row,) = deliver_due(
+        store, NOW + (at + 2) * HOUR, lambda *a: pytest.fail("past departure")
+    )
+    assert row["failure_reason"] == "expired"
+
+
+@pytest.mark.parametrize("success", [False, True])
+def test_exhausted_recovery_once_per_delivery(store, tmp_path, success):
+    from backend.channels import Channels
+    from backend.store import Conflict
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="test")
+    )
+    settings.update(
+        "telegram", True, dict(TELEGRAM_BOT_TOKEN="fake", TELEGRAM_CHAT_ID="test")
+    )
+    revisions = settings.enabled_revisions(warnings=True)
+    key = task(store, notify_first=True, target_price_minor=500000)
+    collect(store, key, 0, 400000, channels=revisions)
+    for minute in [0, 1, 6]:
+        results = deliver_due(
+            store, NOW + minute * MINUTE, lambda channel, text: channel == "telegram"
+        )
+    (failed,) = results
+    assert failed["failure_reason"] == "exhausted"
+    did = failed["id"]
+    now = NOW + 7 * MINUTE
+    for when, recipients in [
+        (NOW + 24 * HOUR, revisions),
+        (now, {}),
+        (now, {"line": "changed"}),
+    ]:
+        with pytest.raises(Conflict):
+            store.recover_delivery(did, when, recipients)
+    recovery = store.recover_delivery(did, now, revisions)
+    assert "channel_revision" not in recovery
+    assert recovery["recovered_at"] == now.isoformat()
+    restarted = Store(store.path)
+    with pytest.raises(Conflict):
+        restarted.recover_delivery(did, now, revisions)
+    (result,) = deliver_due(restarted, now, lambda ch, text: success)
+    assert result["attempts"] == 4 and result["channel"] == "line"
+    assert result["status"] == ("sent" if success else "failed")
+    with pytest.raises(Conflict):
+        restarted.recover_delivery(did, now, revisions)
+    assert not deliver_due(restarted, now + HOUR, lambda *a: pytest.fail("duplicate"))
+
+
+@pytest.mark.parametrize("skew", [0, 1])
+def test_latest_rearm_uses_insertion_order(store, skew):
+    from backend.schema import notification_events
+
+    key = task(store, notify_first=True, target_price_minor=10000, rearm_pct=10)
+    (first,) = collect(store, key, 0, 10000)
+    collect(store, key, 1, 12000)
+    (second,) = collect(store, key, 2, 10000)
+    assert second["payload"]["generation"] == 1
+    with store.write() as conn:
+        conn.execute(
+            notification_events.update()
+            .where(notification_events.c.id == first["id"])
+            .values(created_at=(NOW + (2 + skew) * HOUR).isoformat())
+        )
+    collect(store, key, 3, 12000)
+    (third,) = collect(store, key, 4, 10000)
+    assert third["payload"]["generation"] == 2

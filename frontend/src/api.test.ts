@@ -77,3 +77,13 @@ test("a delayed rejection from an old session cannot expire a newer login", asyn
     headers: expect.objectContaining({ "X-CSRF-Token": "new-token" }),
   }));
 });
+
+test("confirms one delivery and explains recovery conflicts", async () => {
+  const fetch = vi.fn(async () => new Response(null, { status: 409 }));
+  vi.stubGlobal("fetch", fetch);
+  await expect(api.recoverDelivery("a/b")).rejects.toThrow("無法補送");
+  expect(fetch).toHaveBeenCalledExactlyOnceWith(
+    "/api/v1/deliveries/a%2Fb/recover",
+    expect.objectContaining({ method: "POST", body: '{"confirm":true}' }),
+  );
+});

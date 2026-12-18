@@ -113,6 +113,8 @@ deliveries = Table(
     Column("event_id", ForeignKey("notification_events.id"), nullable=False),
     Column("channel", Text, nullable=False),
     Column("channel_revision", Text),
+    Column("failure_reason", Text),
+    Column("recovered_at", Text),
     Column("status", Text, nullable=False),
     Column("attempts", Integer, nullable=False, default=0),
     Column("next_attempt_at", Text),

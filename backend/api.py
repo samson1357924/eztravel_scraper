@@ -314,6 +314,13 @@ def create_app(
     ):
         return service.list_events(task_id, limit, offset, include_deliveries=True)
 
+    @routes.post("/deliveries/{id}/recover", response_model=dto.Delivery)
+    def recover_delivery(id: str, body: dto.DeliveryRecovery, service: Service):
+        try:
+            return service.request_recovery(id)
+        except Conflict:
+            return _error(409, "conflict", "目前無法補送，請核對投遞狀態、時效與收件設定。")
+
     @routes.get("/channels", response_model=list[dto.Channel])
     def channels(service: Service):
         return service.channel_summary()
