@@ -119,7 +119,11 @@ def _possible_summary_sources(conn, raw, today, sources):
         .distinct()
     )
     known = {source.encode(): source for source in original.sources}
-    return {known[key] for key in candidates if key in known} or set(original.sources)
+    keys = set(candidates)
+    if not keys or not keys.issubset(known):
+        # A damaged source might account for any of the original feeds.
+        return set(original.sources)
+    return {known[key] for key in keys}
 
 
 def _history(conn, run, criteria, spec, today):
@@ -135,11 +139,20 @@ def _history(conn, run, criteria, spec, today):
     history = (
         event_query()
         .add_columns(runs.c.finished_at.cast(LargeBinary).label("finished_at"))
-        .where(e.task_id == task_id)
+        .where((e.task_id == task_id) | (runs.c.task_id == task_id))
         .order_by(literal_column("notification_events.rowid").desc())
     )
+    task_key = task_id.encode()
     for raw in conn.execute(history).mappings():
+        # For history alone, a linked run and validated payload can establish
+        # ownership even when the event's redundant task key is unreadable.
+        # Never repair the stored row or relax dispatch/recovery checks.
+        owner = raw["run_task_id"]
+        if owner and raw["stored_task_id"] != owner:
+            raw = dict(raw, stored_task_id=owner)
         event, _ = decode_event(raw)
+        if event["payload"] is not None and owner != task_key:
+            continue  # A damaged event key points at an unrelated task.
         payload = event["payload"]
         if payload is None:
             run_key = raw["stored_run_id"]

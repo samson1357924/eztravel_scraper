@@ -148,3 +148,71 @@ def test_damaged_merged_summary_rule_does_not_duplicate_same_day(store, rule):
     (next_day,) = collect(store, key, 26, 450000)
     assert "summary" in next_day["payload"]["reasons"]
     assert next_day["payload"]["summary_date"] != first["payload"]["summary_date"]
+
+
+def test_corrupt_event_task_id_does_not_duplicate_merged_summary(store):
+    import sqlite3
+    from contextlib import closing
+
+    key = task(store, notify_first=True, daily_summary=True, target_price_minor=500000)
+    (first,) = collect(store, key, 2, 480000)
+    assert {"summary", "target"} <= set(first["payload"]["reasons"])
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute(
+            "UPDATE notification_events SET task_id=CAST(X'FF' AS TEXT) WHERE id=?",
+            (first["id"],),
+        )
+        db.commit()
+    later = collect(store, key, 3, 450000)
+    assert len(later) == 1 and "summary" not in later[0]["payload"]["reasons"]
+    (next_day,) = collect(store, key, 26, 450000)
+    assert "summary" in next_day["payload"]["reasons"]
+    assert next_day["payload"]["summary_date"] != first["payload"]["summary_date"]
+
+
+def test_unknown_price_source_cannot_release_merged_summary_dedup(store):
+    import sqlite3
+    from contextlib import closing
+    from backend.alerts import evaluate_run
+
+    key = task(store, notify_first=True, daily_summary=True, target_price_minor=500000)
+    now = NOW + 2 * HOUR
+    run = store.enqueue(key, now)["id"]
+    store.claim(now)
+    store.record_price(run, DAY, "EzTravel", now, "price", 480000, complete=True)
+    store.record_price(run, DAY, "Ct", now, "price", 490000, complete=True)
+    store.finish(run, "succeeded", now, completed=2)
+    events = evaluate_run(store, run, now, ["line"])
+    first = next(event for event in events if event["payload"]["source"] == "EzTravel")
+    assert {"summary", "target"} <= set(first["payload"]["reasons"])
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute(
+            "UPDATE notification_events SET payload='broken-json' WHERE id=?",
+            (first["id"],),
+        )
+        db.execute(
+            "UPDATE price_observations SET source=CAST(X'FF' AS TEXT) WHERE run_id=? AND source='EzTravel'",
+            (run,),
+        )
+        db.commit()
+    later = collect(store, key, 3, 450000, source="EzTravel")
+    assert len(later) == 1 and "summary" not in later[0]["payload"]["reasons"]
+    (next_day,) = collect(store, key, 26, 450000, source="EzTravel")
+    assert "summary" in next_day["payload"]["reasons"]
+    assert next_day["payload"]["summary_date"] != first["payload"]["summary_date"]
+
+
+def test_misdirected_event_key_does_not_suppress_unrelated_task(store):
+    options = dict(notify_first=True, daily_summary=True, target_price_minor=500000)
+    original, other = task(store, **options), task(store, **options)
+    (first,) = collect(store, original, 2, 480000)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE notification_events SET task_id=? WHERE id=?", (other, first["id"])
+        )
+    (later,) = collect(store, original, 3, 450000)
+    assert "summary" not in later["payload"]["reasons"]
+    (unrelated,) = collect(store, other, 3, 450000)
+    assert "summary" in unrelated["payload"]["reasons"]
