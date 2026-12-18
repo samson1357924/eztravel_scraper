@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useParams } from "react-router-dom"
 import { ArrowRight, Pencil, Play, Plus } from "lucide-react"
-import { api, type Run, type Task, type TaskListItem } from "./api"
+import { api, type CalendarStatus, type Run, type Task, type TaskListItem } from "./api"
 import { active, addDays, firstDay, intervalLabel, rules, runLabel, stamp, status } from "./format"
 import { Feedback, Pager } from "./ui"
 import TaskEditor, { TaskAction } from "./TaskEditor"
@@ -33,6 +33,33 @@ function TaskList({ tasks, selected }: { tasks: TaskListItem[], selected?: strin
 export function PreviousRun({ run, version }: { run: Run, version: number }) {
   if (run.task_version === version) return null
   return <p className="warning">以下為舊版本 {run.task_version} 的執行：{run.snapshot.origin} → {run.snapshot.destination} · {run.snapshot.mode === "calendar" ? "日曆參考價" : "明細票價"} · {run.snapshot.sources.join("、")}{active(run) && "；請等待或取消後再執行目前版本。"}</p>
+}
+
+export function ImportSummary({ data }: { data: CalendarStatus }) {
+  return <div className="mt-2 space-y-1">
+    <p>{data.source} · 本機讀取 {data.http_requests} 次 HTTP 請求，原始資料取得成本未知。</p>
+    <p className="muted">檢查時間 {stamp(data.checked_at,true)} · 此版本上次成功讀取（含部分成功）{stamp(data.last_success_at,true)} · 瀏覽器時間</p>
+    {data.total_days ? <p>有價或售罄 {data.fresh_days} / {data.total_days} 天 · 過期 {data.stale_days} 天</p>
+      : <p>出發日期已過，請編輯任務。</p>}
+    {data.windows.map(item => <p key={item.first_month}>
+      {item.first_month.slice(0,7)} 起雙月 · 觀測 {stamp(item.observed_at,true)} · 有效至 {stamp(item.valid_until,true)}
+    </p>)}
+    {!!data.skipped_files && <p className="warning">略過 {data.skipped_files} 份無法使用的匯出檔。</p>}
+    {!!data.missing_dates.length && <details>
+      <summary>待匯入 {data.missing_dates.length} 天（含過期）</summary>
+      <p className="muted">{data.missing_dates.join("、")}</p>
+    </details>}
+  </div>
+}
+
+function CalendarCheck({ task }: { task: Task }) {
+  const check = useMutation({mutationFn: () => api.calendarStatus(task.id, task.version)})
+  return <section className="mt-4" aria-label="日曆匯入狀態">
+    <button onClick={() => check.mutate()} disabled={check.isPending}>檢查日曆匯入狀態</button>
+    <p className="muted mt-2">僅檢查本機檔案。匯入新檔後請重新檢查，執行任務才會更新下方票價。</p>
+    <Feedback pending={check.isPending} error={check.error}/>
+    {check.data && <ImportSummary data={check.data}/>}
+  </section>
 }
 
 function Detail({ task }: { task: Task }) {
@@ -80,6 +107,7 @@ function Detail({ task }: { task: Task }) {
     </div>
     <Feedback error={runs.error || enqueue.error}/>
     {runs.error && <button onClick={() => runs.refetch()}>重新載入執行紀錄</button>}
+    {spec.mode === "calendar" && <CalendarCheck key={task.version} task={task}/>}
     {!start ? <p role="alert">瀏覽器無法辨識時區「{spec.timezone}」，無法顯示票價。請編輯任務並選用支援的時區。</p>
       : !end ? <p role="alert">日期超出支援範圍，請編輯任務並縮短查詢天數。</p>
         : <Prices key={[id,task.version,start].join()} task={task} start={start} end={end} latest={latest}/>}
@@ -95,7 +123,7 @@ export default function Dashboard() {
   const [offset, setOffset] = useState(0)
   const tasks = useQuery({queryKey:["tasks","list",offset], queryFn:() => api.tasks(offset)})
   const selected = id || tasks.data?.[0]?.id
-  const current = useQuery({
+  const current = useQuery<Task | null>({
     queryKey:["tasks", selected], queryFn:() => api.task(selected!), enabled:!!selected,
   })
 

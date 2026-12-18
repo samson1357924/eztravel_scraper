@@ -63,6 +63,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 | GET /runs、GET /runs/{id} | 清單可帶 task_id。單筆含狀態、completed、planned、requests 及錯誤代碼。 |
 | POST /runs/{id}/cancel | 取消排隊或要求執行中的工作在安全位置停止。請輪詢狀態確認結果。 |
 | GET /tasks/{id}/calendar | 必填 start、end，含首尾最多 366 天。依目前航線、模式與來源列出各日最新觀測。low_minor 只採計完整觀測。 |
+| GET /tasks/{id}/calendar-status | 僅限日曆任務。可帶 version。依任務時區略過已過出發日，檢查本機匯出檔與覆蓋率。不建立觀測、不查價。 |
 | GET /tasks/{id}/prices | 依目前航線、模式與來源篩選後再分頁。指定已移除的來源會得到空陣列。可選 start、end、source（Ct 或 EzTravel）。 |
 | GET /events | 依建立時間由新到舊列出提醒與各管道 deliveries。可帶 task_id。每筆投遞含 failure_reason 和 recovered_at，未發生時為 null。 |
 | POST /deliveries/{id}/recover | 傳入 `{"confirm":true}` 將仍有效且收件設定未變的 exhausted 投遞排入一次補送。回傳 Delivery。重複操作或不符條件回傳 409，找不到投遞或任務已刪除回傳 404。 |
@@ -71,6 +72,12 @@ const saved = await fetch(api + "/tasks/" + task.id)
 | POST /channels/{channel}/test | 對已啟用的管道排入測試通知。成功僅代表已受理，請再讀取管道狀態。 |
 
 管道 values 各欄均為字串。line 需要 LINE_CHANNEL_ACCESS_TOKEN、LINE_USER_ID，telegram 需要 TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID，email 需要 GMAIL_USER、GMAIL_PASSWORD、TO_EMAIL。請勿將憑證放入網址。
+
+查詢日曆匯入狀態時，請按需讀取，避免週期性輪詢。每個 API 程序同時只允許一次掃描。忙碌、掃描超過兩秒的合作式期限、資料夾無法安全讀取或有效匯出內容衝突時回傳 503。沒有資料夾視為尚未匯入。個別無法使用的檔案計入 `skipped_files`。
+
+- `checked_at` 是本次檢查時間。`last_success_at` 是目前任務版本最近一次完整或部分取得有效結果的 Worker 結束時間，含售罄。重讀同一份匯出也能成功，請以 `windows` 的 `observed_at` 判斷各視窗資料時間。`valid_until` 為觀測後七天，超過即失效。時間戳皆為 UTC。
+- `fresh_days` 計算有效的有價及售罄日，除以 `total_days` 即為覆蓋率。已全部過期的任務會回傳零天。`missing_dates` 列出仍需匯入的所有日期，含過期的 `stale_days`。
+- `source` 為 EzTravel。本機讀取的 `http_requests` 為 0，取得原始匯出的 `source_requests` 未知，以 null 表示。
 
 任務、執行、歷史觀測與事件清單回傳陣列，預設 `limit=50&offset=0`，limit 為 1 至 500。未指定的篩選條件請省略。日期使用 YYYY-MM-DD，時間戳使用 UTC，金額為新台幣的百分之一元。缺價不等於零元，[日曆](calendar.md)價格只供參考。
 

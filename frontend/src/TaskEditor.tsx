@@ -23,7 +23,9 @@ export function TaskAction({ task, close, remove = false, done }: Required<Props
       if (remove) {
         await client.cancelQueries({queryKey: ["tasks"]})
         client.setQueriesData<TaskListItem[]>({queryKey: ["tasks","list"]}, list => list?.filter(item => item.id !== task.id))
-        client.removeQueries({queryKey: ["tasks",task.id]})
+        // Keep the detail observer settled until navigation unmounts it.
+        // Removing an observed query would refetch the deleted task.
+        client.setQueryData(["tasks",task.id], null)
         navigate("/", {replace:true})
       }
       await client.invalidateQueries({queryKey: remove ? ["tasks","list"] : ["tasks"]})
@@ -77,7 +79,7 @@ export function DetailEstimate({pairs, interval, health}: {
   const spacingSeconds = 1
   const capacity = Math.floor((300 + spacingSeconds) / (responseSeconds + spacingSeconds))
   return <>
-    <p>未命中快取時，每輪最多 {pairs} 筆請求，每日約 {daily} 筆。
+    <p>明細查價須先獲准並在 Worker 啟用。未命中快取時，每輪最多 {pairs} 筆請求，每日約 {daily} 筆。
       {health && <>
         <span className={daily > health.daily_limit ? "warning" : ""}>全站每日上限 {health.daily_limit} 筆。</span>
         <span className={remaining == null || pairs > remaining ? "warning" : ""}>
@@ -98,8 +100,8 @@ export default function TaskEditor({ task, close }: Props) {
   const spec = task?.spec
   const [remove, setRemove] = useState(false)
   const [message, setMessage] = useState("")
-  const [calendar, setCalendar] = useState(spec?.mode === "calendar")
-  const [sources, setSources] = useState<TaskSpec["sources"]>(calendar ? ["EzTravel"] : spec?.sources ?? ["Ct", "EzTravel"])
+  const [calendar, setCalendar] = useState(spec?.mode !== "detail")
+  const [sources, setSources] = useState<TaskSpec["sources"]>(spec?.sources ?? ["Ct", "EzTravel"])
   const [rolling, setRolling] = useState(!spec?.start_date)
   const [days, setDays] = useState(spec?.rolling_days ?? 7)
   const [start, setStart] = useState(spec?.start_date ?? "")
@@ -182,7 +184,7 @@ export default function TaskEditor({ task, close }: Props) {
         <label>間隔（分鐘）<input required type="number" min="60" max="525600" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
         {!task && <label><input type="checkbox" name="enabled" defaultChecked/>啟用排程</label>}
         <div className="muted col-span-full">
-          最多 {limit} 天。{calendar ? "僅讀取已匯入的日曆，不發出查價請求。" : valid &&
+          最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid &&
             <DetailEstimate pairs={length * sources.length} interval={interval} health={health}/>}
         </div>
       </div>

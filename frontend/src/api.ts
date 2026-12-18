@@ -7,6 +7,7 @@ export type Task = Models["Task"];
 export type TaskListItem = Models["TaskListItem"];
 export type Run = Models["Run"];
 export type Price = Models["Price"];
+export type CalendarStatus = Models["CalendarStatus"];
 export type CalendarRow = Models["CalendarRow"];
 export type Channel = Models["Channel"];
 export type ChannelName = Channel["channel"];
@@ -112,6 +113,8 @@ export const api = {
   runs: (task_id?: string, offset = 0) =>
     request<Run[]>(query("/runs", { task_id, offset })),
   cancel: (id: string) => request<Run>("/runs/" + key(id) + "/cancel", "POST"),
+  calendarStatus: (id: string, version: number) =>
+    request<CalendarStatus>(query("/tasks/" + key(id) + "/calendar-status", { version })),
   calendar: (id: string, start: string, end: string, version?: number) =>
     request<CalendarRow[]>(
       query("/tasks/" + key(id) + "/calendar", { start, end, version }),

@@ -58,6 +58,7 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   await page.getByLabel("任務名稱").fill("大阪・冬季旅行");
   await page.getByLabel("出發地").fill("TPE");
   await page.getByLabel("目的地").fill("KIX");
+  await page.getByLabel("查詢模式").selectOption("detail");
   await page.getByLabel("天數").fill("45");
   await page.getByLabel("間隔（分鐘）").fill("1440");
   await expect(page.getByLabel("啟用排程")).toBeChecked();
@@ -142,6 +143,29 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   await button("刪除任務").click();
   await button("確認刪除").click();
   await expect(page.getByText("尚無監控任務")).toBeVisible();
+
+  let checks = 0;
+  page.on("request", request => {
+    if (request.url().includes("/calendar-status?")) checks++;
+  });
+  await button("新增任務").click();
+  await expect(page.getByLabel("查詢模式")).toHaveValue("calendar");
+  await page.getByLabel("任務名稱").fill("離線日曆");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("NRT");
+  await page.getByLabel("啟用排程").uncheck();
+  await button("建立任務").click();
+  await expect(button("檢查日曆匯入狀態")).toBeVisible();
+  expect(checks).toBe(0);
+  await button("檢查日曆匯入狀態").click();
+  await expect(page.getByText("有價或售罄 0 / 7 天", {exact:false})).toBeVisible();
+  await page.getByText("待匯入 7 天", {exact:false}).click();
+  await fits();
+  expect(checks).toBe(1);
+  await button("編輯任務").click();
+  await button("刪除任務").click();
+  await button("確認刪除").click();
+  await expect(page.getByText("尚無監控任務")).toBeVisible();
   await button("登出").click();
   await expect(page.getByLabel("管理密碼")).toBeVisible();
   expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
@@ -213,6 +237,7 @@ test("failed refreshes hide stale results and allow recovery", async ({ page, ba
   await page.getByLabel("任務名稱").fill("測試航線");
   await page.getByLabel("出發地").fill("TPE");
   await page.getByLabel("目的地").fill("KIX");
+  await page.getByLabel("查詢模式").selectOption("detail");
   await button("建立任務").click();
   await button("立即執行").click();
   tick(baseURL!);

@@ -1,13 +1,20 @@
 """Application queries shared by local adapters. No scheduler or provider imports."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import stat
+from threading import Lock
+import time
+
+from sqlalchemy import literal_column, select
 
 import cli_policy
 import request_ledger
 import state_util
 
+from .calendar import Criteria, ExportCache, OfflineCalendar, Result
+from .contracts import TaskSpec
+from .schema import runs
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .history import calendar_rows
 from .store import Conflict, NotFound, Store
@@ -58,6 +65,8 @@ class MonitorService(Store):
     def __init__(self, data_dir: Path):
         super().__init__(data_dir / "monitor.sqlite3")
         self.channels = Channels(data_dir)
+        self._calendar_lock = Lock()
+        self._exports = ExportCache()
 
     def health(self):
         return super().health() | _request_status(self.path.parent, datetime.now(UTC))
@@ -77,6 +86,85 @@ class MonitorService(Store):
         except (ConfigUnavailable, OSError, ValueError, RecursionError):
             revisions = None
         return self.recover_delivery(delivery_id, datetime.now(UTC), revisions)
+
+    def _scan_calendar(self, criteria, start, end, now, max_age):
+        directory = self.path.parent / "calendar"
+        try:
+            directory.lstat()
+        except FileNotFoundError:
+            return [
+                Result(start + timedelta(days=i), "missing")
+                for i in range((end - start).days + 1)
+            ], 0
+
+        # The shared parsed-export cache is single-reader. Never let a slow
+        # directory occupy the API thread pool or hold an open DB connection.
+        if not self._calendar_lock.acquire(blocking=False):
+            raise OSError("calendar busy")
+        try:
+            deadline = time.monotonic() + 2
+
+            def checkpoint(_):
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+
+            calendar = OfflineCalendar(directory, max_age, exports=self._exports)
+            skipped = calendar.scan(criteria, start, end, now, checkpoint)
+            rows = calendar.query(criteria, start, end, now, checkpoint=checkpoint)
+            return rows, skipped
+        except (ValueError, OverflowError):
+            raise OSError("calendar unavailable") from None
+        finally:
+            self._calendar_lock.release()
+
+    def calendar_status(self, task_id, *, version=None):
+        task = self.get_task(task_id, version=version)
+        spec = TaskSpec.model_validate(task["spec"])
+        if spec.mode != "calendar":
+            raise ValueError("expected calendar task")
+        criteria = Criteria(origin=spec.origin, destination=spec.destination)
+        now = datetime.now(UTC)
+        start, end = spec.run_dates(now, now)
+        max_age = timedelta(days=7)
+        rows, skipped = (
+            ([], 0)
+            if end < start
+            else self._scan_calendar(criteria, start, end, now, max_age)
+        )
+        missing = [r.date for r in rows if r.status not in ("price", "sold_out")]
+        windows = {
+            r.first_month: r.observed_at
+            for r in rows
+            if r.first_month and r.observed_at
+        }
+        with self.engine.connect() as conn:
+            last_success = conn.scalar(
+                select(runs.c.finished_at)
+                .where(
+                    runs.c.task_id == task_id,
+                    runs.c.task_version == task["version"],
+                    runs.c.status.in_(("succeeded", "empty", "partial")),
+                )
+                .order_by(literal_column("runs.rowid").desc())
+                .limit(1)
+            )
+        self.get_task(task_id, version=task["version"])
+        return dict(
+            source=criteria.source,
+            checked_at=now,
+            last_success_at=last_success,
+            total_days=len(rows),
+            fresh_days=len(rows) - len(missing),
+            stale_days=sum(r.status == "stale" for r in rows),
+            missing_dates=missing,
+            windows=[
+                dict(first_month=month, observed_at=stamp, valid_until=stamp + max_age)
+                for month, stamp in sorted(windows.items())
+            ],
+            skipped_files=skipped,
+            http_requests=0,
+            source_requests=None,
+        )
 
     def calendar(self, task_id, start, end, *, version=None):
         self.get_task(task_id, version=version)

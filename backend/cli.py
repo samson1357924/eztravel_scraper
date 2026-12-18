@@ -47,6 +47,8 @@ def main(argv=None):
     parser.add_argument("--data-dir", required=True, type=Path)
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init")
+    p = sub.add_parser("import-calendar", allow_abbrev=False)
+    p.add_argument("--confirm", metavar="SHA256")
     for name in ("enqueue", "cancel"):
         p = sub.add_parser(name)
         p.add_argument("id")
@@ -71,6 +73,10 @@ def main(argv=None):
         if args.command == "init":
             migrate(path)
             result = {"initialized": True}
+        elif args.command == "import-calendar":
+            from .calendar_import import import_calendar
+
+            result = import_calendar(args.data_dir, sys.stdin.buffer, args.confirm)
         elif args.command == "recover-delivery":
             from .dto import Delivery
             from .services import MonitorService
