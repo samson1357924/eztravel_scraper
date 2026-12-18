@@ -1372,3 +1372,18 @@ def test_deliver_due_calls_heartbeat_on_config_unavailable(store, tmp_path):
         store, NOW + MINUTE, settings, clock=broken_clock, heartbeat=heartbeat
     )
     assert beats == 2
+
+
+def test_corrupt_payload_non_string_origin_fails_without_raising(store):
+    key = task(store, notify_first=True, target_price_minor=500000)
+    (event,) = collect(store, key, 0, 400000)
+    bad_payload = json.dumps({**event["payload"], "origin": 123})
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE notification_events SET payload = ? WHERE id = ?",
+            (bad_payload, event["id"]),
+        )
+    (result,) = deliver_due(store, NOW, lambda *a: pytest.fail("corrupt data sent"))
+    assert result["status"] == "failed"
+    assert result["failure_reason"] is None
+    assert result["attempts"] == 0

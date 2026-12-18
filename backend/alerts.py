@@ -418,7 +418,7 @@ def deliver_due(
             payload = json.loads(row["payload"])
             spec = TaskSpec.model_validate_json(row["snapshot"])
             text = format_alert(payload)
-        except (ValueError, TypeError, KeyError, RecursionError):
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             results.append(
                 store.record_delivery(row["id"], "failed", now, failure_reason=None)
             )
