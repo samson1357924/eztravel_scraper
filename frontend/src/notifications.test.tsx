@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { describe, expect, it } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router-dom"
-import { EventRow } from "./Notifications"
+import { EventRow, eventPollInterval } from "./Notifications"
 import { ApiError, type AlertEvent } from "./api"
 
 describe("notification history", () => {
@@ -18,6 +18,13 @@ describe("notification history", () => {
     expect(html).toContain("任務版本 2")
     expect(html).toContain("摘要 2027-12-31（3 筆）")
   })
+})
+
+it("keeps polling while empty and speeds up when a new pending notification arrives", () => {
+  expect(eventPollInterval(undefined)).toBe(15000)
+  expect(eventPollInterval([])).toBe(15000)
+  const event = { deliveries: [{ status: "pending" }] } as unknown as AlertEvent
+  expect(eventPollInterval([event])).toBe(3000)
 })
 
 it("only offers recovery for exhausted deliveries without a previous recovery", () => {

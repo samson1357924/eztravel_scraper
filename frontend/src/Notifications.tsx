@@ -176,18 +176,19 @@ export function EventRow({
   </li>
 }
 
+export function eventPollInterval(data: AlertEvent[] | undefined) {
+  return data?.some(e =>
+    e.deliveries.some(d => d.status === "pending" || d.status === "retry"),
+  ) ? 3000 : 15000
+}
+
 export function Events({taskId, compact = false}: {taskId?: string, compact?: boolean}) {
   const [offset, setOffset] = useState(0)
   const [recoveryErrors, setRecoveryErrors] = useState<Record<string, Error>>({})
   const events = useQuery({
     queryKey:["events",taskId,offset],
     queryFn:() => api.events(taskId, offset),
-    refetchInterval: query =>
-      query.state.data?.some(e =>
-        e.deliveries.some(d => d.status === "pending" || d.status === "retry"),
-      )
-        ? 3000
-        : false,
+    refetchInterval: query => eventPollInterval(query.state.data),
   })
   return <section className="section">
     <div className="row mb-4">
