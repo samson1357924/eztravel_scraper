@@ -18,7 +18,7 @@ bash scripts/compile_all.sh
 python -m pytest tests -q
 ```
 
-編譯腳本使用 Git 追蹤清單。新增 Python 檔案時，先將該檔加入索引再驗證。調整測試數量時，請一起更新 README.md 和 SKILL.md 的現行統計。
+編譯腳本使用 Git 追蹤清單。新增 Python 檔案時，先將該檔加入索引再驗證。調整 CLI 測試數量時，請同步更新[測試及檔案結構](docs/development.md)、[變更紀錄](CHANGELOG.md)及 [SKILL.md](SKILL.md) 的現行統計。保留歷史版本的數字，並執行 `python -m pytest tests/test_doc_test_counts.py -q`。
 
 ## V3 與依賴更新
 

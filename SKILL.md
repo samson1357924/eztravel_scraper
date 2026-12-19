@@ -43,11 +43,27 @@ description: >
    pip install --require-hashes -r requirements.lock.txt
    # 跑測試另加 dev lock 雙安裝（指令見下方「測試」段）；audit 工具僅 CI audit job 隔離環境，跑測試不需要 pip-audit
    ```
-2. **建立設定檔**。優先依[JSON 設定與遷移](docs/cli-settings.md)建立受限的 `config.json`。兩種格式並存時 JSON 優先，失敗不回退。下列 Python 格式僅供完全可信的舊設定使用。`cp config.py.template config.py`，先 `chmod 600 config.py` 再填入憑證（該檔含 LINE／Telegram／Gmail 憑證，複製預設可能對同機他人可讀；權限過寬時啟動會印警告，不退出）。指令假設 Unix shell；Windows venv 啟用為 `.venv\Scripts\activate`，但 Windows 無 `fcntl`：fcntl 不可用時鎖退化為 no-op（鎖檔與 fd 仍建立），原子 replace 仍防 torn write，但跨行程 read-modify-write 互斥與跨行程 singleton 保證失效（排程器同行程守門仍在），建議 Linux/WSL。編輯：
-   - `START_DATE` / `END_DATE`（`END_DATE` 過期會拒絕執行；`START_DATE` 過去會裁切至今天、不查詢過去日期；裁切後查詢範圍上限 62 天，設 `EZTRAVEL_ALLOW_LONG_RANGE=1` 仍硬上限 400 天，總請求數另有 800 次單輪上限（rc1），跨輪每日滾動預算另計 800 次／自然日、超限整輪 rc7（見下方 invariants）；請在執行前填寫未來日期）、`TARGET_PRICE`（價格不高於（≤）門檻才通知；數值、純數字（含千分位）字串、僅接受開頭單一 ASCII NT$/NT/TWD/裸 $ 前綴標記者，或缺 currency/currencyCode 鍵、鍵值 None/正規化後為空（純空白或控制/格式字元），依暫定 TWD 假設以 NT$ 呈現比價；價格字串（含全形/控制字元切斷形，NFKC 正規化後判定）含明確外幣標記（USD/US$/JPY/EUR/GBP/HKD/HK$/CNY/RMB/SGD/AUD/KRW 與 ¥€£￥₹₩₽ 等），或幣別欄位存在且非空、無法辨認為 TWD 同義形（TWD/NTD/NT$/NT/TWD$/NTD$ 含全形/空白/控制字元正規化變體；含未知代碼、數字碼、非字串值、裸 $ 值）者跳過不比價——裸 $ 字串接受、幣別欄位裸 $ 值跳過；僅檢查條目上精確鍵名 currency/currencyCode（其他鍵名變體與 routing 層幣別不檢查，屬殘餘風險）；幣別／含稅／艙等未經 API 證實，通知每批內含聲明、CLI 完成查詢迴圈後每輪印一次聲明，價格以 NT$ 呈現係基於此假設，價格以訂票頁為準）   - **LINE**（Messaging API，非已終止的 LINE Notify）：`LINE_CHANNEL_ACCESS_TOKEN`、`LINE_USER_ID`（兩者須同時設定，token 含空白/控制字元或非 ASCII 時，警告並略過 LINE 管道；user ID 通常 `U`+32 碼小寫 hex，`C`/`R` 群組/房間 ID 亦接受，格式不符只警告仍嘗試送出）
+2. **建立設定檔**。若已有 `config.json` 或 `config.py`，請跳過兩個建立指令，先依[JSON 設定與遷移](docs/cli-settings.md)核對現有設定。兩種格式並存時 JSON 優先，失敗不回退。
+
+   全新安裝時，請在私人目錄中使用下列 JSON 範例。
+
+   ```bash
+   (test -f config.json.example && umask 077 && set -C && cat config.json.example > config.json)
+   ```
+
+   僅在需要新建舊格式設定且目錄中沒有 JSON 時，才改用以下指令。只使用完全可信的 Python 設定檔。
+
+   ```bash
+   (test -f config.py.template && umask 077 && set -C && cat config.py.template > config.py)
+   ```
+
+   填入憑證前請確認設定檔權限為 `0600`。若沿用舊版設定，請先執行 `chmod 600 config.py`，權限過寬時 CLI 會警告並阻斷尚未發出的通知。指令假設 Unix shell；Windows venv 啟用為 `.venv\Scripts\activate`，但 Windows 無 `fcntl`：fcntl 不可用時鎖退化為 no-op（鎖檔與 fd 仍建立），原子 replace 仍防 torn write，但跨行程 read-modify-write 互斥與跨行程 singleton 保證失效（排程器同行程守門仍在），建議 Linux/WSL。編輯：
+   - `START_DATE` / `END_DATE`（`END_DATE` 過期會拒絕執行；`START_DATE` 過去會裁切至今天、不查詢過去日期；裁切後查詢範圍上限 62 天，設 `EZTRAVEL_ALLOW_LONG_RANGE=1` 仍硬上限 400 天，總請求數另有 800 次單輪上限（rc1），跨輪每日滾動預算另計 800 次／自然日、超限整輪 rc7（見下方 invariants）；請在執行前填寫未來日期）、`TARGET_PRICE`（價格不高於（≤）門檻才通知；數值、純數字（含千分位）字串、僅接受開頭單一 ASCII NT$/NT/TWD/裸 $ 前綴標記者，或缺 currency/currencyCode 鍵、鍵值 None/正規化後為空（純空白或控制/格式字元），依暫定 TWD 假設以 NT$ 呈現比價；價格字串（含全形/控制字元切斷形，NFKC 正規化後判定）含明確外幣標記（USD/US$/JPY/EUR/GBP/HKD/HK$/CNY/RMB/SGD/AUD/KRW 與 ¥€£￥₹₩₽ 等），或幣別欄位存在且非空、無法辨認為 TWD 同義形（TWD/NTD/NT$/NT/TWD$/NTD$ 含全形/空白/控制字元正規化變體；含未知代碼、數字碼、非字串值、裸 $ 值）者跳過不比價——裸 $ 字串接受、幣別欄位裸 $ 值跳過；僅檢查條目上精確鍵名 currency/currencyCode（其他鍵名變體與 routing 層幣別不檢查，屬殘餘風險）；幣別／含稅／艙等未經 API 證實，通知每批內含聲明、CLI 完成查詢迴圈後每輪印一次聲明，價格以 NT$ 呈現係基於此假設，價格以訂票頁為準）
+   - **LINE**（Messaging API，非已終止的 LINE Notify）：`LINE_CHANNEL_ACCESS_TOKEN`、`LINE_USER_ID`（兩者須同時設定，token 含空白/控制字元或非 ASCII 時，警告並略過 LINE 管道；user ID 通常 `U`+32 碼小寫 hex，`C`/`R` 群組/房間 ID 亦接受，格式不符只警告仍嘗試送出）
    - **Email**：`GMAIL_USER`、`GMAIL_PASSWORD`（Gmail 需開兩步驟驗證並使用 App Password）、`TO_EMAIL`（三者須齊備才啟用；`TO_EMAIL` 可逗號分隔多收件人、支援顯示名稱，經 `email.utils.getaddresses` 解析、依地址精確比對去重保序保留首次顯示名稱，大小寫變體為不同地址；實際信封即驗證、去重、過濾佔位符後的清單，以 `to_addrs` 明確傳入 `send_message`，不由原始 `To` 標頭推導而無重複 RCPT；`RECEIVER_` 逐地址略過：混合清單只警告數量並僅送真實地址，全部佔位符（含舊單一 `RECEIVER_EMAIL@gmail.com`）→ `disabled`，無可解析地址（如 `,`）→ `failed`；通常至少一位被接受即視為送達，但拒收回報含非空鍵卻對不上任何收件人時保守視為失敗；部分拒收警告、全部拒收失敗；尾端逗號在目前 Python 可能解析為零地址而視為設定錯誤）
    - **Telegram**（選配）：`TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`（留空即停用；兩者須同時設定，token 須為 `數字:secret` 形狀，不符會警告並略過）
-    - `FROM_CITY` / `TO_CITY`（預設 `SPK` / `TPE`；缺欄位、`None`、空字串或純空白字串套用對應預設；其他明確值必須是字串，不會 `str()` 轉型；trim 後字串須先為 ASCII 才轉大寫，並符合 3–4 碼 ASCII 英文字母，型別或格式錯誤均 exit 1 零查詢）、`RESOURCE_TYPES`（預設 `['Ct', 'EzTravel']`，白名單僅此兩者精確字串：格式合法但白名單外 → exit 1 印名稱零查詢，空清單／過濾後無合法項目退回預設）、`REQUEST_DELAY_SECONDS`（預設 `0.7`，夾限 0.3–60，僅 `EZTRAVEL_ALLOW_SHORT_DELAY=1` 時下限 0，非法值退回 0.7）、`SCHEDULE_INTERVAL_MINUTES`（下限 5 分鐘，僅 `EZTRAVEL_ALLOW_SHORT_INTERVAL=1` 時下限 1）；完整設定表與 fallback 以 README 為準
+   - 以下城市與來源的 fallback 僅適用 `config.py`。JSON 必須指定有效且不同的城市，省略 `RESOURCE_TYPES` 才使用兩種來源，空清單會被拒絕，詳見 [JSON 啟動檢查](docs/cli-settings.md#json-啟動檢查)。
+   - `FROM_CITY` / `TO_CITY`（預設 `SPK` / `TPE`；缺欄位、`None`、空字串或純空白字串套用對應預設；其他明確值必須是字串，不會 `str()` 轉型；trim 後字串須先為 ASCII 才轉大寫，並符合 3–4 碼 ASCII 英文字母，型別或格式錯誤均 exit 1 零查詢）、`RESOURCE_TYPES`（預設 `['Ct', 'EzTravel']`，白名單僅此兩者精確字串：格式合法但白名單外 → exit 1 印名稱零查詢，空清單／過濾後無合法項目退回預設）、`REQUEST_DELAY_SECONDS`（預設 `0.7`，夾限 0.3–60，僅 `EZTRAVEL_ALLOW_SHORT_DELAY=1` 時下限 0，非法值退回 0.7）、`SCHEDULE_INTERVAL_MINUTES`（下限 5 分鐘，僅 `EZTRAVEL_ALLOW_SHORT_INTERVAL=1` 時下限 1）；完整設定表與 fallback 以[單航線參考](docs/cli-reference.md) 為準
    - 佔位符判定：LINE 兩欄與 Telegram 兩欄為 `YOUR_`，任一仍為佔位符即視為未設定；`GMAIL_USER`／`GMAIL_PASSWORD` 為 `YOUR_`，任一仍為佔位符即視為未設定；`TO_EMAIL` 為 `RECEIVER_` 但採逐地址判定：每個佔位符地址逐一略過，僅當全部地址皆為佔位符（含舊單一 `RECEIVER_EMAIL@gmail.com`）時才視為未設定，混合清單仍會送往真實地址（無可解析地址如 `,` 則發送時 `failed`）。
 3. **執行**：
    ```bash
@@ -67,7 +83,7 @@ pip install --require-hashes -r requirements.lock.txt
 pip install --require-hashes -r requirements-dev.lock.txt
 ```
 
-`pip-audit` 不裝入主環境：CI 以 Python 3.12 的同一 audit job，分別執行 `pip-audit --strict -r` 掃描 CLI 與 V3 執行期、開發、V3 測試及稽核工具共五份 lock；僅涵蓋該平台適用的 dependency markers。一般跑測試不需要 pip-audit。測試不需 `config.py`；`test_ignore_rules.py` 只需 PATH 中有 git executable（不需 git checkout／.git，tarball/解壓副本亦可：在系統臨時目錄建一次性 repo 驗證）。網路守門是 defense-in-depth 而非 sandbox：pytest session 期間，`tests/conftest.py` 於 import 時即安裝守門（涵蓋 collection／import 期，精確範圍見 README「測試」段：主行程的 `connect`／`connect_ex`／`sendto`／`sendmsg` 與五個 DNS 函式）；經補載 conftest 的直接執行，主行程自 import 起受守門至 process 結束（此路徑無 sessionfinish 還原）；不涵蓋 conftest import 之前的窗口、安裝前已保存的舊參照、subprocess 子行程、ctypes／原生呼叫，proxy 環境變數清除僅在 pytest session 內；經補載 conftest 的直接執行路徑同樣自 import 起清除至 process 結束（與守門範圍一致；無 sessionfinish 還原）。
+`pip-audit` 不裝入主環境：CI 以 Python 3.12 的同一 audit job，分別執行 `pip-audit --strict -r` 掃描 CLI 與 V3 執行期、開發、V3 測試及稽核工具共五份 lock；僅涵蓋該平台適用的 dependency markers。一般跑測試不需要 pip-audit。測試不需 `config.py`；`test_ignore_rules.py` 只需 PATH 中有 git executable（不需 git checkout／.git，tarball/解壓副本亦可：在系統臨時目錄建一次性 repo 驗證）。網路守門是 defense-in-depth 而非 sandbox：pytest session 期間，`tests/conftest.py` 於 import 時即安裝守門（涵蓋 collection／import 期，精確範圍見 [開發指南](docs/development.md)的測試段落：主行程的 `connect`／`connect_ex`／`sendto`／`sendmsg` 與五個 DNS 函式）；經補載 conftest 的直接執行，主行程自 import 起受守門至 process 結束（此路徑無 sessionfinish 還原）；不涵蓋 conftest import 之前的窗口、安裝前已保存的舊參照、subprocess 子行程、ctypes／原生呼叫，proxy 環境變數清除僅在 pytest session 內；經補載 conftest 的直接執行路徑同樣自 import 起清除至 process 結束（與守門範圍一致；無 sessionfinish 還原）。
 
 ```bash
 python -m pytest tests              # 共 2167 個（test_scraper 425 + test_request_ledger 117 + test_run_schedule 241 + test_state_util 52 + test_ignore_rules 7 + test_telegram_flow 6 + test_conftest_network_guard 18 + test_check_lock 57 + test_ci_compileall 4 + test_domain_models 254 + test_settings_loader 646 + test_notification_util 96 + test_sanitize_util 8 + test_price_rules 203 + test_cli_settings 30 + test_doc_test_counts 3）
@@ -89,7 +105,7 @@ python tests/test_sanitize_util.py    # 脫敏模組測試（8 個）
 python -m pytest tests/test_price_rules.py # 需以 pytest 執行（203 個；V3 價格規則引擎）
 ```
 
-- 依賴與 lock 檔案：`requirements.txt`／`requirements.lock.txt`（runtime）、`requirements-dev.txt`／`requirements-dev.lock.txt`（dev）、`requirements-audit.txt`／`requirements-audit.lock.txt`（audit，僅隔離環境）；lock 驗證器為 `scripts/check_lock.py`（安裝後 full 模式：runtime 完整閉包以 test job 全矩陣（3.10–3.15）+ audit job（Python 3.12，分別掃描 runtime/dev/audit lock）為準，dev/audit full 為安裝後檢查），其測試為 `tests/test_check_lock.py`。完整說明與 lock 重產指令以 README 為準。
+- 依賴與 lock 檔案：`requirements.txt`／`requirements.lock.txt`（runtime）、`requirements-dev.txt`／`requirements-dev.lock.txt`（dev）、`requirements-audit.txt`／`requirements-audit.lock.txt`（audit，僅隔離環境）；lock 驗證器為 `scripts/check_lock.py`（安裝後 full 模式：runtime 完整閉包以 test job 全矩陣（3.10–3.15）+ audit job（Python 3.12，分別掃描 runtime/dev/audit lock）為準，dev/audit full 為安裝後檢查），其測試為 `tests/test_check_lock.py`。完整說明與 lock 重產指令以[開發指南](docs/development.md) 為準。
 
 ## 告警路徑（簡表）
 - 爬蟲內通知（便宜機票／全部查詢失敗／部分查詢失敗持續）：所有已設定的 LINE／Email／Telegram。
@@ -104,10 +120,10 @@ python -m pytest tests/test_price_rules.py # 需以 pytest 執行（203 個；V3
 - **Email 快照與 header 防護**：Email own 欄位 `GMAIL_USER`／`GMAIL_PASSWORD`／`TO_EMAIL` 只快照一次，登入、header 派生值與檢查都使用該快照；GMAIL_USER／TO_EMAIL 的原始與修剪後值均檢查（unstripped／stripped）；主旨則檢查其單次物化值。拒絕 GMAIL_USER／TO_EMAIL／主旨中的 C0/C1/DEL（`[\x00-\x1f\x7f-\x9f]`），拒絕時不建立 SMTP。這與 LINE／Telegram HTTP 憑證快照分開。
 ## Telegram 設定摘要
 1. @BotFather → `/newbot` → 取得 bot token；私聊 bot 傳 `/start`。
-2. 取得 `chat_id`：依 README 步驟 2 的 Python 流程（`getpass` → `getWebhookInfo` → 確認後才 `deleteWebhook` → `getUpdates`，同流程可選 `sendMessage`，需真實終端機，細節見 README，該流程為唯一權威路徑）；私聊為正整數、群組為負整數、超級群組／頻道以 `-100` 開頭。
+2. 取得 `chat_id`：依[通知設定指南](docs/cli-notifications.md)的 Telegram 步驟 2 的 Python 流程（`getpass` → `getWebhookInfo` → 確認後才 `deleteWebhook` → `getUpdates`，同流程可選 `sendMessage`，需真實終端機，該流程為唯一權威路徑）；私聊為正整數、群組為負整數、超級群組／頻道以 `-100` 開頭。
 3. 填入 `config.py` 的 `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID`。
 
-> ⚠️ **TG token 提醒**：curl／無痕僅為較不建議的替代選項（curl 有 ps argv 殘餘，一般視窗禁止輸入含 token 的 URL，細節見 README）。token 等同密碼，禁止貼到 issue／chat；洩漏應向 @BotFather `/revoke` 輪換。
+> ⚠️ **TG token 提醒**：curl／無痕僅為較不建議的替代選項（curl 有 ps argv 殘餘，一般視窗禁止輸入含 token 的 URL，細節見[通知設定指南](docs/cli-notifications.md)）。token 等同密碼，禁止貼到 issue／chat；洩漏應向 @BotFather `/revoke` 輪換。
 
 ## 注意事項
 - 舊 GUI 的使用者請參考 [遷移指南](MIGRATION.md)，無需提供瀏覽器憑證。
@@ -116,7 +132,7 @@ python -m pytest tests/test_price_rules.py # 需以 pytest 執行（203 個；V3
 - **免責**：非官方工具，API 隨時可能變更導致失效；違反服務條款的風險請自行評估。
 - **LINE Notify 已於 2025-03-31 終止**：請勿設定任何 Notify token。
 - **head.code 排解**：非零/無法解析可能只是 API／參數／限流等錯誤，先看 `head.code`／`head.message`；所有查詢持續發生才可能代表格式變更。
-- **狀態重置**：刪 `.scraper_state.json` 重置便宜機票去重、全掛冷卻與 Retry-After 冷卻與人工停用記號（不得藉此解除未到期的冷卻或繞過拒絕）與部分失敗連續計數／冷卻（`partial_failure_streak`／`last_partial_failure_alert`）；刪 `.scheduler_state.json` 重置排程器失敗冷卻；請保留 `.request_ledger.json`，刪除會遺失當日用量；旁邊的 `.lock`／`.run.lock` 為 flock 檔，可留置不用刪；停用排程器時刪除無妨；執行中不要刪除 `.lock`／`.run.lock`（可能破壞 flock 互斥、重複執行）。幣別修正版升級若受舊版外幣誤判通知影響，優先「停機 → 備份 → 經 `state_util.update_state_strict` 只刪受影響的 `notified` 單鍵（保留 `version`／`last_failure_alert` 及冷卻／限流鍵；備份不覆寫既有備份、檢查不符即拒絕不寫入）→ 重啟可通知一次」，不要以刪整檔為唯一方案，細節見 README「幣別修正版升級備忘」；執行中刪鍵可能被舊快照經 save_state 聯集合併復活（視寫入路徑而定），故必須停機。
+- **狀態重置**：刪 `.scraper_state.json` 重置便宜機票去重、全掛冷卻與 Retry-After 冷卻與人工停用記號（不得藉此解除未到期的冷卻或繞過拒絕）與部分失敗連續計數／冷卻（`partial_failure_streak`／`last_partial_failure_alert`）；刪 `.scheduler_state.json` 重置排程器失敗冷卻；請保留 `.request_ledger.json`，刪除會遺失當日用量；旁邊的 `.lock`／`.run.lock` 為 flock 檔，可留置不用刪；停用排程器時刪除無妨；執行中不要刪除 `.lock`／`.run.lock`（可能破壞 flock 互斥、重複執行）。幣別修正版升級若受舊版外幣誤判通知影響，優先「停機 → 備份 → 經 `state_util.update_state_strict` 只刪受影響的 `notified` 單鍵（保留 `version`／`last_failure_alert` 及冷卻／限流鍵；備份不覆寫既有備份、檢查不符即拒絕不寫入）→ 重啟可通知一次」，不要以刪整檔為唯一方案，細節見 [幣別修正版升級備忘](docs/cli-maintenance.md)；執行中刪鍵可能被舊快照經 save_state 聯集合併復活（視寫入路徑而定），故必須停機。
 - **排程逾時**：`max(600, int(days × 有效資源數 × (60+有效延遲秒數)) + 300 + ceil(days/20) × per_batch_budget + per_batch_budget)`，`per_batch_budget` 為已啟用管道每批通知預算（LINE 20 + Telegram 20 + Email 120，僅計啟用者，啟用偵測共用 `notification_util.channel_configured`：僅存在性＋對應佔位符），`days` 以原始 config 日期夾於 62／400 天（與裁切後查詢範圍的硬拒絕分開計算）；預設 31 天 4063s（≈68 分鐘）、62 天 7826s（≈130 分鐘）為無已啟用管道時，三管道全啟用時 31 天為 4543s。此公式為估算與強制終止上限，非 wall-clock 保證。Email 120 僅涵蓋前 4 段 SMTP（connect/starttls/login/send）與單一收件者；最壞情況至少 5 段 × 30s（第 5 段 quit 與每位收件者的 RCPT 往返各可再 30s，每段可含多次 socket 操作），僅能靠 300s base buffer 吸收（約 10 批以內）。逾時於每次 job 執行前以 `get_config()` 快照重算並固定於該次執行（執行中變更不追溯；子程序啟動時核對排程器選用的設定版本，不符時停止本輪，建議在兩次 job 之間改 config），快照失敗或推導 fallback（日期無法解析、屬性存取例外等）沿用上一次成功推導值（last-good，初值為啟動推導值；僅合法推導成功時更新 last-good，含合法算出 600，fallback 600 不污染）並警告。
 
 ## Invariants for maintainers

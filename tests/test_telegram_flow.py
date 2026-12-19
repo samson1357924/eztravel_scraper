@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
-"""README Telegram 查詢流程的離線抽取測試。
+"""Telegram 查詢流程的離線抽取測試。
 
-以錨點註解抽取 README 實際 Python 程式區塊，compile 後 exec
+以錨點註解抽取通知指南中的 Python 程式區塊，compile 後 exec
 （``__name__`` 非 ``__main__``，不自動執行）再呼叫 ``main()``，
 確保文件範例與測試行為不漂移。
 
@@ -27,7 +27,7 @@ import warnings
 import requests
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-README_PATH = os.path.join(ROOT, 'README.md')
+GUIDE_PATH = os.path.join(ROOT, 'docs', 'cli-notifications.md')
 
 # 刻意用非 Telegram 形狀字串，避免 secret scanner 誤報，也不會被當成真 token。
 FAKE_TOKEN = 'FAKE_TOKEN_FOR_TESTS_ONLY'
@@ -49,15 +49,15 @@ def _ok(result):
 
 
 def _load_flow_main():
-    with open(README_PATH, encoding='utf-8') as f:
+    with open(GUIDE_PATH, encoding='utf-8') as f:
         text = f.read()
     match = re.search(
         r'<!-- telegram-flow:start -->\s*```python\n(.*?)```\s*<!-- telegram-flow:end -->',
         text,
         re.S,
     )
-    assert match, 'README 找不到 telegram-flow 錨點程式區塊'
-    compiled = compile(match.group(1), 'README telegram-flow', 'exec')
+    assert match, '通知指南找不到 telegram-flow 錨點程式區塊'
+    compiled = compile(match.group(1), GUIDE_PATH, 'exec')
     namespace = {'__name__': 'telegram_flow_under_test'}
     exec(compiled, namespace)
     assert '__main__' != namespace.get('__name__')
