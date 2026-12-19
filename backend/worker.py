@@ -435,7 +435,11 @@ class Worker:
         return finished
 
     def serve(self, once=False, poll=5):
-        with self.store.worker_lock(self.now()):
+        with self.store.worker_lock(
+            self.now(),
+            live_enabled=self.live_enabled,
+            partial_warning_threshold=self.partial_warning_threshold,
+        ):
             _log("worker_started")
             while not self.stop.is_set():
                 self.tick()

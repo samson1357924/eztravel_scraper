@@ -56,3 +56,8 @@ def test_worker_busy_grace_and_idle_timeout(tmp_path, monkeypatch):
     assert health["heartbeat_timeout_seconds"] == 90
     monkeypatch.setattr(worker_health.time, "time", lambda: 1090)
     assert not worker_health.healthy(db, marker)
+    with worker.store.write() as conn:
+        conn.exec_driver_sql("UPDATE worker_state SET activity=CAST(X'FF' AS TEXT)")
+    assert not worker_health.healthy(db, marker)
+    monkeypatch.setattr(worker_health.time, "time", lambda: 1089)
+    assert worker_health.healthy(db, marker)

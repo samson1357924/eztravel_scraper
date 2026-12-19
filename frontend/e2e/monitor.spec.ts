@@ -523,3 +523,37 @@ test("schedule conflict preserves edits and requires confirmation of the refresh
   expect(expected).toHaveLength(2);
   expect(Date.parse(expected[1])).toBeGreaterThan(Date.parse(expected[0]));
 });
+
+test("hides stale health in the report and editor while a refresh is pending", async ({ page }) => {
+  await page.clock.install()
+  await page.goto("/")
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!)
+  await page.getByRole("button", { name: "登入", exact: true }).click()
+  await page.locator(".worker summary").click()
+  const report = page.locator(".worker .info")
+  await expect(report).toContainText("今日已用 / 上限")
+  await page.locator(".worker summary").click()
+  await page.getByRole("button", { name: "新增任務", exact: true }).click()
+  await page.getByLabel("查詢模式").selectOption("detail")
+  await expect(page.getByText(/目前已儲存的啟用任務合計每日約/)).toBeVisible()
+
+  // Keep the last successful value in the cache while the next poll hangs.
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  await page.route("**/api/v1/health", async route => {
+    await pending
+    await route.abort()
+  })
+  try {
+    const refresh = page.waitForRequest("**/api/v1/health")
+    await page.clock.fastForward(50_000)
+    await refresh
+    await expect(page.getByText(/目前已儲存的啟用任務合計每日約/)).toHaveCount(0)
+    await page.getByRole("button", { name: "取消", exact: true }).click()
+    await page.locator(".worker summary").click()
+    await expect(report).toContainText("資料已過期")
+    await expect(report).not.toContainText("今日已用 / 上限")
+  } finally {
+    release()
+  }
+})

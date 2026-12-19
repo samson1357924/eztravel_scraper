@@ -32,6 +32,11 @@ def test_current_build_contract():
         (
             ".dockerignore",
             "!backend/store.py",
+            "!backend/store.py\n!backend/secrets.py",
+        ),
+        (
+            ".dockerignore",
+            "!backend/store.py",
             "!backend/store.py\n!backend/credentials.py",
         ),
         (".dockerignore", "!backend/store.py", "!backend/store.py\n!backend/config.py"),

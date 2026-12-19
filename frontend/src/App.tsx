@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, NavLink, Navigate, Route, Routes, useMatch } from "react-router-dom"
 import { ArrowRight, LogOut, Send } from "lucide-react"
 import { api, ApiError, type Health } from "./api"
+import { useHealth } from "./useHealth"
 import { stamp } from "./format"
 import { Feedback } from "./ui"
 import Dashboard from "./Dashboard"
@@ -96,11 +97,7 @@ export function WorkerReport({data,now}: {data: Health, now: number}) {
 }
 
 function Worker() {
-  const { data, error, dataUpdatedAt } = useQuery({ queryKey: ["health"], queryFn: api.health })
-  const [now, setNow] = useState(Date.now())
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 5000); return () => clearInterval(timer) }, [])
-  const stale = data && now - dataUpdatedAt > 45000
-  const current = !error && !stale && data
+  const { data, error, stale, current, now } = useHealth()
   const label = error ? "連線異常" : stale ? "資料過期" : !data ? "…"
     : data.worker_status === "offline" ? "離線" : data.worker_status === "busy" ? "忙碌" : "閒置"
   return <details className="worker">

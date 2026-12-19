@@ -1,6 +1,6 @@
 """Reject tracked private state and legacy build products without reading them."""
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import subprocess
 import sys
 
@@ -28,6 +28,7 @@ def private_path(name: str) -> bool:
                 "config.py",
                 "config.json",
                 "credentials.py",
+                "secrets.py",
                 "credentials.json",
                 "channels.json",
                 ".request_ledger.json",
@@ -83,6 +84,15 @@ def main():
     if count:
         print(f"Found {count} private or generated tracked file(s).", file=sys.stderr)
         return 1
+    # The build context is deny-by-default. Local-only files must never
+    # become Docker inputs just because an exception was added for them.
+    if b".dockerignore" in paths:
+        tracked = set(paths)
+        for line in Path(".dockerignore").read_bytes().splitlines():
+            rule = line.strip()
+            if rule.startswith(b"!") and rule[1:] not in tracked:
+                print("Docker input is not a tracked file.", file=sys.stderr)
+                return 1
     return 0
 
 
