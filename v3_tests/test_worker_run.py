@@ -293,3 +293,27 @@ def test_partial_worker_warning_across_restarts(tmp_path, monkeypatch, capsys):
     assert worker.tick()["status"] == "partial"
     assert worker.store.health()["partial_warning_threshold"] == 0
     assert len(sent) == 2
+
+
+def test_worker_passes_deadline_to_detail_provider(tmp_path, monkeypatch):
+    from backend.detail import DetailProvider
+
+    directory = tmp_path / "private"
+    migrate(directory / "monitor.sqlite3")
+    worker = Worker(directory, now=lambda: NOW, timeout=30)
+    spec = TaskSpec(name="trip", origin="TPE", destination="NRT", rolling_days=1)
+    task = worker.store.create_task(spec, NOW)
+    worker.store.enqueue(task["id"], NOW)
+    run = worker.store.claim(NOW)
+    deadlines = []
+
+    def stop_before_request(provider, *args):
+        deadlines.append(provider.deadline)
+        raise StopQuery("timeout")
+
+    monkeypatch.setattr(DetailProvider, "fetch", stop_before_request)
+    monkeypatch.setattr("backend.worker.time.monotonic", lambda: 100.0)
+    result = worker.run_one(run)
+    assert deadlines == [130.0]
+    assert result["status"] == "failed" and result["error"] == "timeout"
+    assert result["requests"] == 0

@@ -2,6 +2,8 @@
 
 此部署使用一台 Linux 主機、本機檔案系統及單一 worker。Web 與 worker 共用私有資料目錄；不要將 SQLite 放在跨主機共享的網路檔案系統。Web 提供同源介面與 API，worker 不發布連接埠。無預設管理員密碼。資料庫、登入資料及通知設定均屬敏感資料。
 
+CLI 與 Worker 的資料目錄路徑不可含 `..`。請選用支援目錄 `fsync` 的 POSIX 檔案系統，否則無法確認帳本與冷卻狀態已持久保存，查價會停止。
+
 ## Docker Compose
 
 映像使用 Node.js 26 建置前端，執行環境為 Python 3.15。需要 Docker Compose v2（支援 `--wait`）與 Docker Engine 28.0.0 以上版本；舊版可能讓同一網段主機存取發布到 loopback 的連接埠。在專案根目錄執行：
@@ -67,6 +69,8 @@ docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --wait
 先用服務帳號執行 `python -m backend.auth --data-dir /var/lib/eztravel` 設定密碼。啟用 `eztravel-web.service` 和 `eztravel-worker.service`；兩者依賴同一個 oneshot migration 服務。升級時先停止兩個服務，備份後停止 `eztravel-migrate.service`，再啟動服務以重新執行 migration。維持單一 worker。以 `systemctl status`、`journalctl -u eztravel-web -u eztravel-worker` 及 [API 存活與就緒檢查](api.md)檢查服務；遠端使用 HTTPS 時需修改 Web 的啟動參數為實際 `--public-origin`，由本機代理轉送並限制入口。
 
 ### 在全新 volume 演練還原
+
+下方指令會在容器內的 `/tmp` 暫存快照。預設上限為 64 MiB，還需保留工作空間。若資料庫接近上限，請先調整演練環境的 tmpfs 容量並確認記憶體充足。若備份指令失敗，請勿使用留下的檔案。
 
 以下在原專案根目錄執行。先停止原專案的 Web、Worker、舊 CLI 及所有會使用該資料庫的程序。請使用預設 Compose 設定和已建置的本機映像，確認沒有另設共用或外部 volume。此演練只驗證監控資料庫，其他狀態仍須依前節另行備份。備份含有私人資料，請在受保護的目錄執行。
 

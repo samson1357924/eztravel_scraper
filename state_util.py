@@ -47,6 +47,7 @@ from decimal import Decimal, InvalidOperation
 import math
 import os
 import stat
+from pathlib import Path
 import tempfile
 import time
 from contextlib import contextmanager
@@ -90,6 +91,15 @@ def state_lock(path):
         os.close(fd)
 
 
+def state_directory(path):
+    """Keep symlink/.. traversal consistent with the OS when locating sibling files."""
+    parent = os.path.dirname(os.fspath(path)) or '.'
+    if '..' in Path(parent).parts:
+        # abspath and mkstemp would otherwise collapse .. before following links.
+        return os.path.realpath(parent, strict=True)
+    return os.path.abspath(parent)
+
+
 def atomic_write_json(path, data, *, indent=None, require_dir_sync=False):
     """把 data 以 JSON 原子寫入 path，並保證目的檔權限為 0600。
 
@@ -100,7 +110,7 @@ def atomic_write_json(path, data, *, indent=None, require_dir_sync=False):
     目錄同步失敗也會拋錯，此時新檔已發布但持久性未確認。
     """
     path = os.fspath(path)
-    directory = os.path.dirname(os.path.abspath(path))
+    directory = state_directory(path)
     fd, tmp_path = tempfile.mkstemp(
         dir=directory, prefix=os.path.basename(path) + '.', suffix='.tmp')
     try:
@@ -309,11 +319,13 @@ def update_state(path, mutator, *, indent=None, fail_on_io_error=False):
     寫入失敗／開鎖失敗的例外往上拋；預設保留舊式容錯，將讀取失敗／壞 JSON／
     非 dict 根視為空狀態。fail_on_io_error=True 時只有真正缺檔可初始化為空；
     現存狀態的讀取或驗證錯誤均上拋、不執行 mutator 或寫入。
+    此模式和 update_state_strict 在 POSIX 上要求目錄同步，失敗時新檔可能已發布。
     """
     with state_lock(path):
         current = _read_dict(path, fail_on_io_error=fail_on_io_error)
         new = mutator(dict(current))
-        atomic_write_json(path, new, indent=indent)
+        atomic_write_json(path, new, indent=indent,
+                          require_dir_sync=fail_on_io_error and os.name == 'posix')
         return new
 
 
@@ -338,7 +350,7 @@ def update_state_strict(path, mutator, *, indent=None):
         if not isinstance(new, dict):
             raise ValueError(f'mutator 必須回傳 dict（型別 {type(new).__name__}）')
         _validate_strict_json_value(new)
-        atomic_write_json(path, new, indent=indent)
+        atomic_write_json(path, new, indent=indent, require_dir_sync=os.name == 'posix')
         return new
 
 
@@ -356,7 +368,7 @@ def backup_state(path):
     update_state 的巢狀限制同構）。
     """
     path = os.fspath(path)
-    directory = os.path.dirname(os.path.abspath(path))
+    directory = state_directory(path)
     prefix = f"{os.path.basename(path)}.bak.{time.strftime('%Y%m%dT%H%M%S')}.{os.getpid()}."
     with state_lock(path):
         with open(path, 'rb') as src:

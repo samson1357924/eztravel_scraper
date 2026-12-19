@@ -57,6 +57,8 @@ class Worker:
         self, data_dir, *, provider_factory=None, channels=None, now=clock, timeout=300
     ):
         self.data_dir = Path(data_dir)
+        if ".." in self.data_dir.parts:
+            raise ValueError("data directory must not contain ..")
         self.store = Store(self.data_dir / "monitor.sqlite3")
         # worker_lock itself mutates interrupted runs and writes a heartbeat.
         if not self.store.schema_ready():

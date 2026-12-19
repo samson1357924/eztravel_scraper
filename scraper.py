@@ -1,6 +1,7 @@
 import sys
 import re
 import os
+from pathlib import Path
 import errno
 import json
 import math
@@ -129,12 +130,13 @@ def _state_path():
         directory = os.path.dirname(os.path.realpath(__file__))
     else:
         try:
-            private = (os.path.isabs(directory) and os.path.isdir(directory)
-                       and not os.path.islink(directory) and not os.stat(directory).st_mode & 0o077)
+            root = Path(directory)
+            private = (root.is_absolute() and '..' not in root.parts and root.is_dir()
+                       and not root.is_symlink() and not root.stat().st_mode & 0o077)
         except OSError:
             private = False
         if not private:
-            raise ConfigError("EZTRAVEL_DATA_DIR 必須為既有的私有目錄絕對路徑（0700）")
+            raise ConfigError("EZTRAVEL_DATA_DIR 必須為既有的私有目錄絕對路徑（0700），不可含 ..")
     return os.path.join(directory, '.scraper_state.json')
 
 
@@ -1599,11 +1601,11 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
 
     if min_price is not None:
         if malformed_routings:
-            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 部分 routings 結構異常（{malformed_routings} 筆），已依其餘合法價格取價")
+            _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 部分 routings 結構異常（{malformed_routings} 筆），已依其餘合法價格取價")
         if currency_excluded > 0:
-            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 {currency_excluded} 筆價格因幣別排除（非 TWD 或無法辨識為 TWD），已依其餘可比較價格取價")
+            _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 {currency_excluded} 筆價格因幣別排除（非 TWD 或無法辨識為 TWD），已依其餘可比較價格取價")
         if parse_failed > 0:
-            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 {parse_failed} 筆價格無法比較（解析失敗或非正數），已依其餘可比較價格取價")
+            _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 {parse_failed} 筆價格無法比較（解析失敗或非正數），已依其餘可比較價格取價")
         degraded = set()
         if unknown_currency:
             degraded.add(_CAUSE_CURRENCY)
@@ -1621,20 +1623,20 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 f"{_CURRENCY_EXCLUDED_PREFIX}：有航班資料但價格皆因幣別不支援或無法辨識為 TWD 而排除"
                 f"（幣別排除 {currency_excluded} 筆），無可比較票價{_malformed_note}"
             )
-            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {_err}")
+            _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {_err}")
             return _QueryResult(False, None, _err, {_CAUSE_CURRENCY} | _struct_causes)
         if currency_excluded > 0 and parse_failed > 0:
             _err = (
                 f"{_CURRENCY_EXCLUDED_PREFIX}：有航班資料但價格無一可比較"
                 f"（幣別排除 {currency_excluded} 筆、解析失敗 {parse_failed} 筆），無可比較票價{_malformed_note}"
             )
-            print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {_err}")
+            _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {_err}")
             return _QueryResult(False, None, _err, {_CAUSE_CURRENCY, _CAUSE_PARSE} | _struct_causes)
-        print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有航班資料但價格全部解析失敗，ezTravel 回應格式可能已變更")
+        _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有航班資料但價格全部解析失敗，ezTravel 回應格式可能已變更")
         return _QueryResult(False, None, f"回應結構異常：有航班資料但價格全部解析失敗（ezTravel 回應格式可能已變更）{_malformed_note}", {_CAUSE_PARSE} | _struct_causes)
 
     if routings and not saw_prices_list:
-        print(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")
+        _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")
         return _QueryResult(False, None, "回應結構異常：routings 無任何 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
 
     if malformed_routings:
@@ -1774,9 +1776,9 @@ def _persist_http_stop(error, stop_date):
             stop_retry_after = f"{stop_retry_after or '無'}，已停用查詢，須人工確認"
             _report(f"HTTP {stop_status} 查詢已停用，請確認存取權限及冷卻期限後再停機解除 request_blocked。")
         else:
-            stop_retry_after = "停用未寫入，請立即停機，避免下輪重試"
+            stop_retry_after = "停用狀態無法確認，請立即停機，避免下輪重試"
     if not saved:
-        _report(f"警告：限流冷卻落盤失敗（rate_limit_until 未寫入狀態檔），下輪可能立即重試；本輪仍停止查詢（HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}，冷卻 {seconds} 秒，日期: {stop_date}）")
+        _report(f"警告：限流冷卻落盤失敗（無法確認 rate_limit_until 已持久保存），下輪可能立即重試；本輪仍停止查詢（HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}，冷卻 {seconds} 秒，日期: {stop_date}）")
     return stop_retry_after
 
 
