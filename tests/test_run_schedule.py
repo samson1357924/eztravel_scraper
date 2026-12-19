@@ -1065,6 +1065,19 @@ def test_child_rejects_config_changed_before_scraper_startup():
                 lock.assert_not_called()
 
 
+def test_explicit_expected_version_still_resolves_default_timeout():
+    from unittest.mock import patch
+
+    result = subprocess.CompletedProcess([], 0, '', '')
+    with patch.object(run_schedule.sanitize_util, 'config_source_changed', return_value=False), \
+            patch.object(run_schedule.sanitize_util, 'config_version_blocked', return_value=(False, None)), \
+            patch.object(run_schedule, '_resolve_job_timeout_seconds', return_value=731) as resolve, \
+            patch.object(subprocess, 'run', return_value=result) as child:
+        run_schedule.run_script(run_schedule.SCRAPER_PATH, 'test', expected_version=(1,))
+        resolve.assert_called_once_with()
+        assert child.call_args.kwargs['timeout'] == 731
+
+
 def test_run_script_sets_notify_detail_downgrade_env():
     # FIX3：run_script 啟動 scraper 子程序時環境須含通知降級變數='status'
     # （子程序 stdout 會經脫敏寫入 schedule_log.log），且父行程既有環境變數
