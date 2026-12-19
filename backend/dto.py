@@ -13,7 +13,7 @@ from pydantic import (
     field_validator,
 )
 
-from .contracts import FlightInfo, TaskSpec
+from .contracts import FareOffer, FlightInfo, TaskSpec
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
@@ -176,6 +176,24 @@ class Observation(BaseModel):
     observed_at: AwareDatetime
     verified: bool
     currency: Literal["TWD"]
+
+
+class RankedOffer(FareOffer):
+    model_config = ConfigDict(strict=False)
+    price_minor: MoneyMinor
+    change_fee_minor: MoneyMinor | None = None
+    observed_at: AwareDatetime
+
+
+class OfferComparison(BaseModel):
+    task_id: str
+    run_id: str
+    departure_date: date
+    direct_only: bool
+    sources: list[Source]
+    covered_sources: list[Source]
+    complete: bool
+    offers: list[RankedOffer] = Field(max_length=3)
 
 
 class PriceObservation(Observation):

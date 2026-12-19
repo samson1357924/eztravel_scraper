@@ -1,5 +1,7 @@
 """SQLAlchemy Core tables for the single-host monitor."""
 
+import json
+
 from sqlalchemy import (
     JSON,
     Boolean,
@@ -17,7 +19,7 @@ from sqlalchemy import (
     text,
 )
 
-from .contracts import FlightInfo
+from .contracts import FlightInfo, validate_offers
 
 
 class _FlightData(TypeDecorator):
@@ -39,9 +41,32 @@ class _FlightData(TypeDecorator):
             try:
                 return FlightInfo.model_validate_json(value).model_dump(
                     exclude_none=True
-                )
+                ) or None
             except (ValueError, TypeError):
                 return None
+
+
+class _OfferData(TypeDecorator):
+    """Keep malformed optional comparisons from hiding the observation itself."""
+
+    impl = LargeBinary
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is not None:
+            raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
+            if len(raw) > 8192:
+                raise ValueError("oversized offer data")
+            return raw
+
+    def process_result_value(self, value, dialect):
+        if not isinstance(value, bytes) or len(value) > 8192:
+            return None
+        try:
+            rows = json.loads(value)
+            return validate_offers(rows, rows[0]["source"], rows[0]["price_minor"])
+        except (ValueError, TypeError, IndexError, KeyError, RecursionError):
+            return None
 
 
 metadata = MetaData()
@@ -107,6 +132,7 @@ price_observations = Table(
     Column("verified", Boolean, nullable=False),
     Column("price_minor", Integer),
     Column("flight", _FlightData()),
+    Column("offers", _OfferData()),
     Column("currency", Text, nullable=False),
     CheckConstraint(
         "(status = 'price' AND typeof(price_minor) = 'integer' AND price_minor > 0) OR "

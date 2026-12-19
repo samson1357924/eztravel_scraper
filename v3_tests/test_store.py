@@ -852,3 +852,36 @@ def test_pair_requires_matching_outbound_on_create_and_edit(store):
     with pytest.raises(Conflict):
         store.update_task(other, back, 2, NOW)
     store.update_task(other, back.model_copy(update={"pair_with": None}), 2, NOW)
+
+
+def test_offer_storage_validation_and_masking(store):
+    from backend.history import calendar_rows
+
+    task = store.create_task(SPEC, NOW)["id"]
+    rid = store.enqueue(task, NOW)["id"]
+    store.claim(NOW)
+    quote = dict(source="Ct", price_minor=500, overseas=True, refundable=False)
+    offers = [quote, dict(quote, checked_baggage=True, baggage_kg=20),
+              dict(quote, price_minor=550, change_fee_minor=101, change_currency="TWD")]
+    for bad in (
+        [], offers + [quote], [quote, quote], [dict(quote, source="EzTravel")],
+        [dict(quote, price_minor=100)], [quote, dict(quote, price_minor=300)],
+        [dict(quote, overseas=1)], [dict(quote, overseas=False)],
+        [dict(quote, tax_included=False)], [quote, dict(quote, flight={})],
+        [dict(quote, change_fee_minor=99)], [dict(quote, ticketing_minutes=10081)],
+        [dict(quote, checked_baggage=False, baggage_kg=3)], [dict(quote, token="secret")],
+    ):
+        with pytest.raises(ValueError):
+            store.record_price(rid, DAY, "Ct", NOW, "price", 500, offers=bad)
+    store.record_price(rid, DAY, "Ct", NOW, "price", 500, offers=offers)
+    store.finish(rid, "partial", NOW, completed=1)
+    assert store.list_prices(task, audit=True)[0]["offers"] == offers
+    assert calendar_rows(store, task, DAY, DAY)[0]["offers"] == offers
+    second = store.enqueue(task, LATER)["id"]
+    store.claim(LATER)
+    store.finish(second, "failed", LATER, error="provider")
+    assert calendar_rows(store, task, DAY, DAY)[0]["offers"] is None
+    for blob in (b"[]", b"{}", b"null", b"x" * 8193, b"\xff"):
+        with store.write() as conn:
+            conn.exec_driver_sql("UPDATE price_observations SET offers=?", (blob,))
+        assert store.list_prices(task)[0]["offers"] is None

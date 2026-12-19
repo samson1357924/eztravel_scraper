@@ -11,7 +11,7 @@ import request_ledger
 import scraper
 import state_util
 
-from .contracts import FlightInfo, TaskSpec
+from .contracts import FlightInfo, TaskSpec, validate_offers
 from .maintenance import legacy_price_minor
 
 CACHE_TTL = timedelta(minutes=15)
@@ -92,7 +92,7 @@ def _save_cooldown(path, error):
     _finish_request(path, **fields)
 
 
-def _cache_hit(row):
+def _cache_hit(row, source):
     status, price, complete = row["status"], row["price_minor"], row["complete"]
     if (
         type(complete) is not bool
@@ -105,9 +105,20 @@ def _cache_hit(row):
     flight = None
     if status == "price" and "flight" in row:
         try:
-            flight = FlightInfo.model_validate(row["flight"]).model_dump(exclude_none=True)
+            flight = (
+                FlightInfo.model_validate(row["flight"]).model_dump(exclude_none=True) or None
+            )
         except ValueError:
             # Optional display labels cannot invalidate a checked fare.
+            pass
+    offers = None
+    if status == "price" and "offers" in row:
+        try:
+            checked = validate_offers(row["offers"], source, price)
+            if checked and checked[0].get("flight") == flight:
+                offers = checked
+        except (TypeError, ValueError):
+            # Legacy or damaged optional details cannot replace the winner.
             pass
     return dict(
         status=status,
@@ -117,6 +128,7 @@ def _cache_hit(row):
         observed_at=datetime.fromisoformat(row["observed_at"]),
         requests=0,
         **({"flight": flight} if flight else {}),
+        **({"offers": offers} if offers else {}),
     )
 
 
@@ -129,6 +141,7 @@ def _observation(result, now):
         verified=False,
         observed_at=now,
         **({"flight": result.flight} if result.flight else {}),
+        **({"offers": result.offers} if result.offers else {}),
     )
 
 
@@ -217,7 +230,7 @@ class DetailProvider:
         if not self._remaining():
             raise StopQuery("timeout")
         if key in entries:
-            return _cache_hit(entries[key])
+            return _cache_hit(entries[key], source)
 
         last_response = cache.get("last_response_at", 0)
         if type(last_response) not in (int, float) or not math.isfinite(last_response):

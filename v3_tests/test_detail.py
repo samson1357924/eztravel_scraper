@@ -90,7 +90,13 @@ def test_no_config_even_during_diagnostics(tmp_path, post, monkeypatch):
 def test_legacy_parser(tmp_path, post, routings, status, price, complete):
     post.return_value = response(routings)
     with DetailProvider(tmp_path, allow_live=True) as provider:
-        assert provider.fetch(TASK, DAY, "Ct", NOW) == dict(
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+        if price is not None:
+            amounts = [401213, 500000] if complete else [2000]
+            assert row.pop("offers") == [
+                {"source": "Ct", "price_minor": value} for value in amounts
+            ]
+        assert row == dict(
             status=status,
             price_minor=price,
             complete=complete,

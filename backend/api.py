@@ -326,6 +326,16 @@ def create_app(
                 503, "calendar_unavailable", "日曆忙碌或無法讀取，請核對匯入檔後再試。"
             )
 
+    @routes.get("/tasks/{id}/offers", response_model=dto.OfferComparison)
+    def offers(
+        id: str,
+        service: Service,
+        run_id: Annotated[str, Query(min_length=1, max_length=64)],
+        departure_date: Day,
+        version: Version = None,
+    ):
+        return service.offers(id, run_id, departure_date, version=version)
+
     @routes.get("/tasks/{id}/prices", response_model=list[dto.Price])
     def prices(
         id: str,
