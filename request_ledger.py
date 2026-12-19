@@ -176,7 +176,7 @@ def _validate_now_ts(value):
 
 def ledger_path_for_state_file(state_file):
     """與 STATE_FILE 同目錄的帳本路徑（STATE_FILE 每次呼叫時的當前目錄為準）。"""
-    return os.path.join(os.path.dirname(os.path.abspath(os.fspath(state_file))), LEDGER_FILENAME)
+    return os.path.join(state_util.state_directory(state_file), LEDGER_FILENAME)
 
 
 def default_ledger_path():

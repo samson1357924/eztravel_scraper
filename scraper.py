@@ -1,6 +1,7 @@
 import sys
 import re
 import os
+from pathlib import Path
 import errno
 import json
 import math
@@ -129,12 +130,13 @@ def _state_path():
         directory = os.path.dirname(os.path.realpath(__file__))
     else:
         try:
-            private = (os.path.isabs(directory) and os.path.isdir(directory)
-                       and not os.path.islink(directory) and not os.stat(directory).st_mode & 0o077)
+            root = Path(directory)
+            private = (root.is_absolute() and '..' not in root.parts and root.is_dir()
+                       and not root.is_symlink() and not root.stat().st_mode & 0o077)
         except OSError:
             private = False
         if not private:
-            raise ConfigError("EZTRAVEL_DATA_DIR 必須為既有的私有目錄絕對路徑（0700）")
+            raise ConfigError("EZTRAVEL_DATA_DIR 必須為既有的私有目錄絕對路徑（0700），不可含 ..")
     return os.path.join(directory, '.scraper_state.json')
 
 

@@ -47,6 +47,7 @@ from decimal import Decimal, InvalidOperation
 import math
 import os
 import stat
+from pathlib import Path
 import tempfile
 import time
 from contextlib import contextmanager
@@ -90,6 +91,15 @@ def state_lock(path):
         os.close(fd)
 
 
+def state_directory(path):
+    """Keep symlink/.. traversal consistent with the OS when locating sibling files."""
+    parent = os.path.dirname(os.fspath(path)) or '.'
+    if '..' in Path(parent).parts:
+        # abspath and mkstemp would otherwise collapse .. before following links.
+        return os.path.realpath(parent, strict=True)
+    return os.path.abspath(parent)
+
+
 def atomic_write_json(path, data, *, indent=None, require_dir_sync=False):
     """把 data 以 JSON 原子寫入 path，並保證目的檔權限為 0600。
 
@@ -100,7 +110,7 @@ def atomic_write_json(path, data, *, indent=None, require_dir_sync=False):
     目錄同步失敗也會拋錯，此時新檔已發布但持久性未確認。
     """
     path = os.fspath(path)
-    directory = os.path.dirname(os.path.abspath(path))
+    directory = state_directory(path)
     fd, tmp_path = tempfile.mkstemp(
         dir=directory, prefix=os.path.basename(path) + '.', suffix='.tmp')
     try:
@@ -358,7 +368,7 @@ def backup_state(path):
     update_state 的巢狀限制同構）。
     """
     path = os.fspath(path)
-    directory = os.path.dirname(os.path.abspath(path))
+    directory = state_directory(path)
     prefix = f"{os.path.basename(path)}.bak.{time.strftime('%Y%m%dT%H%M%S')}.{os.getpid()}."
     with state_lock(path):
         with open(path, 'rb') as src:
