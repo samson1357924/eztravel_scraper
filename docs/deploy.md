@@ -2,6 +2,8 @@
 
 此部署使用一台 Linux 主機、本機檔案系統及單一 worker。Web 與 worker 共用私有資料目錄；不要將 SQLite 放在跨主機共享的網路檔案系統。Web 提供同源介面與 API，worker 不發布連接埠。無預設管理員密碼。資料庫、登入資料及通知設定均屬敏感資料。
 
+CLI 與 Worker 的資料目錄路徑不可含 `..`。請選用支援目錄 `fsync` 的 POSIX 檔案系統，否則無法確認帳本與冷卻狀態已持久保存，查價會停止。
+
 ## Docker Compose
 
 映像使用 Node.js 26 建置前端，執行環境為 Python 3.15。需要 Docker Compose v2（支援 `--wait`）與 Docker Engine 28.0.0 以上版本；舊版可能讓同一網段主機存取發布到 loopback 的連接埠。在專案根目錄執行：

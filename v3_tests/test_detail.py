@@ -746,3 +746,40 @@ def test_worker_preserves_late_stop_reason(tmp_path, post, monkeypatch, reason):
     result = worker.tick()
     assert result["status"] == "failed" and result["error"] == reason
     assert result["requests"] == post.call_count == int(reason == "rate_limited")
+
+
+def test_symlink_parent_cannot_split_state_ledger_and_sync(tmp_path, monkeypatch, post):
+    import os
+    import stat
+    from backend.worker import Worker
+
+    a, b = tmp_path / "A", tmp_path / "B"
+    a.mkdir(mode=0o700)
+    b.mkdir(mode=0o700)
+    (b / "sub").mkdir()
+    (a / "current").symlink_to(b / "sub")
+    root = a / "current" / ".."
+    with pytest.raises(ValueError, match="data directory"):
+        Worker(root)
+    with pytest.raises(StopQuery, match="config"):
+        DetailProvider(root, allow_live=True)
+    post.assert_not_called()
+
+    # Direct state utilities may also be used outside CLI and Worker.
+    path = root / STATE
+    synced = []
+    sync = os.fsync
+
+    def observe(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            synced.append(os.path.samestat(os.fstat(fd), b.stat()))
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", observe)
+    state_util.atomic_write_json(path, {}, require_dir_sync=True)
+    ledger = request_ledger.ledger_path_for_state_file(path)
+    request_ledger.record_attempt(ledger)
+    assert synced == [True, True]
+    assert (b / STATE).is_file()
+    assert request_ledger.read_used(b / request_ledger.LEDGER_FILENAME) == 1
+    assert not (a / request_ledger.LEDGER_FILENAME).exists()

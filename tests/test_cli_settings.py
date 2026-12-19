@@ -413,3 +413,27 @@ with patch.object(scheduler.subprocess, 'run', wraps=scheduler.subprocess.run) a
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads((app / '.request_ledger.json').read_text())['used'] == 1
     assert 'rate_limit_until' in json.loads((app / '.scraper_state.json').read_text())
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX symlink traversal')
+def test_rejects_ambiguous_data_directory_before_http(app):
+    write_json(app, SETTINGS | dict(START_DATE='2099-01-01', END_DATE='2099-01-01'))
+    a, b = app / 'A', app / 'B'
+    a.mkdir(mode=0o700)
+    b.mkdir(mode=0o700)
+    (b / 'sub').mkdir()
+    (a / 'current').symlink_to(b / 'sub')
+    result = run(app, """
+import os, scraper, request_ledger
+from unittest.mock import patch
+os.environ['EZTRAVEL_DATA_DIR'] = os.path.join(os.getcwd(), 'A', 'current', '..')
+with open('B/.request_ledger.json', 'w') as stream:
+    import json
+    json.dump(dict(version=1, date_local=request_ledger.local_today_str(), used=800), stream)
+with patch('requests.post') as post:
+    assert scraper.main() == scraper.EXIT_CONFIG_ERROR
+    post.assert_not_called()
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (a / '.request_ledger.json').exists()
+    assert json.loads((b / '.request_ledger.json').read_text())['used'] == 800

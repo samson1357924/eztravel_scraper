@@ -126,6 +126,8 @@ def _observation(result, now):
 class DetailProvider:
     def __init__(self, data_dir: Path, *, allow_live: bool = False):
         self._state = Path(data_dir) / ".scraper_state.json"
+        if ".." in self._state.parent.parts:
+            raise StopQuery("config")
         self._ledger = request_ledger.ledger_path_for_state_file(self._state)
         self._cache = self._state.with_name(".scraper_state.json.detail")
         self._live = allow_live is True
