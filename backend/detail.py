@@ -11,7 +11,7 @@ import request_ledger
 import scraper
 import state_util
 
-from .contracts import TaskSpec
+from .contracts import FlightInfo, TaskSpec
 from .maintenance import legacy_price_minor
 
 CACHE_TTL = timedelta(minutes=15)
@@ -102,6 +102,13 @@ def _cache_hit(row):
         or (status == "error" and complete)
     ):
         raise StopQuery("provider")
+    flight = None
+    if status == "price" and "flight" in row:
+        try:
+            flight = FlightInfo.model_validate(row["flight"]).model_dump(exclude_none=True)
+        except ValueError:
+            # Optional display labels cannot invalidate a checked fare.
+            pass
     return dict(
         status=status,
         price_minor=price,
@@ -109,6 +116,7 @@ def _cache_hit(row):
         verified=False,
         observed_at=datetime.fromisoformat(row["observed_at"]),
         requests=0,
+        **({"flight": flight} if flight else {}),
     )
 
 
@@ -120,6 +128,7 @@ def _observation(result, now):
         complete=ok and not result.causes,
         verified=False,
         observed_at=now,
+        **({"flight": result.flight} if result.flight else {}),
     )
 
 
@@ -195,6 +204,8 @@ class DetailProvider:
     def _fetch(self, spec, day, source, now):
         _check_cooldown(_read(self._state))
         key = f"{spec.origin}>{spec.destination}|{day}|{source}"
+        if spec.direct_only:
+            key += "|direct"
         cache = _read(self._cache)
         entries = {
             k: v
@@ -243,6 +254,7 @@ class DetailProvider:
                 source,
                 origin=spec.origin,
                 destination=spec.destination,
+                direct_only=spec.direct_only,
                 to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
                 get_timeout=self._request_timeout,
                 deadline=self.deadline,

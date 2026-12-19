@@ -878,8 +878,9 @@ class _QueryResult(tuple):
     契約不變），causes 僅供主流程彙總多原因，不得作為對外新欄位依賴。
     """
 
-    def __new__(cls, ok, price, error=None, causes=(), deadline_timed_out=False):
+    def __new__(cls, ok, price, error=None, causes=(), deadline_timed_out=False, *, flight=None):
         self = super().__new__(cls, (ok, price, error))
+        self.flight = flight
         self._causes = frozenset(causes)
         self._deadline_timed_out = bool(deadline_timed_out)
         return self
@@ -1348,8 +1349,105 @@ def _cli_json_float(token):
     return value
 
 
+def _direct_status(routing, origin, destination, departure_day):
+    """Require explicit evidence. A single segment alone can contain stops."""
+    evidence = set()
+    fields = [routing]
+    for name in ('sectors', 'segments'):
+        if name not in routing:
+            continue
+        legs = routing[name]
+        if not isinstance(legs, list) or not legs:
+            return None
+        if len(legs) > 1:
+            evidence.add(False)
+            continue
+        leg = legs[0]
+        if not isinstance(leg, dict):
+            return None
+        fields.append(leg)
+        if name == 'sectors':
+            if not {'departureCityCode', 'arrivalCityCode', 'departureDate',
+                    'transitType', 'transferStayMinutes', 'stopList'} <= leg.keys():
+                return None
+            evidence.add(leg['transitType'] == leg['transferStayMinutes'] == 0
+                         and leg['stopList'] == [])
+    for obj in fields:
+        for key, expected in (('departureCityCode', origin), ('arrivalCityCode', destination),
+                              ('departureDate', departure_day)):
+            if key not in obj or obj[key] == expected:
+                continue
+            # Some route headers display only the month/day. Require the
+            # sector's full ISO date independently, including the year.
+            if obj is routing and key == 'departureDate' and 'sectors' in routing:
+                month, day = departure_day.split('-')[1:]
+                if obj[key] == f'{int(month)}月{int(day)}日':
+                    continue
+            return None
+        if 'goTime' in obj:
+            if not isinstance(obj['goTime'], str) or obj['goTime'][:10] != departure_day:
+                return None
+        # The fallback format can carry a local departure date even without
+        # departureDate. Do not shift it to UTC or constrain overnight arrivals.
+        departure = obj.get('departureTime')
+        if (isinstance(departure, str) and re.match(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', departure)
+                and departure[:10] != departure_day):
+            return None
+        for key in ('transitType', 'transferStayMinutes'):
+            if key in obj:
+                if type(obj[key]) is not int or obj[key] < 0:
+                    return None
+                if obj[key]:
+                    evidence.add(False)
+        if 'stopList' in obj:
+            if not isinstance(obj['stopList'], list):
+                return None
+            if obj['stopList']:
+                evidence.add(False)
+        if 'isDirectFlight' in obj:
+            if type(obj['isDirectFlight']) is not bool:
+                return None
+            evidence.add(obj['isDirectFlight'])
+        if 'stopCount' in obj:
+            count = obj['stopCount']
+            if type(count) is not int or count < 0:
+                return None
+            evidence.add(count == 0)
+    return evidence.pop() if len(evidence) == 1 else None
+
+
+def _flight_info(routing):
+    """Keep only bounded flight identifiers and local times from the winning route."""
+    sector = 'sectors' in routing
+    if sector or 'segments' in routing:
+        segments = routing['sectors' if sector else 'segments']
+        if not isinstance(segments, list) or len(segments) != 1 or not isinstance(segments[0], dict):
+            return None
+        routing = segments[0]
+    info = {}
+    for source, field, pattern in (
+        ('airlineCode', 'airline', r'[A-Z0-9]{2,3}'),
+        ('flightNo', 'flight_number', r'(?:[A-Z0-9]{2,3})?[0-9]{1,4}[A-Z]?'),
+    ):
+        value = routing.get(source)
+        if isinstance(value, str) and re.fullmatch(pattern, value):
+            info[field] = value
+    times = ('goTime', 'toTime') if sector else ('departureTime', 'arrivalTime')
+    for source, field in zip(times, ('departure', 'arrival')):
+        value = routing.get(source)
+        if not isinstance(value, str) or not re.fullmatch(
+            r'[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2})?(?:Z|[+-][0-9]{2}:[0-9]{2})?', value
+        ):
+            continue
+        try:
+            info[field] = datetime.fromisoformat(value.replace('Z', '+00:00')).isoformat()
+        except ValueError:
+            pass
+    return info or None
+
+
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
-                 to_minor=None, get_timeout=None, deadline=None):
+                 to_minor=None, get_timeout=None, deadline=None, direct_only=False):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
 
     get_timeout 在送出前取得本次連線與讀取逾時秒數，若拋出例外則不送出請求。
@@ -1377,7 +1475,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             'adultCnt': 1,
             'childCnt': 0,
             'infantCnt': 0,
-            'isDirectFlight': False,
+            'isDirectFlight': direct_only,
             'outboundDate': date_obj.strftime('%d/%m/%Y'),
             'fromCityCode': origin,
             'toCityCode': destination,
@@ -1558,6 +1656,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return _QueryResult(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
 
     min_price = None
+    winning_route = None
     had_routings = False
     saw_prices_list = False
     malformed_routings = 0
@@ -1568,6 +1667,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if not isinstance(routing, dict):
             malformed_routings += 1
             continue
+        if direct_only:
+            direct = _direct_status(routing, origin, destination, date_obj.strftime('%Y-%m-%d'))
+            if direct is None:
+                return _QueryResult(False, None, "無法驗證直飛條件", {_CAUSE_STRUCT})
+            if not direct:
+                continue
         try:
             price_list = routing.get('prices')
         except Exception:
@@ -1596,7 +1701,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 parse_failed += 1
                 continue
             if price is not None and price > 0:
-                min_price = price if min_price is None else min(min_price, price)
+                if min_price is None or price < min_price:
+                    min_price, winning_route = price, routing
                 continue
             # 無效價格：字串含明確外幣標記者歸幣別排除，其餘歸解析失敗
             if isinstance(raw_price, str):
@@ -1628,7 +1734,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             degraded.add(_CAUSE_STRUCT)
         if parse_failed:
             degraded.add(_CAUSE_PARSE)
-        return _QueryResult(True, min_price, None, degraded)
+        flight = _flight_info(winning_route) if to_minor is not None else None
+        return _QueryResult(True, min_price, None, degraded, flight=flight)
 
     if had_routings:
         _malformed_note = f"，另有結構異常 routings {malformed_routings} 筆" if malformed_routings else ""
@@ -1650,6 +1757,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有航班資料但價格全部解析失敗，ezTravel 回應格式可能已變更")
         return _QueryResult(False, None, f"回應結構異常：有航班資料但價格全部解析失敗（ezTravel 回應格式可能已變更）{_malformed_note}", {_CAUSE_PARSE} | _struct_causes)
 
+    if direct_only and routings and not saw_prices_list:
+        return _QueryResult(False, None, "查無可驗證的直飛票價", {_CAUSE_STRUCT})
     if routings and not saw_prices_list:
         _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")
         return _QueryResult(False, None, "回應結構異常：routings 無任何 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})

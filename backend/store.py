@@ -411,6 +411,21 @@ class Store(Observations):
         with self.write() as conn:
             task = _editable_task(conn, task_id, version)
             spec = TaskSpec.model_validate(spec)
+            try:
+                previous = TaskSpec.model_validate_json(task["raw_spec"])
+            except _INVALID_CONFIG:
+                # A damaged task may still have comparable prices or a queued
+                # snapshot. Do not guess the original filter in that case.
+                if spec.direct_only or conn.scalar(
+                    select(1)
+                    .where(runs.c.task_id == task_id, runs.c.status != "config_error")
+                    .limit(1)
+                ):
+                    raise Conflict("create a new task for this flight filter") from None
+                previous = None
+            else:
+                if previous.direct_only != spec.direct_only:
+                    raise Conflict("create a new task to change the flight filter")
             due = normalized_due(task["raw_due"])
             if expected_next_run_at is not _UNSET:
                 if expected_next_run_at != _parse_due(due):
@@ -421,13 +436,10 @@ class Store(Observations):
                 due = task["raw_due"]
             if not spec.enabled or spec.expired(now):
                 next_run_at = None
+            elif previous is None:
+                next_run_at = utc(now)  # A repaired task starts a new schedule.
             else:
-                try:
-                    previous = TaskSpec.model_validate_json(task["raw_spec"])
-                except (ValueError, TypeError, RecursionError, OverflowError):
-                    next_run_at = utc(now)  # A repaired task starts a new schedule.
-                else:
-                    next_run_at = _updated_schedule(previous, spec, due, now)
+                next_run_at = _updated_schedule(previous, spec, due, now)
             conn.execute(
                 tasks.update()
                 .where(tasks.c.id == task_id)

@@ -89,8 +89,18 @@ export function dayInfo(rows: CalendarRow[], sources: number) {
   return { amount, label: rows.length && incomplete ? label + "*" : label }
 }
 
-export function booking(origin: string, destination: string, date: string) {
+export function booking(origin: string, destination: string, date: string, directOnly = false) {
   const formatted = date.split("-").reverse().join("%2F")
   return "https://flight.eztravel.com.tw/tickets-oneway-" + origin.toLowerCase() + "-" +
-    destination.toLowerCase() + "/?outbounddate=" + formatted
+    destination.toLowerCase() + "/?outbounddate=" + formatted + (directOnly ? "&direct=true&adults=1&cabintype=any" : "")
+}
+
+export function currentComparison(row: CalendarRow, interval: number, today: string | null, now = Date.now()) {
+  if (!today || row.departure_date < today || !row.complete || row.status !== "price" ||
+      row.price_minor === null || !hasObservation(row) || isStale(row, interval, now)) return null
+  const current = "目前 " + money(row.price_minor)
+  if (row.low_minor === null) return current + " · 尚無歷史基準"
+  const gap = BigInt(row.price_minor) - BigInt(row.low_minor)
+  return current + " · " + (gap === 0n ? "持平歷史最低" :
+    gap > 0n ? "比歷史最低高 " + money(gap) : "比歷史最低低 " + money(-gap))
 }

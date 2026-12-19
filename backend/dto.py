@@ -13,7 +13,7 @@ from pydantic import (
     field_validator,
 )
 
-from .contracts import TaskSpec
+from .contracts import FlightInfo, TaskSpec
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
@@ -179,6 +179,7 @@ class Observation(BaseModel):
 
 
 class PriceObservation(Observation):
+    flight: FlightInfo | None = None
     id: str
     run_id: str
     status: Literal[

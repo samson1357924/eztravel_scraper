@@ -11,7 +11,7 @@ from sqlalchemy import LargeBinary, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .alert_payload import parse_alert_payload, validate_delivery
-from .contracts import TaskSpec
+from .contracts import FlightInfo, TaskSpec
 from .database import Conflict, Database, NotFound, _get, _page, normalized_due, utc
 from .history import history_query
 from .schema import (
@@ -235,6 +235,7 @@ class Observations(Database):
         currency="TWD",
         complete=True,
         verified=False,
+        flight=None,
     ):
         if status not in PRICE_STATES or currency != "TWD":
             raise ValueError("invalid price status or currency")
@@ -247,6 +248,12 @@ class Observations(Database):
             raise ValueError("only prices have a positive integer amount")
         if type(complete) is not bool or type(verified) is not bool:
             raise ValueError("expected boolean flags")
+        if flight is not None:
+            if status != "price":
+                raise ValueError("only priced observations can have flight details")
+            flight = (
+                FlightInfo.model_validate(flight).model_dump(exclude_none=True) or None
+            )
         day = _day(departure_date)
         with self.write() as conn:
             run = _get(conn, runs, run_id)
@@ -273,6 +280,7 @@ class Observations(Database):
                 currency=currency,
                 complete=complete,
                 verified=verified,
+                flight=flight,
             )
             old = (
                 conn.execute(

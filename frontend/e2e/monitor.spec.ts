@@ -834,3 +834,28 @@ test("toggle confirmation stays blocked during a failed poll", async ({page}) =>
   await page.clock.fastForward(16_000);
   await expect(confirm).toBeEnabled();
 });
+
+test("direct-only task retains its filter in the editor and booking link", async ({page}) => {
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  await expect(page.getByLabel("僅限直飛")).toHaveCount(0);
+  await page.getByLabel("查詢模式").selectOption("detail");
+  await page.getByLabel("僅限直飛").check();
+  await page.getByLabel("任務名稱").fill("亞庇直飛測試");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("BKI");
+  await page.getByLabel("啟用排程").uncheck();
+  await click("建立任務");
+  await expect(page.locator("article")).toContainText("明細票價 · 僅直飛");
+  await expect(page.getByRole("link",{name:"前往訂票"})).toHaveAttribute("href",/direct=true/);
+  await click("編輯任務");
+  await expect(page.getByLabel("僅限直飛")).toBeChecked();
+  await expect(page.getByLabel("僅限直飛")).toBeDisabled();
+  await expect(page.getByLabel("查詢模式")).toBeDisabled();
+  await page.getByLabel("任務名稱").fill("亞庇直飛測試更新");
+  await click("儲存變更");
+  await expect(page.locator("article .task-name")).toHaveText("亞庇直飛測試更新");
+})

@@ -8,7 +8,7 @@ from backend.database import Database, migrate
 
 
 @pytest.mark.parametrize(
-    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008"]
+    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009"]
 )
 def test_restore_then_upgrade(tmp_path, revision):
     source, copy = tmp_path / "source", tmp_path / "copy"
@@ -172,3 +172,60 @@ def test_downgrade_0007_to_0006_and_reupgrade_preserves_observations(tmp_path):
     assert rows[0]["price_minor"] == 12300
     with closing(sqlite3.connect(db_path)) as db:
         maintenance._validate_snapshot(db)
+
+
+def test_direct_tasks_block_downgrade_to_unfiltered_client(tmp_path):
+    from datetime import UTC, datetime
+
+    from alembic import command
+    from alembic.config import Config
+
+    from backend.contracts import TaskSpec
+    from backend.database import MIGRATIONS
+    from backend.store import Store
+
+    path = tmp_path / "db"
+    migrate(path)
+    store = Store(path)
+    spec = TaskSpec(
+        name="direct", origin="TPE", destination="BKI", rolling_days=2, direct_only=True
+    )
+    task = store.create_task(spec, datetime(2027, 1, 1, tzinfo=UTC))
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with pytest.raises(RuntimeError, match="direct-only"), store.engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0008")
+    assert store.schema_ready()
+    assert store.get_task(task["id"])["spec"]["direct_only"]
+
+
+def test_unfiltered_flight_blocks_downgrade_before_any_change(tmp_path):
+    from datetime import UTC, datetime
+
+    from alembic import command
+    from alembic.config import Config
+    from backend.contracts import TaskSpec
+    from backend.database import MIGRATIONS
+    from backend.store import Store
+
+    path = tmp_path / "db"
+    migrate(path)
+    store = Store(path)
+    now = datetime(2027, 1, 1, tzinfo=UTC)
+    spec = TaskSpec(name="trip", origin="TPE", destination="BKI", rolling_days=2)
+    task = store.create_task(spec, now)
+    run = store.enqueue(task["id"], now)
+    store.claim(now)
+    flight = {"flight_number": "XX100"}
+    store.record_price(run["id"], now.date(), "Ct", now, "price", 50000, flight=flight)
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with store.engine.begin() as conn:
+        config.attributes["connection"] = conn
+        with pytest.raises(RuntimeError, match="flight information"):
+            command.downgrade(config, "0008")
+    assert store.schema_ready()
+    assert store.get_task(task["id"])["spec"] == task["spec"]
+    assert store.get_run(run["id"])["snapshot"] == run["snapshot"]
+    assert store.list_prices(task["id"], now.date(), now.date())[0]["flight"] == flight
