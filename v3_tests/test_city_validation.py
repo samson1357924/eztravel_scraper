@@ -78,3 +78,78 @@ def test_airport_query_cannot_match_echoed_city(tmp_path, monkeypatch, query, ai
     row = fetch(tmp_path, monkeypatch, query, route(query, airport))
     assert row["status"] == "error" and not row["complete"]
     assert row["price_minor"] is None
+
+
+@pytest.mark.parametrize("prefix,city,airport", [
+    ("departure", "SPK", "CTS"), ("arrival", "TYO", "NRT"),
+])
+def test_header_alone_cannot_explain_other_city(tmp_path, monkeypatch, prefix, city, airport):
+    header = {
+        prefix + "CityCode": city, prefix + "AirportCode": airport,
+        "isDirectFlight": True, "prices": [{"price": 1}],
+    }
+    row = fetch(tmp_path, monkeypatch, "NRT", route("TYO", "NRT"), header, origin="CTS")
+    assert row["status"] == "error" and not row["complete"]
+    assert row["price_minor"] is None
+
+
+@pytest.mark.parametrize("bad", [
+    route("OSA", "NRT", 1, arrivalCityCode="NRT"),
+    route("NRT", "NRT", 1, arrivalCityCode="TYO"),
+    route("TYO", "NRT", 1, departureCityCode="CTS"),
+])
+def test_airport_repeated_in_city_cannot_hide_conflict(tmp_path, monkeypatch, bad):
+    row = fetch(tmp_path, monkeypatch, "NRT", route("TYO", "NRT"), bad, origin="CTS")
+    assert row["status"] == "error" and not row["complete"]
+    assert row["price_minor"] is None
+
+
+@pytest.mark.parametrize("query,airport", [
+    ("JFK", "EWR"), ("TPE", "TSA"), ("ABCD", "XYZ"), ("OSA", "NRT"),
+])
+def test_unverified_city_airport_pair_cannot_undercut_match(tmp_path, monkeypatch, query, airport):
+    row = fetch(tmp_path, monkeypatch, query, route(query, query), route(query, airport, 1))
+    assert row["status"] == "error" and not row["complete"]
+    assert row["price_minor"] is None
+
+
+def test_explicit_other_endpoint_excluded_for_airport_query(tmp_path, monkeypatch):
+    row = fetch(tmp_path, monkeypatch, "NRT", route("HND", "HND", 1), route("TYO", "NRT"))
+    assert row["complete"] and row["price_minor"] == 4500
+
+
+@pytest.mark.parametrize("bad", [None, {"isDirectFlight": True}])
+def test_malformed_routing_is_not_a_route_mismatch(tmp_path, monkeypatch, bad, capsys):
+    row = fetch(tmp_path, monkeypatch, "OSA", bad)
+    assert row["status"] == "error" and not row["complete"]
+    assert "reason=structure" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("city,airport,query", [
+    ("TYO", "HND", "TYO"), ("OSA", "ITM", "OSA"), ("SPK", "OKD", "SPK"),
+    ("NYC", "JFK", "JFK"), ("OSA", "KIX", "OSA"),
+])
+def test_supported_city_or_exact_leg_airport(tmp_path, monkeypatch, city, airport, query):
+    good = route(city, airport)
+    for part in (good, good["sectors"][0]):
+        part.update(departureCityCode="TPE", departureAirportCode="TPE")
+    row = fetch(tmp_path, monkeypatch, query, good, origin="TPE")
+    assert row["complete"] and row["price_minor"] == 4500
+
+
+@pytest.mark.parametrize("bad", [
+    route("OSA", "NRT", 1),
+    dict(route("TYO", "NRT", 1), segments=[{"arrivalCityCode": "TYO"}]),
+    route("UKB", "UKB", 1, departureDate="2030-03-31"),
+    route("UKB", "UKB", 1, isDirectFlight=False),
+])
+def test_unverified_leg_or_contradictory_evidence_blocks_match(tmp_path, monkeypatch, bad):
+    row = fetch(tmp_path, monkeypatch, "NRT", route("TYO", "NRT"), bad)
+    assert row["status"] == "error" and not row["complete"]
+    assert row["price_minor"] is None
+
+
+def test_legacy_header_exact_airport_without_city(tmp_path, monkeypatch):
+    header = {"arrivalAirportCode": "NRT", "isDirectFlight": True, "prices": [{"price": 1}]}
+    row = fetch(tmp_path, monkeypatch, "NRT", route("TYO", "NRT"), header)
+    assert row["complete"] and row["price_minor"] == 100
