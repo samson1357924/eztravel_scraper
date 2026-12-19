@@ -96,8 +96,9 @@ function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
   const end = spec.end_date ?? (start && addDays(start, (spec.rolling_days ?? 1) - 1))
 
   // Keep the dialog at a stable position even when the stale detail is hidden.
-  const blocked = unavailable ? "暫時無法取得最新任務，連線恢復後才能儲存。"
-    : editor && editor.version !== task.version ? "任務設定已變更，請保留修改內容並重新開啟編輯器。" : undefined
+  const snapshot = editor ?? toggle
+  const blocked = unavailable ? "暫時無法取得最新任務，連線恢復後才能操作。"
+    : snapshot && snapshot.version !== task.version ? "任務設定已變更，請保留修改內容並重新開啟編輯器。" : undefined
   return <>
     {editor && <TaskEditor task={liveEditorTask(editor, task)} blocked={blocked} close={() => setEditor(undefined)}/>}
     {!unavailable && <article>
@@ -136,8 +137,8 @@ function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
       : !end ? <p role="alert">日期超出支援範圍，請編輯任務並縮短查詢天數。</p>
         : <Prices key={[id,task.version,start].join()} task={task} start={start} end={end} latest={latest}/>}
     <Events taskId={id} compact/>
-    {toggle && <TaskAction task={toggle} close={() => setToggle(undefined)}/>}
     </article>}
+    {toggle && <TaskAction task={toggle} blocked={blocked} close={() => setToggle(undefined)}/>}
   </>
 }
 
