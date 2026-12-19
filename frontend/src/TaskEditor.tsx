@@ -251,7 +251,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
         {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={directOnly} disabled={!!task}
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
-          <p className="muted">建立後若要變更直飛條件，請另建任務以分開比價。{directOnly && "無法確認直飛的航班不列入最低價。"}</p>
+          <p className="muted">建立後若要變更直飛條件，請另建任務以分開比價。{directOnly && "若任一航程無法確認是否直飛，該來源當天的報價都不採用。"}</p>
         </div>}
         {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={best} disabled={!!task} onChange={e => {
