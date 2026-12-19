@@ -2,6 +2,8 @@
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from backend.alerts import deliver_due, evaluate_run
 from backend.contracts import TaskSpec
 from backend.store import Store, migrate
@@ -12,7 +14,7 @@ DAY = NOW.date() + timedelta(days=40)
 MINUTE = timedelta(minutes=1)
 
 
-def collect(tmp_path, *, observe=False, partial=False, legacy=False, offset=0, best=True, sold=False):
+def collect(tmp_path, *, observe=False, partial=False, legacy=False, offset=0, best=True, sold=False, channels=None):
     path = tmp_path / "db"
     migrate(path)
     store = Store(path)
@@ -49,7 +51,7 @@ def collect(tmp_path, *, observe=False, partial=False, legacy=False, offset=0, b
             offers=None if legacy else [dict(price_minor=51000, source="EzTravel")],
         )
     store.finish(rid, "partial" if partial else "succeeded", NOW, completed=2)
-    events = evaluate_run(store, rid, NOW, ["telegram", "line"] if best else ["telegram"])
+    events = evaluate_run(store, rid, NOW, channels or (["telegram", "line"] if best else ["telegram"]))
     assert len(events) == (0 if observe else 1)
     return store
 
@@ -110,12 +112,26 @@ def test_sold_out_companion_must_still_be_fresh(tmp_path):
     assert "同輪最低方案" in first and "資料不完整" in retry
 
 
-def test_expired_comparison_falls_back_before_sending(tmp_path, monkeypatch):
+def test_unavailable_comparison_preserves_primary_alert(tmp_path, monkeypatch):
+    store = collect(tmp_path, best=False, sold=True)
+
+    def unavailable(*args, **kwargs):
+        raise OSError("temporary read failure")
+
+    monkeypatch.setattr("backend.alerts.comparison", unavailable)
+    sent = []
+    result = deliver_due(store, NOW, lambda _, text: sent.append(text) is None)
+    assert result[0]["status"] == "sent"
+    assert len(sent) == 1 and "#1" not in sent[0] and "direct=true" in sent[0]
+
+
+@pytest.mark.parametrize("best", [False, True])
+def test_expired_comparison_falls_back_before_sending(tmp_path, monkeypatch, best):
     from types import SimpleNamespace
     from backend.channels import Channels
     import backend.channels as channels
 
-    store = collect(tmp_path, best=False, offset=9, sold=True)
+    store = collect(tmp_path, best=best, offset=9, sold=True, channels=["telegram"])
     sent = []
     from backend.schema import deliveries
     from sqlalchemy import update
@@ -134,5 +150,8 @@ def test_expired_comparison_falls_back_before_sending(tmp_path, monkeypatch):
     monkeypatch.setattr(channels, "send_notification", provider)
     times = iter([NOW + timedelta(seconds=59), NOW + MINUTE, NOW + MINUTE, NOW + MINUTE])
     result = deliver_due(store, NOW, sender, clock=lambda: next(times))
-    assert result[0]["status"] == "sent"
-    assert len(sent) == 1 and "同輪最低方案" not in sent[0]
+    if best:
+        assert not sent and result[0]["failure_reason"] == "expired"
+    else:
+        assert result[0]["status"] == "sent"
+        assert len(sent) == 1 and "同輪最低方案" not in sent[0]
