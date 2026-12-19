@@ -73,6 +73,7 @@ class Worker:
         self.now, self.timeout = now, timeout
         self.stop = threading.Event()
         self._deferred = {}
+        self._future_evaluations = {}
         self._pending_result = {}
         self._interrupted = None
         self._exports = ExportCache()
@@ -261,7 +262,7 @@ class Worker:
             _log("evaluation_deferred", run_id=run_id, error="data")
 
     def _evaluate(self, run):
-        from .alerts import evaluate_run
+        from .alerts import evaluate_run, evaluation_intent
 
         run_id = run["id"]
         try:
@@ -274,7 +275,15 @@ class Worker:
                 )
             except (OSError, ValueError, RecursionError):
                 raise ConfigUnavailable from None
-            evaluate_run(self.store, run_id, self.now(), channels)
+            now = self.now()
+            if evaluation_intent(run, channels) is not None:
+                finished_at = datetime.fromisoformat(run["finished_at"])
+                if now < finished_at:
+                    # Resume as soon as the wall clock recovers, even for short TTLs.
+                    self._future_evaluations[run_id] = finished_at
+                    _log("evaluation_deferred", run_id=run_id, error="clock")
+                    return
+            evaluate_run(self.store, run_id, now, channels)
         except (NotFound, Conflict):
             # Deletion can race evaluation, including event insertion. Only discard
             # the evaluation if the task is actually gone; preserve other errors.
@@ -337,13 +346,18 @@ class Worker:
     def _tick(self):
         from .alerts import DeliveryReadError, deliver_due
 
-        self._heartbeat()
+        now = self._heartbeat()
         try:
             current = time.monotonic()
             self._deferred = {
                 rid: until for rid, until in self._deferred.items() if until > current
             }
-            pending = self.store.unfinished_evaluations(deferred=list(self._deferred))
+            self._future_evaluations = {
+                rid: stamp for rid, stamp in self._future_evaluations.items() if stamp > now
+            }
+            pending = self.store.unfinished_evaluations(
+                deferred=[*self._deferred, *self._future_evaluations]
+            )
         except STORAGE_ERRORS:
             _log("evaluation_read_error")
             pending = ()

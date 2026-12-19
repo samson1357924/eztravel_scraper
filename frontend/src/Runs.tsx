@@ -5,7 +5,7 @@ import { active, runLabel, stamp } from "./format"
 import { Feedback, Pager } from "./ui"
 
 const errors: Record<string, string> = {
-  budget: "額度耗盡", timeout: "執行逾時", rate_limited: "查詢頻率受限",
+  budget: "請求額度受限", timeout: "執行逾時", rate_limited: "查詢頻率受限",
   provider: "來源無法使用", config: "請檢查日期與來源設定", internal: "服務發生錯誤",
 }
 const triggers: Record<string, string> = { scheduled: "排程", manual: "手動", cli: "指令列" }
