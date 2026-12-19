@@ -1522,6 +1522,11 @@
             "title": "Alert Ttl Minutes",
             "type": "integer"
           },
+          "best_fare": {
+            "default": false,
+            "title": "Best Fare",
+            "type": "boolean"
+          },
           "cooldown_minutes": {
             "default": 0,
             "maximum": 525600.0,
@@ -1705,6 +1710,7 @@
           "name",
           "origin",
           "destination",
+          "best_fare",
           "direct_only",
           "enabled",
           "mode",
@@ -1737,6 +1743,11 @@
             "minimum": 1.0,
             "title": "Alert Ttl Minutes",
             "type": "integer"
+          },
+          "best_fare": {
+            "default": false,
+            "title": "Best Fare",
+            "type": "boolean"
           },
           "cooldown_minutes": {
             "default": 0,

@@ -16,6 +16,7 @@
 !backend/alerts.py
 !backend/api.py
 !backend/auth.py
+!backend/best_fare.py
 !backend/calendar.py
 !backend/calendar_import.py
 !backend/channels.py
@@ -64,5 +65,6 @@
 !frontend/src/Prices.tsx
 !frontend/src/Runs.tsx
 !frontend/src/TaskEditor.tsx
+!frontend/src/fare-import.ts
 !frontend/src/main.tsx
 !frontend/src/ui.tsx

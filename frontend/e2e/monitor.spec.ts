@@ -859,3 +859,28 @@ test("direct-only task retains its filter in the editor and booking link", async
   await click("儲存變更");
   await expect(page.locator("article .task-name")).toHaveText("亞庇直飛測試更新");
 })
+
+test("preview and apply a one-way link with best fare alerts", async ({page}) => {
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  const link = page.getByLabel("易遊網單程網址");
+  await link.fill("https://flight.eztravel.com.tw/tickets-oneway-tpe-kix/?outbounddate=23%2F08%2F2099&adults=1&direct=true");
+  await expect(page.getByText(/TPE → KIX · 2099-08-23/)).toBeVisible();
+  await expect(page.getByLabel("出發地")).toHaveValue("");
+  await click("套用至表單");
+  await expect(page.getByLabel("僅限直飛")).toBeChecked();
+  await expect(page.getByLabel("跨來源最低價提醒")).toBeChecked();
+  await page.getByLabel("啟用排程").uncheck();
+  await click("建立任務");
+  await expect(page.locator("article")).toContainText("首次與歷史新低");
+  await click("編輯任務");
+  await expect(page.getByLabel("出發地")).not.toBeEditable();
+  await expect(page.getByLabel("開始日期")).not.toBeEditable();
+  await expect(page.getByLabel("跨來源最低價提醒")).toBeDisabled();
+  await expect(page.getByLabel("EzTravel")).toBeDisabled();
+  await click("儲存變更");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+})

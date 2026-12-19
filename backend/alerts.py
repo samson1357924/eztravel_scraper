@@ -13,6 +13,7 @@ from sqlalchemy.exc import OperationalError
 from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
+from . import best_fare
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import normalized_due, utc
@@ -324,6 +325,8 @@ def evaluate_run(store, run_id, now, channels):
     if intent is None:
         return []
     spec, rule = intent
+    if spec.best_fare:
+        return best_fare.evaluate(store, run, spec, now, channels)
     start, end = spec.run_dates(
         datetime.fromisoformat(run["created_at"]),
         datetime.fromisoformat(run["started_at"]),
@@ -551,7 +554,14 @@ def deliver_due(
                     raise ConfigUnavailable("clock unavailable")
             else:
                 current = now
-            return spec.alert_fresh(payload, current, created_at=created_at)
+            if not spec.alert_fresh(payload, current, created_at=created_at):
+                return False
+            try:
+                return not spec.best_fare or best_fare.coverage_fresh(
+                    store, event["run_id"], spec, current
+                )
+            except (OSError, sqlite3.OperationalError, OperationalError) as exc:
+                raise ConfigUnavailable("coverage unavailable") from exc
 
         try:
             if not fresh():

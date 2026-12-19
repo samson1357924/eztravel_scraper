@@ -757,3 +757,68 @@ def test_flight_labels_persist_and_are_masked_with_stale_price(store):
     with store.write() as conn:
         conn.exec_driver_sql("UPDATE price_observations SET flight=X'FF'")
     assert store.list_prices(task)[0]["flight"] is None
+
+
+BEST_FARE = TaskSpec(
+    name="single day",
+    origin="TPE",
+    destination="NRT",
+    start_date=DAY,
+    end_date=DAY,
+    history_low=True,
+    notify_first=True,
+    best_fare=True,
+)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"best_fare": 1},
+        {"mode": "calendar", "sources": ("EzTravel",)},
+        {"rolling_days": 1, "start_date": None, "end_date": None},
+        {"end_date": DAY + timedelta(days=1)},
+        {"history_low": False},
+        {"notify_first": False},
+        {"target_price_minor": 200},
+        {"min_drop_minor": 10},
+        {"relative_drop_pct": 5},
+        {"rearm_pct": 3},
+        {"range_lowest": True},
+        {"daily_summary": True},
+        {"cooldown_minutes": 1},
+    ],
+)
+def test_best_fare_only_accepts_single_day_first_and_low_rules(changes):
+    with pytest.raises(ValueError, match="best.fare"):
+        TaskSpec.model_validate(BEST_FARE.model_dump() | changes)
+
+
+def test_best_fare_freezes_comparison_series(store):
+    assert not SPEC.best_fare
+    key = store.create_task(BEST_FARE, NOW)["id"]
+    other = store.create_task(SPEC, NOW)["id"]
+    with pytest.raises(Conflict):
+        store.update_task(other, BEST_FARE, 1, NOW)
+    tomorrow = DAY + timedelta(days=1)
+    for changes in (
+        {"best_fare": False},
+        {"origin": "KHH"},
+        {"destination": "KIX"},
+        {"start_date": tomorrow, "end_date": tomorrow},
+        {"sources": ("Ct",)},
+        {"direct_only": True},
+    ):
+        with pytest.raises(Conflict):
+            store.update_task(key, BEST_FARE.model_copy(update=changes), 1, NOW)
+    edited = BEST_FARE.model_copy(update={"enabled": False, "alert_ttl_minutes": 60})
+    updated = store.update_task(key, edited, 1, NOW)
+    assert updated["spec"] == edited.model_dump(mode="json")
+
+
+def test_damaged_task_cannot_be_reassigned_to_best_fare(store):
+    key = store.create_task(SPEC, NOW)["id"]
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE monitor_tasks SET spec='{}' WHERE id=?", (key,))
+    with pytest.raises(Conflict):
+        store.update_task(key, BEST_FARE, 1, NOW)

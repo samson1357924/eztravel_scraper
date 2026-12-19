@@ -2,6 +2,7 @@ import { type FormEvent, useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { api, ApiError, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
+import { parseFareLink } from "./fare-import"
 import { rules } from "./format"
 import { expired, schedulePreview } from "./schedule"
 import { Modal, Feedback } from "./ui"
@@ -52,9 +53,10 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
   </Modal>
 }
 
-function Rules({ spec }: { spec?: TaskSpec }) {
+function Rules({ spec, best }: { spec?: TaskSpec, best:boolean }) {
   return <fieldset className="fields">
     <legend className="sr-only">通知條件</legend>
+    {!best && <>
     <label>目標價（元）<input name="target" type="number" min="0.01" max="21474836.47" step="0.01"
       defaultValue={spec?.target_price_minor ? spec.target_price_minor / 100 : ""} placeholder="選填"/></label>
     <label>最低降價（元）<input name="drop" type="number" min="0.01" max="21474836.47" step="0.01"
@@ -62,14 +64,15 @@ function Rules({ spec }: { spec?: TaskSpec }) {
     <label>降幅（%）<input name="percent" type="number" min="1" max="100" defaultValue={spec?.relative_drop_pct ?? ""} placeholder="選填"/></label>
     <label>回升後再提醒（%）<input name="rearm" type="number" min="1" max="100" defaultValue={spec?.rearm_pct ?? ""} placeholder="選填"/></label>
     <label>冷卻時間（分鐘）<input required name="cooldown" type="number" min="0" max="525600" defaultValue={spec?.cooldown_minutes ?? 0}/></label>
+    </>}
     <label>通知有效期（分鐘）<input required name="ttl" type="number" min="1" max="10080" defaultValue={spec?.alert_ttl_minutes ?? 1440}/></label>
     <p className="muted col-span-full">從觀測時間起算，超過任務時區的出發日也會停止投遞。修改不影響既有通知。</p>
-    <div className="checks col-span-full">
+    {!best && <div className="checks col-span-full">
       <label><input type="checkbox" name="history" defaultChecked={spec?.history_low}/>歷史新低</label>
       <label><input type="checkbox" name="lowest" defaultChecked={spec?.range_lowest}/>區間最低</label>
       <label><input type="checkbox" name="summary" defaultChecked={spec?.daily_summary}/>每日摘要</label>
       <label><input type="checkbox" name="first" defaultChecked={spec?.notify_first}/>首次符合也通知</label>
-    </div>
+    </div>}
   </fieldset>
 }
 
@@ -105,6 +108,12 @@ export function DetailEstimate({pairs, interval, health}: {
 
 export default function TaskEditor({ task, close, blocked }: Props & { blocked?: string }) {
   const spec = task?.spec
+  const [link, setLink] = useState("")
+  const parsed = parseFareLink(link)
+  const [name, setName] = useState(spec?.name ?? "")
+  const [from, setFrom] = useState(spec?.origin ?? "")
+  const [to, setTo] = useState(spec?.destination ?? "")
+  const [best, setBest] = useState(spec?.best_fare ?? false)
   const [remove, setRemove] = useState(false)
   const [message, setMessage] = useState("")
   const [calendar, setCalendar] = useState(spec?.mode !== "detail")
@@ -155,11 +164,28 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
     },
   })
 
+  function applyLink() {
+    if (!parsed) return
+    const {origin, destination, day, direct} = parsed
+    setFrom(origin)
+    setTo(destination)
+    setName(origin + " → " + destination + " " + day)
+    setCalendar(false)
+    setSources(["Ct","EzTravel"])
+    setDirectOnly(direct)
+    setBest(true)
+    setRolling(false)
+    setStart(day)
+    setEnd(day)
+    setLink("")
+    setMessage("")
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (blocked || save.isPending) return
+    if (blocked || save.isPending || link) return
     const form = new FormData(event.currentTarget)
-    const field = (key: string) => String(form.get(key)).trim()
+    const field = (key: string) => String(form.get(key) ?? "").trim()
     const amount = (key: string) => Math.round(Number(field(key)) * 100) || null
     const origin = field("origin").toUpperCase()
     const destination = field("destination").toUpperCase()
@@ -177,12 +203,12 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
       name: field("name"), origin, destination, timezone: field("timezone"),
       mode: calendar ? "calendar" : "detail", sources: calendar ? ["EzTravel"] : sources,
       start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
-      enabled, interval_minutes: interval, direct_only: !calendar && directOnly,
+      enabled, interval_minutes: interval, best_fare: best, direct_only: !calendar && directOnly,
       target_price_minor: amount("target"), min_drop_minor: amount("drop"),
       relative_drop_pct: Number(field("percent")) || null, rearm_pct: Number(field("rearm")) || null,
       alert_ttl_minutes: Number(field("ttl")),
-      cooldown_minutes: Number(field("cooldown")), history_low: form.has("history"),
-      range_lowest: form.has("lowest"), daily_summary: form.has("summary"), notify_first: form.has("first"),
+      cooldown_minutes: Number(field("cooldown")), history_low: best || form.has("history"),
+      range_lowest: form.has("lowest"), daily_summary: form.has("summary"), notify_first: best || form.has("first"),
     }, {
       // Per-call callbacks only run if this editor is still mounted.
       onSuccess: result => {
@@ -193,18 +219,31 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
   }
 
   return <Modal title={task ? "編輯任務" : "新增任務"} close={close}>
+    {!task && <div className="fields">
+      <label className="col-span-full">易遊網單程網址（選填）
+        <input autoComplete="off" spellCheck={false} value={link} placeholder="貼上網址，在本機預覽"
+          onChange={e => setLink(e.target.value)}/>
+      </label>
+      {link && <div className="col-span-full">
+        {parsed ? <>
+          <p role="status">{parsed.origin} → {parsed.destination} · {parsed.day} · 成人 1 人 · 不限艙等 · {parsed.direct ? "僅直飛" : "不限直飛"}</p>
+          <button type="button" onClick={applyLink}>套用至表單</button>
+        </> : <p role="alert">請貼上含日期及直飛條件的易遊網單程網址，限一位成人、不限艙等、機場與航空公司。</p>}
+        <button type="button" onClick={() => setLink("")}>清除網址</button>
+      </div>}
+    </div>}
     <form onSubmit={submit}>
       <div className="fields">
-        <label className="col-span-full">任務名稱<input name="name" required maxLength={200} defaultValue={spec?.name}/></label>
-        <label>出發地<input name="origin" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} defaultValue={spec?.origin} placeholder="TPE"/></label>
-        <label>目的地<input name="destination" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} defaultValue={spec?.destination} placeholder="KIX"/></label>
-        <label>查詢模式<select disabled={spec?.direct_only} value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
+        <label className="col-span-full">任務名稱<input name="name" required maxLength={200} value={name} onChange={e => setName(e.target.value)}/></label>
+        <label>出發地<input name="origin" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={spec?.best_fare} value={from} onChange={e => setFrom(e.target.value)} placeholder="TPE"/></label>
+        <label>目的地<input name="destination" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={spec?.best_fare} value={to} onChange={e => setTo(e.target.value)} placeholder="KIX"/></label>
+        <label>查詢模式<select disabled={best || spec?.direct_only} value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
           <option value="detail">明細票價</option><option value="calendar">日曆參考價</option>
         </select></label>
         <fieldset><legend>票價來源</legend>
           <div className="checks">
             {(["Ct", "EzTravel"] as const).map(source => <label key={source}>
-              <input type="checkbox" disabled={calendar} checked={calendar ? source === "EzTravel" : sources.includes(source)}
+              <input type="checkbox" disabled={calendar || spec?.best_fare} checked={calendar ? source === "EzTravel" : sources.includes(source)}
                 onChange={e => setSources(e.target.checked ? [...sources, source] : sources.filter(v => v !== source))}/>{source}
             </label>)}
           </div>
@@ -214,13 +253,20 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
           <p className="muted">建立後若要變更直飛條件，請另建任務以分開比價。{directOnly && "無法確認直飛的航班不列入最低價。"}</p>
         </div>}
-        <label>日期區間<select value={rolling ? "rolling" : "fixed"} onChange={e => setRolling(e.target.value === "rolling")}>
+        {!calendar && <div className="col-span-full">
+          <label><input type="checkbox" checked={best} disabled={!!task} onChange={e => {
+            setBest(e.target.checked)
+            if (e.target.checked) { setRolling(false); setEnd(start) }
+          }}/>跨來源最低價提醒</label>
+          {best && <p className="muted">限固定單日。所有所選來源查詢完整後，首次有價與其後嚴格創新低才通知。建立後航線、日期與來源固定。</p>}
+        </div>}
+        <label>日期區間<select disabled={best} value={rolling ? "rolling" : "fixed"} onChange={e => setRolling(e.target.value === "rolling")}>
           <option value="rolling">從今天起滾動</option><option value="fixed">固定日期</option>
         </select></label>
         {rolling ? <label>天數<input type="number" min={1} max={limit} required defaultValue={days} onChange={e => setDays(Number(e.target.value))}/></label>
           : <>
-            <label>開始日期<input type="date" required value={start} onChange={e => setStart(e.target.value)}/></label>
-            <label>結束日期<input type="date" required min={start} value={end} onChange={e => setEnd(e.target.value)}/></label>
+            <label>開始日期<input type="date" required readOnly={spec?.best_fare} value={start} onChange={e => { setStart(e.target.value); if (best) setEnd(e.target.value) }}/></label>
+            <label>結束日期<input type="date" required readOnly={best} min={start} value={end} onChange={e => setEnd(e.target.value)}/></label>
           </>}
         <label>時區<input required name="timezone" value={timezone} onChange={e => setTimezone(e.target.value)}/></label>
         <label>間隔（分鐘）<input required type="number" min="60" max="525600" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
@@ -234,14 +280,14 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
         </div>
       </div>
       <details className="conditions" onInvalidCapture={event => { event.currentTarget.open = true }}>
-        <summary>通知條件 <span className="muted">{spec ? "目前 · " + rules(spec) : "選填"}</span></summary>
-        <Rules spec={spec}/>
+        <summary>通知條件 <span className="muted">{spec ? "目前 · " + rules(spec) : best ? "首次與歷史新低" : "選填"}</span></summary>
+        <Rules spec={spec} best={best}/>
       </details>
       {blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
       <div className="actions">
         {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending || !!blocked} onClick={() => setRemove(true)}>刪除任務</button>}
         <button type="button" onClick={close}>取消</button>
-        <button className="primary" disabled={save.isPending || !!blocked}>{task ? "儲存變更" : "建立任務"}</button>
+        <button className="primary" disabled={!!link || save.isPending || !!blocked}>{task ? "儲存變更" : "建立任務"}</button>
       </div>
     </form>
     {remove && task && <TaskAction task={task} blocked={blocked} remove close={() => setRemove(false)} done={close}/>}
