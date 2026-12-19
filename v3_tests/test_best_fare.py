@@ -179,3 +179,16 @@ def test_damaged_history_blocks_alert_until_repaired(series, caplog, damaged):
     with store.write() as conn:
         conn.exec_driver_sql('UPDATE runs SET snapshot = ? WHERE id = ?', (original, first['run_id']))
     assert [row['price_minor'] for row in samples(store, key, SPEC)] == [400, 300]
+
+
+def test_first_event_belongs_to_run_despite_damaged_task_key(series):
+    store, _, run = series
+    (first,) = run(0, 400, 500)
+    other = store.create_task(SPEC.model_copy(update={"name": "other"}), NOW)["id"]
+    with store.engine.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE notification_events SET task_id=? WHERE id=?", (other, first["id"])
+        )
+    assert not run(1, 400, 500)
+    (low,) = run(2, 300, 500)
+    assert low["rule"] == "history_low"

@@ -5,12 +5,12 @@ import logging
 from itertools import groupby
 from operator import itemgetter
 
-from sqlalchemy import LargeBinary, select
+from sqlalchemy import LargeBinary, func, select
 
 from .contracts import TaskSpec
 from .history import RUN_SEQUENCE, stable_observation
 from .observations import UnreadableIntent
-from .schema import notification_events, price_observations as prices, runs
+from .schema import notification_events, price_observations as prices, runs, monitor_tasks as tasks
 
 
 def samples(store, task_id, spec):
@@ -72,9 +72,16 @@ def evaluate(store, run, spec, now, channels):
     if run["status"] != "succeeded":
         return []
     with store.engine.connect() as conn:
-        first_sent = conn.scalar(select(notification_events.c.id).where(
-            notification_events.c.task_id == run["task_id"]
-        ).limit(1)) is not None
+        # Match alert history ownership even if the redundant event key
+        # is damaged. Fall back to it only when no task resolves via the run.
+        first_sent = conn.scalar(
+            select(1)
+            .select_from(notification_events)
+            .outerjoin(runs, runs.c.id == notification_events.c.run_id)
+            .outerjoin(tasks, tasks.c.id == runs.c.task_id)
+            .where(func.coalesce(tasks.c.id, notification_events.c.task_id) == run["task_id"])
+            .limit(1)
+        ) is not None
     low = None
     winner = None
     for row in samples(store, run["task_id"], spec):
