@@ -1,5 +1,6 @@
 """One comparable fare per complete single-day detail run."""
 
+from contextlib import nullcontext
 from datetime import datetime
 import logging
 from itertools import groupby
@@ -9,15 +10,21 @@ from sqlalchemy import LargeBinary, func, select
 
 from .contracts import TaskSpec
 from .history import RUN_SEQUENCE, stable_observation
+from .observation_window import allows, deadline
 from .observations import UnreadableIntent
 from .schema import notification_events, price_observations as prices, runs, monitor_tasks as tasks
 
 
-def samples(store, task_id, spec):
+def samples(store, task_id, spec, *, conn=None):
     """Yield the winning observations in collection order, excluding reused quotes."""
     p, r = prices.c, runs.c
     query = (
-        select(prices, r.snapshot.cast(LargeBinary).label("raw_snapshot"), r.finished_at, r.status.label("run_status"))
+        select(
+            prices,
+            r.snapshot.cast(LargeBinary).label("raw_snapshot"),
+            r.finished_at,
+            r.status.label("run_status"),
+        )
         .join(runs, p.run_id == r.id)
         .where(
             p.task_id == task_id,
@@ -33,7 +40,7 @@ def samples(store, task_id, spec):
         .order_by(RUN_SEQUENCE, p.source)
     )
     watermark = {}
-    with store.engine.connect() as conn:
+    with store.engine.connect() if conn is None else nullcontext(conn) as conn:
         rows = conn.execute(query).mappings()
         for _, group in groupby(rows, itemgetter("run_id")):
             batch = list(group)
@@ -57,14 +64,25 @@ def samples(store, task_id, spec):
                 original = TaskSpec.model_validate_json(head["raw_snapshot"])
                 finished = datetime.fromisoformat(head["finished_at"])
             except (ValueError, TypeError, OverflowError, RecursionError):
-                logging.getLogger(__name__).warning("Unreadable fare history for run %s", head["run_id"])
+                logging.getLogger(__name__).warning(
+                    "Unreadable fare history for run %s", head["run_id"]
+                )
                 raise
             if not all(original.alert_fresh(row, finished) for row in batch):
                 continue
             candidates = [row for row in batch if row["status"] == "price"]
             if candidates:
                 winner = min(candidates, key=itemgetter("price_minor", "source"))
-                yield dict(winner, oldest_at=min(row["observed_at"] for row in batch))
+                # Reports retain the series in memory. Drop the serialized
+                # snapshot after validation and keep only the window settings.
+                sample = dict(winner)
+                del sample["raw_snapshot"]
+                yield dict(
+                    sample,
+                    observe=original.observe,
+                    observe_until=original.observe_until,
+                    oldest_at=min(row["observed_at"] for row in batch),
+                )
 
 
 def evaluate(store, run, spec, now, channels):
@@ -74,7 +92,7 @@ def evaluate(store, run, spec, now, channels):
     with store.engine.connect() as conn:
         # Match alert history ownership even if the redundant event key
         # is damaged. Fall back to it only when no task resolves via the run.
-        first_sent = conn.scalar(
+        has_baseline = conn.scalar(
             select(1)
             .select_from(notification_events)
             .outerjoin(runs, runs.c.id == notification_events.c.run_id)
@@ -84,16 +102,37 @@ def evaluate(store, run, spec, now, channels):
         ) is not None
     low = None
     winner = None
-    for row in samples(store, run["task_id"], spec):
+    rows = list(samples(store, run["task_id"], spec))
+    # A deliberately silent first sample establishes the low even when
+    # no event was created. A delayed normal evaluation does not.
+    automatic_end = None
+    task = None
+    for row in rows:
         if row["run_id"] == run["id"]:
             winner = row
         elif winner is not None:
             return []  # Do not replay a superseded observation.
-        elif low is None or row["price_minor"] < low:
-            low = row["price_minor"]
+        else:
+            if low is None or row["price_minor"] < low:
+                low = row["price_minor"]
+            if not has_baseline and row["observe"]:
+                if task is None:
+                    task = store.get_task(run["task_id"])
+                    automatic_end = deadline(
+                        task,
+                        spec.model_copy(
+                            update={"observe": True, "observe_until": None}
+                        ),
+                        rows,
+                    )
+                end = row["observe_until"] or automatic_end
+                has_baseline = (
+                    end is not None and datetime.fromisoformat(row["oldest_at"]) < end
+                )
     if (
         winner is None
-        or (first_sent and low is not None and winner["price_minor"] >= low)
+        or not allows(store, run["task_id"], spec, rows, run["id"], now)
+        or (has_baseline and low is not None and winner["price_minor"] >= low)
         or not spec.alert_fresh(winner, now)
         or not spec.alert_fresh(dict(winner, observed_at=winner["oldest_at"]), now)
     ):
@@ -108,33 +147,22 @@ def evaluate(store, run, spec, now, channels):
     try:
         event = store.queue_event(
             winner["id"],
-            {"first" if not first_sent else "history_low"},
+            {"first" if not has_baseline else "history_low"},
             channels,
             now,
-            baseline_minor=low if first_sent else None,
+            baseline_minor=low if has_baseline else None,
         )
     except UnreadableIntent:
         return []
     return [event]
 
 
-def coverage_fresh(store, run_id, spec, now, *, conn=None):
-    """Retries must also expire when the oldest source quote expires."""
-    p = prices.c
-    query = (
-        select(p.source, p.observed_at, p.departure_date)
-        .join(runs, p.run_id == runs.c.id)
-        .where(
-            p.run_id == run_id,
-            runs.c.status == "succeeded",
-            stable_observation(),
-        )
-    )
-    if conn is None:
-        with store.engine.connect() as connection:
-            rows = connection.execute(query).mappings().all()
-    else:
-        rows = conn.execute(query).mappings().all()
-    return {r["source"] for r in rows} == set(spec.sources) and all(
-        spec.alert_fresh(r, now) for r in rows
-    )
+def coverage_fresh(store, task_id, run_id, spec, now, *, conn=None):
+    """Recheck the observation window and the oldest source before each send."""
+    rows = list(samples(store, task_id, spec, conn=conn))
+    for row in rows:
+        if row["run_id"] == run_id:
+            return spec.alert_fresh(
+                dict(row, observed_at=row["oldest_at"]), now
+            ) and allows(store, task_id, spec, rows, run_id, now, conn=conn)
+    return False

@@ -884,3 +884,34 @@ test("preview and apply a one-way link with best fare alerts", async ({page}) =>
   await click("儲存變更");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 })
+
+test("observe fares and pair a return flight for daily reports", async ({page}) => {
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  for (const [route,date] of [["tpe-nrt","23"],["nrt-tpe","25"]]) {
+    await click("新增任務");
+    await page.getByLabel("易遊網單程網址").fill("https://flight.eztravel.com.tw/tickets-oneway-"+route+"/?outbounddate="+date+"%2F08%2F2099&adults=1&direct=true");
+    await click("套用至表單");
+    await page.getByLabel("啟用排程").uncheck();
+    await page.getByLabel("啟用一次性觀察期").check();
+    await expect(page.getByText(/粗估 7 天/)).toBeVisible();
+    if (date === "25") {
+      await page.getByLabel("觀察到期時間").fill("2099-08-12T08:30");
+      await page.getByLabel("配對去程任務").selectOption({index:1});
+    }
+    await click("建立任務");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+  }
+  await expect(page.locator("article")).toContainText("每日配對摘要");
+  await click("編輯任務");
+  await expect(page.getByLabel("時區", {exact:true})).not.toBeEditable();
+  await expect(page.getByText(/事後啟用不會重新起算/)).toBeVisible();
+  await expect(page.getByLabel("觀察到期時間")).toHaveValue("2099-08-12T08:30");
+  await page.getByLabel("配對去程任務").selectOption("");
+  await page.getByLabel("觀察到期時間").fill("");
+  await click("儲存變更");
+  await expect(page.locator("article")).toContainText("自動觀察期");
+  await expect(page.locator("article")).not.toContainText("每日配對摘要");
+})

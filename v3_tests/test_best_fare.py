@@ -181,6 +181,35 @@ def test_damaged_history_blocks_alert_until_repaired(series, caplog, damaged):
     assert [row['price_minor'] for row in samples(store, key, SPEC)] == [400, 300]
 
 
+def test_recovery_rechecks_current_observation_window(series):
+    from backend.database import Conflict
+
+    store, key, run = series
+    revisions = {"telegram": "v1:" + "a" * 64}
+    (event,) = run(0, 400, 300, channels=revisions)
+    for minute in (0, 1, 6):
+        (delivery,) = deliver_due(store, NOW + timedelta(minutes=minute), lambda *a: False)
+    now = NOW + timedelta(minutes=7)
+    quiet = SPEC.model_copy(update={"observe": True, "observe_until": NOW + timedelta(hours=1)})
+    store.update_task(key, quiet, 1, now)
+    with pytest.raises(Conflict):
+        store.recover_delivery(delivery["id"], now, revisions)
+    (failed,) = store.list_deliveries(event["id"])
+    assert failed["recovered_at"] is None
+    assert failed["failure_reason"] == "exhausted"
+
+
+def test_damaged_prior_snapshot_defers_delivery_without_charging_attempts(series):
+    store, _, run = series
+    assert not run(0, 500, 600, channels=())
+    (event,) = run(1, 400, 500)
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE runs SET snapshot='{' WHERE id != ?", (event["run_id"],))
+    assert not deliver_due(store, NOW + timedelta(hours=1), lambda *_: pytest.fail("sent"))
+    (pending,) = store.list_deliveries(event["id"])
+    assert pending["attempts"] == 0 and pending["status"] == "pending"
+
+
 def test_first_event_belongs_to_run_despite_damaged_task_key(series):
     store, _, run = series
     (first,) = run(0, 400, 500)

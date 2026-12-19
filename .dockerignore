@@ -28,6 +28,8 @@
 !backend/history.py
 !backend/maintenance.py
 !backend/observations.py
+!backend/observation_window.py
+!backend/reports.py
 !backend/providers.py
 !backend/schema.py
 !backend/services.py

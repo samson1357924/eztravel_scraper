@@ -77,6 +77,7 @@ class Worker:
         self._pending_result = {}
         self._interrupted = None
         self._exports = ExportCache()
+        self._next_report = 0
         if provider_factory is None:
             from .detail import DetailProvider
 
@@ -448,6 +449,20 @@ class Worker:
                     retry=statuses.count("retry"),
                     failed=statuses.count("failed"),
                 )
+            if time.monotonic() >= self._next_report and not self.stop.is_set():
+                from .reports import send_reports
+
+                self._next_report = time.monotonic() + 60
+                try:
+                    count = send_reports(
+                        self.store, self.channels, self.now(), clock=self.now,
+                        heartbeat=lambda: self._heartbeat("delivering"),
+                        on_invalid=lambda key: _log("report_history_error", task_id=key),
+                    )
+                    if count:
+                        _log("reports", sent=count)
+                except STORAGE_ERRORS + DATA_ERRORS + (ConfigUnavailable,):
+                    _log("report_error")
         return finished
 
     def serve(self, once=False, poll=5):

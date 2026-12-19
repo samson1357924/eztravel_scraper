@@ -594,12 +594,14 @@ class Observations(Database):
                 fresh = spec.alert_fresh(
                     event["payload"], now, created_at=event["created_at"]
                 )
-            except (ValueError, TypeError, KeyError, RecursionError):
-                raise Conflict("delivery cannot be recovered") from None
-            if fresh and spec.best_fare:
-                from .best_fare import coverage_fresh
+                if fresh and spec.best_fare:
+                    from .best_fare import coverage_fresh
 
-                fresh = coverage_fresh(self, event["run_id"], spec, now, conn=conn)
+                    fresh = coverage_fresh(
+                        self, event["task_id"], event["run_id"], spec, now, conn=conn
+                    )
+            except (ValueError, TypeError, KeyError, RecursionError, OverflowError):
+                raise Conflict("delivery cannot be recovered") from None
             if not fresh:
                 raise Conflict("alert expired")
             conn.execute(

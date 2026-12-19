@@ -239,6 +239,31 @@ def _editable_task(conn, task_id, version):
     return task
 
 
+def _validate_pair(conn, spec):
+    if spec.pair_with is None:
+        return
+    # Read the outbound task in the same transaction as the return leg.
+    raw = conn.scalar(
+        select(_config_bytes(tasks.c.spec)).where(
+            tasks.c.id == spec.pair_with, ~tasks.c.deleted
+        )
+    )
+    try:
+        outbound = TaskSpec.model_validate_json(raw)
+    except _INVALID_CONFIG:
+        raise Conflict("outbound task unavailable") from None
+    if (
+        not outbound.best_fare
+        or outbound.pair_with is not None
+        or outbound.origin != spec.destination
+        or outbound.destination != spec.origin
+        or outbound.start_date > spec.start_date
+        or outbound.direct_only != spec.direct_only
+        or outbound.timezone != spec.timezone
+    ):
+        raise Conflict("incompatible outbound task")
+
+
 def _parse_due(value):
     if not isinstance(value, str):
         return None
@@ -360,6 +385,7 @@ class Store(Observations):
         spec = TaskSpec.model_validate(spec)
         key, stamp = uuid4().hex, utc(now)
         with self.write() as conn:
+            _validate_pair(conn, spec)
             conn.execute(
                 tasks.insert().values(
                     id=key,
@@ -431,11 +457,21 @@ class Store(Observations):
                         or previous.destination != spec.destination
                         or previous.start_date != spec.start_date
                         or previous.sources != spec.sources
+                        or previous.timezone != spec.timezone
                     )
                 ):
                     raise Conflict("create a new task to change the best fare series")
                 if previous.direct_only != spec.direct_only:
                     raise Conflict("create a new task to change the flight filter")
+            # Losing the outbound leg must never prevent stopping a schedule.
+            stopping = (
+                previous is not None
+                and previous.enabled
+                and not spec.enabled
+                and spec == previous.model_copy(update={"enabled": False})
+            )
+            if not stopping:
+                _validate_pair(conn, spec)
             due = normalized_due(task["raw_due"])
             if expected_next_run_at is not _UNSET:
                 if expected_next_run_at != _parse_due(due):

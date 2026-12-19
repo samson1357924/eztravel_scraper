@@ -917,8 +917,17 @@ export interface components {
              * @default false
              */
             notify_first: boolean;
+            /**
+             * Observe
+             * @default false
+             */
+            observe: boolean;
+            /** Observe Until */
+            observe_until: string | null;
             /** Origin */
             origin: string;
+            /** Pair With */
+            pair_with: string | null;
             /**
              * Range Lowest
              * @default false
@@ -1009,8 +1018,17 @@ export interface components {
              * @default false
              */
             notify_first: boolean;
+            /**
+             * Observe
+             * @default false
+             */
+            observe: boolean;
+            /** Observe Until */
+            observe_until?: string | null;
             /** Origin */
             origin: string;
+            /** Pair With */
+            pair_with?: string | null;
             /**
              * Range Lowest
              * @default false

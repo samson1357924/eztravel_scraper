@@ -24,17 +24,21 @@
 | [0006](maintenance.md#升級至-0006) | 投遞新增失敗原因和申請補送時間。舊任務或快照缺少提醒有效期時預設 1440 分鐘。舊失敗紀錄不能直接補送。 |
 | [0007](maintenance.md#升級至-0007) | 新增 `detail_progress`，按任務版本記住下一個明細查詢位置，重啟後接續輪替。 |
 | [0008](maintenance.md#升級至-0008) | `worker_state` 新增實際查價開關、活動和部分失敗警告門檻。為 `runs` 建立任務版本索引。大型資料庫請用副本量測停機時間。 |
-| [0009](maintenance.md#升級至-0009) | 票價觀測新增可空的航班資訊，舊任務不限直飛。若已有航班資訊、直飛任務或直飛快照，降版會被拒絕。 |
+| [0009](maintenance.md#升級至-0009) | 票價觀測新增可空的 `flight` 欄位，舊資料不回填。已有航班資料或任務、執行快照使用新版選項時，會阻擋降版。 |
+
+### 報表備份與還原
+
+v1.0.0 沒有報表紀錄。升級後請在停機時將私有資料目錄內的 [`reports.json`](maintenance.md#telegram-報表紀錄) 和資料庫一起備份。SQLite 的 `backup` 和 `restore` 不處理此檔。還原到支援報表的版本時，另行還原同一時間點的紀錄，核對備份後已送達的報表、重試狀態及 Telegram 收件設定。遺漏或回退紀錄可能重送報表。無法確認時請保持 Worker 停止。
 
 ### 離線演練紀錄
 
-2026-12-19 在 Linux x86_64、CPython 3.12.15、SQLite 3.53.1 下使用原始碼演練。舊版為 [v1.0.0](https://github.com/samson1357924/eztravel_scraper/commit/f7ef5818b5eebe1f6f9fb172bc0c0fac456130ba)，新版為 [main 的 0c7332d](https://github.com/samson1357924/eztravel_scraper/commit/0c7332d5ebbef7f8208024501a2faae13aaf45aa)。
+2026-12-19 在 Linux x86_64、CPython 3.12.15、SQLite 3.53.1 下使用原始碼演練。舊版為 [v1.0.0](https://github.com/samson1357924/eztravel_scraper/commit/f7ef5818b5eebe1f6f9fb172bc0c0fac456130ba)，新版為 [#53 的 5d9cf56](https://github.com/samson1357924/eztravel_scraper/commit/5d9cf5648c45bc0a3da1a902571dc800793cbb45)。
 
 - 舊版建立一筆停用的合成日曆任務。新版工具建立升級前備份，還原到副本並遷移後再備份。另從升級前備份還原一份供舊版讀取。
-- 原庫、升級前備份及舊版還原副本均為 `0005`，升級副本和升級後備份均為 `0008`。五份資料庫的 `integrity_check` 均為 `ok`，`foreign_key_check` 均為零列。
+- 原庫、升級前備份及舊版還原副本均為 `0005`，升級副本和升級後備份均為 `0009`。五份資料庫的 `integrity_check` 均為 `ok`，`foreign_key_check` 均為零列。
 - 原庫、升級副本和舊版還原副本的 `status` 顯示相同的任務 ID、版本和原有設定。沒有執行、觀測、事件、投遞或待評估紀錄。
 
-此演練只涵蓋至 `0008`，未測試 `0009`、容器映像、真實通知、外部查價或大量資料的遷移時間。正式發行前請在最終提交重新演練。
+此次資料庫演練未包含報表紀錄，也未測試容器映像、真實通知、外部查價或大量資料的遷移時間。正式發行前請在最終提交重新演練。
 
 ## 切換服務與通知
 
@@ -48,9 +52,9 @@
 
 **先暫停用舊客戶端編輯任務。** 任務和快照新增 `alert_ttl_minutes`。嚴格依 v1.0.0 契約解析的客戶端可能拒收新欄位。若客戶端忽略新欄位，再用舊模型重建 `spec`，即使只改名稱且使用最新 `version`，PUT 仍會整份取代設定，讓原本 30 分鐘的提醒有效期變成預設的 1440 分鐘（24 小時）。變更影響之後新入隊的輪次，既有快照不會改寫。請更新客戶端，在測試環境將有效期設為 30 分鐘，改名儲存後重新讀取，確認仍為 30 分鐘再恢復編輯。
 
+- 更新任務時保留 `direct_only`、`best_fare`、`observe`、`observe_until` 和 `pair_with`。舊任務預設不限直飛，沿用分來源規則，不會自動啟用觀察或配對。修改直飛條件、切換跨來源比較方式或變更跨來源任務的時區時，請建立新任務。新舊客戶端都要能處理缺少航班資訊的票價。
 - 日曆、觀測、事件中的票價、低點與比較基準以新台幣分計。大於 `9007199254740991` 的金額回傳十進位字串，請保留字串或以 `BigInt` 處理。
 - 損壞的事件可能回傳 `payload: null` 或 `created_at: null`，損壞的投遞可能回傳 `channel: null` 或 `updated_at: null`。投遞新增 `failure_reason` 和 `recovered_at`。健康狀態也新增 Worker、排隊與額度欄位。
-- 明細任務及快照新增 `direct_only`，建立後不可變更。更新時請保留原值，否則直飛任務會拒絕更新。航班資訊 `flight` 可能為 `null`，詳見[直飛與航班資訊](detail.md#僅查直飛與航班資訊)。
 - 更新任務時可送出預覽使用的 `expected_next_run_at`，明確的 `null` 也會比對。若收到 HTTP 409 `schedule_conflict`，請重新取得任務及確認排程。此錯誤碼見 [API 指南](api.md)，目前未列入 OpenAPI。
 - `prices` 新增 `observed_since` 篩選，回應含 `run_status`、`comparison_eligible`。使用後者判定能否納入比價。新增日曆覆蓋、歷史趨勢與投遞補送端點，詳見 [API 指南](api.md)。
 

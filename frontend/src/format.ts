@@ -76,7 +76,11 @@ export function runLabel(run: Run) {
 }
 
 export function rules(spec: TaskSpec) {
-  if (spec.best_fare) return "跨來源最低價 · 首次與歷史新低"
+  if (spec.best_fare) return [
+    "跨來源最低價 · 首次與歷史新低",
+    spec.observe && (spec.observe_until ? "觀察至 " + stamp(spec.observe_until,true) + "（瀏覽器時間）" : "自動觀察期"),
+    spec.pair_with && "每日配對摘要",
+  ].filter(Boolean).join(" · ")
   return [
     spec.target_price_minor && "目標 TWD " + money(spec.target_price_minor),
     spec.history_low && "歷史新低",
