@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+import json
 import logging
 import os
 import stat
@@ -42,33 +43,52 @@ FINAL = (
 ERROR_CODES = ("budget", "timeout", "rate_limited", "provider", "config", "internal")
 
 
+def _config_bytes(column):
+    # SQLite decodes TEXT before calling a Python UDF or yielding a result.
+    # Cast first, retaining the distinction between TEXT and malformed BLOBs.
+    return case((func.typeof(column) == "text", column.cast(LargeBinary)))
+
+
+def _decode_config(snapshot, created_at):
+    if not isinstance(snapshot, bytes) or not isinstance(created_at, bytes):
+        raise ValueError("expected a text configuration and timestamp")
+    spec = TaskSpec.model_validate(json.loads(snapshot.decode("utf-8")))
+    created = datetime.fromisoformat(created_at.decode("utf-8"))
+    if created.utcoffset() is None:
+        raise ValueError("expected timezone-aware datetime")
+    return spec, created
+
+
 def _readable(snapshot, created_at):
     """Exclude damaged rows before LIMIT/OFFSET and SQLAlchemy JSON decoding."""
     try:
-        if not isinstance(snapshot, str) or not isinstance(created_at, str):
-            return False
-        TaskSpec.model_validate_json(snapshot)
-        return datetime.fromisoformat(created_at).utcoffset() is not None
+        _decode_config(snapshot, created_at)
+        return True
     except (ValueError, TypeError, OverflowError, RecursionError):
         return False
 
 
 def _config_page(conn, query, spec, limit, offset):
     conn.connection.driver_connection.create_function("readable_config", 2, _readable)
-    query = query.where(func.readable_config(spec, spec.table.c.created_at))
+    query = query.where(
+        func.readable_config(_config_bytes(spec), _config_bytes(spec.table.c.created_at))
+    )
     return _page(conn, query, limit, offset)
 
 
+_RUN_CONFIG = select(
+    runs.c.id, _config_bytes(runs.c.snapshot), _config_bytes(runs.c.created_at)
+)
+
+
 def _enqueue(conn, task, now, trigger, spec):
-    old = (
-        conn.execute(
-            select(runs).where(runs.c.task_id == task["id"], runs.c.status.in_(ACTIVE))
-        )
-        .mappings()
-        .first()
-    )
+    old = conn.execute(
+        _RUN_CONFIG.where(runs.c.task_id == task["id"], runs.c.status.in_(ACTIVE))
+    ).first()
     if old:
-        return dict(old)
+        key, snapshot, created_at = old
+        _decode_config(snapshot, created_at)
+        return _get(conn, runs, key)
     if spec.expired(now):
         raise Conflict("all departures have expired")
     start, end = spec.dates(now)
@@ -653,20 +673,17 @@ class Store(Observations):
             if conn.scalar(select(runs.c.id).where(runs.c.status == "running")):
                 return None
             while True:
-                key = conn.scalar(
-                    select(runs.c.id)
-                    .where(runs.c.status == "queued")
+                row = conn.execute(
+                    _RUN_CONFIG.where(runs.c.status == "queued")
                     .order_by(runs.c.created_at, runs.c.id)
                     .limit(1)
-                )
-                if key is None:
+                ).first()
+                if row is None:
                     return None
+                key, snapshot, created_at = row
                 try:
-                    run = _get(conn, runs, key)
-                    spec = TaskSpec.model_validate(run["snapshot"])
-                    start, end = spec.run_dates(
-                        datetime.fromisoformat(run["created_at"]), now
-                    )
+                    spec, created = _decode_config(snapshot, created_at)
+                    start, end = spec.run_dates(created, now)
                 except (ValueError, TypeError, RecursionError, OverflowError):
                     conn.execute(
                         runs.update()

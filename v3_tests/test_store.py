@@ -465,6 +465,73 @@ def test_invalid_snapshot_never_hides_valid_tasks_and_runs(store, value):
     assert store.list_tasks(limit=1, offset=1)[0]["id"] == healthy
 
 
+@pytest.mark.parametrize("column", ["snapshot", "created_at"])
+def test_invalid_utf8_queue_head_cannot_starve_next_task(store, column):
+    damaged = store.create_task(SPEC, NOW)["id"]
+    rid = store.enqueue(damaged, NOW)["id"]
+    healthy = store.create_task(SPEC, LATER)["id"]
+    with store.write() as conn:
+        # SQLite accepts non-UTF-8 TEXT. A leading '/' sorts before ISO dates.
+        conn.exec_driver_sql(
+            f"UPDATE runs SET {column}=CAST(x'2FFF' AS TEXT) WHERE id=?", (rid,)
+        )
+
+    # Worker scheduling examines active runs before calling claim.
+    store.enqueue_due(LATER)
+    assert store.claim(LATER)["task_id"] == healthy
+    with store.engine.connect() as conn:
+        # Read only the status columns to avoid decoding the damaged value.
+        row = conn.exec_driver_sql(
+            "SELECT status, error, finished_at FROM runs WHERE id=?", (rid,)
+        ).one()
+    assert tuple(row) == ("config_error", "config", utc(LATER))
+
+
+@pytest.mark.parametrize("damage_time", [False, True])
+def test_invalid_utf8_filtered_before_page_boundaries(store, damage_time):
+    damaged = store.create_task(SPEC, NOW)["id"]
+    first = store.create_task(SPEC, NOW + timedelta(minutes=1))["id"]
+    second = store.create_task(SPEC, NOW + timedelta(minutes=2))["id"]
+    store.enqueue(first, NOW)
+    store.enqueue(second, NOW + timedelta(minutes=1))
+    store.enqueue(damaged, LATER)
+    with store.write() as conn:
+        # Tasks sort ascending, runs descending. Put the damaged row first in both.
+        task_field = "created_at" if damage_time else "spec"
+        run_field = "created_at" if damage_time else "snapshot"
+        conn.exec_driver_sql(
+            f"UPDATE monitor_tasks SET {task_field}=CAST(x'2FFF' AS TEXT) WHERE id=?",
+            (damaged,),
+        )
+        conn.exec_driver_sql(
+            f"UPDATE runs SET {run_field}=CAST(x'FF' AS TEXT) WHERE task_id=?",
+            (damaged,),
+        )
+    for offset, (task_id, run_task_id) in enumerate([(first, second), (second, first)]):
+        (task,) = store.list_tasks(limit=1, offset=offset, include_latest=True)
+        assert task["id"] == task_id
+        (run,) = store.list_runs(limit=1, offset=offset)
+        assert run["task_id"] == run_task_id
+    assert store.list_runs(damaged) == []
+
+
+def test_storage_failure_does_not_quarantine_valid_run(store):
+    rid = store.enqueue(store.create_task(SPEC, NOW)["id"], NOW)["id"]
+    with store.write() as conn:
+        conn.exec_driver_sql("ALTER TABLE runs RENAME COLUMN snapshot TO missing")
+    with pytest.raises(OperationalError):
+        store.claim(LATER)
+    with pytest.raises(OperationalError):
+        store.list_runs()
+    with store.engine.connect() as conn:
+        assert (
+            conn.exec_driver_sql(
+                "SELECT status FROM runs WHERE id=?", (rid,)
+            ).scalar_one()
+            == "queued"
+        )
+
+
 def test_invalid_queued_time_isolated(store):
     key = store.create_task(SPEC, NOW)["id"]
     rid = store.enqueue(key, NOW)["id"]
