@@ -36,6 +36,8 @@ jobs:
             requirements-dev.txt
             requirements.lock.txt
             requirements-dev.lock.txt
+      - name: Verify Python interpreter against the matrix
+        run: python scripts/check_versions.py --python "${{ matrix.python-version }}"
       # Pre-install static checks (before any pip install): roots coverage,
       # strict lock format and '# via' reachability only -- static mode
       # cannot see transitive entries missing from the lock, so this is
@@ -136,6 +138,8 @@ jobs:
         with:
           node-version-file: frontend/.node-version
           package-manager-cache: false
+      - name: Verify monitor interpreters and pinned build inputs
+        run: python scripts/check_versions.py --python "${{ matrix.python-version }}" --node
       - name: Check API contract and build UI
         run: |
           git ls-files --error-unmatch -- docs/openapi.json frontend/src/schema.d.ts

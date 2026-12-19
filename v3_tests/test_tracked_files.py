@@ -4,6 +4,7 @@ from scripts.check_tracked_files import private_path
 def test_private_checkout_paths():
     for path in (
         "credentials.py",
+        "backend/Secrets.py",
         "Config.JSON",
         "Config.json.example~",
         "backup/Credentials.YAML",
@@ -134,3 +135,19 @@ def test_offline_migration_check(tmp_path, capsys):
     path.chmod(0o644)
     with pytest.raises(SystemExit):
         check(tmp_path)
+
+
+
+def test_context_cannot_include_local_only_module(tmp_path, monkeypatch):
+    import subprocess
+
+    from scripts.check_tracked_files import main
+
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], check=True)
+    (tmp_path / ".dockerignore").write_text("**\n!local.py\n")
+    (tmp_path / "local.py").touch()
+    subprocess.run(["git", "add", ".dockerignore"], check=True)
+    assert main() == 1
+    subprocess.run(["git", "add", "local.py"], check=True)
+    assert main() == 0
