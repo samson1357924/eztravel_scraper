@@ -2,19 +2,39 @@
 
 [回首頁](README.md) · [發行指南](docs/release.md) · [貢獻指南](CONTRIBUTING.md)
 
-舊版開發紀錄中的議題及 PR 編號屬於原專案。
-
 ## 📝 Changelog
 
 ### [Unreleased]
 
-- **背景服務與共享額度（#11）**。管理介面顯示 Worker 實際設定、工作進度、佇列與全站明細預估用量。連續部分完成告警預設關閉。升級前請停機備份，並依[維護指南](docs/maintenance.md)遷移至 0008。
-- **資料保留與復原（#12）**。管理命令新增容量統計、清理預覽及備份後清理選項。請先閱讀[離線復原演練](docs/recovery.md)及[多航線基準](docs/maintenance-benchmark.md)。
-- **建置與發行（#13）**。CI 核對 Python 矩陣、Node.js 版本和 TypeScript 編譯器。Docker 建置會檢查映像內的直譯器。發行前請核對[標籤、CI 與回滾紀錄](docs/release.md)。
+以下整理本儲存庫自 `v1.0.0` 以來的變更。升級前請先閱讀[升級與回滾指南](docs/upgrade-from-v1.md)。
 
-#### 2026-12-16
+#### 升級前必讀
+
+- **資料庫**從 `0005` 遷移至 `0008`。先停止排程、CLI、Web 和 Worker，備份整個私有資料目錄，在副本演練還原與升級。同步更新 Web 和 Worker，保留最新請求帳本和冷卻狀態。舊版未綁定收件設定的投遞不會自動補送，請核對[收件設定](docs/alerts.md#收件設定變更)。
+- **自訂 API 客戶端**請先暫停用舊版編輯任務。寫回時漏送 `alert_ttl_minutes` 會把提醒有效期重設為 1440 分鐘。請核對 [OpenAPI](docs/openapi.json) 並完成[改名測試](docs/upgrade-from-v1.md#自訂-api-用戶端)。超過 JavaScript 安全整數範圍的票價改以十進位字串傳回，單位仍為新台幣百分之一元。損壞的事件或投遞紀錄可能有 `null` 欄位。出發日已全數過期的任務在沒有進行中或排隊工作的情況下，手動入隊會收到 HTTP 409。
+
+#### 監控與提醒
+
+- **查價與歷史**。明細任務跨輪接續未查完的日期和來源。離線日曆匯入可先預覽並檢查缺漏日期。日曆與歷史圖採用一致的比價條件，排程會略過已過期的任務，編輯時可預覽下次執行時間。（PR #16–#19）
+- **通知**。Worker 在送出前重新核對時效。仍有效且收件設定相符的投遞耗盡重試後，可手動補送一次。個別損壞的投遞會被隔離，部分完成和失敗告警的冷卻檔分別驗證。系統時鐘恢復後會在下次輪詢重試提醒評估。（PR #15、#20、#25）
+- **工作台**。新增 Worker 進度、通知積壓與全站查價額度，連續部分失敗告警預設關閉。登出時會處理失效的 CSRF 權杖。輪詢短暫失敗時保留編輯草稿，舊儲存請求完成後不會關閉新表單。（PR #21、#28、#38）
+- **單航線 CLI**。查價前確認請求已記入帳本，排程器指定設定版本時仍有預設逾時。跨午夜送出前逐批排除已過期票價，並更嚴格核對查價與 Telegram 回應。（PR #26、#27、#39）
+
+#### 維護與部署
+
+- **資料維護**。可查詢容量、預覽清理範圍，並在驗證備份後清理符合條件的執行紀錄。排隊快照損壞時該輪標記為 `config_error`，Worker 可接續下一筆工作。（PR #22、#40）
+- **建置與發行**。容器改用 Python 3.15，前端使用 Node.js 26 與 TypeScript 7，更新 SQLAlchemy 2.1 和相依鎖檔。CI 核對版本和提交。新增[手動容器流程](docs/release.md)，分別驗證 Linux amd64、arm64，產生 SBOM 並掃描映像，預設不推送。（PR #14、#23、#24、#41）
+- **文件**。[首頁](README.md)保留入門步驟，進階 CLI、通知、維護及開發說明移至主題文件。（PR #42）
+
+CLI 測試共 2167 個（test_scraper 425 + test_request_ledger 117 + test_run_schedule 241 + test_state_util 52 + test_price_rules 203 等）。
+
+## 原專案開發紀錄（Changelog）
+
+以下日期、版本與議題編號沿用原專案的開發紀錄，與本儲存庫的發行版本分開。實際操作請以[目前文件](README.md)為準。
+
+### 2026-12-16
 - **通知結果詳細化與標頭加固（#10 前置切片）**：新增 `scraper.send_notification_text_detailed` 完整 `NotificationResult` API，bool 相容包裝回傳 `.any_sent`；Email own 欄位單次快照並由快照派生送出值，header 拒絕 C0/C1/DEL 控制字元；`FROM_CITY`／`TO_CITY` 型別或格式錯誤改為 exit 1、零查詢。
-- **每日滾動請求預算（#6／D3）**：跨輪累計的自然日（`time.localtime` 本地日期，手動與排程須同 `TZ`）實際嘗試上限 800 次（常數 `DAILY_REQUEST_BUDGET=800`）；開輪預檢「已用 + 計劃 > 800」整輪 rc7 拒絕、零查詢，且每次查詢前鎖內呼叫 `record_attempt(..., budget=DAILY_REQUEST_BUDGET)` 原子閘門記帳——若跨午夜／時鐘變動致 `used + 1 > 800`，`BudgetExhausted` 不寫入不計次並潔淨停輪（保留已取得便宜票、維持 `2/3/4 > 7 > 8` 優先序，mid-round 停止歸因與 `ledger_record_failed` 分開呈現）；順序為鎖 5/6 > 日期錯誤 rc1 > Retry-After 冷卻 rc7 > 帳本讀取／無歷史回撥 fail-closed rc7 > 預算 rc7；帳本 `.request_ledger.json`（與狀態檔同目錄、僅 POSIX 保證 0600，schema `version=1` 含選填 `history` 最近 7 日／讀取至多 16 筆且 `key < date_local`，缺欄位與舊版相容、顯式 `null`／非法值視同損壞）跨日自動重置。帳本缺檔時可初始化，既有帳本損壞、重複鍵、未知版本、超過 64 KiB、非一般檔案或讀取錯誤時保留原檔並停止查詢。時鐘回撥至 `history` 內日期沿用並僅更新 `history[today]`（`date_local`/`used` 單調不倒退），回撥至無可驗證歷史日期則拋 `UnverifiableClockRollbackError` fail-closed（`EZTRAVEL_STOP_REASON=clock_rollback_unverifiable`、不重發額度亦不動帳本，並觸發排程器失敗通知）；無 `fcntl` 平台下 singleton 與 `state_lock` 皆為 no-op；排程器僅對 `daily_budget_exhausted` 與 `partial_failure_alert_delivered` 記 `INFO`、不發失敗通知且不消耗告警冷卻（後者表示爬蟲端已送達部分失敗告警），其餘 5 個 `EZTRAVEL_STOP_REASON` token（`ledger_read_failed`、`ledger_record_failed`、`clock_rollback_unverifiable`、`rate_limit_cooldown`、`rate_limited_stop`）與未帶／無效標記 rc=7 仍發失敗通知（詳見「每日請求預算」段）。 測試共 2167 個（test_scraper 425 + test_request_ledger 117 + test_run_schedule 241 + test_state_util 52 + test_price_rules 203 等）。
+- **每日滾動請求預算（#6／D3）**：跨輪累計的自然日（`time.localtime` 本地日期，手動與排程須同 `TZ`）實際嘗試上限 800 次（常數 `DAILY_REQUEST_BUDGET=800`）；開輪預檢「已用 + 計劃 > 800」整輪 rc7 拒絕、零查詢，且每次查詢前鎖內呼叫 `record_attempt(..., budget=DAILY_REQUEST_BUDGET)` 原子閘門記帳——若跨午夜／時鐘變動致 `used + 1 > 800`，`BudgetExhausted` 不寫入不計次並潔淨停輪（保留已取得便宜票、維持 `2/3/4 > 7 > 8` 優先序，mid-round 停止歸因與 `ledger_record_failed` 分開呈現）；順序為鎖 5/6 > 日期錯誤 rc1 > Retry-After 冷卻 rc7 > 帳本讀取／無歷史回撥 fail-closed rc7 > 預算 rc7；帳本 `.request_ledger.json`（與狀態檔同目錄、僅 POSIX 保證 0600，schema `version=1` 含選填 `history` 最近 7 日／讀取至多 16 筆且 `key < date_local`，缺欄位與舊版相容、顯式 `null`／非法值視同損壞）跨日自動重置。帳本缺檔時可初始化，既有帳本損壞、重複鍵、未知版本、超過 64 KiB、非一般檔案或讀取錯誤時保留原檔並停止查詢。時鐘回撥至 `history` 內日期沿用並僅更新 `history[today]`（`date_local`/`used` 單調不倒退），回撥至無可驗證歷史日期則拋 `UnverifiableClockRollbackError` fail-closed（`EZTRAVEL_STOP_REASON=clock_rollback_unverifiable`、不重發額度亦不動帳本，並觸發排程器失敗通知）；無 `fcntl` 平台下 singleton 與 `state_lock` 皆為 no-op；排程器僅對 `daily_budget_exhausted` 與 `partial_failure_alert_delivered` 記 `INFO`、不發失敗通知且不消耗告警冷卻（後者表示爬蟲端已送達部分失敗告警），其餘 5 個 `EZTRAVEL_STOP_REASON` token（`ledger_read_failed`、`ledger_record_failed`、`clock_rollback_unverifiable`、`rate_limit_cooldown`、`rate_limited_stop`）與未帶／無效標記 rc=7 仍發失敗通知（詳見「每日請求預算」段）。
 - **#3 階段一純規則引擎（尚未接線）**：新增 `price_rules.py`——`WatchRule`／`AlertEvent` frozen dataclasses 與 `evaluate_rule`／`evaluate_rules`／`is_in_cooldown`／`should_rearm` 純函式，支援目標價、歷史新低（同出發日）、相對前次有效價（近 N 天最後有效價基準，非 median）、區間最低等多規則合併；`scraper.py` 主路徑不 import 本模組（現行 `TARGET_PRICE` 門檻與 `notified` 去重不變），歷史由 W7 資料層提供、警報狀態持久化留待後續。
 - **程式化契約與執行鎖（破壞性變更）**：`run_scraper()` 改回 `(found, exit_code)` 元組（呼叫端須解包並依 code 分流，不再只回 found 清單），並經 `_run_scraper_core(..., lock_held=False)` 自行取得執行鎖（取鎖 5/6 優先於日期錯誤 1、1 優先於冷卻 7；日期/範圍驗證回 `([], 1)` 不再拋 `SystemExit`）；取鎖/釋鎖邏輯抽為共用 helper，釋放失敗僅印警告不遮蔽原例外或回傳值。並修復取鎖期間中斷時未移交 fd 清理、symlink 鎖檔防護、日期拒絕測試路徑隔離與部分失敗告警例外對齊等問題。
 - **Python 3.15 CI 支援（Refs #11）**：CI test job 測試矩陣新增 Python 3.15（3.10–3.15），README／SKILL／`requirements-dev.txt` 的版本宣稱同步更新；`tests/test_price_rules.py` 兩處 50000 位尾隨零 Decimal 改以 tuple 建構，避免純 Python `_pydecimal` 的 3.15 建置觸發 4300 位數上限；產品邏輯與 lock 檔案不變。

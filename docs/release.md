@@ -2,6 +2,15 @@
 
 每次發行都要能從標籤找回經過 CI 驗證的提交、建置輸入與回滾版本。以下以 Linux 單機 V3 映像為例。發行前先在可信任的維護者 checkout 核對 Git 遠端與驗證器指定的 `github.com/samson1357924/eztravel_scraper` 一致。不要將 gh 憑證交給外部 PR 的程式碼。
 
+## 從 v1.0.0 發行下一版
+
+- [ ] 核對[變更紀錄](../CHANGELOG.md)與[升級指南](upgrade-from-v1.md)。比較 v1.0.0 和候選提交的 [OpenAPI](openapi.json)，用舊客戶端驗證超出 JavaScript 安全整數的金額字串，以及損壞紀錄可能回傳的 `null`（例如事件 `payload` 和投遞 `channel`）。另測試排程變更時帶舊 `expected_next_run_at` 更新任務，確認回傳 HTTP 409 `schedule_conflict` 且設定未被覆寫。
+- [ ] 用隔離環境中有效期為 30 分鐘的任務測試改名。分別記錄舊客戶端是否拒收 `alert_ttl_minutes`、忽略該欄位後寫回是否變成 1440 分鐘，以及更新後的客戶端能否保留 30 分鐘。每次測試都從原設定開始，以重新讀取的結果為準。
+- [ ] 依上述結果判斷是否破壞對外承諾的 API。若有不相容變更，應升級主版本或先提供相容介面。記錄版本決策及理由後再選標籤。
+- [ ] 所有預定 PR 合併後，用下方驗證器核對最終 `main` 完整 SHA。發行紀錄必須附上該 SHA 的 push CI 連結、run ID、attempt 和全部 11 項結果。依升級指南在接近實際資料量的副本完成 0005 至 0008 遷移和備份還原演練，記錄新舊提交、資料筆數與建立索引所需的停機時間。回滾演練時，核對舊版可能送出的過期、誤寄或重複通知，保持 Worker 停止。若候選提交改變，重新驗收。
+- [ ] 核對標籤後，依下方雙架構流程分別驗收 `linux/amd64` 與 `linux/arm64`。兩者均須通過原生建置、指定成品的 Compose smoke 和漏洞掃描，並各自留存 SBOM 與掃描報告。
+- [ ] PR 檢查、本機測試與 `publish=false` 演練分開記錄。宣告映像已發布前，須核對正式發布那次 run 和 attempt 的兩份成品、GHCR 索引與各平台 digest，並以正式索引 digest 分別拉取兩個平台的映像。公開映像須在沒有登入憑證的乾淨環境驗證，私有映像則使用僅具必要讀取權限的帳號。缺少結果時保留待驗收狀態。
+
 ## 版本與依賴
 
 | 範圍 | 驗證環境 |
@@ -109,4 +118,7 @@ rm "$manifest"
 | 鎖檔檢查、pip 與 npm 稽核、Compose smoke | 待填 |
 | 主機 OS、架構、Docker 與 Compose 版本、實際 Python 和 Node 版本 | 待填 |
 | 基礎映像標籤與 digest、鎖檔雜湊、成品平台與 image ID、發布 digest | 待填 |
+| API 相容性測試、版本決策與理由 | 待填 |
+| Container 演練與正式發布各自的 run 連結、attempt、GHCR 索引 digest | 待填 |
+| amd64 與 arm64 各自的 smoke、SBOM、掃描、平台 digest 與拉取結果 | 待填 |
 | 資料庫版本、遷移與還原演練結果、回滾映像與注意事項 | 待填 |
