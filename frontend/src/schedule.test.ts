@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 import type { Task } from "./api"
-import { expired, parseDate, scheduleLabel, schedulePreview } from "./schedule"
+import { localMinute, observationEstimate, expired, parseDate, scheduleLabel, schedulePreview } from "./schedule"
 import { stamp } from "./format"
 
 const now = new Date("2028-02-29T15:30:00Z")
@@ -65,4 +65,20 @@ it("handles pre-upgrade stale slots, invalid dates, null rolling slots, and unkn
   expect(schedulePreview(rollingPaused.spec, rollingPaused, now)).toContain("即可排程")
 
   expect(schedulePreview({ ...task.spec, timezone: "Mars/Olympus" }, task, now)).toBe("請確認任務時區。")
+})
+
+it("estimates observation days by local departure day with nearest rounding and a seven-day cap", () => {
+  const estimate = (day:string) => observationEstimate(day,"Asia/Taipei",new Date("2031-12-31T16:00Z"))
+  expect(estimate("2032-01-05")).toBe(0)
+  expect(estimate("2032-01-06")).toBe(1)
+  expect(observationEstimate("2032-01-06","Asia/Taipei",new Date("2032-01-01T04:00Z"))).toBe(0)
+  expect(estimate("2032-02-06")).toBe(4)
+  expect(estimate("2032-12-31")).toBe(7)
+  expect(estimate("")).toBeNull()
+})
+
+it("round trips browser-local expiry minutes", () => {
+  const iso = "2032-03-10T18:37:00.000Z"
+  expect(new Date(localMinute(iso)).toISOString()).toBe(iso)
+  expect(localMinute(null)).toBe("")
 })

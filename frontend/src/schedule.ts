@@ -59,3 +59,31 @@ export function schedulePreview(spec: Schedule, task?: Task, now = new Date()) {
   const rule = changed ? `儲存後 ${spec.interval_minutes} 分鐘，約` : "保留原排程"
   return `${rule} ${stamp(due.toISOString(), true)}（瀏覽器時間）。`
 }
+
+// The editor accepts browser-local minutes. The API always receives an instant.
+export function localMinute(iso?: string | null) {
+  const at = parseDate(iso)
+  if (!at) return ""
+  return new Date(at.getTime() - at.getTimezoneOffset()*60000).toISOString().slice(0,16)
+}
+
+export function observationEstimate(start: string, timezone: string, created: Date) {
+  const today = taskToday(timezone,created)
+  if (!today || !start) return null
+  // Resolve midnight in the task zone, including offsets across DST changes.
+  const formatter = new Intl.DateTimeFormat("sv-SE", {
+    timeZone:timezone, dateStyle:"short", timeStyle:"medium", hourCycle:"h23",
+  })
+  const target = Date.parse(start)
+  if (!Number.isFinite(target)) return null
+  let midnight = target
+  for (let i=0; i<3; i++) {
+    const local = formatter.format(midnight).replace(" ","T")
+    const delta = target - Date.parse(local + "Z")
+    if (!Number.isFinite(delta)) return null
+    if (!delta) break
+    midnight += delta
+  }
+  const days = (midnight - created.getTime()) / 86400000
+  return Number.isFinite(days) ? Math.max(0,Math.min(7,Math.round(days/10))) : null
+}

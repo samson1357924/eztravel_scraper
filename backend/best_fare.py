@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from .contracts import TaskSpec
 from .history import RUN_SEQUENCE, stable_observation
+from .observation_window import allows
 from .observations import UnreadableIntent
 from .schema import notification_events, price_observations as prices, runs
 
@@ -68,7 +69,8 @@ def evaluate(store, run, spec, now, channels):
         return []
     low = None
     winner = None
-    for row in samples(store, run["task_id"], spec):
+    rows = list(samples(store, run["task_id"], spec))
+    for row in rows:
         if row["run_id"] == run["id"]:
             winner = row
         elif winner is not None:
@@ -77,6 +79,7 @@ def evaluate(store, run, spec, now, channels):
             low = row["price_minor"]
     if (
         winner is None
+        or not allows(store, run["task_id"], spec, rows, run["id"], now)
         or (low is not None and winner["price_minor"] >= low)
         or not spec.alert_fresh(winner, now)
         or not spec.alert_fresh(dict(winner, observed_at=winner["oldest_at"]), now)
@@ -102,20 +105,12 @@ def evaluate(store, run, spec, now, channels):
     return [event]
 
 
-def coverage_fresh(store, run_id, spec, now):
-    """Retries must also expire when the oldest source quote expires."""
-    p = prices.c
-    query = (
-        select(p.source, p.observed_at, p.departure_date)
-        .join(runs, p.run_id == runs.c.id)
-        .where(
-            p.run_id == run_id,
-            runs.c.status == "succeeded",
-            stable_observation(),
-        )
-    )
-    with store.engine.connect() as conn:
-        rows = conn.execute(query).mappings().all()
-    return {r["source"] for r in rows} == set(spec.sources) and all(
-        spec.alert_fresh(r, now) for r in rows
-    )
+def coverage_fresh(store, task_id, run_id, spec, now):
+    """Recheck the observation window and the oldest source before each send."""
+    rows = list(samples(store, task_id, spec))
+    for row in rows:
+        if row["run_id"] == run_id:
+            return spec.alert_fresh(
+                dict(row, observed_at=row["oldest_at"]), now
+            ) and allows(store, task_id, spec, rows, run_id, now)
+    return False

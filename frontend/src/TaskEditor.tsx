@@ -1,10 +1,10 @@
 import { type FormEvent, useState } from "react"
-import { useMutation, useQueryClient } from "@tanstack/react-query"
+import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { api, ApiError, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { parseFareLink } from "./fare-import"
 import { rules } from "./format"
-import { expired, schedulePreview } from "./schedule"
+import { localMinute, observationEstimate, expired, schedulePreview } from "./schedule"
 import { Modal, Feedback } from "./ui"
 import { useHealth } from "./useHealth"
 
@@ -114,6 +114,10 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
   const [from, setFrom] = useState(spec?.origin ?? "")
   const [to, setTo] = useState(spec?.destination ?? "")
   const [best, setBest] = useState(spec?.best_fare ?? false)
+  const [observe, setObserve] = useState(spec?.observe ?? false)
+  const [until, setUntil] = useState(localMinute(spec?.observe_until))
+  const [pair, setPair] = useState(spec?.pair_with ?? "")
+  const [created] = useState(() => task ? new Date(task.created_at) : new Date())
   const [remove, setRemove] = useState(false)
   const [message, setMessage] = useState("")
   const [calendar, setCalendar] = useState(spec?.mode !== "detail")
@@ -126,6 +130,17 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
   const [timezone, setTimezone] = useState(spec?.timezone ?? "Asia/Taipei")
   const [enabled, setEnabled] = useState(spec?.enabled ?? true)
   const [interval, setIntervalMinutes] = useState(spec?.interval_minutes ?? 60)
+  const estimate = observationEstimate(start, timezone.trim(), created)
+  const options = useInfiniteQuery({
+    queryKey:["tasks","outbound"], enabled:best,
+    initialPageParam:0, queryFn:({pageParam}) => api.tasks(pageParam),
+    getNextPageParam:(last, pages) => last.length === 50 ? pages.length * 50 : undefined,
+  })
+  const outbound = options.data?.pages.flat().filter(({id,spec:o}) =>
+    id !== task?.id && o.best_fare && o.direct_only === directOnly && !o.pair_with &&
+    o.origin === to.trim().toUpperCase() && o.destination === from.trim().toUpperCase() &&
+    o.timezone === timezone.trim() && o.start_date && o.start_date <= start
+  ) ?? []
   const { current: health } = useHealth()
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
@@ -167,6 +182,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
   function applyLink() {
     if (!parsed) return
     const {origin, destination, day, direct} = parsed
+    setPair("")
     setFrom(origin)
     setTo(destination)
     setName(origin + " → " + destination + " " + day)
@@ -199,7 +215,15 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
       return setMessage("請輸入有效時區，例如 Asia/Taipei。")
     }
     setMessage("")
+    let expiry = null
+    if (best && observe && until) {
+      const date = new Date(until)
+      if (!Number.isFinite(date.getTime()) || localMinute(date.toISOString()) !== until || date.getFullYear() > 9999)
+        return setMessage("請確認觀察到期時間。")
+      expiry = until === localMinute(spec?.observe_until) ? spec?.observe_until : date.toISOString()
+    }
     save.mutate({
+      observe:best && observe, observe_until:expiry ?? null, pair_with:best && pair || null,
       name: field("name"), origin, destination, timezone: field("timezone"),
       mode: calendar ? "calendar" : "detail", sources: calendar ? ["EzTravel"] : sources,
       start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
@@ -279,6 +303,30 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
             <DetailEstimate pairs={length * sources.length} interval={interval} health={health}/>}
         </div>
       </div>
+      {best && <fieldset className="fields">
+        <legend>票價觀察與配對</legend>
+        <label className="col-span-full"><input type="checkbox" checked={observe} onChange={e => setObserve(e.target.checked)}/>啟用一次性觀察期</label>
+        {observe && <>
+          <label className="col-span-full">觀察到期時間（瀏覽器時間，留白自動計算）
+            <input type="datetime-local" value={until} onChange={e => setUntil(e.target.value)}/>
+          </label>
+          <div className="col-span-full muted">
+            {!until && <p>從建立任務至起飛的天數取 10% 四捨五入，最多 7 天，0 天即正常提醒。
+              {estimate !== null && "按出發日期粗估 " + estimate + " 天，取得班表後依首筆起飛時間校正。"}</p>}
+            <p>期間暫停一般提醒。累積至少 8 筆有效樣本後，僅在創新低且比先前中位數低至少 20% 時通知。期滿由 Telegram 傳送票價分布與樣本數。</p>
+          </div>
+        </>}
+        <label className="col-span-full">配對去程任務
+          <select value={pair} onChange={e => setPair(e.target.value)}>
+            <option value="">不配對</option>
+            {pair && !outbound.some(o => o.id === pair) && <option value={pair}>目前配對（尚未載入或條件不符）</option>}
+            {outbound.map(({id,spec:o}) => <option key={id} value={id}>{o.name} · {o.start_date}{!o.enabled && "（已停用）"}</option>)}
+          </select>
+        </label>
+        {options.hasNextPage && <button type="button" disabled={options.isFetching} onClick={() => void options.fetchNextPage()}>載入更多去程</button>}
+        <Feedback pending={options.isPending} error={options.error}/>
+        <p className="muted col-span-full">在回程選擇反向、同時區、相同直飛條件的去程。兩段均啟用且觀察期結束後，每日 20:00（任務時區）由 Telegram 彙整。</p>
+      </fieldset>}
       <details className="conditions" onInvalidCapture={event => { event.currentTarget.open = true }}>
         <summary>通知條件 <span className="muted">{spec ? "目前 · " + rules(spec) : best ? "首次與歷史新低" : "選填"}</span></summary>
         <Rules spec={spec} best={best}/>

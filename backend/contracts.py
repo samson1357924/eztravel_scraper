@@ -5,7 +5,7 @@ import re
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def iso_date(value):
@@ -44,6 +44,9 @@ class TaskSpec(BaseModel):
     origin: str = Field(pattern=r"^[A-Z]{3,4}$")
     destination: str = Field(pattern=r"^[A-Z]{3,4}$")
     best_fare: bool = Field(default=False, strict=True)
+    observe: bool = Field(default=False, strict=True)
+    observe_until: AwareDatetime | None = None
+    pair_with: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     direct_only: bool = Field(default=False, strict=True)
     enabled: bool = Field(default=True, strict=True)
     mode: Literal["detail", "calendar"] = "detail"
@@ -115,6 +118,10 @@ class TaskSpec(BaseModel):
             and (self.end_date - self.start_date).days + 1 > limit
         ):
             raise ValueError("date range exceeds mode limit")
+        if self.observe_until is not None and not self.observe:
+            raise ValueError("observation deadline requires observation mode")
+        if (self.observe or self.pair_with is not None) and not self.best_fare:
+            raise ValueError("observation and pairing require best fare")
         if self.best_fare:
             if (
                 self.mode != "detail"

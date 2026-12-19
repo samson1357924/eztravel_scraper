@@ -1611,10 +1611,39 @@
             "title": "Notify First",
             "type": "boolean"
           },
+          "observe": {
+            "default": false,
+            "title": "Observe",
+            "type": "boolean"
+          },
+          "observe_until": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observe Until"
+          },
           "origin": {
             "pattern": "^[A-Z]{3,4}$",
             "title": "Origin",
             "type": "string"
+          },
+          "pair_with": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pair With"
           },
           "range_lowest": {
             "default": false,
@@ -1711,6 +1740,9 @@
           "origin",
           "destination",
           "best_fare",
+          "observe",
+          "observe_until",
+          "pair_with",
           "direct_only",
           "enabled",
           "mode",
@@ -1833,10 +1865,39 @@
             "title": "Notify First",
             "type": "boolean"
           },
+          "observe": {
+            "default": false,
+            "title": "Observe",
+            "type": "boolean"
+          },
+          "observe_until": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observe Until"
+          },
           "origin": {
             "pattern": "^[A-Z]{3,4}$",
             "title": "Origin",
             "type": "string"
+          },
+          "pair_with": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pair With"
           },
           "range_lowest": {
             "default": false,
