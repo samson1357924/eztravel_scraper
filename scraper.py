@@ -1387,6 +1387,12 @@ def _direct_status(routing, origin, destination, departure_day):
         if 'goTime' in obj:
             if not isinstance(obj['goTime'], str) or obj['goTime'][:10] != departure_day:
                 return None
+        # The fallback format can carry a local departure date even without
+        # departureDate. Do not shift it to UTC or constrain overnight arrivals.
+        departure = obj.get('departureTime')
+        if (isinstance(departure, str) and re.match(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', departure)
+                and departure[:10] != departure_day):
+            return None
         for key in ('transitType', 'transferStayMinutes'):
             if key in obj:
                 if type(obj[key]) is not int or obj[key] < 0:

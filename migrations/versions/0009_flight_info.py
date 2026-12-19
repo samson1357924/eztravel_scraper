@@ -13,6 +13,10 @@ def upgrade():
 
 def downgrade():
     bind = op.get_bind()
+    if bind.execute(
+        sa.text("SELECT 1 FROM price_observations WHERE flight IS NOT NULL LIMIT 1")
+    ).first():
+        raise RuntimeError("cannot downgrade without losing flight information")
     fields = (("monitor_tasks", "spec"), ("runs", "snapshot"))
     # Older clients reject even default-valued extra keys. Check both tables
     # before rewriting anything so active options can never be lost.
