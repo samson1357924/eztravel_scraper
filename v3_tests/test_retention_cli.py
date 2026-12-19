@@ -74,6 +74,45 @@ def test_preview_and_verified_prune(tmp_path, capsys):
         main(args + ["--backup", str(path)])
     assert command("status", path)["rows"] == initial["rows"]
 
+    with store.write() as conn:
+        for rid, bad in ((ids[3], "bad"), (ids[4], 1.5)):
+            conn.exec_driver_sql(
+                "UPDATE runs SET completed=?, planned=? WHERE id=?", (bad, bad, rid)
+            )
+    assert command(*args, "--dry-run")["runs"] == 1
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE runs SET completed=1, planned=1 WHERE id IN (?,?)", (ids[3], ids[4])
+        )
+
+    # The fourth and fifth runs would otherwise be pruned. Local times
+    # can refer to instants after the UTC cutoff. Keep the newest run unchanged.
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE runs SET created_at=? WHERE id=?",
+            ("2020-01-01T03:00:00-08:00", ids[3]),
+        )
+        conn.exec_driver_sql("UPDATE runs SET finished_at='!bad' WHERE id=?", (ids[4],))
+    assert command(*args[:-1], "2020-01-01T08:00:00Z", "--dry-run")["runs"] == 1
+    with store.write() as conn:
+        for hour in (3, 4):
+            stamp = (NOW + timedelta(hours=hour)).isoformat()
+            conn.exec_driver_sql(
+                "UPDATE runs SET created_at=?, finished_at=? WHERE id=?",
+                (stamp, stamp, ids[hour]),
+            )
+        conn.exec_driver_sql(
+            "CREATE TABLE notes(run TEXT REFERENCES RUNS(id) ON DELETE CASCADE)"
+        )
+        conn.exec_driver_sql("INSERT INTO notes VALUES (?)", (ids[3],))
+    for flags in (["--dry-run"], ["--backup", str(tmp_path / "blocked")]):
+        with pytest.raises(ValueError, match="dependent table.*notes"):
+            main(args + flags)
+    assert command("status", path)["rows"] == initial["rows"]
+    with store.write() as conn:
+        assert conn.exec_driver_sql("SELECT run FROM notes").scalar_one() == ids[3]
+        conn.exec_driver_sql("DROP TABLE notes")
+        conn.exec_driver_sql("CREATE TABLE local_notes(note TEXT)")
     snapshot = tmp_path / "snapshot"
     result = command(*args, "--backup", snapshot)
     assert result == {**preview, "dry_run": False}
@@ -105,3 +144,11 @@ def test_guard_invalid_cutoff_before_backup(tmp_path):
             ]
         )
     assert not backup.exists()
+
+
+def test_status_requires_migration(tmp_path, capsys):
+    path = tmp_path / "old"
+    migrate(path, "0007")
+    with pytest.raises(SystemExit):
+        main(["status", str(path)])
+    assert "migrate first" in capsys.readouterr().err

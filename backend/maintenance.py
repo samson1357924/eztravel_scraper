@@ -76,23 +76,29 @@ class BackupPublishedDurabilityUnknown(OSError):
 
 
 _BACKUP_STALL_SECONDS = 5.0
+_BACKUP_MAX_RESTARTS = 3
 
 
 def _copy_pages(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
     """Abort persistent lock retries and endless restarts without bounding DB size."""
-    best_remaining = None
+    previous_remaining = None
+    restarts = 0
     last_progress = time.monotonic()
 
     def progress(status, remaining, total):
-        nonlocal best_remaining, last_progress
+        nonlocal previous_remaining, restarts, last_progress
         now = time.monotonic()
         # BUSY/LOCKED reports may have zero remaining despite no pages copied.
-        if status == sqlite3.SQLITE_OK and (
-            best_remaining is None or remaining < best_remaining
-        ):
-            best_remaining = remaining
-            last_progress = now
-        elif status in (sqlite3.SQLITE_OK, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+        if status == sqlite3.SQLITE_OK:
+            if previous_remaining is None or remaining < previous_remaining:
+                last_progress = now
+            elif remaining > previous_remaining:
+                restarts += 1
+                if restarts > _BACKUP_MAX_RESTARTS:
+                    raise TimeoutError("backup stalled; too many restarts")
+                last_progress = now
+            previous_remaining = remaining
+        if status in (sqlite3.SQLITE_OK, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
             if now - last_progress >= _BACKUP_STALL_SECONDS:
                 raise TimeoutError("backup stalled; check database locks and writers")
 
@@ -107,10 +113,13 @@ def backup_database(source: Path, destination: Path) -> None:
     if not source.is_file():
         raise FileNotFoundError(source)
     parent = destination.parent.stat()
-    if parent.st_mode & 0o077 or (
-        os.name == "posix" and parent.st_uid != os.getuid()
-    ):
+    if parent.st_mode & 0o077 or (os.name == "posix" and parent.st_uid != os.getuid()):
         raise PermissionError("destination directory must be private (0700)")
+    resolved_destination = destination.parent.resolve() / destination.name
+    if resolved_destination in {
+        Path(str(source) + suffix) for suffix in ("", "-wal", "-shm", "-journal")
+    }:
+        raise FileExistsError(resolved_destination)
     _check_destination(destination)
     with TemporaryDirectory(dir=destination.parent, prefix=".backup-") as staging:
         snapshot = Path(staging) / "snapshot"
@@ -258,9 +267,47 @@ def _cutoff(before):
     return utc(min(before.astimezone(UTC), datetime.now(UTC) - timedelta(days=7)))
 
 
-def _expired_observations(cutoff):
+def _check_retention_schema(conn):
+    # SQLite changes() omits side effects of triggers and cascading foreign keys.
+    # Refuse schemas where a preview cannot account for all writes.
+    trigger = conn.exec_driver_sql(
+        "SELECT name FROM sqlite_master WHERE type='trigger' "
+        "AND lower(tbl_name) IN ('runs','price_observations') LIMIT 1"
+    ).first()
+    if trigger:
+        raise ValueError(f"unexpected retention trigger: {trigger[0]}")
+    dependent = conn.exec_driver_sql(
+        "SELECT t.name FROM sqlite_master AS t, pragma_foreign_key_list(t.name) AS fk "
+        "WHERE t.type='table' AND lower(fk.[table]) IN ('runs','price_observations') "
+        "AND fk.on_delete NOT IN ('NO ACTION','RESTRICT') LIMIT 1"
+    ).first()
+    if dependent:
+        raise ValueError(f"dependent table prevents retention: {dependent[0]}")
+
+
+def _uncertain_tasks(conn):
+    from backend.observations import decode_event, event_query
+
+    # An alert can still affect rearming when its redundant task id or
+    # payload is damaged. Keep history for both possible owners in that case.
+    protected = set()
+    for raw in conn.execute(event_query()).mappings():
+        event, _ = decode_event(raw)
+        if event["payload"] is None:
+            protected.update((raw["stored_task_id"], raw["run_task_id"]))
+    protected.discard(None)
+    return protected
+
+
+def _utc_stamp(column):
+    from sqlalchemy import LargeBinary, func
+
+    return func.normalized_due(column.cast(LargeBinary))
+
+
+def _expired_observations(cutoff, uncertain):
     """Keep calendar results and the observations needed by future alerts."""
-    from sqlalchemy import case, func, literal_column, select
+    from sqlalchemy import LargeBinary, case, func, literal_column, select
 
     from backend.history import RUN_SEQUENCE, stable_observation
     from backend.schema import (
@@ -289,6 +336,9 @@ def _expired_observations(cutoff):
         .join(pending_evaluations, pending_evaluations.c.run_id == r.id)
         .union(select(r.task_id).where(r.status.in_(("queued", "running"))))
     )
+    eligible = p.task_id.not_in(pending_tasks)
+    if uncertain:
+        eligible &= p.task_id.cast(LargeBinary).not_in(uncertain)
     candidates = (
         select(
             p.id,
@@ -299,15 +349,17 @@ def _expired_observations(cutoff):
             .label("latest"),
         )
         .select_from(joined)
-        .where(p.task_id.not_in(pending_tasks))
+        .where(eligible)
         .cte()
     )
+    # SQLite JSON extraction raises on malformed input, even in a subquery.
+    payload = case((func.json_valid(e.payload), e.payload))
     last_alert = (
-        select(e.payload["observed_at"].as_string())
+        select(payload["observed_at"].as_string())
         .where(
             e.task_id == p.task_id,
             e.rule != "summary",
-            *(e.payload[name].as_string() == p[name] for name in dimensions),
+            *(payload[name].as_string() == p[name] for name in dimensions),
         )
         .order_by(literal_column("notification_events.rowid").desc())
         .limit(1)
@@ -332,7 +384,7 @@ def _expired_observations(cutoff):
             (p.observed_at > last_alert).label("after_alert"),
         )
         .select_from(joined)
-        .where(stable_observation(), p.task_id.not_in(pending_tasks))
+        .where(stable_observation(), eligible)
         .cte()
     )
     v = valid.c
@@ -365,7 +417,7 @@ def _expired_observations(cutoff):
     ).cte()
     c = candidates.c
     return select(c.id).where(
-        c.observed_at < cutoff,
+        _utc_stamp(c.observed_at) < cutoff,
         c.latest > 1,
         # Damaged event history uses the linked run's observations as evidence.
         c.run_id.not_in(select(e.run_id)),
@@ -393,8 +445,8 @@ def _expired_runs(cutoff, expired=None):
             r.id,
             r.task_id,
             r.status,
-            r.created_at,
-            r.finished_at,
+            _utc_stamp(r.created_at).label("created_at"),
+            _utc_stamp(r.finished_at).label("finished_at"),
             r.completed,
             r.planned,
             # Preserve worker warning streaks and current-version coverage even
@@ -410,6 +462,12 @@ def _expired_runs(cutoff, expired=None):
             func.row_number()
             .over(partition_by=(*version, r.status), order_by=RUN_ORDER)
             .label("latest_by_status"),
+            func.rank()
+            .over(
+                partition_by=(*version, r.status),
+                order_by=_utc_stamp(r.created_at).desc(),
+            )
+            .label("latest_utc"),
         )
         .where(r.status.not_in(("queued", "running")))
         .subquery()
@@ -423,18 +481,23 @@ def _expired_runs(cutoff, expired=None):
     surviving = select(p.run_id)
     if expired is not None:
         surviving = surviving.where(p.id.not_in(expired))
-    last_success = select(func.max(r.finished_at)).where(r.status.in_(successful))
+    last_success = select(func.max(_utc_stamp(r.finished_at))).where(
+        r.status.in_(successful)
+    )
     return select(c.id).where(
         c.status.in_(successful),
         c.created_at < cutoff,
         c.finished_at < cutoff,
         c.finished_at < last_success.scalar_subquery(),
+        func.typeof(c.completed) == "integer",
+        func.typeof(c.planned) == "integer",
         c.completed == c.planned,
         c.planned > 0,
         c.recent > 100,
         c.latest > 1,
         c.task_id.not_in(pending),
         c.latest_by_status > 1,
+        c.latest_utc > 1,
         c.id.not_in(select(notification_events.c.run_id)),
         c.id.not_in(surviving),
     )
@@ -445,7 +508,8 @@ def _retention(conn, cutoff, runs_cutoff=None, *, dry_run=False):
 
     from backend.schema import price_observations, runs
 
-    expired = _expired_observations(cutoff)
+    _check_retention_schema(conn)
+    expired = _expired_observations(cutoff, _uncertain_tasks(conn))
 
     def prune(table, ids):
         if dry_run:
@@ -560,6 +624,10 @@ def main(argv=None):
         parser.error("database does not exist")
     store = Database(args.database)
     try:
+        if args.command in ("status", "retain") and not store.schema_ready():
+            parser.error(
+                "status and retain require the current schema; back up and migrate first"
+            )
         if args.command == "import-legacy":
             from datetime import timezone
 
