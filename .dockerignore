@@ -50,6 +50,7 @@
 !frontend/public/mark.svg
 !frontend/src/styles.css
 !frontend/src/api.ts
+!frontend/src/useHealth.ts
 !frontend/src/format.ts
 !frontend/src/schedule.ts
 !frontend/src/prices-data.ts
