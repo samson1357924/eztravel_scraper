@@ -14,7 +14,7 @@ DAY = NOW.date() + timedelta(days=40)
 MINUTE = timedelta(minutes=1)
 
 
-def collect(tmp_path, *, observe=False, partial=False, legacy=False, offset=0, best=True, sold=False, channels=None):
+def collect(tmp_path, *, observe=False, partial=False, legacy=False, offset=0, best=True, sold=False, channels=None, terms=None):
     path = tmp_path / "db"
     migrate(path)
     store = Store(path)
@@ -37,6 +37,10 @@ def collect(tmp_path, *, observe=False, partial=False, legacy=False, offset=0, b
         change_fee_minor=12300, change_currency="TWD",
     )
     two = dict(one, price_minor=55000, checked_baggage=True, baggage_kg=20)
+    other = dict(price_minor=51000, source="EzTravel")
+    if terms:
+        for offer, condition in zip((one, other, two), terms, strict=True):
+            offer.update(condition)
     store.record_price(
         rid, DAY, "Ct", NOW, "price", 41000, flight=flight,
         offers=None if legacy else [one, two],
@@ -48,7 +52,7 @@ def collect(tmp_path, *, observe=False, partial=False, legacy=False, offset=0, b
     else:
         store.record_price(
             rid, DAY, "EzTravel", NOW - offset * MINUTE, "price", 51000,
-            offers=None if legacy else [dict(price_minor=51000, source="EzTravel")],
+            offers=None if legacy else [other],
         )
     store.finish(rid, "partial" if partial else "succeeded", NOW, completed=2)
     events = evaluate_run(store, rid, NOW, channels or (["telegram", "line"] if best else ["telegram"]))
@@ -155,3 +159,94 @@ def test_expired_comparison_falls_back_before_sending(tmp_path, monkeypatch, bes
     else:
         assert result[0]["status"] == "sent"
         assert len(sent) == 1 and "同輪最低方案" not in sent[0]
+
+
+def test_enriched_comparison_includes_scoped_conditions(tmp_path):
+    terms = [
+        dict(change_tag="TWD123起", baggage=[
+            dict(segment=1, passenger="adult", check_in="無", carry_on="1件", combined_kg=7),
+            dict(segment=2, passenger="child", sequence=0, personal="1件"),
+        ], penalties=[
+            dict(kind="service", usage="全程未使用", service_for="change", fee="TWD350"),
+            dict(kind="change", usage="全程未使用", passenger="adult", period="起飛前48小時或之前",
+                 fee="TWD123/人", allowed=True),
+            dict(kind="refund", passenger="adult", period="起飛後",
+                 allowed=False, restriction="不可退票及退稅"),
+            dict(kind="change", passenger="child", allowed=True),
+            dict(kind="change", passenger="infant", fee="USD12/人"),
+        ]),
+        dict(refundable=False, baggage=[dict(segment=1, passenger="adult", check_in="無")]),
+        dict(refundable=True, refund_tag="JPY2500起", change_tag="不可改票",
+             change_fee_minor=None, change_currency=None),
+    ]
+    store = collect(tmp_path, terms=terms)
+    sent = {}
+    deliver_due(store, NOW, lambda ch, text: sent.setdefault(ch, text) == text)
+    assert "改票服務費" not in sent["line"]
+    text = sent["telegram"]
+    first, rest = text.split("#2")
+    second, third = rest.split("#3")
+    for fact in (
+        "改票費 TWD123起", "航段 1 · 成人 · 託運 無 · 手提 1件 · 個人物品 未知",
+        "手提與個人物品合計上限 7 kg", "航段 2 · 兒童 · 序號 0", "個人物品 1件",
+        "全程未使用 · 改票服務費 TWD350", "成人 · 起飛前48小時或之前 · 改票 TWD123/人",
+        "起飛後 · 不可退票及退稅", "兒童 · 時段未知 · 可改票 · 費用未知",
+        "嬰兒 · 時段未知 · 改票許可未知 · USD12/人",
+    ):
+        assert fact in first
+    assert "不可退票 · 改票費未知" in second
+    assert "退改明細未知" in second
+    assert "可退票 · 退票費 JPY2500起 · 不可改票" in third
+    assert "direct=true" in third.splitlines()[-1]
+
+
+def test_oversize_details_keep_all_summaries_and_booking_link(tmp_path):
+    terms = dict(
+        baggage=[dict(segment=i, passenger="adult", sequence=i, check_in="2件每件23KG",
+                      carry_on="1件每件10KG", personal="1件", combined_kg=10)
+                 for i in range(8)],
+        penalties=[dict(kind="change", usage="機票完全未使用", passenger="child",
+                        period=f"班機起飛前{1000+i}小時或之前", fee="JPY123456789.99起/人")
+                   for i in range(12)],
+    )
+    store = collect(tmp_path, channels=["telegram"], terms=[terms] * 3)
+    sent = []
+    deliver_due(store, NOW, lambda _, text: sent.append(text) or True)
+    text, = sent
+    assert len(text.encode("utf-16-le")) <= 8192
+    for part in ("#1 TWD 410.00", "#2 TWD 510.00", "#3 TWD 550.00", "明細過長", "託運 20 kg"):
+        assert part in text
+    assert "direct=true" in text.splitlines()[-1]
+
+
+@pytest.mark.parametrize("size", [4000, 4001, 4096])
+def test_comparison_fits_transport_before_link_is_truncated(monkeypatch, size):
+    from backend import alerts
+
+    event = dict(payload=dict(task_id="trip", departure_date=DAY), run_id="run")
+    group = dict(offers=[{}], complete=True, coverage=["Ct"])
+    monkeypatch.setattr(alerts, "comparison", lambda *a, **kw: group)
+    monkeypatch.setattr(alerts, "_offer_line", lambda *_: "#1")
+    monkeypatch.setattr(alerts, "_condition_lines", lambda _: ["費" * count])
+    original = "票價提醒\nhttps://example.invalid/booking"
+    count = 1
+    sample, _ = alerts._telegram_comparison(None, event, NOW, original)
+    count += size - len(sample)
+    text, coverage = alerts._telegram_comparison(None, event, NOW, original)
+    assert coverage == ["Ct"]
+    assert len(text) <= 4000 and text.endswith(original.splitlines()[-1])
+    assert ("明細過長" in text) == (size > 4000)
+    if size == 4000:
+        assert len(text) == 4000
+    else:
+        # If even the compact version overflows, preserve the primary alert.
+        summary = "#" * (size - len(text) + 2)
+        monkeypatch.setattr(alerts, "_offer_line", lambda *_: summary)
+        assert alerts._telegram_comparison(None, event, NOW, original) == (original, [])
+
+
+def test_telegram_limit_counts_utf16_units_too():
+    from backend.alerts import _fits_telegram
+
+    assert _fits_telegram("🛫" * 2048)
+    assert not _fits_telegram("🛫" * 2048 + "A")

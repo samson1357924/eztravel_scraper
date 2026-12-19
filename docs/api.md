@@ -130,9 +130,9 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | `live_enabled`、`partial_warning_threshold` | Worker 最近回報的明細查詢開關與連續部分失敗告警門檻。尚未回報或個別設定損壞時為 null。未知活動也回傳 null，使用閒置期限。離線時僅代表最後一次回報。0 表示關閉部分失敗告警。 |
 | `running_id`、`running_completed`、`running_planned` | 資料庫中仍為 running 的工作與完成進度。中斷後可能要等到下次啟動才會清除。 |
 | `pause_reasons` | ledger 表示帳本無法驗證，budget 為額度用盡，in_flight 為明細請求進行中或異常中斷，restriction 為停查，cooldown 為冷卻，state 為狀態或時鐘異常，live_disabled 為 Worker 未開啟明細。最後一項獨立於共用檔案的 `blocked`。 |
-| `daily_demand` | 每個啟用且未過期的明細任務，以尚未過出發日的天數乘以來源數及向上取整的每日輪數，再加總。忽略快取、排程相位和停查，未計手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
+| `daily_demand` | 每個啟用且未過期的明細任務，以尚未過出發日的天數乘以每個出發日的請求上限及向上取整的每日輪數，再加總。上限為來源數，啟用購票條件補查時另加 6。忽略快取、排程相位和停查，未計手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
 | `daily_remaining` | 共用上限減當日已用額度，最低為零，無法讀取時為 null。 |
-| `latest_completed`、`latest_planned`、`latest_cache_hits_estimate` | 每個啟用且未過期任務目前版本最近一次結束工作的完成與計劃數加總。完成數包括已處理的錯誤。明細任務各取完成數減請求數，最低為零，估算快取節省。未完成的請求可能使估算偏低。最近一輪計數損壞時，略過該輪的計數。 |
+| `latest_completed`、`latest_planned`、`latest_cache_hits_estimate` | 每個啟用且未過期任務目前版本最近一次結束工作的完成與計劃數加總。完成數包括已處理的錯誤。明細任務各取完成數減去含購票條件補查在內的總請求數，最低為零，估算淨節省請求數。欄位沿用舊名稱，無法據此得知實際快取命中次數。最近一輪計數損壞時，略過該輪的計數。 |
 | `max_partial_streak` | 同一批任務中最長連續部分失敗次數，最多 100。預算或設定原因會中止連續計數。 |
 | `queue_depth`、`pending_deliveries`、`pending_evaluations` | 等待執行、待送或待重試的管道筆數、待評估輪次。對應最早時間為 `oldest_queued_at`、`oldest_delivery_at`（事件建立時間）、`oldest_evaluation_at`（工作結束時間），以有效時間換算 UTC 後排序，沒有有效時間時為 null。若心跳時間損壞，會顯示離線並保留積壓筆數。 |
 
@@ -154,3 +154,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 `sources` 為該輪選取的來源，`covered_sources` 只列出解析完整、有可用方案或明確售罄，且在該輪結束時仍有效的來源。依該輪快照，觀測到結束的時間差須小於 `alert_ttl_minutes`，結束當地日期不得晚於出發日。解析不完整或已過期的來源不列入 `offers`。日後查閱時不重新計算時效。
 
 `complete=false` 時，只能將傳回的報價作為局部資訊。空陣列也可能是舊資料缺乏明細。每筆方案附上來源和原始觀測時間，`price_minor`、`change_fee_minor` 是新台幣百分之一元，超出 JavaScript 安全整數的值以十進位字串提供。缺少的票規欄位表示未知。
+
+明細任務可在建立或更新時傳入 `enrich_conditions: true` 以啟用[購票條件補查](detail.md#購票條件補查)。省略時預設關閉。日曆任務不接受開啟此選項。`planned` 與 `completed` 仍按日期和來源計算，`requests` 包含補查，可能大於 `planned`。
+
+`offers[]` 的 `baggage` 依航段和旅客列出託運、手提、個人物品及共用重量上限（`combined_kg`）。`refund_tag`、`change_tag` 和 `penalties[].fee` 為顯示文字，保留原幣別和「起」或「/人」等單位。`penalties` 區分退票、改票和服務費，另列適用時段、旅客與限制。比較的 `complete` 僅代表票價涵蓋情形，無法保證票規齊全。

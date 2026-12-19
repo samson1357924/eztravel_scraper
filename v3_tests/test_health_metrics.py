@@ -229,3 +229,12 @@ def test_invalid_running_identifier_does_not_hide_queue(service):
     health = service.health()
     assert health["running_id"] is None
     assert health["queue_depth"] == 1
+
+
+def test_extra_demand_per_departure_day_shared_across_sources(service):
+    assert "enrich_conditions" not in SPEC.model_dump()
+    for sources in (["Ct"], ["Ct", "EzTravel"]):
+        spec = TaskSpec(**{**SPEC.model_dump(), "sources": sources,
+                           "interval_minutes": 100, "enrich_conditions": True})
+        service.create_task(spec, NOW)
+    assert service.health()["daily_demand"] == 2 * ((1 + 6) + (2 + 6)) * 15

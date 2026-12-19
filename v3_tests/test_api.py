@@ -805,3 +805,20 @@ def test_health_isolates_invalid_worker_fields(client, activity):
     assert health["worker_status"] == "idle"
     assert health["queue_depth"] == 1
     assert health["daily_remaining"] == health["daily_limit"]
+
+
+def test_condition_enrichment_strict_opt_in_and_snapshot(client):
+    path = API + "/tasks"
+    for options in (
+        {"enrich_conditions": 1},
+        {"enrich_conditions": "true"},
+        {"mode": "calendar", "enrich_conditions": True},
+    ):
+        error(client.post(path, json={**SPEC, **options}), 422)
+    task = client.post(path, json=SPEC).json()
+    assert task["spec"]["enrich_conditions"] is False
+    path += "/" + task["id"]
+    spec = dict(SPEC, enrich_conditions=True)
+    task = client.put(path, json={"version": 1, "spec": spec}).json()
+    assert task["spec"]["enrich_conditions"] is True
+    assert client.post(path + "/runs").json()["snapshot"]["enrich_conditions"] is True

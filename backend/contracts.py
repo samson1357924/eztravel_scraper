@@ -2,7 +2,7 @@
 
 from datetime import date, datetime, timedelta
 import re
-from typing import Literal
+from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -35,6 +35,41 @@ class FlightInfo(BaseModel):
         return value
 
 
+Passenger = Literal["adult", "child", "infant"]
+Allowance = Annotated[str, Field(pattern=r"^(?:無|[1-9][0-9]?(?:件|KG)(?:每件[1-9][0-9]?KG)?)$")]
+_FEE = r"(?:免費|(?:TWD|USD|JPY|HKD|EUR|CNY|GBP|SGD|AUD)[0-9]{1,9}(?:[.][0-9]{1,2})?起?)"
+FareFee = Annotated[str, Field(pattern=f"^{_FEE}$")]
+PENALTY_PERIOD = (
+    r"^(?:航班|班機)?(?:起飛|出發)(?:前|後)"
+    r"(?:[0-9]{1,4}(?:小時|天|分鐘)(?:內|外|以外|以上|之前|或之前)?)?$"
+)
+
+
+class Baggage(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    segment: int = Field(ge=0, le=99)
+    sequence: int | None = Field(default=None, ge=0, le=99)
+    passenger: Passenger
+    check_in: Allowance | None = None
+    carry_on: Allowance | None = None
+    personal: Allowance | None = None
+    combined_kg: int | None = Field(default=None, ge=1, le=99)
+
+
+class Penalty(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    kind: Literal["refund", "change", "service"]
+    usage: str | None = Field(default=None, pattern=r"^(?:機票|客票|全程)?(?:完全未使用|全部未使用|部分使用|已使用|未使用)$")
+    passenger: Passenger | None = None
+    period: str | None = Field(default=None, pattern=PENALTY_PERIOD)
+    allowed: bool | None = None
+    fee: str | None = Field(default=None, pattern=f"^{_FEE}(?:/人)?$")
+    service_for: Literal["change", "refund"] | None = None
+    restriction: Literal["不可退票及退稅", "不可改期", "不可退票"] | None = None
+
+
 class FareOffer(BaseModel):
     """Bounded display facts for one quote. Unknown conditions stay absent."""
 
@@ -52,6 +87,11 @@ class FareOffer(BaseModel):
     refundable: bool | None = None
     change_fee_minor: int | None = Field(default=None, gt=0, lt=2**63)
     change_currency: Literal["TWD"] | None = None
+
+    baggage: list[Baggage] | None = Field(default=None, max_length=8)
+    penalties: list[Penalty] | None = Field(default=None, max_length=12)
+    change_tag: FareFee | Literal["不可改票"] | None = None
+    refund_tag: FareFee | None = None
 
     @field_validator("flight")
     @classmethod
@@ -103,6 +143,8 @@ class TaskSpec(BaseModel):
     observe_until: AwareDatetime | None = None
     pair_with: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     direct_only: bool = Field(default=False, strict=True)
+    # Keep snapshots without the opt-in readable by older deployments.
+    enrich_conditions: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     enabled: bool = Field(default=True, strict=True)
     mode: Literal["detail", "calendar"] = "detail"
     start_date: date | None = None
@@ -196,6 +238,8 @@ class TaskSpec(BaseModel):
                 or self.cooldown_minutes
             ):
                 raise ValueError("best fare requires only first and history low alerts")
+        if self.mode == "calendar" and self.enrich_conditions:
+            raise ValueError("fare conditions require detail mode")
         if self.mode == "calendar" and self.direct_only:
             raise ValueError("direct flights require detail mode")
         if self.mode == "calendar" and self.sources != ("EzTravel",):

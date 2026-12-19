@@ -106,8 +106,10 @@ def _task_metrics(conn, now):
             valid = False
             continue
         if spec.mode == "detail":
-            pairs = ((end - start).days + 1) * len(spec.sources)
-            demand += pairs * (
+            # At most three prices and three penalties calls per departure day,
+            # shared across the chosen sources.
+            per_day = len(spec.sources) + (6 if spec.enrich_conditions else 0)
+            demand += ((end - start).days + 1) * per_day * (
                 (1440 + spec.interval_minutes - 1) // spec.interval_minutes
             )
         # task_version_runs orders each task version by insertion, even if the

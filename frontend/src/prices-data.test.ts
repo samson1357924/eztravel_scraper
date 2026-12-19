@@ -303,3 +303,25 @@ describe("historical offer comparison", () => {
     expect(html).not.toContain("3 kg")
   })
 })
+
+it("keeps baggage, time restrictions, service fees and unknowns on their own offer", () => {
+  const html = renderToStaticMarkup(createElement(OfferCards, {comparison:{
+    task_id:"a",run_id:"b",departure_date:quote.departure_date,direct_only:true,
+    complete:true, sources:["Ct"], covered_sources:["Ct"], offers:[{
+      source:"Ct", observed_at:quote.observed_at, price_minor:450000,
+      change_tag:"USD30起", refundable:true, refund_tag:"TWD200",
+      baggage:[{segment:1, sequence:0, passenger:"child", carry_on:"1件", combined_kg:7}],
+      penalties:[
+        {kind:"change", usage:"全程未使用", period:"起飛前24小時或之前", passenger:"adult", allowed:true, fee:"USD30/人"},
+        {kind:"service", service_for:"change", fee:"TWD400"},
+        {kind:"refund", allowed:false, restriction:"不可退票及退稅", passenger:"infant"},
+        {kind:"change", allowed:true},
+      ],
+    }],
+  }}))
+  for (const label of ["行李與退改明細", "航段 1 · 兒童 · 序號 0", "託運 未知 · 手提 1件 · 個人物品 未知",
+    "手提與個人物品合計上限 7 kg", "改票費 USD30起", "可退票 · 退票費 TWD200", "全程未使用 · 成人 · 起飛前24小時或之前",
+    "改票 USD30/人", "改票服務費 TWD400", "嬰兒 · 時段未知", "不可退票及退稅", "可改票 · 費用未知"]) {
+    expect(html).toContain(label)
+  }
+})

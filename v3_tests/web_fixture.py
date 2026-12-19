@@ -45,7 +45,7 @@ def seed_offers(root):
     day = now.date() + timedelta(days=30)
     spec = TaskSpec(
         name="方案比較", origin="TPE", destination="KIX", direct_only=True,
-        start_date=day, end_date=day, enabled=False,
+        start_date=day, end_date=day, enabled=False, enrich_conditions=True,
     )
     key = store.create_task(spec, now)["id"]
     flight = dict(
@@ -59,6 +59,15 @@ def seed_offers(root):
     )
     flex = dict(
         cheap, price_minor=480000, checked_baggage=True, baggage_kg=20,
+        baggage=[dict(segment=1, passenger="adult", check_in="20KG",
+                      carry_on="1件", combined_kg=7)],
+        penalties=[
+            dict(kind="service", usage="全程未使用", service_for="change", fee="TWD500"),
+            dict(kind="change", usage="全程未使用", passenger="adult",
+                 period="起飛前24小時或之前", allowed=True, fee="TWD1234/人"),
+            dict(kind="refund", usage="全程未使用", passenger="adult",
+                 period="起飛前", allowed=False, restriction="不可退票及退稅"),
+        ],
     )
     other = dict(source="EzTravel", price_minor=450000, flight=flight)
     for kind in ("legacy", "partial", "full"):

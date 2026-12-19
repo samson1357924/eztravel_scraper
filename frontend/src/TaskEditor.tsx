@@ -121,6 +121,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
   const [remove, setRemove] = useState(false)
   const [message, setMessage] = useState("")
   const [calendar, setCalendar] = useState(spec?.mode !== "detail")
+  const [enrich, setEnrich] = useState(spec?.enrich_conditions ?? false)
   const [directOnly, setDirectOnly] = useState(spec?.direct_only ?? false)
   const [sources, setSources] = useState<TaskSpec["sources"]>(spec?.sources ?? ["Ct", "EzTravel"])
   const [rolling, setRolling] = useState(!spec?.start_date)
@@ -226,6 +227,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
       observe:best && observe, observe_until:expiry ?? null, pair_with:best && pair || null,
       name: field("name"), origin, destination, timezone: field("timezone"),
       mode: calendar ? "calendar" : "detail", sources: calendar ? ["EzTravel"] : sources,
+      enrich_conditions: !calendar && enrich,
       start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
       enabled, interval_minutes: interval, best_fare: best, direct_only: !calendar && directOnly,
       target_price_minor: amount("target"), min_drop_minor: amount("drop"),
@@ -279,6 +281,10 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
           <p className="muted">建立後若要變更直飛條件，請另建任務以分開比價。{directOnly && "若任一航程無法確認是否直飛，該來源當天的報價都不採用。"}</p>
         </div>}
         {!calendar && <div className="col-span-full">
+          <label><input type="checkbox" checked={enrich} onChange={e => setEnrich(e.target.checked)}/>補查購票條件</label>
+          <p className="muted">查詢最低三筆的行李與退改規定。每輪每個出發日最多增加 6 筆請求，共用每日額度。快取命中時可能缺少明細。</p>
+        </div>}
+        {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={best} disabled={!!task} onChange={e => {
             setBest(e.target.checked)
             if (e.target.checked) { setRolling(false); setEnd(start) }
@@ -301,7 +307,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
             {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
           </p>}
           最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid &&
-            <DetailEstimate pairs={length * sources.length} interval={interval} health={health}/>}
+            <DetailEstimate pairs={length * (sources.length + (enrich ? 6 : 0))} interval={interval} health={health}/>}
         </div>
       </div>
       {best && <fieldset className="fields">

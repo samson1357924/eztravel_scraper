@@ -1,0 +1,175 @@
+"""One search day's temporary joins. No upstream handles enter observations."""
+
+from collections import Counter, defaultdict
+import json
+from operator import itemgetter
+
+import scraper
+from .conditions import merge_conditions
+from .maintenance import legacy_price_minor
+
+
+# Beyond this bound we cannot safely retain all joins and detect collisions.
+MAX_DAILY_QUOTES = 2048
+
+
+def _handle(value):
+    return value if (
+        isinstance(value, str) and 0 < len(value) <= 8192
+        and value.isascii() and value.isprintable() and not any(c.isspace() for c in value)
+    ) else None
+
+
+def _segment(routing):
+    flight = scraper._flight_info(routing)
+    if not flight or not all(flight.get(k) for k in ("flight_number", "departure", "arrival")):
+        return None
+    legs = routing.get("sectors") or routing.get("segments")
+    leg = legs[0] if legs else routing
+    endpoints = []
+    for key in ("departureAirportCode", "arrivalAirportCode"):
+        airport = leg.get(key, routing.get(key))
+        if not _handle(airport) or routing.get(key, airport) != airport:
+            return None
+        endpoints.append(airport)
+    return (*endpoints, flight.get("airline"), flight["flight_number"],
+            flight["departure"], flight["arrival"])
+
+
+def _key(offer):
+    return json.dumps(offer, sort_keys=True)
+
+
+def _same_quote(item, offer):
+    if scraper._price_entry_currency_status(item) != "domestic":
+        return False
+    for field in ("price", "priceWithTax"):
+        if field == "priceWithTax" and not offer.get("tax_included") and field not in item:
+            continue
+        amount = scraper.parse_price(
+            item.get(field), to_minor=lambda price: legacy_price_minor(price, 2**63 - 1)
+        )
+        if amount != offer["price_minor"]:
+            return False
+    return True
+
+
+class FareMatching:
+    """Group a single day by concrete flight; resolve a quote only via unique IDs."""
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self._search = None
+        self._tokens = defaultdict(dict)
+        self._remarks = defaultdict(Counter)
+        self._token_segments = {}
+        self._source_remarks = Counter()
+        self._quote_count = 0
+        self.disabled = False
+        self._matches = {}
+
+    def route(self, query, routing, *, eligible=True):
+        prices = routing["prices"]
+        self._quote_count += len(prices)
+        if self.disabled or self._quote_count > MAX_DAILY_QUOTES:
+            self.clear()
+            self.disabled = True
+            return None
+        common = dict(query)
+        source = common.pop("resourceType")
+        if self._search is None:
+            self._search = common
+        elif common != self._search:
+            return None
+        # The penalties endpoint has no flight identifier. Even an excluded
+        # or unidentifiable flight can make its request ambiguous.
+        remarks = [_handle(p.get("remarkId")) for p in prices if isinstance(p, dict)]
+        self._source_remarks.update((source, remark) for remark in remarks if remark)
+        segment = _segment(routing)
+        first = prices[0]
+        token = _handle(first.get("routeSearchToken")) if isinstance(first, dict) else None
+        if token:
+            owner = self._token_segments.setdefault((source, token), segment)
+            if owner != segment:
+                if owner is not None:
+                    self._tokens[owner][source] = None
+                token = None
+        if not eligible or segment is None:
+            return None
+        tokens = self._tokens[segment]
+        tokens[source] = token if source not in tokens else None
+        # Include non-winners too. A collision anywhere in this segment
+        # makes the source ambiguous even when only one quote ranked.
+        self._remarks[segment].update(remarks)
+        return segment
+
+    def capture(self, segment, offer, price):
+        if self.disabled:
+            return
+        key = _key(offer)
+        # Distinct hidden identities may collapse to one publicly displayed offer.
+        self._matches[key] = (
+            (segment, _handle(price.get("remarkId")))
+            if key not in self._matches and segment else None
+        )
+
+    def enrich(self, rows, post):
+        """Enrich selected offers in place. A stop retains all earlier evidence."""
+        try:
+            offers = [
+                item for row in rows.values()
+                if row["status"] == "price" and row["complete"]
+                for item in row.get("offers", ())
+            ]
+            groups = defaultdict(dict)
+            for offer in sorted(offers, key=itemgetter("price_minor", "source"))[:3]:
+                match = self._matches.get(_key(offer))
+                if not match:
+                    continue
+                segment, remark = match
+                if (remark and self._remarks[segment][remark] == 1
+                        and self._tokens[segment].get(offer["source"])):
+                    groups[segment][remark] = offer
+            for segment, selected in groups.items():
+                self._enrich_segment(segment, selected, post)
+        finally:
+            self.clear()
+
+    def _enrich_segment(self, segment, selected, post):
+        data = dict(self._search)
+        for source, field in (("Ct", "ctripToken"), ("EzTravel", "eztravelToken")):
+            token = self._tokens[segment].get(source)
+            if token:
+                data[field] = token
+        result = post("prices", data)
+        if not isinstance(result, list):
+            return
+        matches = {}
+        for item in result:
+            if not isinstance(item, dict):
+                continue
+            remark = _handle(item.get("remarkId"))
+            if remark in selected:
+                matches[remark] = item if remark not in matches else None
+        pending = []
+        for remark, offer in selected.items():
+            item = matches.get(remark)
+            if not item or not _same_quote(item, offer):
+                continue
+            terms = item.get("farePenalties")
+            original = offer.copy()
+            offer.update(merge_conditions(original, terms, None))
+            engine = _handle(item.get("engineType"))
+            if engine and self._source_remarks[offer["source"], remark] == 1:
+                pending.append((offer, original, remark, engine, terms))
+        for offer, original, remark, engine, terms in pending:
+            penalties = post("penalties", dict(
+                remarkid=remark, engineType=engine, resourceType=offer["source"], scroll=True,
+            ))
+            # Reconcile both responses against the list, not the provisional
+            # prices projection retained above in case of an early stop.
+            merged = merge_conditions(original, terms, penalties)
+            offer.clear()
+            offer.update(merged)

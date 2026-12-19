@@ -385,6 +385,26 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** Baggage */
+        Baggage: {
+            /** Carry On */
+            carry_on?: string | null;
+            /** Check In */
+            check_in?: string | null;
+            /** Combined Kg */
+            combined_kg?: number | null;
+            /**
+             * Passenger
+             * @enum {string}
+             */
+            passenger: "adult" | "child" | "infant";
+            /** Personal */
+            personal?: string | null;
+            /** Segment */
+            segment: number;
+            /** Sequence */
+            sequence?: number | null;
+        };
         /** CalendarRow */
         CalendarRow: {
             /** Complete */
@@ -743,6 +763,28 @@ export interface components {
             /** Task Id */
             task_id: string;
         };
+        /** Penalty */
+        Penalty: {
+            /** Allowed */
+            allowed?: boolean | null;
+            /** Fee */
+            fee?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "refund" | "change" | "service";
+            /** Passenger */
+            passenger?: ("adult" | "child" | "infant") | null;
+            /** Period */
+            period?: string | null;
+            /** Restriction */
+            restriction?: ("不可退票及退稅" | "不可改期" | "不可退票") | null;
+            /** Service For */
+            service_for?: ("change" | "refund") | null;
+            /** Usage */
+            usage?: string | null;
+        };
         /** Price */
         Price: {
             /** Comparison Eligible */
@@ -807,6 +849,8 @@ export interface components {
         };
         /** RankedOffer */
         RankedOffer: {
+            /** Baggage */
+            baggage?: components["schemas"]["Baggage"][] | null;
             /** Baggage Code */
             baggage_code?: number | null;
             /** Baggage Kg */
@@ -815,6 +859,8 @@ export interface components {
             change_currency?: "TWD" | null;
             /** Change Fee Minor */
             change_fee_minor?: number | string | null;
+            /** Change Tag */
+            change_tag?: string | "不可改票" | null;
             /** Checked Baggage */
             checked_baggage?: boolean | null;
             flight?: components["schemas"]["FlightInfo"] | null;
@@ -825,8 +871,12 @@ export interface components {
             observed_at: string;
             /** Overseas */
             overseas?: boolean | null;
+            /** Penalties */
+            penalties?: components["schemas"]["Penalty"][] | null;
             /** Price Minor */
             price_minor: number | string;
+            /** Refund Tag */
+            refund_tag?: string | null;
             /** Refundable */
             refundable?: boolean | null;
             /**
@@ -971,6 +1021,11 @@ export interface components {
             /** End Date */
             end_date: string | null;
             /**
+             * Enrich Conditions
+             * @default false
+             */
+            enrich_conditions: boolean;
+            /**
              * History Low
              * @default false
              */
@@ -1071,6 +1126,11 @@ export interface components {
             enabled: boolean;
             /** End Date */
             end_date?: string | null;
+            /**
+             * Enrich Conditions
+             * @default false
+             */
+            enrich_conditions: boolean;
             /**
              * History Low
              * @default false

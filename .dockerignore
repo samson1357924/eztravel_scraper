@@ -22,6 +22,8 @@
 !backend/channels.py
 !backend/cli.py
 !backend/contracts.py
+!backend/conditions.py
+!backend/fare_matching.py
 !backend/database.py
 !backend/detail.py
 !backend/dto.py
