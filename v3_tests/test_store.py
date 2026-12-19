@@ -8,6 +8,7 @@ from sqlalchemy import event, inspect
 from sqlalchemy.exc import OperationalError
 
 from backend.contracts import TaskSpec
+from backend.dto import Run, TaskListItem
 from backend.schema import metadata
 from backend.store import Conflict, NotFound, Store, migrate, utc
 
@@ -465,7 +466,7 @@ def test_invalid_snapshot_never_hides_valid_tasks_and_runs(store, value):
     assert store.list_tasks(limit=1, offset=1)[0]["id"] == healthy
 
 
-@pytest.mark.parametrize("column", ["snapshot", "created_at"])
+@pytest.mark.parametrize("column", ["snapshot", "created_at", "trigger", "error", "id"])
 def test_invalid_utf8_queue_head_cannot_starve_next_task(store, column):
     damaged = store.create_task(SPEC, NOW)["id"]
     rid = store.enqueue(damaged, NOW)["id"]
@@ -482,13 +483,22 @@ def test_invalid_utf8_queue_head_cannot_starve_next_task(store, column):
     with store.engine.connect() as conn:
         # Read only the status columns to avoid decoding the damaged value.
         row = conn.exec_driver_sql(
-            "SELECT status, error, finished_at FROM runs WHERE id=?", (rid,)
+            "SELECT status, error, finished_at FROM runs WHERE task_id=?", (damaged,)
         ).one()
     assert tuple(row) == ("config_error", "config", utc(LATER))
+    assert store.get_task(damaged)["next_run_at"] == utc(LATER + timedelta(hours=1))
 
 
-@pytest.mark.parametrize("damage_time", [False, True])
-def test_invalid_utf8_filtered_before_page_boundaries(store, damage_time):
+@pytest.mark.parametrize(
+    "task_field, run_field",
+    [
+        ("spec", "snapshot"),
+        ("created_at", "created_at"),
+        ("updated_at", "trigger"),
+        ("updated_at", "started_at"),
+    ],
+)
+def test_invalid_utf8_filtered_before_page_boundaries(store, task_field, run_field):
     damaged = store.create_task(SPEC, NOW)["id"]
     first = store.create_task(SPEC, NOW + timedelta(minutes=1))["id"]
     second = store.create_task(SPEC, NOW + timedelta(minutes=2))["id"]
@@ -497,8 +507,6 @@ def test_invalid_utf8_filtered_before_page_boundaries(store, damage_time):
     store.enqueue(damaged, LATER)
     with store.write() as conn:
         # Tasks sort ascending, runs descending. Put the damaged row first in both.
-        task_field = "created_at" if damage_time else "spec"
-        run_field = "created_at" if damage_time else "snapshot"
         conn.exec_driver_sql(
             f"UPDATE monitor_tasks SET {task_field}=CAST(x'2FFF' AS TEXT) WHERE id=?",
             (damaged,),
@@ -513,6 +521,83 @@ def test_invalid_utf8_filtered_before_page_boundaries(store, damage_time):
         (run,) = store.list_runs(limit=1, offset=offset)
         assert run["task_id"] == run_task_id
     assert store.list_runs(damaged) == []
+
+
+@pytest.mark.parametrize("due", [utc(NOW), utc(LATER), "2026-10-08T20:00:00+08:00"])
+def test_invalid_utf8_task_id_cannot_break_scheduler_sweeps(store, due):
+    damaged = store.create_task(SPEC, NOW)["id"]
+    healthy = store.create_task(SPEC, NOW)["id"]
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET id=CAST(x'2FFF' AS TEXT), next_run_at=? WHERE id=?",
+            (due, damaged),
+        )
+    assert [r["task_id"] for r in store.enqueue_due(NOW)] == [healthy]
+    assert store.claim(NOW)["task_id"] == healthy
+    assert [t["id"] for t in store.list_tasks()] == [healthy]
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("started_at", "invalid"),
+        ("finished_at", "invalid"),
+        ("trigger", "invalid"),
+        ("trigger", b"manual"),
+        ("status", "invalid"),
+        ("error", "invalid"),
+        ("error", b"config"),
+    ],
+)
+def test_invalid_wire_fields_do_not_hide_healthy_pages(store, field, value):
+    damaged = store.create_task(SPEC, NOW)["id"]
+    healthy = store.create_task(SPEC, LATER)["id"]
+    store.enqueue(damaged, LATER)
+    store.enqueue(healthy, NOW)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET updated_at='invalid' WHERE id=?", (damaged,)
+        )
+        conn.exec_driver_sql(
+            f"UPDATE runs SET {field}=? WHERE task_id=?", (value, damaged)
+        )
+    (task,) = store.list_tasks(limit=1, include_latest=True)
+    (run,) = store.list_runs(limit=1)
+    assert TaskListItem.model_validate(task).id == healthy
+    assert Run.model_validate(run).task_id == healthy
+
+
+def test_invalid_utf8_status_cannot_break_task_page(store):
+    key = store.create_task(SPEC, NOW)["id"]
+    store.enqueue(key, NOW)
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE runs SET status=CAST(x'FF' AS TEXT)")
+    (task,) = store.list_tasks(include_latest=True)
+    assert TaskListItem.model_validate(task).latest_status is None
+    assert store.list_runs() == []
+
+
+def test_page_timestamps_must_be_accepted_by_response_models(store):
+    damaged = store.create_task(SPEC, NOW)["id"]
+    healthy = store.create_task(SPEC, LATER)["id"]
+    store.enqueue(damaged, LATER)
+    store.enqueue(healthy, NOW)
+    with store.write() as conn:
+        # datetime.fromisoformat accepts compact dates, but AwareDatetime does not.
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET created_at='20251008T120000+00:00' WHERE id=?",
+            (damaged,),
+        )
+        conn.exec_driver_sql(
+            "UPDATE runs SET created_at='20271008T120000+00:00' WHERE task_id=?",
+            (damaged,),
+        )
+    (task,) = store.list_tasks(limit=1, include_latest=True)
+    (run,) = store.list_runs(limit=1)
+    assert TaskListItem.model_validate(task).id == healthy
+    assert Run.model_validate(run).task_id == healthy
+    assert store.list_tasks(offset=1) == []
+    assert store.list_runs(offset=1) == []
 
 
 def test_storage_failure_does_not_quarantine_valid_run(store):
@@ -544,15 +629,43 @@ def test_invalid_queued_time_isolated(store):
     assert store.claim(LATER)["task_id"] == key
 
 
-def test_broken_snapshot_does_not_rollback_other_schedules(store):
+@pytest.mark.parametrize(
+    "column, value",
+    [
+        ("snapshot", "{"),
+        ("created_at", "2026-10-08T12:00:00"),
+        ("created_at", "20251008"),
+    ],
+)
+def test_broken_run_preserves_current_and_other_task_schedules(store, column, value):
     key = store.create_task(SPEC, NOW)["id"]
     store.enqueue(key, NOW)
     healthy = store.create_task(SPEC, LATER)["id"]
     with store.write() as conn:
-        conn.exec_driver_sql("UPDATE runs SET snapshot='{'")
+        conn.exec_driver_sql(f"UPDATE runs SET {column}=?", (value,))
     assert [r["task_id"] for r in store.enqueue_due(LATER)] == [healthy]
-    assert store.claim(LATER)["task_id"] == healthy
-    assert store.get_task(key)["next_run_at"] is None
+    running = store.claim(LATER)
+    assert running["task_id"] == healthy
+
+    due = LATER + timedelta(hours=1)
+    assert store.get_task(key)["next_run_at"] == utc(due)
+    assert {r["task_id"] for r in store.enqueue_due(due)} == {key, healthy}
+    (replacement,) = store.list_runs(key)
+    assert replacement["trigger"] == "scheduled"
+    assert replacement["created_at"] == utc(due)
+    store.finish(running["id"], "failed", due)
+    assert store.claim(due)["id"] == replacement["id"]
+
+
+def test_manual_enqueue_conflicts_with_unreadable_active_run(store):
+    key = store.create_task(SPEC, NOW)["id"]
+    store.enqueue(key, NOW)
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE runs SET snapshot=CAST(x'FF' AS TEXT)")
+    with pytest.raises(Conflict):
+        store.enqueue(key, LATER)
+    assert store.claim(LATER) is None
+    assert store.enqueue(key, LATER)["status"] == "queued"
 
 
 @pytest.mark.parametrize("status", ["price", "sold_out"])
