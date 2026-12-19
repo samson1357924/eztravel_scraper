@@ -1526,3 +1526,127 @@ def test_worker_logs_invalid_delivery_only_after_commit(store, tmp_path, capsys,
     assert invalid["delivery_id"] == delivery["id"]
     assert store.list_deliveries(event["id"])[0]["status"] == "failed"
     worker.channels.send.assert_not_called()
+
+
+def test_equal_alert_timestamps_use_last_inserted_event(store):
+    key = task(store, notify_first=True, target_price_minor=7000, cooldown_minutes=0)
+
+    def make(at, amount):
+        now = NOW + at * HOUR
+        run = store.enqueue(key, now)
+        store.claim(now)
+        store.record_price(run["id"], DAY, "EzTravel", now, "price", amount)
+        store.finish(run["id"], "partial", now, completed=1)
+        return run["id"]
+
+    first, second = make(0, 6000), make(1, 4800)
+    assert evaluate_run(store, first, NOW + 2 * HOUR, ["line"])
+    assert evaluate_run(store, second, NOW + 2 * HOUR, ["line"])
+    third = make(2, 5000)
+    assert not evaluate_run(store, third, NOW + 3 * HOUR, ["line"])
+
+
+@pytest.mark.parametrize("rollback", [timedelta(seconds=1), HOUR])
+def test_worker_retries_on_clock_recovery_without_blocking_other_tasks(
+    store, tmp_path, monkeypatch, rollback
+):
+    from unittest.mock import Mock
+    from backend.worker import Worker
+
+    now = NOW + HOUR - rollback
+    adapter = Mock()
+    adapter.enabled.return_value = ["line"]
+    adapter.send.return_value = True
+    worker = Worker(tmp_path, channels=adapter, now=lambda: now)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: [])
+    first = task(
+        store, notify_first=True, target_price_minor=7000, alert_ttl_minutes=1
+    )
+    second = task(store, notify_first=True, target_price_minor=7000)
+    collect(store, first, 1, 6000, channels=[])
+    collect(store, second, 0, 6000, channels=[])
+    future, ready = store.unfinished_evaluations()
+
+    worker.tick()
+    assert store.unfinished_evaluations() == [future]
+    assert [event["run_id"] for event in store.list_events()] == [ready]
+    adapter.send.assert_called_once()
+
+    # The system clock catches up before the next poll. A five-minute data
+    # error backoff would lose this fare because it expires after one minute.
+    now = NOW + HOUR + timedelta(seconds=5)
+    worker.tick()
+    assert not store.unfinished_evaluations()
+    assert {event["run_id"] for event in store.list_events()} == {ready, future}
+    assert adapter.send.call_count == 2
+
+
+def test_clock_rollback_completes_run_with_no_enabled_channels(store, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from backend.worker import Worker
+
+    now = NOW + HOUR - timedelta(seconds=3)
+    adapter = Mock()
+    adapter.enabled.return_value = []
+    worker = Worker(tmp_path, channels=adapter, now=lambda: now)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: [])
+    key = task(store, notify_first=True, target_price_minor=7000, alert_ttl_minutes=1)
+    collect(store, key, 1, 6000, channels=[])
+    worker.tick()
+    assert not store.unfinished_evaluations()
+    adapter.enabled.return_value = ["line"]
+    now = NOW + HOUR + timedelta(seconds=5)
+    worker.tick()
+    assert not store.list_events()
+    adapter.send.assert_not_called()
+
+
+def test_clock_rollback_no_rule_run_does_not_block_new_task_version(store, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from backend.worker import Worker
+
+    now = NOW
+    adapter = Mock()
+    adapter.enabled.return_value = ["line"]
+    adapter.send.return_value = True
+    worker = Worker(tmp_path, channels=adapter, now=lambda: now)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: [])
+    key = task(store)
+    collect(store, key, 1, 6000, channels=[])
+    worker.tick()
+    assert not store.unfinished_evaluations()
+    spec = store.get_task(key)["spec"]
+    spec.update(destination="NRT", notify_first=True, target_price_minor=7000, alert_ttl_minutes=1)
+    now = NOW + timedelta(seconds=10)
+    store.update_task(key, TaskSpec(**spec), 1, now)
+    run_id = store.enqueue(key, now)["id"]
+    store.claim(now)
+    store.record_price(run_id, DAY, "EzTravel", now, "price", 6000)
+    store.finish(run_id, "partial", now, completed=1)
+    worker.tick()
+    assert not store.unfinished_evaluations()
+    assert [event["run_id"] for event in store.list_events()] == [run_id]
+    adapter.send.assert_called_once()
+
+
+def test_clock_rollback_keeps_alerting_successor_in_order(store, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from backend.worker import Worker
+
+    now = NOW
+    adapter = Mock()
+    adapter.enabled.return_value = ["line"]
+    adapter.send.return_value = True
+    worker = Worker(tmp_path, channels=adapter, now=lambda: now)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda now: [])
+    key = task(store, notify_first=True, target_price_minor=7000, alert_ttl_minutes=120)
+    collect(store, key, 1, 6000, channels=[])
+    collect(store, key, 0, 5000, channels=[])
+    first, second = store.unfinished_evaluations()
+    worker.tick()
+    assert store.unfinished_evaluations() == [first, second]
+    assert not store.list_events()
+    now = NOW + HOUR
+    worker.tick()
+    assert not store.unfinished_evaluations()
+    assert [event["run_id"] for event in store.list_events()] == [first]

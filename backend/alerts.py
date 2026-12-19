@@ -299,22 +299,31 @@ def _match(spec, rule, current, state, is_lowest):
     return reasons, baseline, generation
 
 
-def evaluate_run(store, run_id, now, channels):
-    """Queue a complete price once across matching rules. No notification I/O."""
-    channels = channels if isinstance(channels, dict) else set(channels)
+def evaluation_intent(run, channels):
+    """Return the validated rule and snapshot, or None when no alert can be made."""
     if not set(channels) <= CHANNELS:
         raise ValueError("invalid channels")
-    run = store.get_run(run_id)
     if (
         not channels
         or run["cancel_requested"]
         or run["status"] not in ("succeeded", "partial")
     ):
-        return []
+        return None
     spec = TaskSpec.model_validate(run["snapshot"])
     rule = _rule(spec, run["task_id"])
     if not rule and not spec.daily_summary and not spec.range_lowest:
+        return None
+    return spec, rule
+
+
+def evaluate_run(store, run_id, now, channels):
+    """Queue a complete price once across matching rules. No notification I/O."""
+    channels = channels if isinstance(channels, dict) else set(channels)
+    run = store.get_run(run_id)
+    intent = evaluation_intent(run, channels)
+    if intent is None:
         return []
+    spec, rule = intent
     start, end = spec.run_dates(
         datetime.fromisoformat(run["created_at"]),
         datetime.fromisoformat(run["started_at"]),
