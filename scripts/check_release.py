@@ -5,7 +5,7 @@ import re
 import subprocess
 import sys
 
-from scripts.check_pr_ci import api, verify_jobs
+from scripts.check_pr_ci import api, run_url, verify_jobs
 
 
 def tag_commit(tag):
@@ -67,4 +67,4 @@ if __name__ == "__main__":
         sha, run, attempt = check(args.sha, args.tag)
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
         sys.exit("Unable to verify main CI or the supplied local tag for this commit.")
-    print(f"Main CI passed for {sha} (run {run}, attempt {attempt})")
+    print(f"Main CI passed for {sha} ({run_url(run, attempt)})")

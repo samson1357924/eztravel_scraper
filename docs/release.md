@@ -1,6 +1,6 @@
 # 發行與重建清單
 
-每次發行都要能從標籤找回經過 CI 驗證的提交、建置輸入與回滾版本。以下以 Linux 單機 V3 映像為例。發行前先在可信任的維護者 checkout 核對 Git 遠端和 gh 選用的儲存庫。不要將 gh 憑證交給外部 PR 的程式碼。
+每次發行都要能從標籤找回經過 CI 驗證的提交、建置輸入與回滾版本。以下以 Linux 單機 V3 映像為例。發行前先在可信任的維護者 checkout 核對 Git 遠端與驗證器指定的 `github.com/samson1357924/eztravel_scraper` 一致。不要將 gh 憑證交給外部 PR 的程式碼。
 
 ## 版本與依賴
 
@@ -24,7 +24,7 @@ python -m scripts.check_release "${sha:?}"
 python -m scripts.check_release "${sha:?}" --tag "${tag:?}"
 ```
 
-腳本查詢這個 SHA 在 main 上最新一次 push 的 CI，並列出 run ID 與 attempt。該次嘗試的所有工作都要成功，包含以下 11 項。
+腳本查詢這個 SHA 在 main 上最新一次 push 的 CI，並列出包含 run ID 與 attempt 的 GitHub 連結。該次嘗試的所有工作都要成功，包含以下 11 項。
 
 - 六項 `test`、一項 `audit` 和一項 `docker-smoke`。
 - `monitor-tests (3.12)`、`monitor-tests (3.15)` 以及彙整結果的 `monitor`。

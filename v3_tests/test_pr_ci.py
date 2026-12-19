@@ -117,3 +117,26 @@ def test_required_checks_match_workflow():
         assert matrix
         names.update(f"{job} ({v})" for v in literal_eval(matrix[1]))
     assert REQUIRED == names
+
+
+def test_verifiers_use_upstream_even_from_fork(monkeypatch):
+    from scripts import check_pr_ci
+
+    monkeypatch.setenv("GH_REPO", "someone/fork")
+    monkeypatch.setenv("GH_HOST", "example.invalid")
+
+    def read(args, timeout):
+        assert args == [
+            "gh",
+            "api",
+            "--hostname",
+            "github.com",
+            "repos/samson1357924/eztravel_scraper/pulls/4",
+        ]
+        return b'{"number": 4}'
+
+    monkeypatch.setattr(check_pr_ci.subprocess, "check_output", read)
+    assert check_pr_ci.api("pulls/4") == {"number": 4}
+    assert check_pr_ci.run_url(42, 2) == (
+        "https://github.com/samson1357924/eztravel_scraper/actions/runs/42/attempts/2"
+    )

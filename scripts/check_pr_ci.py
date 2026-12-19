@@ -5,6 +5,10 @@ import json
 import subprocess
 import sys
 
+# Never let a checkout's fork or GH_REPO select the evidence for upstream CI.
+HOST = "github.com"
+REPOSITORY = "samson1357924/eztravel_scraper"
+
 REQUIRED = {
     "audit",
     "monitor",
@@ -14,10 +18,14 @@ REQUIRED = {
 } | {f"test (3.{minor})" for minor in range(10, 16)}
 
 
+def run_url(run, attempt):
+    return f"https://{HOST}/{REPOSITORY}/actions/runs/{run}/attempts/{attempt}"
+
+
 def api(path):
     return json.loads(
         subprocess.check_output(
-            ["gh", "api", "repos/{owner}/{repo}/" + path], timeout=30
+            ["gh", "api", "--hostname", HOST, f"repos/{REPOSITORY}/{path}"], timeout=30
         )
     )
 
@@ -100,4 +108,4 @@ if __name__ == "__main__":
         sha, base, run, attempt = check(parser.parse_args().number)
     except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
         sys.exit("Unable to verify all required CI jobs for the current PR and base.")
-    print(f"CI passed for {sha} against {base} (run {run}, attempt {attempt})")
+    print(f"CI passed for {sha} against {base} ({run_url(run, attempt)})")
