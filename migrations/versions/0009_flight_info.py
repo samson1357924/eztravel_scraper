@@ -13,7 +13,12 @@ def upgrade():
 
 def downgrade():
     bind = op.get_bind()
-    for table, column in (("monitor_tasks", "spec"), ("runs", "snapshot")):
+    if bind.execute(
+        sa.text("SELECT 1 FROM price_observations WHERE flight IS NOT NULL LIMIT 1")
+    ).first():
+        raise RuntimeError("cannot downgrade without losing flight information")
+    fields = (("monitor_tasks", "spec"), ("runs", "snapshot"))
+    for table, column in fields:
         # Old versions cannot honour the filter. Never silently widen a task.
         if bind.execute(
             sa.text(
@@ -22,6 +27,7 @@ def downgrade():
             )
         ).first():
             raise RuntimeError("cannot downgrade while direct-only tasks or runs exist")
+    for table, column in fields:
         bind.execute(
             sa.text(
                 f"UPDATE {table} SET {column}=json_remove({column}, '$.direct_only') "

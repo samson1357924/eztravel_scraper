@@ -198,3 +198,34 @@ def test_direct_tasks_block_downgrade_to_unfiltered_client(tmp_path):
         command.downgrade(config, "0008")
     assert store.schema_ready()
     assert store.get_task(task["id"])["spec"]["direct_only"]
+
+
+def test_unfiltered_flight_blocks_downgrade_before_any_change(tmp_path):
+    from datetime import UTC, datetime
+
+    from alembic import command
+    from alembic.config import Config
+    from backend.contracts import TaskSpec
+    from backend.database import MIGRATIONS
+    from backend.store import Store
+
+    path = tmp_path / "db"
+    migrate(path)
+    store = Store(path)
+    now = datetime(2027, 1, 1, tzinfo=UTC)
+    spec = TaskSpec(name="trip", origin="TPE", destination="BKI", rolling_days=2)
+    task = store.create_task(spec, now)
+    run = store.enqueue(task["id"], now)
+    store.claim(now)
+    flight = {"flight_number": "XX100"}
+    store.record_price(run["id"], now.date(), "Ct", now, "price", 50000, flight=flight)
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with store.engine.begin() as conn:
+        config.attributes["connection"] = conn
+        with pytest.raises(RuntimeError, match="flight information"):
+            command.downgrade(config, "0008")
+    assert store.schema_ready()
+    assert store.get_task(task["id"])["spec"] == task["spec"]
+    assert store.get_run(run["id"])["snapshot"] == run["snapshot"]
+    assert store.list_prices(task["id"], now.date(), now.date())[0]["flight"] == flight
