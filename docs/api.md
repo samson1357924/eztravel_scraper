@@ -110,6 +110,8 @@ python -m pytest v3_tests/test_api.py v3_tests/test_auth.py -q
 
 PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時間或明確的 `null`）。伺服器在寫入交易內比對時間，排程已變更則回傳 HTTP 409 `schedule_conflict`，並保留原設定。請重新取得任務並確認預覽。省略欄位時只核對版本。無效的舊排程時間在清單與單筆讀取中顯示為 `null`。
 
+跨來源最低價任務（`best_fare=true`）建立後不可變更航線、出發日、來源或時區，變更時回傳 HTTP 409。需要不同條件時請另建任務。若去程遭刪除或配對失效，回程仍可用原設定僅將 `enabled` 從 `true` 改為 `false` 以停止排程。重新啟用前須改選相容的去程或將 `pair_with` 設為 `null`。詳見[票價觀察期與配對](alerts.md#票價觀察期)。
+
 若排隊期間所有出發日都已過，Worker 會將該輪標記為 `cancelled` 並記錄 `run_window_expired`，不查價也不觸發故障通知。
 
 手動入隊、日曆、日曆匯入狀態（`calendar-status`）及歷史票價查詢可帶入任務的 `version`。工作台會在設定變更後拒絕舊版本的操作（HTTP 409），請先重新取得任務資料。

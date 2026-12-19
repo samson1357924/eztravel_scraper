@@ -282,7 +282,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
             setBest(e.target.checked)
             if (e.target.checked) { setRolling(false); setEnd(start) }
           }}/>跨來源最低價提醒</label>
-          {best && <p className="muted">限固定單日。所有所選來源查詢完整後，首次有價與其後嚴格創新低才通知。建立後航線、日期與來源固定。</p>}
+          {best && <p className="muted">限固定單日。所有所選來源查詢完整後，首次有價與其後嚴格創新低才通知。建立後航線、日期、來源與時區固定。</p>}
         </div>}
         <label>日期區間<select disabled={best} value={rolling ? "rolling" : "fixed"} onChange={e => setRolling(e.target.value === "rolling")}>
           <option value="rolling">從今天起滾動</option><option value="fixed">固定日期</option>
@@ -292,7 +292,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
             <label>開始日期<input type="date" required readOnly={spec?.best_fare} value={start} onChange={e => { setStart(e.target.value); if (best) setEnd(e.target.value) }}/></label>
             <label>結束日期<input type="date" required readOnly={best} min={start} value={end} onChange={e => setEnd(e.target.value)}/></label>
           </>}
-        <label>時區<input required name="timezone" value={timezone} onChange={e => setTimezone(e.target.value)}/></label>
+        <label>時區<input required name="timezone" readOnly={spec?.best_fare} value={timezone} onChange={e => setTimezone(e.target.value)}/></label>
         <label>間隔（分鐘）<input required type="number" min="60" max="525600" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
         {!task && <label><input type="checkbox" name="enabled" checked={enabled} onChange={e => setEnabled(e.target.checked)}/>啟用排程</label>}
         <div className="muted col-span-full">
@@ -313,6 +313,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
           <div className="col-span-full muted">
             {!until && <p>從建立任務至起飛的天數取 10% 四捨五入，最多 7 天，0 天即正常提醒。
               {estimate !== null && "按出發日期粗估 " + estimate + " 天，取得班表後依首筆起飛時間校正。"}</p>}
+            {task && <p>事後啟用不會重新起算。自動或指定期限若已過，將直接恢復一般提醒，並可能立即收到到期報表。</p>}
             <p>期間暫停一般提醒。累積至少 8 筆有效樣本後，僅在創新低且比先前中位數低至少 20% 時通知。期滿由 Telegram 傳送票價分布與樣本數。</p>
           </div>
         </>}
@@ -320,9 +321,11 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
           <select value={pair} onChange={e => setPair(e.target.value)}>
             <option value="">不配對</option>
             {pair && !outbound.some(o => o.id === pair) && <option value={pair}>目前配對（尚未載入或條件不符）</option>}
-            {outbound.map(({id,spec:o}) => <option key={id} value={id}>{o.name} · {o.start_date}{!o.enabled && "（已停用）"}</option>)}
+            {outbound.map(({id,spec:o}) => <option key={id} value={id}>{o.name} · {o.start_date}{expired(o) && "（已過期）"}{!o.enabled && "（已停用）"}</option>)}
           </select>
         </label>
+        {pair && options.isSuccess && !options.hasNextPage && !outbound.some(o => o.id === pair) &&
+          <p className="col-span-full" role="alert">目前配對已失效，無法發送每日摘要。請改選去程或選擇「不配對」。仍可返回任務頁停用排程。</p>}
         {options.hasNextPage && <button type="button" disabled={options.isFetching} onClick={() => void options.fetchNextPage()}>載入更多去程</button>}
         <Feedback pending={options.isPending} error={options.error}/>
         <p className="muted col-span-full">在回程選擇反向、同時區、相同直飛條件的去程。兩段均啟用且觀察期結束後，每日 20:00（任務時區）由 Telegram 彙整。</p>

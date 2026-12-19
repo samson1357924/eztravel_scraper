@@ -846,4 +846,9 @@ def test_pair_requires_matching_outbound_on_create_and_edit(store):
     store.delete_task(key, 1)
     with pytest.raises(Conflict):
         store.update_task(other, back, 1, NOW)
-    store.update_task(other, back.model_copy(update={"pair_with": None}), 1, NOW)
+    off = back.model_copy(update={"enabled": False})
+    stopped = store.update_task(other, off, 1, NOW)
+    assert stopped["spec"]["enabled"] is False and stopped["next_run_at"] is None
+    with pytest.raises(Conflict):
+        store.update_task(other, back, 2, NOW)
+    store.update_task(other, back.model_copy(update={"pair_with": None}), 2, NOW)

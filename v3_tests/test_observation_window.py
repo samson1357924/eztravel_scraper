@@ -143,3 +143,19 @@ def test_zero_day_estimate_uses_only_first_timely_quote():
     assert deadline(task, SPEC, [late]) is None
     early = dict(row, flight={"departure": "2027-02-15T07:59:00"})
     assert deadline(task, SPEC, [early]) is None
+
+
+def test_timezone_edit_cannot_reopen_completed_observation(series):
+    from backend.database import Conflict
+    from backend.reports import send_reports
+    from v3_tests.test_reports import Telegram
+
+    store, key, _ = series
+    channel = Telegram()
+    end = NOW + timedelta(days=4)
+    assert send_reports(store, channel, end) == 1
+    changed = SPEC.model_copy(update={"timezone": "UTC"})
+    assert deadline(store.get_task(key), changed, []) == end + timedelta(days=1)
+    with pytest.raises(Conflict):
+        store.update_task(key, changed, 1, end + HOUR)
+    assert not send_reports(Store(store.path), channel, end + timedelta(days=1))

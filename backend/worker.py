@@ -457,6 +457,7 @@ class Worker:
                     count = send_reports(
                         self.store, self.channels, self.now(), clock=self.now,
                         heartbeat=lambda: self._heartbeat("delivering"),
+                        on_invalid=lambda key: _log("report_history_error", task_id=key),
                     )
                     if count:
                         _log("reports", sent=count)

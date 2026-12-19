@@ -906,6 +906,8 @@ test("observe fares and pair a return flight for daily reports", async ({page}) 
   }
   await expect(page.locator("article")).toContainText("每日配對摘要");
   await click("編輯任務");
+  await expect(page.getByLabel("時區", {exact:true})).not.toBeEditable();
+  await expect(page.getByText(/事後啟用不會重新起算/)).toBeVisible();
   await expect(page.getByLabel("觀察到期時間")).toHaveValue("2099-08-12T08:30");
   await page.getByLabel("配對去程任務").selectOption("");
   await page.getByLabel("觀察到期時間").fill("");

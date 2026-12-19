@@ -174,3 +174,75 @@ def test_manual_extension_gets_distinct_report_but_timezone_change_does_not(stor
     assert send_reports(Store(store.path), channel, NOW + HOUR) == 1
     assert not send_reports(store, channel, NOW + 2 * HOUR)
     assert len(channel.messages) == 2
+
+
+def test_slow_batch_leaves_unattempted_reports_for_next_poll(store):
+    from backend.channels import AlertExpired
+
+    current = NOW
+
+    class SlowTelegram(Telegram):
+        def send_bound(self, channel, message, *, revision, fresh):
+            nonlocal current
+            if not fresh():
+                raise AlertExpired
+            self.messages.append(message)
+            current += timedelta(seconds=8)
+            return True
+
+    for i in range(26):
+        create(store, observe=True, observe_until=NOW - timedelta(minutes=i))
+    channel = SlowTelegram()
+    for minute in (0, 5, 35, 75):
+        current = NOW + timedelta(minutes=minute)
+        send_reports(Store(store.path), channel, current, clock=lambda: current)
+    assert len(channel.messages) == len(set(channel.messages)) == 26
+
+
+@pytest.mark.parametrize("damage", ["'{}'", "CAST(x'FF' AS TEXT)"])
+def test_bad_history_blocks_only_affected_summary_and_pair(store, damage):
+    bad = create(store, observe=True, observe_until=NOW)
+    create(store, bad)
+    healthy = create(store, observe=True, observe_until=NOW)
+    record(store, bad, NOW - HOUR, 400)
+    record(store, healthy, NOW - HOUR, 500)
+    with store.write() as conn:
+        conn.exec_driver_sql(f"UPDATE runs SET snapshot={damage} WHERE task_id=?", (bad,))
+    channel = Telegram()
+    errors = []
+    assert send_reports(store, channel, NOW, on_invalid=errors.append) == 1
+    assert bad in errors
+    assert not send_reports(Store(store.path), channel, NOW + HOUR, on_invalid=errors.append)
+    (message,) = channel.messages
+    assert "最低 TWD 5.00" in message
+
+
+def test_closed_observation_skips_history_scan(store, monkeypatch):
+    create(store, observe=True)
+    create(store, observe=True, observe_until=NOW)
+    channel = Telegram()
+    when = NOW + 4 * 24 * HOUR
+    assert send_reports(store, channel, when) == 2
+    monkeypatch.setattr("backend.reports.samples", lambda *_: pytest.fail("rescanned"))
+    assert not send_reports(Store(store.path), channel, when + HOUR)
+
+
+def test_daily_slots_survive_restore_to_new_directory(store, tmp_path):
+    from shutil import copyfile
+    from backend.maintenance import backup_database, restore_database
+
+    create(store, create(store))
+    channel = Telegram()
+    assert send_reports(store, channel, NOW) == 1
+    store.engine.dispose()
+    backup = tmp_path / "before.sqlite"
+    backup_database(store.path, backup)
+    target = tmp_path / "trial"
+    target.mkdir(mode=0o700)
+    db = target / store.path.name
+    restore_database(backup, db)
+    copyfile(tmp_path / "reports.json", target / "reports.json")
+    restored = Store(db)
+    assert not send_reports(restored, channel, NOW + HOUR)
+    assert send_reports(restored, channel, NOW + 24 * HOUR) == 1
+    assert len(channel.messages) == 2

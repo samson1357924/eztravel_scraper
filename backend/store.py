@@ -457,12 +457,21 @@ class Store(Observations):
                         or previous.destination != spec.destination
                         or previous.start_date != spec.start_date
                         or previous.sources != spec.sources
+                        or previous.timezone != spec.timezone
                     )
                 ):
                     raise Conflict("create a new task to change the best fare series")
                 if previous.direct_only != spec.direct_only:
                     raise Conflict("create a new task to change the flight filter")
-            _validate_pair(conn, spec)
+            # Losing the outbound leg must never prevent stopping a schedule.
+            stopping = (
+                previous is not None
+                and previous.enabled
+                and not spec.enabled
+                and spec == previous.model_copy(update={"enabled": False})
+            )
+            if not stopping:
+                _validate_pair(conn, spec)
             due = normalized_due(task["raw_due"])
             if expected_next_run_at is not _UNSET:
                 if expected_next_run_at != _parse_due(due):

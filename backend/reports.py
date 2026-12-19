@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from state_util import _read_dict_strict, atomic_write_json
 
@@ -112,47 +113,74 @@ def _tasks(store):
         offset += len(page)
 
 
-def _due(store, active, now, state):
-    for key, (task, spec) in active.items():
-        local = now.astimezone(ZoneInfo(spec.timezone))
-        daily_key = f"daily:{key}:{local.date()}"
-        daily = (
-            spec.pair_with in active
-            and local.hour >= 20
-            and not spec.expired(now)
-            and state.get(daily_key) != "closed"
+def _end_slot(task_id, end):
+    return f"end:{task_id}:{end.astimezone(UTC).isoformat()}"
+
+
+def _task_reports(store, active, key, now, state):
+    task, spec = active[key]
+    local = now.astimezone(ZoneInfo(spec.timezone))
+    daily_key = f"daily:{key}:{local.date()}"
+    daily = (
+        spec.pair_with in active
+        and local.hour >= 20
+        and not spec.expired(now)
+        and state.get(daily_key) != "closed"
+    )
+    # An automatic period is anchored to an immutable series. Remember its
+    # final slot so we need not scan all observations every minute forever.
+    if not daily:
+        if not spec.observe:
+            return
+        slot = (
+            _end_slot(key, spec.observe_until)
+            if spec.observe_until is not None
+            else state.get(f"auto:{key}")
         )
-        if not spec.observe and not daily:
-            continue
-        rows = list(samples(store, key, spec))
-        end = deadline(task, spec, rows)
-        if end and now < end:
-            continue
-        if end:
-            summary_key = f"end:{key}:{end.astimezone(UTC).isoformat()}"
-            if state.get(summary_key) != "closed":
-                yield summary_key, _summary(spec, rows, end), [task]
-        if daily:
-            other, out = active[spec.pair_with]
-            if (
-                out.pair_with is not None
-                or out.origin != spec.destination
-                or out.destination != spec.origin
-                or out.timezone != spec.timezone
-                or out.direct_only != spec.direct_only
-                or out.start_date > spec.start_date
-                or out.expired(now)
-            ):
-                continue
-            prior = list(samples(store, other["id"], out))
-            until = deadline(other, out, prior)
-            if until and now < until:
-                continue
-            text = _daily(store, (other, out, prior), (task, spec, rows), now)
-            yield daily_key, text, [task, other]
+        if isinstance(slot, str) and state.get(slot) == "closed":
+            return
+
+    rows = list(samples(store, key, spec))
+    end = deadline(task, spec, rows)
+    if end and now < end:
+        return
+    if end:
+        summary_key = _end_slot(key, end)
+        if state.get(summary_key) != "closed":
+            yield summary_key, _summary(spec, rows, end), [task]
+    if not daily:
+        return
+    other, out = active[spec.pair_with]
+    if (
+        out.pair_with is not None
+        or out.origin != spec.destination
+        or out.destination != spec.origin
+        or out.timezone != spec.timezone
+        or out.direct_only != spec.direct_only
+        or out.start_date > spec.start_date
+        or out.expired(now)
+    ):
+        return
+    prior = list(samples(store, other["id"], out))
+    until = deadline(other, out, prior)
+    if until and now < until:
+        return
+    text = _daily(store, (other, out, prior), (task, spec, rows), now)
+    yield daily_key, text, [task, other]
 
 
-def send_reports(store, channels, now, *, clock=None, heartbeat=None):
+def _due(store, active, now, state, on_invalid):
+    for key in active:
+        try:
+            yield from _task_reports(store, active, key, now, state)
+        except (ValueError, TypeError, LookupError, OverflowError, RecursionError, OperationalError):
+            # Never generate partial statistics or report unknown history as
+            # missing prices. The other tasks can still produce valid reports.
+            if on_invalid:
+                on_invalid(key)
+
+
+def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid=None):
     """Reserve before sending. Ambiguous crash outcomes must not be replayed."""
     active = _tasks(store)
     if not any(spec.observe or spec.pair_with for _, spec in active.values()):
@@ -166,7 +194,11 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None):
         raise ValueError("invalid report state")
     state = saved["slots"]
     sent = 0
-    for key, text, tasks in _due(store, active, now, state):
+    for key, text, tasks in _due(store, active, now, state, on_invalid):
+        # Leave the tail unreserved for the next worker poll. A slow provider
+        # must not consume retry attempts for reports it never received.
+        if clock and not now <= clock() < now + timedelta(minutes=1):
+            break
         revision = channels.enabled_revisions().get("telegram")
         if not revision:
             break
@@ -186,7 +218,7 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None):
 
         def fresh():
             current = clock() if clock else now
-            if not now <= current < now + timedelta(minutes=1):
+            if current < now:
                 return False
             for task in tasks:
                 live = store.get_task(task["id"])
@@ -206,6 +238,8 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None):
 
         if heartbeat:
             heartbeat()
+        if key.startswith("end:") and tasks[0]["spec"].get("observe_until") is None:
+            state[f"auto:{tasks[0]['id']}"] = key
         state[key] = "closed"
         atomic_write_json(path, saved, require_dir_sync=True)
         try:
