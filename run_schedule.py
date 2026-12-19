@@ -829,6 +829,8 @@ def run_script(script_name, job_name, timeout_seconds=None, *, expected_version=
         expected_version = sanitize_util.snapshot_version(snapshot)
         if timeout_seconds is None:
             timeout_seconds = _resolve_job_timeout_seconds(snapshot)
+    elif timeout_seconds is None:
+        timeout_seconds = _resolve_job_timeout_seconds()
     logger.info(f"⏳ 正在執行：{job_name}...")
 
     try:
