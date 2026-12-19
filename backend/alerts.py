@@ -558,7 +558,7 @@ def deliver_due(
                 return False
             try:
                 return not spec.best_fare or best_fare.coverage_fresh(
-                    store, event["run_id"], spec, current
+                    store, payload["task_id"], event["run_id"], spec, current
                 )
             except (OSError, sqlite3.OperationalError, OperationalError) as exc:
                 raise ConfigUnavailable("coverage unavailable") from exc

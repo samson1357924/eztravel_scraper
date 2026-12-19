@@ -822,3 +822,28 @@ def test_damaged_task_cannot_be_reassigned_to_best_fare(store):
         conn.exec_driver_sql("UPDATE monitor_tasks SET spec='{}' WHERE id=?", (key,))
     with pytest.raises(Conflict):
         store.update_task(key, BEST_FARE, 1, NOW)
+
+
+def test_pair_requires_matching_outbound_on_create_and_edit(store):
+    outbound = TaskSpec(
+        name="out", origin="TPE", destination="NRT", best_fare=True,
+        start_date=DAY, end_date=DAY, history_low=True, notify_first=True,
+    )
+    key = store.create_task(outbound, NOW)["id"]
+    back = outbound.model_copy(update=dict(
+        name="back", origin="NRT", destination="TPE", pair_with=key,
+    ))
+    for change in (
+        {"origin": "KIX"}, {"direct_only": True}, {"timezone": "UTC"},
+        {"pair_with": "0" * 32},
+        {"start_date": DAY - timedelta(days=1), "end_date": DAY - timedelta(days=1)},
+    ):
+        with pytest.raises(Conflict):
+            store.create_task(back.model_copy(update=change), NOW)
+    other = store.create_task(back, NOW)["id"]
+    with pytest.raises(Conflict):
+        store.update_task(key, outbound.model_copy(update={"pair_with": other}), 1, NOW)
+    store.delete_task(key, 1)
+    with pytest.raises(Conflict):
+        store.update_task(other, back, 1, NOW)
+    store.update_task(other, back.model_copy(update={"pair_with": None}), 1, NOW)

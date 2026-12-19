@@ -13,20 +13,29 @@ def upgrade():
 
 def downgrade():
     bind = op.get_bind()
-    for table, column in (("monitor_tasks", "spec"), ("runs", "snapshot")):
-        # Old versions cannot honour the filter. Never silently widen a task.
-        if bind.execute(
+    fields = (("monitor_tasks", "spec"), ("runs", "snapshot"))
+    # Older clients reject even default-valued extra keys. Check both tables
+    # before rewriting anything so active options can never be lost.
+    for table, column in fields:
+        unsupported = bind.execute(
             sa.text(
-                f"SELECT 1 FROM {table} WHERE CASE WHEN json_valid({column}) "
-                f"THEN json_extract({column}, '$.direct_only') END LIMIT 1"
+                f"SELECT j.key FROM {table}, "
+                f"json_each(CASE WHEN json_valid({column}) THEN {column} END) j "
+                "WHERE (j.key IN ('direct_only', 'best_fare', 'observe') "
+                "AND j.type != 'false') OR (j.key IN ('observe_until', 'pair_with') "
+                "AND j.type != 'null') ORDER BY j.key = 'direct_only' DESC LIMIT 1"
             )
-        ).first():
+        ).scalar()
+        if unsupported == "direct_only":
             raise RuntimeError("cannot downgrade while direct-only tasks or runs exist")
+        if unsupported:
+            raise RuntimeError(f"cannot downgrade while tasks or runs use {unsupported}")
+    for table, column in fields:
         bind.execute(
             sa.text(
-                f"UPDATE {table} SET {column}=json_remove({column}, '$.direct_only') "
-                f"WHERE CASE WHEN json_valid({column}) "
-                f"THEN json_type({column}, '$.direct_only') END='false'"
+                f"UPDATE {table} SET {column}=json_remove({column}, '$.direct_only', "
+                "'$.best_fare', '$.observe', '$.observe_until', '$.pair_with') "
+                f"WHERE json_valid({column})"
             )
         )
     op.drop_column("price_observations", "flight")
