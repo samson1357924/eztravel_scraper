@@ -203,7 +203,7 @@ def _merge_penalties(result, sources):
         for penalty in _penalties(terms.get("penaltyFormat")):
             row = penalty.model_dump(exclude_none=True)
             if penalty.kind == "service":
-                key = ("service", penalty.usage, penalty.service_for, penalty.fee)
+                key = ("service", penalty.usage, penalty.service_for)
             else:
                 key = (penalty.kind, penalty.usage, penalty.passenger, penalty.period)
             if key not in scoped:
@@ -211,7 +211,12 @@ def _merge_penalties(result, sources):
                     scoped[key] = row
                 continue
             previous = scoped[key]
-            if previous:
+            if penalty.kind == "service":
+                # An unknown amount stays unknown even if a later row repeats
+                # one of the disputed fees. Keep the scope for both displays.
+                if previous.get("fee") != penalty.fee:
+                    previous.pop("fee", None)
+            elif previous:
                 if any(previous[k] != row[k] for k in previous.keys() & row.keys()):
                     scoped[key] = None
                 else:

@@ -86,7 +86,9 @@ def test_bounds_and_partial_merge():
     terms = dict(
         baggageFormats=bags,
         penaltyFormat={"ticketUsagePenalties": [
-            {"serviceFees": [{"desc": f"TWD{i}"} for i in range(24)]},
+            {"penaltyDetails": [dict(paxType="ADT", reissuePenalties=[dict(
+                penaltyFees=[dict(timeDesc=f"起飛前{i}小時", penaltyDesc=f"TWD{i}") for i in range(1, 25)]
+            )])]},
         ]},
     )
     result = merge_conditions(OFFER, terms, terms)
@@ -279,3 +281,24 @@ def test_refund_fee_evidence_cannot_coexist_with_prohibition():
     assert result["penalties"][0]["fee"] == "TWD200/人"
     conflict = rules(dict(penaltyDesc="不可退票"))
     assert merge_conditions(OFFER, terms, conflict) == OFFER
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_service_fee_conflicts_remain_unknown_by_usage_and_action(reverse):
+    def terms(change):
+        return dict(penaltyFormat={"ticketUsagePenalties": [
+            dict(usageDesc="全程未使用", serviceFees=[
+                dict(title="改期", desc=change), dict(title="退票", desc="TWD300"),
+            ]),
+            dict(usageDesc="部分使用", serviceFees=[dict(title="改期", desc="TWD400")]),
+        ]})
+
+    sources = [terms("免費"), terms("TWD500")]
+    if reverse:
+        sources.reverse()
+    rows = merge_conditions(OFFER, *sources)["penalties"]
+    assert rows == [
+        dict(kind="service", usage="全程未使用", service_for="change"),
+        dict(kind="service", usage="全程未使用", service_for="refund", fee="TWD300"),
+        dict(kind="service", usage="部分使用", service_for="change", fee="TWD400"),
+    ]
