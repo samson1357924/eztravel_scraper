@@ -22,7 +22,7 @@ python -m pytest tests -q
 
 ## V3 與依賴更新
 
-V3 使用 Linux，CI 分別以 Python 3.12、3.15 驗證，正式容器使用 3.15。請在這兩個版本各自的乾淨虛擬環境執行上方 CLI 檢查，再執行下列命令。先將 Node.js 切換到 `frontend/.node-version` 指定的完整版本。
+V3 使用 Linux，CI 分別以 Python 3.12、3.15 驗證，正式容器使用 3.15。請在這兩個版本各自的乾淨虛擬環境執行上方 CLI 檢查，再執行下列命令。離線容器發行測試使用 Bash、GNU tar、sha256sum 及 jq，不會推送映像。先將 Node.js 切換到 `frontend/.node-version` 指定的完整版本。
 
 ```bash
 python scripts/check_versions.py --node

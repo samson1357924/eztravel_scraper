@@ -67,13 +67,14 @@ jobs:
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$MONITOR_IMAGE")" = "linux/$ARCH"
           python3 scripts/smoke_compose.py --no-build
       - name: Generate SBOM and scan the tested image
+        id: scan
         run: |
           set -euo pipefail
           bash scripts/scan_image.sh "$MONITOR_IMAGE" "$RUNNER_TEMP/reports"
           test -s "$RUNNER_TEMP/reports/sbom.cdx.json"
           test -s "$RUNNER_TEMP/reports/scan.json"
       - name: Preserve available reports even when the scan fails
-        if: success() || failure()
+        if: success() || (failure() && steps.scan.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: reports-${{ matrix.arch }}-${{ github.run_attempt }}
@@ -133,31 +134,45 @@ jobs:
           sources=()
           for arch in amd64 arm64; do
             ref="$IMAGE:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
+            # With Docker's containerd store, image inspect .Id may identify
+            # an index, not the config. Hash the tested archive's config bytes.
+            archive="$RUNNER_TEMP/images/$arch.tar"
+            config=$(tar -xOf "$archive" manifest.json | jq -er 'select(length == 1) | .[0].Config')
+            config_digest=$(tar -xOf "$archive" -- "$config" | sha256sum | awk '{print "sha256:" $1}')
+
             docker tag "eztravel-monitor:$GITHUB_SHA-$arch" "$ref"
-            docker push --platform "linux/$arch" "$ref"
-            digest=$(docker buildx imagetools inspect "$ref" --raw | sha256sum | awk '{print "sha256:" $1}')
+            log="$RUNNER_TEMP/push-$arch.log"
+            docker push --platform "linux/$arch" "$ref" | tee "$log"
+            # Only trust a single push receipt. Never resolve the mutable run tag.
+            digest=$(awk -v tag="${ref##*:}:" '$1 == tag && $2 == "digest:" {print $3}' "$log")
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            manifest="$RUNNER_TEMP/manifest-$arch.json"
+            docker buildx imagetools inspect "$IMAGE@$digest" --raw > "$manifest"
+            printf '%s  %s\n' "${digest#sha256:}" "$manifest" | sha256sum --check -
+            jq -e --arg expected "$config_digest" '.config.digest == $expected' "$manifest"
             sources+=("$IMAGE@$digest")
           done
 
           # Only a missing manifest permits creating a tag. Authentication,
           # rate-limit and transport failures must never allow replacement.
-          token=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
+          token=$(curl -fsS --config - <<<"user = $GITHUB_ACTOR:$GH_TOKEN" \
             "https://ghcr.io/token?service=ghcr.io&scope=repository:$GITHUB_REPOSITORY:pull" | jq -er .token)
           echo "::add-mask::$token"
           status() {
             curl -sS --head -o /dev/null -w '%{http_code}' \
-              -H "Authorization: Bearer $token" \
+              -H @- <<<"Authorization: Bearer $token" \
               -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
               "https://ghcr.io/v2/$GITHUB_REPOSITORY/manifests/$1"
           }
           tags=(-t "$IMAGE:$TAG")
-          case "$(status "sha-$GITHUB_SHA")" in
+          sha_status=$(status "sha-$GITHUB_SHA") || exit 1
+          case "$sha_status" in
             404) tags+=(-t "$IMAGE:sha-$GITHUB_SHA") ;;
             200) echo "Keeping existing SHA alias" >> "$GITHUB_STEP_SUMMARY" ;;
             *) exit 1 ;;
           esac
-          if [[ $(status "$TAG") != 404 ]]; then
+          tag_status=$(status "$TAG") || exit 1
+          if [[ "$tag_status" != 404 ]]; then
             echo "::error::Release tag already exists or could not be checked"
             exit 1
           fi
