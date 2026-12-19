@@ -53,10 +53,17 @@ class FareOffer(BaseModel):
     change_fee_minor: int | None = Field(default=None, gt=0, lt=2**63)
     change_currency: Literal["TWD"] | None = None
 
+    @field_validator("flight")
+    @classmethod
+    def normalize_flight(cls, value):
+        return value if value is not None and value.model_dump(exclude_none=True) else None
+
     @model_validator(mode="after")
     def check_conditions(self):
         if self.overseas is False:
             raise ValueError("unknown supplier is not evidence of a domestic supplier")
+        if self.tax_included is False:
+            raise ValueError("unknown tax status is not evidence of excluded taxes")
         if self.checked_baggage is False and self.baggage_kg is not None:
             raise ValueError("inconsistent baggage allowance")
         if (self.change_fee_minor is None) != (self.change_currency is None):

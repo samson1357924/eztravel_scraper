@@ -1,5 +1,7 @@
 """Per-run offer coverage and exact money over the authenticated API."""
 
+from datetime import timedelta
+
 import pytest
 
 from backend.contracts import TaskSpec
@@ -82,3 +84,40 @@ def test_other_task_and_changed_sources(client):
     spec = TaskSpec.model_validate(store.get_task(key)["spec"] | {"sources": ["Ct"]})
     store.update_task(key, spec, 1, NOW)
     error(client.get(path), 404)
+
+
+@pytest.mark.parametrize("age,parsed,cross_midnight,covered", [
+    (59, True, False, ["Ct", "EzTravel"]),
+    (60, True, False, ["EzTravel"]),
+    (61, True, False, ["EzTravel"]),
+    (1, False, False, ["EzTravel"]),
+    (1, True, True, []),
+])
+def test_coverage_uses_completed_observations_and_run_snapshot(
+    client, age, parsed, cross_midnight, covered
+):
+    store = client.app.state.monitor
+    spec = TaskSpec(
+        name="trip", origin="TPE", destination="KIX", start_date=DAY, end_date=DAY,
+        alert_ttl_minutes=1, timezone="Asia/Taipei",
+    )
+    finished = NOW.replace(hour=16) if cross_midnight else NOW + timedelta(minutes=1)
+    started = finished - timedelta(seconds=age)
+    key = store.create_task(spec, started)["id"]
+    rid = store.enqueue(key, started)["id"]
+    store.claim(started)
+    for source, stamp, amount in (("Ct", started, 100), ("EzTravel", finished, 200)):
+        store.record_price(
+            rid, NOW.date(), source, stamp, "price", amount,
+            complete=parsed or source != "Ct",
+            offers=[dict(source=source, price_minor=amount)],
+        )
+    store.finish(rid, "succeeded" if parsed else "partial", finished, completed=2)
+    # A subsequent edit cannot make an expired observation comparable again.
+    store.update_task(
+        key, spec.model_copy(update={"alert_ttl_minutes": 10}), 1, finished + timedelta(days=1)
+    )
+    result = client.get(f"{API}/tasks/{key}/offers?run_id={rid}&departure_date={DAY}").json()
+    assert result["covered_sources"] == covered
+    assert [offer["source"] for offer in result["offers"]] == covered
+    assert result["complete"] is (len(covered) == 2)

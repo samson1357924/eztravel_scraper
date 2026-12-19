@@ -105,7 +105,9 @@ def _cache_hit(row, source):
     flight = None
     if status == "price" and "flight" in row:
         try:
-            flight = FlightInfo.model_validate(row["flight"]).model_dump(exclude_none=True)
+            flight = (
+                FlightInfo.model_validate(row["flight"]).model_dump(exclude_none=True) or None
+            )
         except ValueError:
             # Optional display labels cannot invalidate a checked fare.
             pass

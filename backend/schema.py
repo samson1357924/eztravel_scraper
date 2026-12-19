@@ -41,7 +41,7 @@ class _FlightData(TypeDecorator):
             try:
                 return FlightInfo.model_validate_json(value).model_dump(
                     exclude_none=True
-                )
+                ) or None
             except (ValueError, TypeError):
                 return None
 
