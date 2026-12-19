@@ -885,3 +885,25 @@ def test_offer_storage_validation_and_masking(store):
         with store.write() as conn:
             conn.exec_driver_sql("UPDATE price_observations SET offers=?", (blob,))
         assert store.list_prices(task)[0]["offers"] is None
+
+
+def test_condition_collision_preserves_independent_updates(store):
+    spec = SPEC.model_copy(update={"enrich_conditions": True})
+    task = store.create_task(spec, NOW)["id"]
+    rid = store.enqueue(task, NOW)["id"]
+    store.claim(NOW)
+    first = dict(source="Ct", price_minor=500)
+    second = dict(first, refundable=False)
+    third = dict(first, price_minor=600)
+    store.record_price(rid, DAY, "Ct", NOW, "price", 500, offers=[first, second, third])
+
+    # Both proposed projections would now be identical. Neither may displace
+    # the original, but a valid third quote should still gain its conditions.
+    duplicate = dict(second, checked_baggage=True)
+    enriched = dict(third, checked_baggage=False)
+    store.enrich_offers(rid, DAY, "Ct", [duplicate, duplicate, enriched])
+    assert store.list_prices(task)[0]["offers"] == [first, second, enriched]
+
+    # Preserve both distinct additions and reject the attempted price rewrite.
+    store.enrich_offers(rid, DAY, "Ct", [second, duplicate, dict(enriched, price_minor=500)])
+    assert store.list_prices(task)[0]["offers"] == [second, duplicate, enriched]
