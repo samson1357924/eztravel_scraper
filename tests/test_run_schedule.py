@@ -1080,6 +1080,39 @@ def test_explicit_expected_version_still_resolves_default_timeout():
         assert child.call_args.kwargs['timeout'] == 731
 
 
+def test_real_child_timeout_uses_explicit_timeout_before_default():
+    from pathlib import Path
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        child_script = Path(tmp, 'slow_child.py')
+        child_script.write_text('import time\ntime.sleep(30)\n', encoding='utf-8')
+        real_run = subprocess.run
+        passed_timeouts = []
+        expired_count = 0
+
+        def run_and_record_timeout(*args, **kwargs):
+            nonlocal expired_count
+            passed_timeouts.append(kwargs['timeout'])
+            try:
+                return real_run(*args, **kwargs)
+            except subprocess.TimeoutExpired:
+                expired_count += 1
+                raise
+
+        with patch.object(run_schedule.sanitize_util, 'config_source_changed', return_value=False), \
+                patch.object(run_schedule, '_resolve_job_timeout_seconds', return_value=1.5) as resolve, \
+                patch.object(run_schedule, '_notify_job_failure'), \
+                patch.object(subprocess, 'run', side_effect=run_and_record_timeout):
+            run_schedule.run_script(str(child_script), 'explicit timeout', timeout_seconds=0.75,
+                                    expected_version=(1,))
+            run_schedule.run_script(str(child_script), 'default timeout', expected_version=(1,))
+
+        assert passed_timeouts == [0.75, 1.5], passed_timeouts
+        assert expired_count == 2, expired_count
+        resolve.assert_called_once_with()
+
+
 def test_run_script_sets_notify_detail_downgrade_env():
     # FIX3：run_script 啟動 scraper 子程序時環境須含通知降級變數='status'
     # （子程序 stdout 會經脫敏寫入 schedule_log.log），且父行程既有環境變數
