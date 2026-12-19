@@ -8,6 +8,7 @@ import os
 import stat
 from uuid import uuid4
 
+from pydantic import AwareDatetime, TypeAdapter
 from sqlalchemy import LargeBinary, bindparam, case, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
@@ -30,6 +31,7 @@ from .schema import monitor_tasks as tasks, runs, worker_state, pending_evaluati
 __all__ = ["Store", "Conflict", "NotFound", "migrate", "utc"]
 
 RUN_ORDER = (runs.c.created_at.desc(), literal_column("runs.rowid").desc())
+TRIGGERS = ("manual", "scheduled", "cli")
 ACTIVE = ("queued", "running")
 FINAL = (
     "succeeded",
@@ -43,42 +45,110 @@ FINAL = (
 ERROR_CODES = ("budget", "timeout", "rate_limited", "provider", "config", "internal")
 
 
+_AWARE_DATETIME = TypeAdapter(AwareDatetime)
+
+
 def _config_bytes(column):
     # SQLite decodes TEXT before calling a Python UDF or yielding a result.
     # Cast first, retaining the distinction between TEXT and malformed BLOBs.
-    return case((func.typeof(column) == "text", column.cast(LargeBinary)))
+    # Keep SQL NULL for optional fields. An empty value fails validation for
+    # every field below, even when a BLOB contains a valid-looking literal.
+    return case(
+        (func.typeof(column) == "text", column.cast(LargeBinary)),
+        (column.is_not(None), b""),
+    )
 
 
-def _decode_config(snapshot, created_at):
-    if not isinstance(snapshot, bytes) or not isinstance(created_at, bytes):
-        raise ValueError("expected a text configuration and timestamp")
-    spec = TaskSpec.model_validate(json.loads(snapshot.decode("utf-8")))
-    created = datetime.fromisoformat(created_at.decode("utf-8"))
-    if created.utcoffset() is None:
-        raise ValueError("expected timezone-aware datetime")
-    return spec, created
+# The subsequent SELECT of a complete row also decodes its other TEXT fields.
+# Check those in the same pass, before paging or claiming. next_run_at is
+# already read as bytes and normalized independently by task_query().
+_TASK_FIELDS = (
+    _config_bytes(tasks.c.id),
+    _config_bytes(tasks.c.spec),
+    _config_bytes(tasks.c.created_at),
+    _config_bytes(tasks.c.updated_at),
+)
+_RUN_FIELDS = (
+    _config_bytes(runs.c.id),
+    _config_bytes(runs.c.snapshot),
+    _config_bytes(runs.c.created_at),
+    _config_bytes(runs.c.task_id),
+    _config_bytes(runs.c.trigger),
+    _config_bytes(runs.c.status),
+    _config_bytes(runs.c.started_at),
+    _config_bytes(runs.c.finished_at),
+    _config_bytes(runs.c.error),
+)
+# A damaged text ID cannot be decoded or rebound to quarantine its row.
+_RUN_ROWID = literal_column("runs.rowid")
+_RUN_CONFIG = select(_RUN_ROWID, *_RUN_FIELDS)
+_INVALID_CONFIG = (ValueError, TypeError, RecursionError, OverflowError)
 
 
-def _readable(snapshot, created_at):
-    """Exclude damaged rows before LIMIT/OFFSET and SQLAlchemy JSON decoding."""
+def _readable_id(raw):
     try:
-        _decode_config(snapshot, created_at)
-        return True
-    except (ValueError, TypeError, OverflowError, RecursionError):
+        return raw is not None and bool(raw.decode("utf-8"))
+    except UnicodeDecodeError:
         return False
 
 
-def _config_page(conn, query, spec, limit, offset):
-    conn.connection.driver_connection.create_function("readable_config", 2, _readable)
-    query = query.where(
-        func.readable_config(_config_bytes(spec), _config_bytes(spec.table.c.created_at))
+def _timestamp(raw):
+    # The worker parses ISO strings, while the API accepts numeric epochs too.
+    if raw is None:
+        raise ValueError("expected a timestamp")
+    text = raw.decode("utf-8")
+    parsed = datetime.fromisoformat(text)
+    if parsed.utcoffset() is None or _AWARE_DATETIME.validate_python(text) != parsed:
+        raise ValueError("expected an unambiguous timezone-aware datetime")
+    return parsed
+
+
+def _decode_config(key, snapshot, created_at):
+    if not _readable_id(key) or snapshot is None:
+        raise ValueError("expected a text ID and configuration")
+    spec = TaskSpec.model_validate(json.loads(snapshot.decode("utf-8")))
+    return key.decode("utf-8"), spec, _timestamp(created_at)
+
+
+def _decode_task(key, spec, created_at, updated_at):
+    _timestamp(updated_at)
+    return _decode_config(key, spec, created_at)
+
+
+def _decode_run(
+    key, snapshot, created_at, task_id, trigger, status, started, finished, error
+):
+    if (
+        not _readable_id(task_id)
+        or trigger.decode("utf-8") not in TRIGGERS
+        or status.decode("utf-8") not in ACTIVE + FINAL
+        or (error is not None and error.decode("utf-8") not in ERROR_CODES)
+    ):
+        raise ValueError("invalid run metadata")
+    for raw in (started, finished):
+        if raw is not None:
+            _timestamp(raw)
+    return _decode_config(key, snapshot, created_at)
+
+
+def _config_page(conn, query, fields, decode, limit, offset):
+    """Exclude damaged rows before LIMIT/OFFSET and SQLAlchemy JSON decoding."""
+
+    def readable(*values):
+        try:
+            decode(*values)
+            return True
+        except _INVALID_CONFIG:
+            return False
+
+    conn.connection.driver_connection.create_function(
+        "readable_config", len(fields), readable
     )
-    return _page(conn, query, limit, offset)
+    return _page(conn, query.where(func.readable_config(*fields)), limit, offset)
 
 
-_RUN_CONFIG = select(
-    runs.c.id, _config_bytes(runs.c.snapshot), _config_bytes(runs.c.created_at)
-)
+class _DamagedActiveRun(Conflict):
+    """The worker must retire this run before a replacement can be queued."""
 
 
 def _enqueue(conn, task, now, trigger, spec):
@@ -86,8 +156,10 @@ def _enqueue(conn, task, now, trigger, spec):
         _RUN_CONFIG.where(runs.c.task_id == task["id"], runs.c.status.in_(ACTIVE))
     ).first()
     if old:
-        key, snapshot, created_at = old
-        _decode_config(snapshot, created_at)
+        try:
+            key, _, _ = _decode_run(*old[1:])
+        except _INVALID_CONFIG:
+            raise _DamagedActiveRun("active run has an invalid configuration") from None
         return _get(conn, runs, key)
     if spec.expired(now):
         raise Conflict("all departures have expired")
@@ -315,14 +387,14 @@ class Store(Observations):
             )
             if include_latest:
                 latest = (
-                    select(runs.c.status)
+                    select(case((runs.c.status.in_(ACTIVE + FINAL), runs.c.status)))
                     .where(runs.c.task_id == tasks.c.id)
                     .order_by(*RUN_ORDER)
                     .limit(1)
                     .scalar_subquery()
                 )
                 query = query.add_columns(latest.label("latest_status"))
-            rows = _config_page(conn, query, tasks.c.spec, limit, offset)
+            rows = _config_page(conn, query, _TASK_FIELDS, _decode_task, limit, offset)
             for row in rows:
                 row["next_run_at"] = normalized_due(row["next_run_at"])
             return rows
@@ -388,7 +460,7 @@ class Store(Observations):
             )
 
     def enqueue(self, task_id, now, trigger="manual", *, version=None):
-        if trigger not in ("manual", "scheduled", "cli"):
+        if trigger not in TRIGGERS:
             raise ValueError("invalid trigger")
         with self.write() as conn:
             task = _get(conn, tasks, task_id, _UNSET if version is None else version)
@@ -406,7 +478,16 @@ class Store(Observations):
             # Preserve the indexed UTC due query. Normalize a bounded batch
             # of legacy offsets first so they cannot be ordered as local time.
             slot = tasks.c.next_run_at
-            scheduled = (~tasks.c.deleted, slot.is_not(None))
+            # Keep the indexed due/ID comparisons intact. Filter corrupt IDs
+            # before LIMIT so they cannot block the sweep or poison its cursor.
+            conn.connection.driver_connection.create_function(
+                "readable_id", 1, _readable_id
+            )
+            scheduled = (
+                ~tasks.c.deleted,
+                slot.is_not(None),
+                func.readable_id(_config_bytes(tasks.c.id)),
+            )
             # New writes already use UTC. Stop scanning for legacy offsets
             # once the startup pass is complete, even on an idle worker.
             swept = self._legacy_swept
@@ -466,14 +547,20 @@ class Store(Observations):
                                 continue
                             next_run_at = utc(parsed_due)
                         elif len(result) < 100:
-                            result.append(_enqueue(conn, task, now, "scheduled", spec))
+                            try:
+                                result.append(
+                                    _enqueue(conn, task, now, "scheduled", spec)
+                                )
+                            except _DamagedActiveRun:
+                                # claim() isolates the old run. The task itself is valid.
+                                logging.getLogger(__name__).warning(
+                                    "Invalid active run for task %s", key
+                                )
                             next_run_at = _next_interval(spec, now)
                         else:
                             next_run_at = utc(parsed_due)
-                except (ValueError, TypeError, RecursionError, OverflowError):
-                    logging.getLogger(__name__).warning(
-                        "Invalid task or queued run %s", key
-                    )
+                except _INVALID_CONFIG:
+                    logging.getLogger(__name__).warning("Invalid task %s", key)
                 conn.execute(
                     tasks.update()
                     .where(tasks.c.id == key)
@@ -492,7 +579,7 @@ class Store(Observations):
         if task_id is not None:
             query = query.where(runs.c.task_id == task_id)
         with self.engine.connect() as conn:
-            return _config_page(conn, query, runs.c.snapshot, limit, offset)
+            return _config_page(conn, query, _RUN_FIELDS, _decode_run, limit, offset)
 
     @contextmanager
     def worker_lock(self, now, *, live_enabled=None, partial_warning_threshold=None):
@@ -670,7 +757,7 @@ class Store(Observations):
     def claim(self, now):
         utc(now)
         with self.write() as conn:
-            if conn.scalar(select(runs.c.id).where(runs.c.status == "running")):
+            if conn.scalar(select(1).where(runs.c.status == "running")):
                 return None
             while True:
                 row = conn.execute(
@@ -680,14 +767,13 @@ class Store(Observations):
                 ).first()
                 if row is None:
                     return None
-                key, snapshot, created_at = row
                 try:
-                    spec, created = _decode_config(snapshot, created_at)
+                    key, spec, created = _decode_run(*row[1:])
                     start, end = spec.run_dates(created, now)
-                except (ValueError, TypeError, RecursionError, OverflowError):
+                except _INVALID_CONFIG:
                     conn.execute(
                         runs.update()
-                        .where(runs.c.id == key)
+                        .where(_RUN_ROWID == row[0])
                         .values(
                             status="config_error", error="config", finished_at=utc(now)
                         )
