@@ -979,24 +979,26 @@ def test_main_stops_after_later_scheduled_timeout_signal_without_another_scraper
         run_schedule._SAFETY_STOPPED = prior_safety_stop
 
 
-def test_stable_legacy_permissions_allow_query_log_but_block_notification(tmp_path):
+def test_stable_legacy_permissions_allow_query_log_but_block_notification():
+    from pathlib import Path
     import sanitize_util
     from unittest.mock import patch
 
-    path = tmp_path / 'config.py'
-    path.write_text('TARGET_PRICE = 4000')
-    path.chmod(0o644)
-    key = sanitize_util._stat_key(str(path))
-    result = subprocess.CompletedProcess([], 0, 'fare 3999', 'permission warning')
-    with patch.object(sanitize_util, '_config_ok_key', key), \
-            patch.object(sanitize_util, '_config_file_key', return_value=key), \
-            patch.object(sanitize_util, '_module_origin', return_value=str(path)), \
-            patch.object(subprocess, 'run', return_value=result), \
-            patch.object(run_schedule, 'logger') as log:
-        assert sanitize_util.config_permission_blocked(key)[0]
-        run_schedule.run_script('script', 'test', 600, expected_version=key)
-        log.info.assert_any_call('  fare 3999')
-        log.warning.assert_any_call('  permission warning')
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp, 'config.py')
+        path.write_text('TARGET_PRICE = 4000')
+        path.chmod(0o644)
+        key = sanitize_util._stat_key(str(path))
+        result = subprocess.CompletedProcess([], 0, 'fare 3999', 'permission warning')
+        with patch.object(sanitize_util, '_config_ok_key', key), \
+                patch.object(sanitize_util, '_config_file_key', return_value=key), \
+                patch.object(sanitize_util, '_module_origin', return_value=str(path)), \
+                patch.object(subprocess, 'run', return_value=result), \
+                patch.object(run_schedule, 'logger') as log:
+            assert sanitize_util.config_permission_blocked(key)[0]
+            run_schedule.run_script('script', 'test', 600, expected_version=key)
+            log.info.assert_any_call('  fare 3999')
+            log.warning.assert_any_call('  permission warning')
 
 
 def test_job_does_not_forward_failure_to_replaced_config():
