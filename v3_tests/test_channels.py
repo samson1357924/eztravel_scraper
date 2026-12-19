@@ -6,6 +6,19 @@ from backend.channels import Channels, TEST_TEXT
 LINE = {"LINE_CHANNEL_ACCESS_TOKEN": "fake-key", "LINE_USER_ID": "private-recipient"}
 
 
+@pytest.mark.parametrize("ok, sent", [(True, True), ("false", False), (1, False)])
+def test_telegram_delivery_requires_boolean_success(tmp_path, monkeypatch, ok, sent):
+    settings = Channels(tmp_path)
+    settings.update(
+        "telegram",
+        True,
+        {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"},
+    )
+    response = SimpleNamespace(status_code=200, json=lambda: {"ok": ok})
+    monkeypatch.setattr("notification_util._http_post", lambda *a, **kw: response)
+    assert settings.send("telegram", TEST_TEXT) is sent
+
+
 def test_mask_and_queue_worker_only(tmp_path, monkeypatch):
     settings = Channels(tmp_path)
     sent = []

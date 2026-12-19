@@ -1339,6 +1339,15 @@ def _redact_without_config(value, limit):
     return sanitize_truncated(value, limit, config=None)
 
 
+def _cli_json_float(token):
+    # Keep ordinary CLI prices as floats. A nonzero JSON number that underflows
+    # must not turn into a successful head.code (or a zero-price fare).
+    value = float(token)
+    if value == 0 and not Decimal(token).is_zero():
+        return Decimal(token)
+    return value
+
+
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
                  to_minor=None, get_timeout=None, deadline=None):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
@@ -1476,7 +1485,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
 
     try:
-        body = response.json(parse_float=Decimal) if to_minor is not None else response.json()
+        if to_minor is not None:
+            body = response.json(parse_float=Decimal)
+        elif isinstance(response, requests.Response):
+            body = response.json(parse_float=_cli_json_float)
+        else:
+            body = response.json()
     except ValueError as e:
         if clamped and _is_timeout_error(e):
             _close_quietly(response)
@@ -1514,7 +1528,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return _QueryResult(False, None, f"回應結構異常：head 型別 {type(head).__name__}", {_CAUSE_STRUCT})
     code = head.get('code')
     try:
-        code_ok = float(str(code).strip()) == 0
+        # Check a zero significand directly, independent of exponent magnitude.
+        code_ok = re.fullmatch(r'[+-]?(?:0+(?:[.]0*)?|[.]0+)(?:[eE][+-]?[0-9]+)?', str(code).strip())
     except (TypeError, ValueError):
         code_ok = False
     if not code_ok:
@@ -2133,6 +2148,15 @@ def _run_scraper_core_body(start_date_str, end_date_str):
     _effective_causes = (round_causes & _CAUSE_LABELS.keys()) or {_CAUSE_OTHER}
     _labels = '、'.join(_CAUSE_LABELS[_c] for _c in _CAUSE_ORDER if _c in _effective_causes)
     _guides = '；'.join(_CAUSE_GUIDES[_c] for _c in _CAUSE_ORDER if _c in _effective_causes)
+    # Flight keys are local ISO calendar dates, just like the opening cutoff.
+    # Preserve all observed results for callers, but never notify expired ones.
+    def _current_flights(flights):
+        cutoff = datetime.now().date().isoformat()
+        current = [flight for flight in flights if flight['date'] >= cutoff]
+        if len(current) < len(flights):
+            _report(f"略過 {len(flights) - len(current)} 筆已過出發日的票價通知。")
+        return current
+
     if ok_resource_calls == 0:
         if stopped:
             _stop_suffix = f"，遇限流/拒絕提前停止（HTTP {stop_status}，Retry-After: {stop_retry_after or '無'}，日期: {stop_date}）"
@@ -2212,18 +2236,19 @@ def _run_scraper_core_body(start_date_str, end_date_str):
             exit_code = EXIT_TOTAL_FAILURE_ALERTED
     elif reread_failed:
         if found_cheap_flights:
-            undelivered_items = len(found_cheap_flights)
+            undelivered_items = len(_current_flights(found_cheap_flights))
             _report("無法核對去重狀態，本輪不送出票價通知")
     elif found_cheap_flights:
         # 去重（航線鍵）：同航線同日期已通知且價格未再跌 → 不重發；legacy 日期鍵不在航線鍵查詢範圍，自然不抑制
         notified = state.get('notified', {}) if isinstance(state.get('notified', {}), dict) else {}
         new_items = []
-        for f in found_cheap_flights:
+        eligible = _current_flights(found_cheap_flights)
+        for f in eligible:
             _prev = _valid_price(notified.get(dedup_key(f['date'])))
             if _prev is None or f['price'] < _prev:
                 new_items.append(f)
         if new_items:
-            skipped = len(found_cheap_flights) - len(new_items)
+            skipped = len(eligible) - len(new_items)
             suffix = f"（其餘 {skipped} 筆價格未再下跌，已通知過，未重發）\n" if skipped else ''
             batches = chunk_found_flights(new_items, suffix=suffix)
             _report(f"[{summary_time}] Found {len(new_items)} new flights under budget!")
@@ -2231,6 +2256,9 @@ def _run_scraper_core_body(start_date_str, end_date_str):
             persist_failed = False
             for _idx, _batch in enumerate(batches):
                 try:
+                    _batch = _current_flights(_batch)
+                    if not _batch:
+                        continue
                     if len(batches) > 1:
                         msg = build_found_message(_batch, batch_index=_idx + 1, batch_total=len(batches))
                     else:
@@ -2264,10 +2292,10 @@ def _run_scraper_core_body(start_date_str, end_date_str):
             if delivered:
                 if persist_failed:
                     exit_code = EXIT_CHEAP_UNDELIVERED
-            else:
+            elif undelivered_items:
                 _report("便宜機票通知未能送出（通知管道皆失敗），不寫入去重狀態，下次執行將再嘗試")
                 exit_code = EXIT_CHEAP_UNDELIVERED
-        else:
+        elif eligible:
             _report(f"[{summary_time}] 便宜機票與先前通知相同（價格未再下跌），略過重複通知。")
     else:
         if partial_days + len(fail_days) + incomplete_days > 0:

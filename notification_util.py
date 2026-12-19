@@ -80,7 +80,7 @@ class NotificationResult:
     由 line／email／telegram 三個狀態即時推導（非快取欄位）。
     http_statuses 為管道 → 實際收到的 HTTP 狀態碼：僅當 LINE／Telegram
     的 _http_post 確實回傳回應、且其 status_code 為 plain int 時才有項目
-    （成功 200、HTTP 錯誤、Telegram 200 但 ok 為假／非 dict／無法解析皆
+    （成功 200、HTTP 錯誤、Telegram 200 但 ok 非布林真值／非 dict／無法解析皆
     記錄）；狀態碼非 plain int 時該管道直接失敗且無項目，未設定、
     send_gate 阻擋、provider 停止、POST 例外時亦無項目，Email 管道永不記錄。
     scraper wrapper 無法取得有效 adapter 結果時，adapter_error_type 為經 one_line
@@ -754,7 +754,7 @@ def _send_telegram(cfg, text, result, send_gate=None, http_error_detail=HTTP_ERR
                 raise TypeError('HTTP 狀態碼不是 int 型別')
             _status = _raw_status
             result.http_statuses['telegram'] = _status
-            # 200 時兩種模式都必須解析 body 判斷 ok（ok 為假／非 dict／
+            # 200 時兩種模式都必須解析 body 判斷 ok（ok 非布林真值／非 dict／
             # 無法解析仍算失敗，ValueError 比照 {}）；非 200 且非 masked
             # 模式則完全不碰 json()／text／description／脫敏器。
             # json() 拋出的其他例外（如 RuntimeError）維持既有行為，
@@ -765,7 +765,7 @@ def _send_telegram(cfg, text, result, send_gate=None, http_error_detail=HTTP_ERR
                     body = resp.json()
                 except ValueError:
                     body = {}
-            if _status == 200 and isinstance(body, dict) and body.get('ok'):
+            if _status == 200 and isinstance(body, dict) and body.get('ok') is True:
                 _emit(result, 'info', 'Telegram notification sent successfully.',
                       event={'channel': 'telegram', 'outcome': 'sent'})
                 return SENT
