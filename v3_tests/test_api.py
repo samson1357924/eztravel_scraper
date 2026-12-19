@@ -288,7 +288,9 @@ def test_source_edit_filters_history_before_pagination(client):
     store.record_price(run["id"], NOW.date(), "EzTravel", later, "price", 20000)
     store.finish(run["id"], "succeeded", later, completed=2)
     prices = path + "/prices?limit=1"
-    assert client.get(prices).json()[0]["source"] == "EzTravel"
+    latest = client.get(prices).json()[0]
+    assert latest["source"] == "EzTravel"
+    assert latest["offer_comparison_available"] is True
     client.put(
         path, json={"spec": spec | {"sources": ["Ct"]}, "version": 1}
     ).raise_for_status()

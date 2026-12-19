@@ -342,9 +342,13 @@ class MonitorService(Store):
         current = TaskSpec.model_validate(spec)
         run_ids = {row["run_id"] for row in rows}
         compatible = {}
-        if run_ids:
+        if current.mode == "detail" and run_ids:
             with self.engine.connect() as conn:
-                snapshots = conn.execute(select(runs.c.id, runs.c.snapshot.cast(LargeBinary)).where(runs.c.id.in_(run_ids)))
+                snapshots = conn.execute(
+                    select(runs.c.id, runs.c.snapshot.cast(LargeBinary)).where(
+                        runs.c.task_id == task_id, runs.c.id.in_(run_ids)
+                    )
+                )
                 for run_id, snapshot in snapshots:
                     try:
                         original = TaskSpec.model_validate_json(snapshot)
