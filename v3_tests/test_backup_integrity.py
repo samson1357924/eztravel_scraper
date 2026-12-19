@@ -8,7 +8,7 @@ from backend.database import Database, migrate
 
 
 @pytest.mark.parametrize(
-    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009"]
+    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010"]
 )
 def test_restore_then_upgrade(tmp_path, revision):
     source, copy = tmp_path / "source", tmp_path / "copy"
@@ -272,11 +272,40 @@ def test_unfiltered_flight_blocks_downgrade_before_any_change(tmp_path):
     store.record_price(run["id"], now.date(), "Ct", now, "price", 50000, flight=flight)
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
-    with store.engine.begin() as conn:
+    with pytest.raises(RuntimeError, match="flight information"), store.engine.begin() as conn:
         config.attributes["connection"] = conn
-        with pytest.raises(RuntimeError, match="flight information"):
-            command.downgrade(config, "0008")
+        command.downgrade(config, "0008")
     assert store.schema_ready()
     assert store.get_task(task["id"])["spec"] == task["spec"]
     assert store.get_run(run["id"])["snapshot"] == run["snapshot"]
     assert store.list_prices(task["id"], now.date(), now.date())[0]["flight"] == flight
+
+
+def test_offers_survive_backup_and_block_lossy_downgrade(tmp_path):
+    from datetime import UTC, datetime
+
+    from alembic import command
+    from alembic.config import Config
+    from backend.contracts import TaskSpec
+    from backend.database import MIGRATIONS
+    from backend.store import Store
+
+    path, copy = tmp_path / "db", tmp_path / "copy"
+    migrate(path)
+    store = Store(path)
+    now = datetime(2027, 1, 1, tzinfo=UTC)
+    spec = TaskSpec(name="trip", origin="TPE", destination="SPK", rolling_days=1)
+    key = store.create_task(spec, now)["id"]
+    run = store.enqueue(key, now)
+    store.claim(now)
+    offers = [dict(source="Ct", price_minor=50000, ticketing_minutes=120)]
+    store.record_price(run["id"], now.date(), "Ct", now, "price", 50000, offers=offers)
+    maintenance.backup_database(path, copy)
+    assert Store(copy).list_prices(key)[0]["offers"] == offers
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with pytest.raises(RuntimeError, match="fare offers"), store.engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0009")
+    assert store.schema_ready()
+    assert store.list_prices(key)[0]["offers"] == offers

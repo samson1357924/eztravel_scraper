@@ -35,6 +35,54 @@ class FlightInfo(BaseModel):
         return value
 
 
+class FareOffer(BaseModel):
+    """Bounded display facts for one quote. Unknown conditions stay absent."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
+
+    price_minor: int = Field(gt=0, lt=2**63)
+    source: Literal["Ct", "EzTravel"]
+    flight: FlightInfo | None = None
+    overseas: bool | None = None
+    tax_included: bool | None = None
+    ticketing_minutes: int | None = Field(default=None, ge=1, le=10080)
+    baggage_code: int | None = Field(default=None, ge=0, le=99)
+    checked_baggage: bool | None = None
+    baggage_kg: int | None = Field(default=None, ge=1, le=100)
+    refundable: bool | None = None
+    change_fee_minor: int | None = Field(default=None, gt=0, lt=2**63)
+    change_currency: Literal["TWD"] | None = None
+
+    @model_validator(mode="after")
+    def check_conditions(self):
+        if self.overseas is False:
+            raise ValueError("unknown supplier is not evidence of a domestic supplier")
+        if self.checked_baggage is False and self.baggage_kg is not None:
+            raise ValueError("inconsistent baggage allowance")
+        if (self.change_fee_minor is None) != (self.change_currency is None):
+            raise ValueError("change fee requires amount and currency")
+        return self
+
+
+def validate_offers(value, source, amount):
+    """Require a distinct, ordered list with the same winner as the observation."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 3:
+        raise ValueError("expected one to three fare offers")
+    result = []
+    for item in value:
+        offer = FareOffer.model_validate(item)
+        if offer.source != source or (
+            offer.price_minor < result[-1]["price_minor"] if result
+            else offer.price_minor != amount
+        ):
+            raise ValueError("inconsistent fare offers")
+        row = offer.model_dump(exclude_none=True)
+        if row in result:
+            raise ValueError("duplicate fare offer")
+        result.append(row)
+    return result
+
+
 class TaskSpec(BaseModel):
     model_config = ConfigDict(
         frozen=True, extra="forbid", revalidate_instances="always"

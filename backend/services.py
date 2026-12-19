@@ -17,6 +17,7 @@ from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
 from .database import _get
 from .history import calendar_rows
+from .offers import comparison
 from .schema import (
     deliveries,
     monitor_tasks as tasks,
@@ -285,6 +286,25 @@ class MonitorService(Store):
         if version is not None:
             self.get_task(task_id, version=version)
         return rows
+
+    def offers(self, task_id, run_id, departure_date, *, version=None):
+        task = self.get_task(task_id, version=version)
+        current = TaskSpec.model_validate(task["spec"])
+        run = self.get_run(run_id)
+        if run["task_id"] != task_id:
+            raise NotFound("unknown run")
+        original = TaskSpec.model_validate(run["snapshot"])
+        if (
+            current.origin != original.origin
+            or current.destination != original.destination
+            or current.direct_only != original.direct_only
+            or current.mode != original.mode
+            or set(current.sources) != set(original.sources)
+        ):
+            raise NotFound("different search")
+        result = comparison(self, task_id, run_id, departure_date)
+        self.get_task(task_id, version=task["version"])
+        return result
 
     def prices(
         self,

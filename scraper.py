@@ -877,9 +877,10 @@ class _QueryResult(tuple):
     契約不變），causes 僅供主流程彙總多原因，不得作為對外新欄位依賴。
     """
 
-    def __new__(cls, ok, price, error=None, causes=(), deadline_timed_out=False, *, flight=None):
+    def __new__(cls, ok, price, error=None, causes=(), deadline_timed_out=False, *, flight=None, offers=None):
         self = super().__new__(cls, (ok, price, error))
         self.flight = flight
+        self.offers = offers
         self._causes = frozenset(causes)
         self._deadline_timed_out = bool(deadline_timed_out)
         return self
@@ -1491,6 +1492,41 @@ def _flight_info(routing):
     return info or None
 
 
+def _fare_offer(info, routing, source, price, to_minor):
+    """Only include bounded evidence from this price and its own route."""
+    offer = dict(price_minor=price, source=source)
+    flight = _flight_info(routing)
+    if flight:
+        offer['flight'] = flight
+    if _overseas_supplier(info):
+        offer['overseas'] = True
+    if parse_price(info.get('priceWithTax'), to_minor=to_minor) == price:
+        offer['tax_included'] = True
+    description = info.get('ticketingDesc')
+    if isinstance(description, str):
+        match = re.fullmatch(r'付款後([1-9][0-9]{0,4})(分鐘|小時)出票', description)
+        if match:
+            minutes = int(match[1]) * (60 if match[2] == '小時' else 1)
+            if minutes <= 10080:
+                offer['ticketing_minutes'] = minutes
+    # freeBaggage is an opaque category, never a weight or entitlement.
+    code = info.get('freeBaggage')
+    if type(code) is int and 0 <= code <= 99:
+        offer['baggage_code'] = code
+    checked, kg = info.get('checkedBaggage'), info.get('baggageKg')
+    if type(kg) is int and 1 <= kg <= 100 and checked is not False:
+        offer['baggage_kg'] = kg
+    if type(checked) is bool and not (checked is False and kg is not None):
+        offer['checked_baggage'] = checked
+    if type(info.get('refundable')) is bool:
+        offer['refundable'] = info['refundable']
+    if info.get('changeCurrency') == 'TWD':
+        fee = parse_price(info.get('changeFee'), to_minor=to_minor)
+        if fee is not None and fee > 0:
+            offer.update(change_fee_minor=fee, change_currency='TWD')
+    return offer
+
+
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
                  to_minor=None, get_timeout=None, deadline=None, direct_only=False):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
@@ -1701,7 +1737,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return _QueryResult(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
 
     min_price = None
-    winning_route = None
+    offers = []
     had_routings = False
     saw_prices_list = False
     malformed_routings = 0
@@ -1747,7 +1783,15 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 continue
             if price is not None and price > 0:
                 if min_price is None or price < min_price:
-                    min_price, winning_route = price, routing
+                    min_price = price
+                # Stable ties follow supplier order. Retain at most three distinct
+                # public projections, never tokens or full upstream objects.
+                if to_minor is not None and (len(offers) < 3 or price < offers[-1]['price_minor']):
+                    offer = _fare_offer(price_info, routing, resource_type, price, to_minor)
+                    if offer not in offers:
+                        offers.append(offer)
+                        offers.sort(key=lambda item: item['price_minor'])
+                        del offers[3:]
                 continue
             # 無效價格：字串含明確外幣標記者歸幣別排除，其餘歸解析失敗
             if isinstance(raw_price, str):
@@ -1779,8 +1823,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             degraded.add(_CAUSE_STRUCT)
         if parse_failed:
             degraded.add(_CAUSE_PARSE)
-        flight = _flight_info(winning_route) if to_minor is not None else None
-        return _QueryResult(True, min_price, None, degraded, flight=flight)
+        flight = offers[0].get('flight') if offers else None
+        return _QueryResult(True, min_price, None, degraded, flight=flight, offers=offers or None)
 
     if had_routings:
         _malformed_note = f"，另有結構異常 routings {malformed_routings} 筆" if malformed_routings else ""

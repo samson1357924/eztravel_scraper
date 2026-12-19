@@ -279,6 +279,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tasks/{id}/offers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Offers */
+        get: operations["offers_api_v1_tasks__id__offers_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tasks/{id}/price-trend": {
         parameters: {
             query?: never;
@@ -704,6 +721,28 @@ export interface components {
              */
             ok: true;
         };
+        /** OfferComparison */
+        OfferComparison: {
+            /** Complete */
+            complete: boolean;
+            /** Covered Sources */
+            covered_sources: ("Ct" | "EzTravel")[];
+            /**
+             * Departure Date
+             * Format: date
+             */
+            departure_date: string;
+            /** Direct Only */
+            direct_only: boolean;
+            /** Offers */
+            offers: components["schemas"]["RankedOffer"][];
+            /** Run Id */
+            run_id: string;
+            /** Sources */
+            sources: ("Ct" | "EzTravel")[];
+            /** Task Id */
+            task_id: string;
+        };
         /** Price */
         Price: {
             /** Comparison Eligible */
@@ -760,6 +799,40 @@ export interface components {
             task_id: string;
             /** Verified */
             verified: boolean;
+        };
+        /** RankedOffer */
+        RankedOffer: {
+            /** Baggage Code */
+            baggage_code?: number | null;
+            /** Baggage Kg */
+            baggage_kg?: number | null;
+            /** Change Currency */
+            change_currency?: "TWD" | null;
+            /** Change Fee Minor */
+            change_fee_minor?: number | string | null;
+            /** Checked Baggage */
+            checked_baggage?: boolean | null;
+            flight?: components["schemas"]["FlightInfo"] | null;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Overseas */
+            overseas?: boolean | null;
+            /** Price Minor */
+            price_minor: number | string;
+            /** Refundable */
+            refundable?: boolean | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "Ct" | "EzTravel";
+            /** Tax Included */
+            tax_included?: boolean | null;
+            /** Ticketing Minutes */
+            ticketing_minutes?: number | null;
         };
         /** Readiness */
         Readiness: {
@@ -3632,6 +3705,149 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CalendarStatus"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Length Required */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    offers_api_v1_tasks__id__offers_get: {
+        parameters: {
+            query: {
+                run_id: string;
+                departure_date: string;
+                version?: number | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OfferComparison"];
                 };
             };
             /** @description Bad Request */
