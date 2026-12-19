@@ -267,3 +267,7 @@ token 須符合 `數字:secret` 形狀（如 `123456789:AAxxxx...`），`chat_id
 | 連線逾時 | 網路 / 需代理 | 檢查網路，或設 `HTTPS_PROXY`（適用於 ezTravel／LINE／Telegram 的 HTTPS 請求；SMTP 為直接連線） |
 
 > 安全性：`TELEGRAM_BOT_TOKEN` 等同密碼，長期儲存於本機的 `config.json` 或舊版 `config.py`，兩者皆已列入 `.gitignore`；查詢時可依步驟 2 暫時互動輸入、不落盤。洩漏立即向 @BotFather `/revoke`。
+
+便宜票通知在每批送出前依本地日期重新過濾已過期的出發日，不將過期票價寫入去重狀態。同一批的各通知管道共用產生好的文字，若跨午夜，該批後續管道不會再次篩選。
+
+直接 adapter 的通知 HTTP 錯誤預設 status-only，不記錄伺服器回應內文。

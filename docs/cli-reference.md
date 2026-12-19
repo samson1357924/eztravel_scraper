@@ -34,15 +34,17 @@ pip install --require-hashes -r requirements.lock.txt
 若已有 `config.json` 或 `config.py`，請跳過建立步驟，先核對現有設定。僅在首次使用 JSON 且沒有舊設定時，才在專案根目錄執行下列指令，再用文字編輯器填入未來日期、航線和門檻。預設範例是台北到大阪，票價上限為新台幣 4,500 元。日期留空不會執行查詢。
 
 ```bash
-(umask 077 && set -C && cat config.json.example > config.json)
+(test -f config.json.example && umask 077 && set -C && cat config.json.example > config.json)
 ```
+
+建立失敗時請確認是否留下不完整的新檔，核對後再清理並重試。
 
 #### 相容舊版 Python 設定
 
 沿用舊版時，請先確認同目錄沒有 `config.json`，並只使用可信的本機檔案。**已有 `config.py` 時，請跳過以下建立指令。** 僅在需要全新建立舊格式設定時執行。
 
 ```bash
-(umask 077 && set -C && cat config.py.template > config.py)
+(test -f config.py.template && umask 077 && set -C && cat config.py.template > config.py)
 ```
 
 先執行 `chmod 600 config.py` 再填入 token：`config.py` 含有 LINE／Telegram／Gmail 憑證，而複製預設可能讓檔案對同機其他使用者可讀；權限過寬（含 group/other 權限）時啟動會在 stderr 印出警告提醒 `chmod 600`，且未開始的通知發送會被阻斷（fail-closed，查詢照常執行；`chmod 600` 後才恢復發送）。`chmod 600` 只會修復後續檔案權限，**不代表先前已可能外洩的憑證重新安全**；若曾以過寬權限存放，請輪換可能外洩的 token/密碼，並檢查本機備份/快取/殼層歷史的權限。原生 Windows 的 `st_mode` 慣例使此權限檢查恆阻斷通知，`chmod 600` 在原生 Windows 無效（無法改成 POSIX 權限位元），請在 WSL/Linux 下執行。然後編輯 `config.py`，至少填入 `START_DATE` / `END_DATE`（`END_DATE` 已過期會拒絕執行；`START_DATE` 過去會警告並自動裁切至今天；範本預設日期未設定，請自行填入有效的未來日期）與 `TARGET_PRICE`，以及你要啟用的通知管道（見[通知設定](cli-notifications.md)）。
