@@ -560,7 +560,11 @@ def deliver_due(
                 return not spec.best_fare or best_fare.coverage_fresh(
                     store, payload["task_id"], event["run_id"], spec, current
                 )
-            except (OSError, sqlite3.OperationalError, OperationalError) as exc:
+            except (
+                OSError, sqlite3.OperationalError, OperationalError,
+                ValueError, TypeError, OverflowError, RecursionError,
+            ) as exc:
+                # A damaged history is not a failed provider attempt.
                 raise ConfigUnavailable("coverage unavailable") from exc
 
         try:

@@ -73,9 +73,14 @@ def samples(store, task_id, spec, *, conn=None):
             candidates = [row for row in batch if row["status"] == "price"]
             if candidates:
                 winner = min(candidates, key=itemgetter("price_minor", "source"))
+                # Reports retain the series in memory. Drop the serialized
+                # snapshot after validation and keep only the window settings.
+                sample = dict(winner)
+                del sample["raw_snapshot"]
                 yield dict(
-                    winner,
-                    observation_spec=original if original.observe else None,
+                    sample,
+                    observe=original.observe,
+                    observe_until=original.observe_until,
                     oldest_at=min(row["observed_at"] for row in batch),
                 )
 
@@ -108,14 +113,17 @@ def evaluate(store, run, spec, now, channels):
         else:
             if low is None or row["price_minor"] < low:
                 low = row["price_minor"]
-            observed = row["observation_spec"]
-            if not has_baseline and observed:
+            if not has_baseline and row["observe"]:
                 if task is None:
                     task = store.get_task(run["task_id"])
                     automatic_end = deadline(
-                        task, observed.model_copy(update={"observe_until": None}), rows
+                        task,
+                        spec.model_copy(
+                            update={"observe": True, "observe_until": None}
+                        ),
+                        rows,
                     )
-                end = observed.observe_until or automatic_end
+                end = row["observe_until"] or automatic_end
                 has_baseline = (
                     end is not None and datetime.fromisoformat(row["oldest_at"]) < end
                 )
