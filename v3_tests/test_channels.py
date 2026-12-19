@@ -418,3 +418,44 @@ def test_unsafe_warning_state_blocks_only_its_warning(tmp_path, monkeypatch, kin
         send.assert_not_called()
         settings.warn_partial(run, now, threshold=3)
     send.assert_called_once()
+
+
+def test_invalid_warning_diagnostics_are_rate_limited_and_independent(tmp_path, monkeypatch, capsys):
+    import json
+    from datetime import UTC, datetime
+    from unittest.mock import Mock
+    import backend.channels as channels
+
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    send = Mock(return_value=True)
+    monkeypatch.setattr(settings, "send", send)
+    current = [100.0]
+    monkeypatch.setattr(channels.time, "monotonic", lambda: current[0])
+    now = datetime(2028, 1, 1, tzinfo=UTC)
+    partial = dict(id="private", status="partial", error=None, completed=1, planned=2)
+    failed = {**partial, "status": "failed"}
+    path = tmp_path / ".worker-partial-alert.json"
+    path.write_text('{"secret":"do-not-log", "sent": null}')
+    settings.warn_partial(partial, now, threshold=3)
+    settings.warn_partial(partial, now, threshold=3)
+    entries = capsys.readouterr().err.splitlines()
+    assert len(entries) == 1
+    entry = json.loads(entries[0])
+    assert entry["event"] == "warning_state_invalid" and entry["kind"] == "partial"
+    assert "secret" not in entries[0] and str(tmp_path) not in entries[0]
+    settings.warn_failure(failed, now)
+    send.assert_called_once()
+    current[0] += 300
+    settings.warn_partial(partial, now, threshold=3)
+    assert len(capsys.readouterr().err.splitlines()) == 1
+    (tmp_path / ".worker-alert.json").write_text("invalid")
+    settings.warn_failure(failed, now)
+    failure = json.loads(capsys.readouterr().err)
+    assert failure["event"] == "warning_state_invalid" and failure["kind"] == "failure"
+    # A valid state within its cooldown clears the diagnostic suppression.
+    path.write_text(json.dumps({"sent": now.isoformat()}))
+    settings.warn_partial(partial, now, threshold=3)
+    path.write_text("invalid")
+    settings.warn_partial(partial, now, threshold=3)
+    assert len(capsys.readouterr().err.splitlines()) == 1

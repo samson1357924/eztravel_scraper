@@ -8,6 +8,8 @@ import re
 from pathlib import Path
 from secrets import token_hex
 import stat
+import sys
+import time
 from types import SimpleNamespace
 
 from notification_util import channel_configured, send_notification
@@ -70,6 +72,7 @@ class Channels:
         self.root = Path(data_dir)
         self.path = self.root / "channels.json"
         self.marker = self.root / "channels.json.configured"
+        self._warning_state_logged = {}
 
     def _read(self):
         directory = self.root.lstat()
@@ -394,6 +397,7 @@ class Channels:
 
     def _warn(self, run, now, filename, reason):
         path = self.root / filename
+        cooling = False
         try:
             state = _read_dict_strict(path, max_bytes=4096)
             previous = datetime.fromisoformat(state["sent"])
@@ -402,11 +406,25 @@ class Channels:
                 if state.get("failed") is True
                 else timedelta(hours=6)
             )
-            if now - previous < cooldown:
-                return
+            cooling = now - previous < cooldown
         except FileNotFoundError:
-            pass
+            self._warning_state_logged.pop(filename, None)
         except (OSError, TypeError, ValueError, KeyError):
+            now_mono = time.monotonic()
+            last = self._warning_state_logged.get(filename)
+            if last is None or now_mono - last >= 300:
+                self._warning_state_logged[filename] = now_mono
+                kind = "partial" if filename == ".worker-partial-alert.json" else "failure"
+                try:
+                    print(json.dumps({"time": datetime.now(UTC).isoformat(),
+                                      "event": "warning_state_invalid", "kind": kind}),
+                          file=sys.stderr, flush=True)
+                except (OSError, ValueError):
+                    pass
+            return
+        else:
+            self._warning_state_logged.pop(filename, None)
+        if cooling:
             return
         text = (
             f"機票監控{reason}（{run['id']}）。"
