@@ -187,8 +187,7 @@ def _normalize_settings(config, config_name, version):
         # bool（True==1.0）或非正門檻幾乎永遠不會觸發；僅警告、不改值也不退出
         print(f"警告：TARGET_PRICE 設定為 bool 或非正數（收到 {_config_value_repr(_target_price_raw)}），門檻將幾乎永遠不會觸發，請確認 {config_name} 設定")
 
-    # 前端每次搜尋會同時查兩種資源（直營 / 聯營），任一單邊都會漏價，
-    # 因此預設兩種都查並取全域最低價。
+    # Ct 與 EzTravel 的報價可能不同，預設都查再取最低價。來源代碼無法確定供應商。
     _resource_types = getattr(config, 'RESOURCE_TYPES', cli_policy.DEFAULT_RESOURCE_TYPES)
     RESOURCE_TYPES, _resource_warning = cli_policy.normalize_resource_types(_resource_types)
     if _resource_warning:
@@ -1349,6 +1348,48 @@ def _cli_json_float(token):
     return value
 
 
+def _overseas_supplier(price_info):
+    """Return True only for the explicit per-offer label, otherwise unknown."""
+    return True if price_info.get('productDesc') == '由海外供應商提供' else None
+
+
+def _unverified_direct(reason):
+    # Only static categories can reach worker diagnostics. Do not print any
+    # upstream field, including a malformed airport code or booking token.
+    _report(f"無法驗證直飛條件 direct_validation_failed reason={reason}")
+    return None
+
+
+def _matches_direct_endpoint(fields, prefix, expected):
+    """Check the route header and its single leg without guessing city aliases."""
+    city_key, airport_key = prefix + 'CityCode', prefix + 'AirportCode'
+    cities, airports = set(), set()
+    for obj in fields:
+        for key, codes in ((city_key, cities), (airport_key, airports)):
+            if key in obj:
+                value = obj[key]
+                if not isinstance(value, str) or not re.fullmatch(r'[A-Z]{3,4}', value):
+                    return False
+                codes.add(value)
+    if len(airports) > 1 or len(cities - airports) > 1:
+        return False
+    if not cities and not airports:
+        return True  # Legacy flag-only format.
+    # An airport-specific query cannot be satisfied by a city field
+    # repeating the requested code alongside a different actual airport.
+    if expected in {'NRT', 'HND', 'KIX', 'CTS', 'ITM'} and airports and expected not in airports:
+        return False
+    if cities == {expected}:
+        return True
+    if (len(fields) > 1 and cities == airports and expected not in cities
+            and all(city_key in obj and airport_key in obj for obj in fields)):
+        # Both header and leg explicitly identify a different city/airport.
+        return None
+    # A different city code requires the concrete airport on the leg itself.
+    # A header alone cannot establish that the leg uses the requested airport.
+    return all(obj.get(airport_key) == expected for obj in fields[1:] or fields)
+
+
 def _direct_status(routing, origin, destination, departure_day):
     """Require explicit evidence. A single segment alone can contain stops."""
     evidence = set()
@@ -1358,62 +1399,66 @@ def _direct_status(routing, origin, destination, departure_day):
             continue
         legs = routing[name]
         if not isinstance(legs, list) or not legs:
-            return None
+            return _unverified_direct("evidence")
         if len(legs) > 1:
             evidence.add(False)
             continue
         leg = legs[0]
         if not isinstance(leg, dict):
-            return None
+            return _unverified_direct("evidence")
         fields.append(leg)
         if name == 'sectors':
             if not {'departureCityCode', 'arrivalCityCode', 'departureDate',
                     'transitType', 'transferStayMinutes', 'stopList'} <= leg.keys():
-                return None
+                return _unverified_direct("evidence")
             evidence.add(leg['transitType'] == leg['transferStayMinutes'] == 0
                          and leg['stopList'] == [])
+    unrelated = False
+    for prefix, expected in (('departure', origin), ('arrival', destination)):
+        match = _matches_direct_endpoint(fields, prefix, expected)
+        if match is False:
+            return _unverified_direct(prefix + "_code")
+        if match is None:
+            unrelated = True
     for obj in fields:
-        for key, expected in (('departureCityCode', origin), ('arrivalCityCode', destination),
-                              ('departureDate', departure_day)):
-            if key not in obj or obj[key] == expected:
-                continue
-            # Some route headers display only the month/day. Require the
-            # sector's full ISO date independently, including the year.
-            if obj is routing and key == 'departureDate' and 'sectors' in routing:
-                month, day = departure_day.split('-')[1:]
-                if obj[key] == f'{int(month)}月{int(day)}日':
-                    continue
-            return None
+        if 'departureDate' in obj and obj['departureDate'] != departure_day:
+            # A localized header needs independent ISO sector evidence.
+            month, day = departure_day.split('-')[1:]
+            if not (obj is routing and 'sectors' in routing
+                    and obj['departureDate'] == f'{int(month)}月{int(day)}日'):
+                return _unverified_direct("date")
         if 'goTime' in obj:
             if not isinstance(obj['goTime'], str) or obj['goTime'][:10] != departure_day:
-                return None
+                return _unverified_direct("date")
         # The fallback format can carry a local departure date even without
         # departureDate. Do not shift it to UTC or constrain overnight arrivals.
         departure = obj.get('departureTime')
         if (isinstance(departure, str) and re.match(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', departure)
                 and departure[:10] != departure_day):
-            return None
+            return _unverified_direct("date")
         for key in ('transitType', 'transferStayMinutes'):
             if key in obj:
                 if type(obj[key]) is not int or obj[key] < 0:
-                    return None
+                    return _unverified_direct("evidence")
                 if obj[key]:
                     evidence.add(False)
         if 'stopList' in obj:
             if not isinstance(obj['stopList'], list):
-                return None
+                return _unverified_direct("evidence")
             if obj['stopList']:
                 evidence.add(False)
         if 'isDirectFlight' in obj:
             if type(obj['isDirectFlight']) is not bool:
-                return None
+                return _unverified_direct("evidence")
             evidence.add(obj['isDirectFlight'])
         if 'stopCount' in obj:
             count = obj['stopCount']
             if type(count) is not int or count < 0:
-                return None
+                return _unverified_direct("evidence")
             evidence.add(count == 0)
-    return evidence.pop() if len(evidence) == 1 else None
+    if len(evidence) != 1:
+        return _unverified_direct("evidence")
+    return not unrelated and evidence.pop()
 
 
 def _flight_info(routing):
@@ -1758,6 +1803,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return _QueryResult(False, None, f"回應結構異常：有航班資料但價格全部解析失敗（ezTravel 回應格式可能已變更）{_malformed_note}", {_CAUSE_PARSE} | _struct_causes)
 
     if direct_only and routings and not saw_prices_list:
+        _unverified_direct("no_matching_route")
         return _QueryResult(False, None, "查無可驗證的直飛票價", {_CAUSE_STRUCT})
     if routings and not saw_prices_list:
         _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")

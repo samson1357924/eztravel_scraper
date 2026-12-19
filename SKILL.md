@@ -26,7 +26,7 @@ description: >
 - 驗證 V3 須另外安裝 `requirements-v3.lock.txt` 和 `requirements-v3-test.lock.txt`，執行 `python -m pytest v3_tests -q`。前端與離線瀏覽器測試步驟見[WebUI 文件](docs/web.md)。
 
 ## 單航線 CLI 核心功能
-1. **票價監控**：自動抓取指定日期範圍與航線的機票價格（直營 Ct + 聯營 EzTravel 兩種來源合併取價）。
+1. **票價監控**：自動抓取指定日期範圍與航線的機票價格，預設合併 Ct 和 EzTravel 兩種來源取最低價。供應商標示以各筆報價的 `productDesc` 為準，無法單看來源代碼判定。
 2. **多管道通知**：LINE Messaging API、Email（Gmail）、Telegram（選配）；各管道獨立運作。
 3. **通知去重**：同一張便宜票不重複發送，只有新日期或價格再跌才通知（去重鍵為航線範圍 `FROM->TO|日期`，詳見下方 invariants）。
 4. **自動化排程**：內建排程器（`SCHEDULE_INTERVAL_MINUTES`，建議 ≥ 60），啟動時第一次抓取立即執行，之後才等第一個間隔；執行中修改間隔會由主迴圈每輪以快照偵測並即時重排（新間隔自重排時刻起算、不立即執行，快照失敗或間隔值非法維持原間隔，警告依原因（快照失敗／值非法）各別抑制、原因變更重新警告，同原因警告直至pending清理成功且取得合法間隔後才重置；取消舊 job 失敗而 rollback 亦失敗的新 job 登記 pending；每輪先清理 pending（與快照是否合法分離），清理成功後若新間隔仍不同才註冊新 job，同間隔僅清理，清理失敗期間仍僅 dispatch 已 commit 的舊 job，pending 本身永不執行），單次逾時亦於每次 job 前以快照重算（執行中變更不追溯，快照失敗或推導 fallback 沿用 last-good 且不以 fallback 600 更新之）；排程器為 singleton，在 Unix/fcntl 平台且 `SCHEDULER_STATE_PATH` 相同時，第二個排程器實例會立即退出（此排程器 singleton 鎖與 scraper 執行鎖為不同鎖：前者限排程器行程、後者限單次爬取，不互相取代；fcntl 不可用時僅跨行程 flock 失效、同行程排程器守門仍在；排程器 owner-only 靜默釋放，scraper 執行鎖釋放失敗則警告且不遮蔽原值）。同行程嵌入時，main 期間在共用 registry 快照後新增的 job 會於 main 退出時被摘除；嵌入者請於退出後重註冊或使用自有 registry。失敗時自動發出警報（見下方告警路徑）。
