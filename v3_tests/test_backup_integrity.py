@@ -312,3 +312,41 @@ def test_offers_survive_backup_and_block_lossy_downgrade(tmp_path):
         command.downgrade(config, "0009")
     assert store.schema_ready()
     assert store.list_prices(key)[0]["offers"] == offers
+
+
+def test_enriched_comparisons_survive_backup_and_restore(tmp_path):
+    from datetime import UTC, datetime
+
+    from backend.contracts import TaskSpec
+    from backend.store import Store
+
+    path, backup, restored = (tmp_path / name for name in ("db", "backup", "restored"))
+    migrate(path)
+    store = Store(path)
+    now = datetime(2027, 1, 1, tzinfo=UTC)
+    spec = TaskSpec(name="trip", origin="TPE", destination="SPK", rolling_days=1,
+                    enrich_conditions=True)
+    key = store.create_task(spec, now)["id"]
+    rid = store.enqueue(key, now)["id"]
+    store.claim(now)
+    base = [dict(source="Ct", price_minor=n) for n in (50000, 51000, 52000)]
+    store.record_price(rid, now.date(), "Ct", now, "price", 50000, offers=base)
+    # A full comparison exceeds the previous 8 KiB limit for a single source.
+    bags = [
+        dict(segment=1, sequence=i, passenger="adult", check_in="20KG",
+             carry_on="7KG", personal="1件", combined_kg=7)
+        for i in range(8)
+    ]
+    rules = [
+        dict(kind="change", passenger="adult", usage="完全未使用", allowed=True,
+             period=f"起飛前{i}小時內", fee=f"TWD{i * 100}/人")
+        for i in range(1, 13)
+    ]
+    offers = [dict(item, baggage=bags, penalties=rules) for item in base]
+    store.enrich_offers(rid, now.date(), "Ct", offers)
+    store.finish(rid, "partial", now, completed=1)
+    maintenance.backup_database(path, backup)
+    maintenance.restore_database(backup, restored)
+    copy = Store(restored)
+    assert copy.get_run(rid)["snapshot"]["enrich_conditions"] is True
+    assert copy.list_prices(key)[0]["offers"] == offers
