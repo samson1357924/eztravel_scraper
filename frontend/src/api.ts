@@ -52,7 +52,7 @@ async function request<T>(
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
-    if ((response.status === 401 || response.status === 403) && path !== "/login" && path !== "/session" && generation === sessionGeneration) {
+    if ((response.status === 401 || response.status === 403) && path !== "/login" && path !== "/session" && path !== "/logout" && generation === sessionGeneration) {
       csrf = "";
       sessionGeneration++;
       window.dispatchEvent(new Event("session-expired"));
@@ -82,7 +82,11 @@ async function request<T>(
       fallback[response.status] ?? "暫時無法完成操作，請稍後再試",
     );
   }
-  return response.json();
+  const result = await response.json();
+  if (generation !== sessionGeneration) {
+    throw new ApiError(409, "工作階段已變更，請重新整理");
+  }
+  return result;
 }
 async function authenticate(password?: string) {
   const session = await (password === undefined
@@ -98,13 +102,43 @@ export const api = {
   login: (password: string) => authenticate(password),
   logout: async () => {
     const generation = sessionGeneration;
-    await request("/logout", "POST");
-    if (generation === sessionGeneration) {
+    const clearSession = () => {
+      if (generation !== sessionGeneration) return false;
       csrf = "";
       sessionGeneration++;
       return true;
+    };
+    try {
+      await request("/logout", "POST");
+      return clearSession();
+    } catch (error) {
+      if (generation !== sessionGeneration) return false;
+      if (error instanceof ApiError && error.status === 401) {
+        return clearSession();
+      }
+      if (!(error instanceof ApiError) || error.status !== 403) throw error;
     }
-    return false;
+
+    // Another tab may have replaced the shared cookie. Refresh its CSRF token,
+    // then retry logout once while this tab still owns the same generation.
+    let session: Session;
+    try {
+      session = await request<Session>("/session");
+    } catch (error) {
+      if (generation !== sessionGeneration) return false;
+      if (error instanceof ApiError && error.status === 401) return clearSession();
+      throw new ApiError(403, "登出未完成，請稍後再試");
+    }
+    if (generation !== sessionGeneration) return false;
+    csrf = session.csrf;
+    try {
+      await request("/logout", "POST");
+    } catch (error) {
+      if (generation !== sessionGeneration) return false;
+      if (error instanceof ApiError && error.status === 401) return clearSession();
+      throw new ApiError(403, "登出未完成，請稍後再試");
+    }
+    return clearSession();
   },
   health: () => request<Health>("/health"),
   tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),

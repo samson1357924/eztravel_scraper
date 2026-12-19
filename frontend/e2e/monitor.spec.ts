@@ -213,7 +213,7 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   expect(failures).toEqual([]);
 });
 
-test("a rejected logout clears the workspace and permits a fresh login", async ({
+test("a rejected logout retries with the current session", async ({
   page,
 }) => {
   const password = page.getByLabel("管理密碼");
@@ -237,6 +237,7 @@ test("a rejected logout clears the workspace and permits a fresh login", async (
   await rejected;
   await expect(password).toHaveValue("");
   await expect(page.getByRole("navigation")).toHaveCount(0);
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
   await login();
   await logout.click();
   await expect(password).toBeVisible();
@@ -264,6 +265,10 @@ test("a second tab login makes the first tab recover from its stale session", as
 
   await page.getByRole("button", { name: "登出" }).click();
   await expect(page.getByLabel("管理密碼")).toBeVisible();
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
+  await page.reload();
+  await expect(page.getByLabel("管理密碼")).toBeVisible();
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
   await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
   await page.getByRole("button", { name: "登入" }).click();
   await expect(page.getByRole("button", { name: "登出" })).toBeVisible();

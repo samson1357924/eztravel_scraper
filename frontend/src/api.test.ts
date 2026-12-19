@@ -155,3 +155,89 @@ test("sends the displayed schedule including an explicit null", async () => {
   await api.updateTask("task", spec, 2, "2030-01-01T00:00:00Z");
   expect(JSON.parse(fetch.mock.calls[1][1].body as string).expected_next_run_at).toBe("2030-01-01T00:00:00Z");
 });
+
+test("a delayed successful save cannot update a newer session", async () => {
+  let resolveSave!: (response: Response) => void;
+  vi.stubGlobal("fetch", vi.fn((url: string) => {
+    if (url.endsWith("/tasks/task")) return new Promise<Response>(resolve => { resolveSave = resolve });
+    return Promise.resolve(Response.json({ csrf: "token" }));
+  }));
+  await api.session();
+  const save = api.updateTask("task", {} as Parameters<typeof api.updateTask>[1], 1);
+  await api.login("test");
+  resolveSave(Response.json({ id: "task" }));
+  await expect(save).rejects.toMatchObject({ status: 409 });
+});
+
+test("logout refreshes stale CSRF and preserves a session when retry fails", async () => {
+  const dispatchEvent = vi.fn();
+  vi.stubGlobal("window", { dispatchEvent });
+  let logoutCalls = 0;
+  let sessionCalls = 0;
+  const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>(async (url) => {
+    if (url.endsWith("/logout")) {
+      logoutCalls++;
+      return Response.json({}, { status: 403 });
+    }
+    sessionCalls++;
+    return Response.json({ csrf: sessionCalls === 1 ? "stale" : "current" });
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  await api.session();
+  await expect(api.logout()).rejects.toMatchObject({ message: "登出未完成，請稍後再試" });
+  expect(logoutCalls).toBe(2);
+  expect(dispatchEvent).not.toHaveBeenCalled();
+  const logoutRequests = fetchMock.mock.calls.filter(([url]) => url.endsWith("/logout"));
+  expect(logoutRequests).toHaveLength(2);
+  expect(logoutRequests[0][1]).toEqual(expect.objectContaining({
+    headers: expect.objectContaining({ "X-CSRF-Token": "stale" }),
+  }));
+  expect(logoutRequests[1][1]).toEqual(expect.objectContaining({
+    headers: expect.objectContaining({ "X-CSRF-Token": "current" }),
+  }));
+});
+
+test("a login during logout refresh keeps the new session current", async () => {
+  let sessionCalls = 0;
+  let resolveRefresh!: (response: Response) => void;
+  let logoutCalls = 0;
+  const fetchMock = vi.fn<(url: string, init?: RequestInit) => Promise<Response>>((url) => {
+    if (url.endsWith("/logout")) {
+      logoutCalls++;
+      return Promise.resolve(Response.json({}, { status: 403 }));
+    }
+    if (url.endsWith("/session")) {
+      sessionCalls++;
+      if (sessionCalls === 1) return Promise.resolve(Response.json({ csrf: "old" }));
+      return new Promise<Response>(resolve => { resolveRefresh = resolve });
+    }
+    if (url.endsWith("/login")) return Promise.resolve(Response.json({ csrf: "new-login" }));
+    return Promise.resolve(Response.json({ id: "task" }));
+  });
+  vi.stubGlobal("fetch", fetchMock);
+  await api.session();
+  const logout = api.logout();
+  await vi.waitFor(() => expect(sessionCalls).toBe(2));
+  await api.login("test");
+  resolveRefresh(Response.json({ csrf: "stale-refresh" }));
+  await expect(logout).resolves.toBe(false);
+  expect(logoutCalls).toBe(1);
+  await api.updateTask("task", {} as Parameters<typeof api.updateTask>[1], 1);
+  const save = fetchMock.mock.calls.find(([url]) => url.endsWith("/tasks/task"));
+  expect(save?.[1]).toEqual(expect.objectContaining({
+    headers: expect.objectContaining({ "X-CSRF-Token": "new-login" }),
+  }));
+});
+
+test.each(["logout", "refresh"])("confirmed 401 during %s signs out", async phase => {
+  let firstSession = true;
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/session")) {
+      if (firstSession) { firstSession = false; return Response.json({ csrf: "token" }); }
+      return Response.json({}, { status: 401 });
+    }
+    return Response.json({}, { status: phase === "logout" ? 401 : 403 });
+  }));
+  await api.session();
+  await expect(api.logout()).resolves.toBe(true);
+});
