@@ -1672,3 +1672,20 @@ def test_direct_alert_uses_frozen_search_filter(store):
     assert len(messages) == 1
     assert "直飛明細價" in messages[0]
     assert "outbounddate=01%2F03%2F2027&direct=true&adults=1&cabintype=any" in messages[0]
+
+
+def test_best_fare_rejects_single_source_legacy_baseline(store, tmp_path):
+    key = task(store, best_fare=True, history_low=True, notify_first=True)
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({"notified": {"TPE->KIX|2027-03-01": 4800}}))
+    with pytest.raises(ValueError, match="task does not match"):
+        import_legacy(
+            store,
+            legacy,
+            confirm_single_source=True,
+            task_id=key,
+            origin="TPE",
+            destination="KIX",
+            source="EzTravel",
+            now=NOW,
+        )

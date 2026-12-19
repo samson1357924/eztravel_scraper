@@ -221,6 +221,7 @@ def import_legacy(
             or source not in spec["sources"]
             or spec["mode"] != "detail"
             or spec.get("direct_only", False)
+            or spec.get("best_fare", False)
         ):
             raise ValueError("task does not match legacy mapping")
         from sqlalchemy.dialects.sqlite import insert
@@ -286,12 +287,31 @@ def _check_retention_schema(conn):
         raise ValueError(f"dependent table prevents retention: {dependent[0]}")
 
 
-def _uncertain_tasks(conn):
+def _protected_tasks(conn):
+    import json
+
+    from sqlalchemy import LargeBinary, select
+
     from backend.observations import decode_event, event_query
+    from backend.schema import monitor_tasks
+
+    # A cross-source low requires all companion quotes and their watermarks.
+    # Protect paused tasks too, because their schedules can be resumed.
+    protected = set()
+    t = monitor_tasks.c
+    for key, raw in conn.execute(
+        select(t.id.cast(LargeBinary), t.spec.cast(LargeBinary)).where(~t.deleted)
+    ):
+        try:
+            if not json.loads(raw).get("best_fare", False):
+                continue
+        except (ValueError, TypeError, AttributeError, RecursionError, OverflowError):
+            pass  # Never assume damaged settings use per-source comparisons.
+        protected.add(key)
+
 
     # An alert can still affect rearming when its redundant task id or
     # payload is damaged. Keep history for both possible owners in that case.
-    protected = set()
     for raw in conn.execute(event_query()).mappings():
         event, _ = decode_event(raw)
         if event["payload"] is None:
@@ -510,7 +530,7 @@ def _retention(conn, cutoff, runs_cutoff=None, *, dry_run=False):
     from backend.schema import price_observations, runs
 
     _check_retention_schema(conn)
-    expired = _expired_observations(cutoff, _uncertain_tasks(conn))
+    expired = _expired_observations(cutoff, _protected_tasks(conn))
 
     def prune(table, ids):
         if dry_run:

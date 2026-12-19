@@ -43,6 +43,7 @@ class TaskSpec(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     origin: str = Field(pattern=r"^[A-Z]{3,4}$")
     destination: str = Field(pattern=r"^[A-Z]{3,4}$")
+    best_fare: bool = Field(default=False, strict=True)
     direct_only: bool = Field(default=False, strict=True)
     enabled: bool = Field(default=True, strict=True)
     mode: Literal["detail", "calendar"] = "detail"
@@ -114,6 +115,25 @@ class TaskSpec(BaseModel):
             and (self.end_date - self.start_date).days + 1 > limit
         ):
             raise ValueError("date range exceeds mode limit")
+        if self.best_fare:
+            if (
+                self.mode != "detail"
+                or self.start_date is None
+                or self.start_date != self.end_date
+            ):
+                raise ValueError("best fare requires a fixed single-day detail task")
+            if (
+                not self.notify_first
+                or not self.history_low
+                or self.target_price_minor is not None
+                or self.range_lowest
+                or self.daily_summary
+                or self.min_drop_minor is not None
+                or self.relative_drop_pct is not None
+                or self.rearm_pct is not None
+                or self.cooldown_minutes
+            ):
+                raise ValueError("best fare requires only first and history low alerts")
         if self.mode == "calendar" and self.direct_only:
             raise ValueError("direct flights require detail mode")
         if self.mode == "calendar" and self.sources != ("EzTravel",):

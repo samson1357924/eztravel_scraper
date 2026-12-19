@@ -416,7 +416,7 @@ class Store(Observations):
             except _INVALID_CONFIG:
                 # A damaged task may still have comparable prices or a queued
                 # snapshot. Do not guess the original filter in that case.
-                if spec.direct_only or conn.scalar(
+                if spec.direct_only or spec.best_fare or conn.scalar(
                     select(1)
                     .where(runs.c.task_id == task_id, runs.c.status != "config_error")
                     .limit(1)
@@ -424,6 +424,16 @@ class Store(Observations):
                     raise Conflict("create a new task for this flight filter") from None
                 previous = None
             else:
+                if previous.best_fare != spec.best_fare or (
+                    spec.best_fare
+                    and (
+                        previous.origin != spec.origin
+                        or previous.destination != spec.destination
+                        or previous.start_date != spec.start_date
+                        or previous.sources != spec.sources
+                    )
+                ):
+                    raise Conflict("create a new task to change the best fare series")
                 if previous.direct_only != spec.direct_only:
                     raise Conflict("create a new task to change the flight filter")
             due = normalized_due(task["raw_due"])

@@ -864,6 +864,11 @@ export interface components {
              */
             alert_ttl_minutes: number;
             /**
+             * Best Fare
+             * @default false
+             */
+            best_fare: boolean;
+            /**
              * Cooldown Minutes
              * @default 0
              */
@@ -950,6 +955,11 @@ export interface components {
              * @default 1440
              */
             alert_ttl_minutes: number;
+            /**
+             * Best Fare
+             * @default false
+             */
+            best_fare: boolean;
             /**
              * Cooldown Minutes
              * @default 0
