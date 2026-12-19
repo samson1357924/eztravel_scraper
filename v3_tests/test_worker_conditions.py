@@ -177,3 +177,60 @@ def test_enrichment_cannot_rewrite_or_collapse_original_quotes(tmp_path, monkeyp
     for invalid in ([b, b], [b, a], [a, dict(b, price_minor=11000)], [a, dict(b, overseas=True)]):
         store.enrich_offers(rid, DAY, "Ct", invalid)
         assert store.list_prices(key)[0]["offers"] == [a, b]
+
+
+@pytest.mark.parametrize("action", ["stop", "cancel"])
+@pytest.mark.parametrize("sent", [1, 2, 3])
+def test_cancel_during_pacing_skips_next_charge_and_post(tmp_path, monkeypatch, action, sent):
+    worker, http, _ = setup(tmp_path, monkeypatch)
+    rows = [offer(n) for n in (100, 150, 170, 200)]
+    http.side_effect = [*listings(rows), prices(rows)]
+    task = worker.store.list_tasks()[0]
+    worker.store.enqueue(task["id"], NOW)
+    run = worker.store.claim(NOW)
+
+    def cancel_on_wait(delay):
+        if http.call_count == sent:
+            if action == "stop":
+                worker.stop.set()
+            else:
+                worker.store.cancel(run["id"], NOW)
+
+    detail.time.sleep.side_effect = cancel_on_wait
+    done = worker.run_one(run)
+    assert done["status"] == "cancelled"
+    assert done["completed"] == min(sent, 2)
+    check_count(tmp_path, http, done, sent)
+    assert "request_blocked" not in json.loads((tmp_path / ".scraper_state.json").read_text())
+    observations = worker.store.list_prices(task["id"])
+    assert len(observations) == min(sent, 2)
+    assert min(item["price_minor"] for item in observations) == 10000
+    if sent == 3:
+        assert all(item["offers"][0]["refundable"] is False for item in observations)
+
+
+@pytest.mark.parametrize("days", [1, 2])
+def test_failed_save_preserves_stop_and_other_source(tmp_path, monkeypatch, capsys, days):
+    worker, http, run = setup(tmp_path, monkeypatch, days=days)
+    rows = [offer(n) for n in (100, 150, 170, 200)]
+    http.side_effect = [*listings(rows), prices(rows), reply(status=429)]
+    save = worker.store.enrich_offers
+
+    def save_one(run_id, day, source, offers):
+        if source == "Ct":
+            raise OSError("private-marker")
+        return save(run_id, day, source, offers)
+
+    monkeypatch.setattr(worker.store, "enrich_offers", save_one)
+    done = run()
+    check_count(tmp_path, http, done, 4)
+    if days == 1:
+        assert done["status"] == "succeeded" and done["error"] is None
+    else:
+        assert done["status"] == "partial" and done["error"] == "rate_limited"
+    a, b, c = ranked(worker, done)
+    assert "refundable" not in a and "refundable" not in c
+    assert b["refundable"] is False
+    logs = capsys.readouterr().err
+    assert "conditions_save_failed" in logs and "rate_limited" in logs
+    assert "private-marker" not in logs

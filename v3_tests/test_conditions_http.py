@@ -79,13 +79,15 @@ def test_failed_requests_and_size_cap_are_optional(active, monkeypatch):
     post.side_effect = [
         reply(b'{"head":{"code":0},"data":[{}]}' + b' ' * 50),
         requests.Timeout("sensitive"), reply(b'invalid'), redirected,
-        reply(b'{"head":{"code":false},"data":[{}]}'), reply(),
+        reply(b'{"head":{"code":false},"data":[{}]}'),
+        reply(b'{"head":{"code":1,"code":0},"data":{}}'),
+        reply(b'{"head":{"code":0},"data":[NaN]}'), reply(),
     ]
-    for _ in range(5):
+    for _ in range(7):
         assert provider.post("prices", {}) is None
     assert provider.post("penalties", {}) == [{}]
     redirected.iter_content.assert_not_called()
-    assert provider.extra_requests == 6
+    assert provider.extra_requests == 8
 
 
 def test_budget_preflight_and_endpoint_scope(active, monkeypatch):
@@ -125,3 +127,67 @@ def test_invalid_decimal_does_not_strand_guard(active):
     assert provider.post("prices", {}) is None
     assert "request_blocked" not in json.loads(provider._state.read_text())
     assert provider.post("prices", {}) == [{}]
+
+
+@pytest.mark.parametrize("stage", ["reserve", "prepare"])
+@pytest.mark.parametrize("endpoint", ["list", "prices"])
+def test_cancel_guard_and_post_checkpoints(active, monkeypatch, stage, endpoint):
+    provider, post = active
+    module, name = (
+        (detail, "_reserve_request") if stage == "reserve" else (detail.scraper, "generate_ids")
+    )
+    original = getattr(module, name)
+
+    def cancel(*args, **kwargs):
+        value = original(*args, **kwargs)
+        provider.cancelled = lambda: True
+        return value
+
+    monkeypatch.setattr(module, name, cancel)
+    with pytest.raises(StopQuery, match="cancelled") as stop:
+        if endpoint == "list":
+            provider.fetch(TASK, DAY, "EzTravel", NOW)
+        else:
+            provider.post(endpoint, {})
+    assert stop.value.requests == provider.extra_requests == 0
+    post.assert_not_called()
+    assert "request_blocked" not in json.loads(provider._state.read_text())
+    # Never refund a durable charge made before cancellation.
+    assert request_ledger.read_used(provider._ledger) == 1 + int(stage == "prepare")
+
+
+@pytest.mark.parametrize("failure", ["prepare", "unexpected", "clamped_timeout"])
+def test_recoverable_errors_release_guard_and_keep_pacing(active, monkeypatch, failure):
+    provider, post = active
+    if failure == "prepare":
+        monkeypatch.setattr(detail.scraper, "generate_ids", Mock(side_effect=RuntimeError()))
+    elif failure == "unexpected":
+        post.side_effect = RuntimeError("private-marker")
+    else:
+        provider.deadline = detail.time.monotonic() + 10
+        post.side_effect = requests.ReadTimeout()
+    reason = "timeout" if failure == "clamped_timeout" else "provider"
+    before = detail.time.time()
+    with pytest.raises(StopQuery, match=reason) as stop:
+        provider.post("prices", {})
+    assert post.call_count == stop.value.requests == provider.extra_requests == int(failure != "prepare")
+    assert "request_blocked" not in json.loads(provider._state.read_text())
+    if post.called:
+        assert json.loads(provider._cache.read_text())["last_response_at"] >= before
+
+
+def test_supplementary_pacing_write_failure_stays_blocked(active, monkeypatch):
+    provider, post = active
+    write = detail.state_util.atomic_write_json
+
+    def fail_cache(target, data, **kwargs):
+        if target == provider._cache:
+            raise OSError("disk full")
+        return write(target, data, **kwargs)
+
+    monkeypatch.setattr(detail.state_util, "atomic_write_json", fail_cache)
+    post.return_value = reply()
+    with pytest.raises(StopQuery, match="provider") as stop:
+        provider.post("prices", {})
+    assert stop.value.requests == provider.extra_requests == 1
+    assert json.loads(provider._state.read_text())["request_blocked"] == "detail_in_flight"

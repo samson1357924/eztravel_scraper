@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from .calendar import ExportCache, OfflineCalendar
 from .channels import Channels, ConfigUnavailable
@@ -98,6 +98,9 @@ class Worker:
             ) as provider:
                 if isinstance(provider, DetailProvider):
                     provider.deadline = deadline
+                    provider.cancelled = lambda: (
+                        self.stop.is_set() or self.store.get_run(run_id)["cancel_requested"]
+                    )
                 yield provider
             return
 
@@ -169,7 +172,12 @@ class Worker:
             # Even a stop during penalties must retain trusted prices data.
             for source, row in rows.items():
                 if row.get("offers"):
-                    self.store.enrich_offers(run_id, day, source, row["offers"])
+                    try:
+                        self.store.enrich_offers(run_id, day, source, row["offers"])
+                    except (*DATA_ERRORS, OSError, sqlite3.Error, SQLAlchemyError):
+                        # A failed optional update must not mask the stop reason
+                        # or prevent the other source from saving its results.
+                        _log("conditions_save_failed", run_id=run_id, source=source)
 
     def run_one(self, run):
         from .detail import StopQuery
@@ -189,10 +197,12 @@ class Worker:
                 raise StopQuery("timeout")
             before = provider.extra_requests
             try:
-                return provider.post(endpoint, data)
+                result = provider.post(endpoint, data)
             finally:
                 requests += provider.extra_requests - before
-                self.store.progress(run_id, completed=completed, requests=requests)
+            # On a stop, finish() records the final counts with the stop reason.
+            self.store.progress(run_id, completed=completed, requests=requests)
+            return result
 
         try:
             spec = TaskSpec.model_validate(run["snapshot"])
@@ -257,6 +267,8 @@ class Worker:
                         try:
                             self._enrich_day(run_id, day, matching, rows, post)
                         except StopQuery as exc:
+                            if exc.reason == "cancelled":
+                                raise
                             # The callback counted this attempt. A supplementary
                             # stop cannot invalidate a complete base comparison.
                             reason = exc.reason if exc.reason in _STOP_REASONS else "provider"

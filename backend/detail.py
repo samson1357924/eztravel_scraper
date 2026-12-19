@@ -1,5 +1,6 @@
 """One worker round of strictly serialized, opt-in ezTravel detail queries."""
 
+from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, DecimalException
 import json
@@ -185,6 +186,7 @@ class DetailProvider:
         self._cache = self._state.with_name(".scraper_state.json.detail")
         self._live = allow_live is True
         self.deadline: float | None = None
+        self.cancelled = None
         self._fd = None
 
     def __enter__(self):
@@ -242,8 +244,13 @@ class DetailProvider:
             return math.inf
         return max(0.0, self.deadline - time.monotonic())
 
+    def _check_cancelled(self):
+        if self.cancelled is not None and self.cancelled():
+            raise StopQuery("cancelled")
+
     def _request_timeout(self):
         # Requests applies the same limit separately to connect and read.
+        self._check_cancelled()
         remaining = self._remaining()
         if not remaining:
             raise StopQuery("timeout", self._attempted)
@@ -263,20 +270,8 @@ class DetailProvider:
         try:
             _check_cooldown(_read(self._state))
             cache = _read(self._cache)
-            self._begin_request(cache)
-            try:
+            with self._request(cache):
                 result = self._post_conditions(endpoint, data)
-            except scraper._RateLimitedError as exc:
-                _save_cooldown(self._state, exc)
-                raise StopQuery("rate_limited", 1) from None
-            except StopQuery:
-                # Only preflight can raise this before an attempt.
-                _finish_request(self._state)
-                raise
-            # Even a malformed or late reply advances the durable pacing clock.
-            cache["last_response_at"] = time.time()
-            state_util.atomic_write_json(self._cache, cache, require_dir_sync=True)
-            _finish_request(self._state)
             if not self._remaining():
                 raise StopQuery("timeout", self._attempted)
             return result
@@ -321,18 +316,49 @@ class DetailProvider:
                 if len(raw) + len(chunk) > MAX_CONDITION_BYTES or not self._remaining():
                     return None
                 raw.extend(chunk)
-            body = json.loads(raw, parse_float=Decimal)
+            body = json.loads(
+                raw, parse_float=Decimal,
+                object_pairs_hook=state_util._object_pairs_no_duplicates,
+                parse_constant=state_util._reject_json_constant,
+            )
             code = body["head"]["code"]
             if type(code) is int and code == 0:
                 return body.get("data")
         except scraper._RateLimitedError:
             raise
-        except (requests.RequestException, DecimalException, ValueError, KeyError, TypeError, RecursionError):
+        except (requests.RequestException, TimeoutError) as exc:
+            if timeout < scraper.API_TIMEOUT and scraper._is_timeout_error(exc):
+                raise StopQuery("timeout", self._attempted) from None
+            return None
+        except (DecimalException, ValueError, KeyError, TypeError, RecursionError):
             # No upstream text, credentials or exception messages cross this boundary.
             return None
         finally:
             scraper._close_quietly(response)
         return None
+
+    @contextmanager
+    def _request(self, cache):
+        self._begin_request(cache)
+        try:
+            yield
+        except scraper._RateLimitedError as exc:
+            # A failed restriction write must leave the in-flight guard intact.
+            _save_cooldown(self._state, exc)
+            raise StopQuery("rate_limited", self._attempted) from None
+        except (Exception, SystemExit):
+            self._finish_attempt(cache)
+            raise
+        else:
+            self._finish_attempt(cache)
+
+    def _finish_attempt(self, cache):
+        # Even a malformed or late reply advances the durable pacing clock.
+        # Fail closed on a failed write or crash, never unconditionally unblock.
+        if self._attempted:
+            cache["last_response_at"] = time.time()
+            state_util.atomic_write_json(self._cache, cache, require_dir_sync=True)
+        _finish_request(self._state)
 
     def _begin_request(self, cache):
         last_response = cache.get("last_response_at", 0)
@@ -345,11 +371,13 @@ class DetailProvider:
             if remaining >= self._remaining():
                 raise StopQuery("timeout")
             time.sleep(remaining)
+        self._check_cancelled()
         if not self._remaining():
             raise StopQuery("timeout")
         _reserve_request(self._state)
         try:
             # Establishing the guard can itself block on the state lock or fsync.
+            self._check_cancelled()
             if not self._remaining():
                 raise StopQuery("timeout")
             request_ledger.record_attempt(
@@ -380,9 +408,9 @@ class DetailProvider:
         if key in entries:
             return _cache_hit(entries[key], source)
 
-        self._begin_request(cache)
-        # Never refund a successful reservation, even if preparation times out.
-        try:
+        cache = {"entries": entries, "last_response_at": cache.get("last_response_at", 0)}
+        with self._request(cache):
+            # Never refund a successful reservation, even if preparation times out.
             if not self._remaining():
                 raise StopQuery("timeout")
             result = scraper.query_detail(
@@ -396,26 +424,11 @@ class DetailProvider:
                 get_timeout=self._request_timeout,
                 deadline=self.deadline,
             )
-        except StopQuery:
-            # The preflight callback stopped the request before POST.
-            _finish_request(self._state)
-            raise
-        except scraper._RateLimitedError as exc:
-            _save_cooldown(self._state, exc)
-            raise StopQuery("rate_limited", 1) from None
-
-        # Keep pacing durable even when a late response cannot supply a fare.
-        if result.deadline_timed_out or not self._remaining():
-            row = None
-        else:
-            row = _observation(result, now)
-            entries[key] = dict(row, observed_at=now.isoformat())
-        state_util.atomic_write_json(
-            self._cache,
-            dict(last_response_at=time.time(), entries=entries),
-            require_dir_sync=True,
-        )
-        _finish_request(self._state)
+            if result.deadline_timed_out or not self._remaining():
+                row = None
+            else:
+                row = _observation(result, now)
+                entries[key] = dict(row, observed_at=now.isoformat())
         if row is None or not self._remaining():
             raise StopQuery("timeout", self._attempted)
         return dict(row, requests=1)
