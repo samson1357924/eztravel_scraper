@@ -9,7 +9,9 @@ CLI 與 Worker 的資料目錄路徑不可含 `..`。請選用支援目錄 `fsyn
 映像使用 Node.js 26 建置前端，執行環境為 Python 3.15。建置時完成依賴檢查後即移除 pip。更新依賴請更換整個映像。需要 Docker Compose v2（支援 `--wait`）與 Docker Engine 28.0.0 以上版本；舊版可能讓同一網段主機存取發布到 loopback 的連接埠。在專案根目錄執行：
 
 ```sh
-unset MONITOR_IMAGE
+# 切回本機建置時也要移除部署環境檔中的 MONITOR_IMAGE，避免下次重啟用回舊映像。
+export MONITOR_IMAGE=
+docker compose config --images  # 確認使用本機的 <專案名稱>-monitor:local
 docker compose build web
 # 從受保護的單行 UTF-8 秘密檔輸入；只在首次設定或重設時執行
 docker compose run --rm --no-deps -T web python -m backend.auth --data-dir /data --password-stdin < /run/secrets/monitor_password

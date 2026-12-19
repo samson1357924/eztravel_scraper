@@ -22,12 +22,12 @@
 
 背景：舊版曾把外幣數值（例如 USD 100）當台幣通知，並經同鍵 MIN 合併把 `100` 持久化在 `.scraper_state.json` 的 `notified`；新版查到真 TWD 3,200 時，因 `3200 < 100` 為假而被抑制。此為條件式風險：需要舊版曾通知外幣數值，且僅數值型歷史寫入有此問題。
 
-處置步驟（必須停機執行，且請在 repo 目錄下執行（範例以相對路徑 `.scraper_state.json` 指向狀態檔）；維護寫入只能透過 `state_util.update_state_strict` 嚴格入口，不得直接改寫 JSON 檔案內容，也不得改用 `save_state`——其聯集合併會把已刪鍵從現行狀態復活）：
+處置步驟（必須停機執行，且請在 repo 目錄下執行。先核對實際生效的設定，`config.json` 存在時優先於 `config.py`。確認 CLI 使用的狀態檔位置，預設為 repo 下 `.scraper_state.json`，若設定 `EZTRAVEL_DATA_DIR` 則為該目錄下的同名檔案。修改範例中的 `STATE` 指向實際檔案，勿操作舊副本。維護寫入只能透過 `state_util.update_state_strict` 嚴格入口，不得直接改寫 JSON 檔案內容，也不得改用 `save_state`——其聯集合併會把已刪鍵從現行狀態復活）：
 
 - (a) 停止排程器與手動爬蟲，確認無執行中行程。執行中刪鍵可能被舊快照經 `save_state` 聯集合併復活（視寫入路徑而定）；且 `run_scraper()` 現已自行取 singleton 鎖（回 `(found, exit_code)`；占用回 `([], 5)`、OSError 回 `([], 6)`、日期錯誤回 `([], 1)` 而非拋 `SystemExit`），手動／程式化呼叫與另一執行並發時後者會零查詢直接回 busy 碼（支援 flock 的 Unix 環境；無 fcntl 時退化為無互斥，見平台說明）。不要刪 `.lock`／`.run.lock`（維持上方 flock 警告）。
 - (b) 備份：不另用 shell 複製檔案；下方同一指令碼會先呼叫 `state_util.backup_state` 建立備份（同目錄以不覆寫既有備份的方式新建、出生權限即 0600；備份失敗時指令碼即中止，不會執行後續刪除）。後續刪除若被拒絕，備份仍會保留、原狀態檔不變；舊備份不會被自動清理，請自行保留或處理。
 
-- (c) 停機狀態下執行下方單一指令碼刪鍵：請在 repo 目錄將區塊程式碼以 `python3 - <<'PY'`（heredoc 內容即區塊程式，`__name__` 為 `__main__`）執行。指令碼先備份、再經 `state_util.update_state_strict` 在鎖內嚴格讀取（根物件須為 JSON 物件，缺檔／壞 JSON 一律拒絕）並檢查 `notified` 型別與目標鍵存在性，任一不符即 `raise` 拒絕且不寫入；mutator 只移除 `notified` 內單一 `"FROM->TO|YYYY-MM-DD"` 鍵，其餘鍵原樣保留。範例鍵用 `SPK->TPE` 與一個未來日期，請改為實際受影響航線／日期——航線取 `config.py` 的 `FROM_CITY`／`TO_CITY`：
+- (c) 停機狀態下執行下方單一指令碼刪鍵：請在 repo 目錄將區塊程式碼以 `python3 - <<'PY'`（heredoc 內容即區塊程式，`__name__` 為 `__main__`）執行。指令碼先備份、再經 `state_util.update_state_strict` 在鎖內嚴格讀取（根物件須為 JSON 物件，缺檔／壞 JSON 一律拒絕）並檢查 `notified` 型別與目標鍵存在性，任一不符即 `raise` 拒絕且不寫入；mutator 只移除 `notified` 內單一 `"FROM->TO|YYYY-MM-DD"` 鍵，其餘鍵原樣保留。範例鍵用 `SPK->TPE` 與一個未來日期，請改為實際受影響航線／日期——航線取生效設定的 `FROM_CITY`／`TO_CITY`：
 
 ```python
 import sys
@@ -35,7 +35,7 @@ import sys
 import state_util
 
 STATE = '.scraper_state.json'
-KEY = 'SPK->TPE|2027-01-15'  # 改為實際鍵：FROM_CITY->TO_CITY|YYYY-MM-DD（航線取 config.py 的 FROM_CITY/TO_CITY）
+KEY = 'SPK->TPE|2027-01-15'  # 改為實際鍵：FROM_CITY->TO_CITY|YYYY-MM-DD（航線取生效設定的 FROM_CITY/TO_CITY）
 MODE = 'remove-one-key'  # 次選清空 notified 時改為 'clear-notified'
 REMOVED = []
 

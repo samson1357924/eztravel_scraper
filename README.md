@@ -27,8 +27,10 @@
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --require-hashes -r requirements.lock.txt
-(umask 077 && set -C && cat config.json.example > config.json)
+(test -f config.json.example && umask 077 && set -C && cat config.json.example > config.json)
 ```
+
+建立失敗時請確認是否留下不完整的新檔，核對後再清理並重試。
 
 編輯 `config.json`，保留檔案權限 `0600`。[範例](config.json.example) 設定台北飛大阪，目標價為新台幣 4,500 元，日期刻意留空。
 
@@ -39,7 +41,7 @@ python -m pip install --require-hashes -r requirements.lock.txt
 | `TARGET_PRICE` | 填入正數，單位為新台幣元 |
 | 通知管道 | 依[通知設定](docs/cli-notifications.md)填入需要的管道與收件人 |
 
-執行以下命令檢查 JSON 與權限。這一步不查價、不發通知，也無法驗證真實收件人。
+使用 JSON 設定時，執行以下命令檢查 JSON 與權限。僅有舊版 `config.py` 時，此命令無法檢查舊設定，請依[遷移指南](docs/cli-settings.md)轉換並檢查 JSON，或繼續使用可信的舊設定。這一步不查價、不發通知，也無法驗證真實收件人。
 
 ```sh
 python -m scripts.check_cli_config
@@ -53,7 +55,7 @@ python -m scripts.check_cli_config
 python scraper.py
 ```
 
-需要定期查價時，先確認沒有其他排程。JSON 範例的 `SCHEDULE_INTERVAL_MINUTES` 為 1440 分鐘。按 Ctrl+C 停止。
+需要定期查價時，先確認沒有其他排程。JSON 範例的 `SCHEDULE_INTERVAL_MINUTES` 為 1440 分鐘。排程啟動時立即查詢一次，之後才依間隔執行。按 Ctrl+C 停止。
 
 ```sh
 python run_schedule.py
@@ -65,7 +67,7 @@ python run_schedule.py
 
 建議從 [Docker Compose 部署指南](docs/deploy.md)開始。先設定管理密碼，再啟動 Web 和一個 Worker。預設只開放本機，使用 SQLite 與本機磁碟，請勿將資料庫放在 NFS 或多台主機共享的目錄。
 
-1. 在[瀏覽器工作台](docs/web.md)建立日曆任務，匯入[獲准匯出的雙月資料](docs/calendar.md)。空資料庫不會自動取得票價。
+1. 先用管理 CLI 的 `import-calendar` 預覽並確認匯入[獲准匯出的雙月資料](docs/calendar.md)，再到[瀏覽器工作台](docs/web.md)建立對應的日曆任務。空資料庫不會自動取得票價。
 2. 透過[工作台或管理命令](docs/worker.md)將任務排入佇列。查看執行紀錄、資料涵蓋範圍與歷史低價。缺漏和查詢失敗不代表票價為零。
 3. 在工作台另行設定[通知管道與提醒規則](docs/alerts.md)。V3 不沿用 CLI 的通知憑證。`test-channel` 會排入實際投遞，關閉線上查價仍可能發送通知。
 
@@ -74,8 +76,8 @@ python run_schedule.py
 V3 在 Linux 上驗證 Python 3.12 與 3.15，正式容器使用 3.15。下例使用獨立的 Python 3.12 環境，**只適用首次建立空資料庫**。已有資料時，請先閱讀下方升級說明。
 
 ```sh
-python3.12 -m venv .venv
-. .venv/bin/activate
+python3.12 -m venv .venv-v3
+. .venv-v3/bin/activate
 python -m pip install --require-hashes -r requirements.lock.txt -r requirements-v3.lock.txt
 python -m backend.maintenance migrate monitor-data/monitor.sqlite3
 ```

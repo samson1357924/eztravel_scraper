@@ -48,20 +48,22 @@ description: >
    全新安裝時，請在私人目錄中使用下列 JSON 範例。
 
    ```bash
-   (umask 077 && set -C && cat config.json.example > config.json)
+   (test -f config.json.example && umask 077 && set -C && cat config.json.example > config.json)
    ```
 
    僅在需要新建舊格式設定且目錄中沒有 JSON 時，才改用以下指令。只使用完全可信的 Python 設定檔。
 
    ```bash
-   (umask 077 && set -C && cat config.py.template > config.py)
+   (test -f config.py.template && umask 077 && set -C && cat config.py.template > config.py)
    ```
 
    填入憑證前請確認設定檔權限為 `0600`。若沿用舊版設定，請先執行 `chmod 600 config.py`，權限過寬時 CLI 會警告並阻斷尚未發出的通知。指令假設 Unix shell；Windows venv 啟用為 `.venv\Scripts\activate`，但 Windows 無 `fcntl`：fcntl 不可用時鎖退化為 no-op（鎖檔與 fd 仍建立），原子 replace 仍防 torn write，但跨行程 read-modify-write 互斥與跨行程 singleton 保證失效（排程器同行程守門仍在），建議 Linux/WSL。編輯：
-   - `START_DATE` / `END_DATE`（`END_DATE` 過期會拒絕執行；`START_DATE` 過去會裁切至今天、不查詢過去日期；裁切後查詢範圍上限 62 天，設 `EZTRAVEL_ALLOW_LONG_RANGE=1` 仍硬上限 400 天，總請求數另有 800 次單輪上限（rc1），跨輪每日滾動預算另計 800 次／自然日、超限整輪 rc7（見下方 invariants）；請在執行前填寫未來日期）、`TARGET_PRICE`（價格不高於（≤）門檻才通知；數值、純數字（含千分位）字串、僅接受開頭單一 ASCII NT$/NT/TWD/裸 $ 前綴標記者，或缺 currency/currencyCode 鍵、鍵值 None/正規化後為空（純空白或控制/格式字元），依暫定 TWD 假設以 NT$ 呈現比價；價格字串（含全形/控制字元切斷形，NFKC 正規化後判定）含明確外幣標記（USD/US$/JPY/EUR/GBP/HKD/HK$/CNY/RMB/SGD/AUD/KRW 與 ¥€£￥₹₩₽ 等），或幣別欄位存在且非空、無法辨認為 TWD 同義形（TWD/NTD/NT$/NT/TWD$/NTD$ 含全形/空白/控制字元正規化變體；含未知代碼、數字碼、非字串值、裸 $ 值）者跳過不比價——裸 $ 字串接受、幣別欄位裸 $ 值跳過；僅檢查條目上精確鍵名 currency/currencyCode（其他鍵名變體與 routing 層幣別不檢查，屬殘餘風險）；幣別／含稅／艙等未經 API 證實，通知每批內含聲明、CLI 完成查詢迴圈後每輪印一次聲明，價格以 NT$ 呈現係基於此假設，價格以訂票頁為準）   - **LINE**（Messaging API，非已終止的 LINE Notify）：`LINE_CHANNEL_ACCESS_TOKEN`、`LINE_USER_ID`（兩者須同時設定，token 含空白/控制字元或非 ASCII 時，警告並略過 LINE 管道；user ID 通常 `U`+32 碼小寫 hex，`C`/`R` 群組/房間 ID 亦接受，格式不符只警告仍嘗試送出）
+   - `START_DATE` / `END_DATE`（`END_DATE` 過期會拒絕執行；`START_DATE` 過去會裁切至今天、不查詢過去日期；裁切後查詢範圍上限 62 天，設 `EZTRAVEL_ALLOW_LONG_RANGE=1` 仍硬上限 400 天，總請求數另有 800 次單輪上限（rc1），跨輪每日滾動預算另計 800 次／自然日、超限整輪 rc7（見下方 invariants）；請在執行前填寫未來日期）、`TARGET_PRICE`（價格不高於（≤）門檻才通知；數值、純數字（含千分位）字串、僅接受開頭單一 ASCII NT$/NT/TWD/裸 $ 前綴標記者，或缺 currency/currencyCode 鍵、鍵值 None/正規化後為空（純空白或控制/格式字元），依暫定 TWD 假設以 NT$ 呈現比價；價格字串（含全形/控制字元切斷形，NFKC 正規化後判定）含明確外幣標記（USD/US$/JPY/EUR/GBP/HKD/HK$/CNY/RMB/SGD/AUD/KRW 與 ¥€£￥₹₩₽ 等），或幣別欄位存在且非空、無法辨認為 TWD 同義形（TWD/NTD/NT$/NT/TWD$/NTD$ 含全形/空白/控制字元正規化變體；含未知代碼、數字碼、非字串值、裸 $ 值）者跳過不比價——裸 $ 字串接受、幣別欄位裸 $ 值跳過；僅檢查條目上精確鍵名 currency/currencyCode（其他鍵名變體與 routing 層幣別不檢查，屬殘餘風險）；幣別／含稅／艙等未經 API 證實，通知每批內含聲明、CLI 完成查詢迴圈後每輪印一次聲明，價格以 NT$ 呈現係基於此假設，價格以訂票頁為準）
+   - **LINE**（Messaging API，非已終止的 LINE Notify）：`LINE_CHANNEL_ACCESS_TOKEN`、`LINE_USER_ID`（兩者須同時設定，token 含空白/控制字元或非 ASCII 時，警告並略過 LINE 管道；user ID 通常 `U`+32 碼小寫 hex，`C`/`R` 群組/房間 ID 亦接受，格式不符只警告仍嘗試送出）
    - **Email**：`GMAIL_USER`、`GMAIL_PASSWORD`（Gmail 需開兩步驟驗證並使用 App Password）、`TO_EMAIL`（三者須齊備才啟用；`TO_EMAIL` 可逗號分隔多收件人、支援顯示名稱，經 `email.utils.getaddresses` 解析、依地址精確比對去重保序保留首次顯示名稱，大小寫變體為不同地址；實際信封即驗證、去重、過濾佔位符後的清單，以 `to_addrs` 明確傳入 `send_message`，不由原始 `To` 標頭推導而無重複 RCPT；`RECEIVER_` 逐地址略過：混合清單只警告數量並僅送真實地址，全部佔位符（含舊單一 `RECEIVER_EMAIL@gmail.com`）→ `disabled`，無可解析地址（如 `,`）→ `failed`；通常至少一位被接受即視為送達，但拒收回報含非空鍵卻對不上任何收件人時保守視為失敗；部分拒收警告、全部拒收失敗；尾端逗號在目前 Python 可能解析為零地址而視為設定錯誤）
    - **Telegram**（選配）：`TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`（留空即停用；兩者須同時設定，token 須為 `數字:secret` 形狀，不符會警告並略過）
-    - `FROM_CITY` / `TO_CITY`（預設 `SPK` / `TPE`；缺欄位、`None`、空字串或純空白字串套用對應預設；其他明確值必須是字串，不會 `str()` 轉型；trim 後字串須先為 ASCII 才轉大寫，並符合 3–4 碼 ASCII 英文字母，型別或格式錯誤均 exit 1 零查詢）、`RESOURCE_TYPES`（預設 `['Ct', 'EzTravel']`，白名單僅此兩者精確字串：格式合法但白名單外 → exit 1 印名稱零查詢，空清單／過濾後無合法項目退回預設）、`REQUEST_DELAY_SECONDS`（預設 `0.7`，夾限 0.3–60，僅 `EZTRAVEL_ALLOW_SHORT_DELAY=1` 時下限 0，非法值退回 0.7）、`SCHEDULE_INTERVAL_MINUTES`（下限 5 分鐘，僅 `EZTRAVEL_ALLOW_SHORT_INTERVAL=1` 時下限 1）；完整設定表與 fallback 以[單航線參考](docs/cli-reference.md) 為準
+   - 以下城市與來源的 fallback 僅適用 `config.py`。JSON 必須指定有效且不同的城市，省略 `RESOURCE_TYPES` 才使用兩種來源，空清單會被拒絕，詳見 [JSON 啟動檢查](docs/cli-settings.md#json-啟動檢查)。
+   - `FROM_CITY` / `TO_CITY`（預設 `SPK` / `TPE`；缺欄位、`None`、空字串或純空白字串套用對應預設；其他明確值必須是字串，不會 `str()` 轉型；trim 後字串須先為 ASCII 才轉大寫，並符合 3–4 碼 ASCII 英文字母，型別或格式錯誤均 exit 1 零查詢）、`RESOURCE_TYPES`（預設 `['Ct', 'EzTravel']`，白名單僅此兩者精確字串：格式合法但白名單外 → exit 1 印名稱零查詢，空清單／過濾後無合法項目退回預設）、`REQUEST_DELAY_SECONDS`（預設 `0.7`，夾限 0.3–60，僅 `EZTRAVEL_ALLOW_SHORT_DELAY=1` 時下限 0，非法值退回 0.7）、`SCHEDULE_INTERVAL_MINUTES`（下限 5 分鐘，僅 `EZTRAVEL_ALLOW_SHORT_INTERVAL=1` 時下限 1）；完整設定表與 fallback 以[單航線參考](docs/cli-reference.md) 為準
    - 佔位符判定：LINE 兩欄與 Telegram 兩欄為 `YOUR_`，任一仍為佔位符即視為未設定；`GMAIL_USER`／`GMAIL_PASSWORD` 為 `YOUR_`，任一仍為佔位符即視為未設定；`TO_EMAIL` 為 `RECEIVER_` 但採逐地址判定：每個佔位符地址逐一略過，僅當全部地址皆為佔位符（含舊單一 `RECEIVER_EMAIL@gmail.com`）時才視為未設定，混合清單仍會送往真實地址（無可解析地址如 `,` 則發送時 `failed`）。
 3. **執行**：
    ```bash

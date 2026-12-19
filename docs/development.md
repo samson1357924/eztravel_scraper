@@ -10,7 +10,7 @@
 
 開發環境另安裝 `python -m pip install --require-hashes -r requirements-dev.lock.txt -r requirements-v3-test.lock.txt`，以 `python -m pytest v3_tests -q` 驗證 V3。本機預設 `python -m pytest` 保留 CLI 測試集，CI 會分別執行兩組。重新產生 V3 依賴鎖的命令位於 `requirements-v3.lock.txt` 開頭，更新後須在乾淨環境以 `python scripts/check_lock.py --manifest requirements-v3.txt --lock requirements-v3.lock.txt` 驗證。
 
-## 🧪 測試
+## 測試
 
 V3 另用 `python -m pytest v3_tests -q` 執行離線測試。前端建置、Vitest 和 Chromium 桌機與手機流程使用 [`frontend/.node-version`](../frontend/.node-version) 指定的 Node.js 26。詳見[前後端驗證步驟](web.md)。每次發行請依[發行指南](release.md)記錄該提交的通過、失敗與跳過數量。另以 `python3 scripts/smoke_compose.py` 驗證乾淨部署和重新建立容器後的資料保留。這些測試使用模擬資料，不代表真實網站或通知管道可用。
 

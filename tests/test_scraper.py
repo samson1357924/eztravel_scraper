@@ -426,7 +426,7 @@ def _dates_in_message(text):
     return re.findall(r'日期: (\d{4}-\d{2}-\d{2})', text)
 
 
-def _midnight_round(days, advance_after_send=False):
+def _midnight_round(days, advance_after_send=False, messages=None):
     class Clock(datetime):
         current = datetime(2031, 1, 1, 23, 59, 59)
 
@@ -444,6 +444,8 @@ def _midnight_round(days, advance_after_send=False):
 
     def send(text, subject=None):
         sent.append(_dates_in_message(text))
+        if messages is not None:
+            messages.append(text)
         if advance_after_send:
             # Simulate a suspended process resuming after the next departure.
             Clock.current = datetime(2031, 1, 3, 0, 0, 1)
@@ -474,7 +476,9 @@ def test_midnight_all_expired_do_not_send_empty_notification():
 
 
 def test_midnight_recheck_between_notification_batches():
-    sent, notified, output = _midnight_round(3, advance_after_send=True)
+    messages = []
+    sent, notified, output = _midnight_round(3, advance_after_send=True, messages=messages)
+    assert "第 1 批" in messages[0] and "第 2 批" in messages[1]
     assert sent == [['2031-01-01'], ['2031-01-03']]
     # The first delivery is counted but its key ages out on persistence.
     assert notified == {scraper.dedup_key('2031-01-03'): 3999.0}
