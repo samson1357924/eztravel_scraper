@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { api } from "./api";
+import { api, StaleSessionError } from "./api";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -70,7 +70,7 @@ test("a delayed rejection from an old session cannot expire a newer login", asyn
   const oldRequest = api.health();
   await api.login("test");
   rejectOld(Response.json({}, { status: 401 }));
-  await expect(oldRequest).rejects.toMatchObject({ status: 401 });
+  await expect(oldRequest).rejects.toBeInstanceOf(StaleSessionError);
   expect(dispatchEvent).not.toHaveBeenCalled();
   await api.logout();
   expect(fetch).toHaveBeenLastCalledWith("/api/v1/logout", expect.objectContaining({
@@ -156,7 +156,7 @@ test("sends the displayed schedule including an explicit null", async () => {
   expect(JSON.parse(fetch.mock.calls[1][1].body as string).expected_next_run_at).toBe("2030-01-01T00:00:00Z");
 });
 
-test("a delayed successful save cannot update a newer session", async () => {
+test.each([200, 409])("a delayed save (%i) cannot cause a task conflict in a new session", async status => {
   let resolveSave!: (response: Response) => void;
   vi.stubGlobal("fetch", vi.fn((url: string) => {
     if (url.endsWith("/tasks/task")) return new Promise<Response>(resolve => { resolveSave = resolve });
@@ -165,8 +165,8 @@ test("a delayed successful save cannot update a newer session", async () => {
   await api.session();
   const save = api.updateTask("task", {} as Parameters<typeof api.updateTask>[1], 1);
   await api.login("test");
-  resolveSave(Response.json({ id: "task" }));
-  await expect(save).rejects.toMatchObject({ status: 409 });
+  resolveSave(Response.json({ id: "task" }, { status }));
+  await expect(save).rejects.toBeInstanceOf(StaleSessionError);
 });
 
 test("logout refreshes stale CSRF and preserves a session when retry fails", async () => {
@@ -240,4 +240,38 @@ test.each(["logout", "refresh"])("confirmed 401 during %s signs out", async phas
   }));
   await api.session();
   await expect(api.logout()).resolves.toBe(true);
+});
+
+test.each([200, 403])("a concurrent write rejection cannot interrupt logout (retry %i)", async status => {
+  const dispatchEvent = vi.fn();
+  vi.stubGlobal("window", { dispatchEvent });
+  let rejectWrite!: (response: Response) => void;
+  let refresh!: (response: Response) => void;
+  let logoutCalls = 0;
+  let writeCalls = 0;
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/login")) return Response.json({ csrf: "old" });
+    if (url.endsWith("/session")) return new Promise<Response>(resolve => { refresh = resolve; });
+    if (url.endsWith("/logout")) return Response.json({}, { status: ++logoutCalls === 1 ? 403 : status });
+    writeCalls++;
+    return new Promise<Response>(resolve => { rejectWrite = resolve; });
+  }));
+  await api.login("test");
+  const write = api.enqueue("task");
+  const logout = api.logout();
+  await vi.waitFor(() => expect(refresh).toBeDefined());
+  rejectWrite(Response.json({}, { status: 403 }));
+  await expect(write).rejects.toMatchObject({ status: 403 });
+  refresh(Response.json({ csrf: "current" }));
+  if (status === 200) await expect(logout).resolves.toBe(true);
+  else await expect(logout).rejects.toMatchObject({ message: "登出未完成，請稍後再試" });
+  expect(logoutCalls).toBe(2);
+  expect(writeCalls).toBe(1);
+  expect(dispatchEvent).not.toHaveBeenCalled();
+});
+
+test("a current task conflict stays a real HTTP 409", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({}, { status: 409 })));
+  await expect(api.updateTask("task", {} as Parameters<typeof api.updateTask>[1], 1))
+    .rejects.toMatchObject({ status: 409 });
 });
