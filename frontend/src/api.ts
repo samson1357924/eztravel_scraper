@@ -23,6 +23,10 @@ export class ApiError extends Error {
     super(message);
   }
 }
+// A response from a previous login must never enter HTTP conflict recovery.
+export class StaleSessionError extends Error {}
+
+let logoutGeneration: number | undefined;
 let csrf = "";
 let sessionGeneration = 0;
 type Params = Record<string, string | number | undefined>;
@@ -44,15 +48,31 @@ async function request<T>(
     headers["Content-Type"] = "application/json";
     if (csrf && path !== "/login") headers["X-CSRF-Token"] = csrf;
   }
-  const response = await fetch("/api/v1" + path, {
-    method,
-    credentials: "same-origin",
-    cache: "no-store",
-    headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  let response: Response;
+  let result: T;
+  try {
+    response = await fetch("/api/v1" + path, {
+      method,
+      credentials: "same-origin",
+      cache: "no-store",
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    if (response.ok) result = await response.json();
+  } catch (error) {
+    if (generation !== sessionGeneration) throw new StaleSessionError();
+    throw error;
+  }
+  if (generation !== sessionGeneration) throw new StaleSessionError();
   if (!response.ok) {
-    if ((response.status === 401 || response.status === 403) && path !== "/login" && path !== "/session" && generation === sessionGeneration) {
+    // Logout owns session expiry while it refreshes a stale CSRF token.
+    // A failed write still rejects, but cannot cancel that retry.
+    if (
+      (response.status === 401 || response.status === 403) &&
+      path !== "/login" && path !== "/session" && path !== "/logout" &&
+      generation !== logoutGeneration &&
+      (!headers["X-CSRF-Token"] || headers["X-CSRF-Token"] === csrf)
+    ) {
       csrf = "";
       sessionGeneration++;
       window.dispatchEvent(new Event("session-expired"));
@@ -82,7 +102,7 @@ async function request<T>(
       fallback[response.status] ?? "暫時無法完成操作，請稍後再試",
     );
   }
-  return response.json();
+  return result!;
 }
 async function authenticate(password?: string) {
   const session = await (password === undefined
@@ -92,19 +112,58 @@ async function authenticate(password?: string) {
   sessionGeneration++;
   return session;
 }
+async function logout(generation: number) {
+  const clearSession = () => {
+    if (generation !== sessionGeneration) return false;
+    csrf = "";
+    sessionGeneration++;
+    return true;
+  };
+  try {
+    await request("/logout", "POST");
+    return clearSession();
+  } catch (error) {
+    if (generation !== sessionGeneration) return false;
+    if (error instanceof ApiError && error.status === 401) {
+      return clearSession();
+    }
+    if (!(error instanceof ApiError) || error.status !== 403) throw error;
+  }
+
+  // Another tab may have replaced the shared cookie. Refresh its CSRF token,
+  // then retry logout once while this tab still owns the same generation.
+  let session: Session;
+  try {
+    session = await request<Session>("/session");
+  } catch (error) {
+    if (generation !== sessionGeneration) return false;
+    if (error instanceof ApiError && error.status === 401) return clearSession();
+    throw new ApiError(403, "登出未完成，請稍後再試");
+  }
+  if (generation !== sessionGeneration) return false;
+  csrf = session.csrf;
+  try {
+    await request("/logout", "POST");
+  } catch (error) {
+    if (generation !== sessionGeneration) return false;
+    if (error instanceof ApiError && error.status === 401) return clearSession();
+    throw new ApiError(403, "登出未完成，請稍後再試");
+  }
+  return clearSession();
+}
 const key = encodeURIComponent;
 export const api = {
   session: () => authenticate(),
   login: (password: string) => authenticate(password),
   logout: async () => {
     const generation = sessionGeneration;
-    await request("/logout", "POST");
-    if (generation === sessionGeneration) {
-      csrf = "";
-      sessionGeneration++;
-      return true;
+    if (logoutGeneration === generation) return false;
+    logoutGeneration = generation;
+    try {
+      return await logout(generation);
+    } finally {
+      if (logoutGeneration === generation) logoutGeneration = undefined;
     }
-    return false;
   },
   health: () => request<Health>("/health"),
   tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),

@@ -14,6 +14,27 @@ const quote: CalendarRow = {
 }
 
 describe("calendar", () => {
+  it("detects absent dates and missing sources across leap day", () => {
+    const days = new Map([[quote.departure_date, [quote]]])
+    expect(hasCoverageGap(days, "2028-02-29", "2028-03-01", 1)).toBe(true)
+    days.set("2028-03-01", [{...quote, departure_date: "2028-03-01"}])
+    expect(hasCoverageGap(days, "2028-02-29", "2028-03-01", 1)).toBe(false)
+    expect(hasCoverageGap(days, "2028-02-29", "2028-03-01", 2)).toBe(true)
+    days.set(quote.departure_date, [{...quote, complete: false}])
+    expect(hasCoverageGap(days, "2028-02-29", "2028-03-01", 1)).toBe(true)
+  })
+  it("does not let duplicate rows from one source mask a missing source", () => {
+    const duplicate: CalendarRow = {...quote, id: "b"}
+    const otherDay: CalendarRow[] = [
+      {...quote, departure_date: "2028-03-01"},
+      {...quote, id: "d", departure_date: "2028-03-01", source: "EzTravel"},
+    ]
+    const covered = new Map([[quote.departure_date, [quote, duplicate]], ["2028-03-01", otherDay]])
+    // Two rows on 2028-02-29 are both from Ct, so EzTravel is still missing.
+    expect(hasCoverageGap(covered, "2028-02-29", "2028-03-01", 2)).toBe(true)
+    covered.set(quote.departure_date, [quote, {...quote, id: "c", source: "EzTravel"}])
+    expect(hasCoverageGap(covered, "2028-02-29", "2028-03-01", 2)).toBe(false)
+  })
   it("keeps cents exact through display and comparison across the safe integer boundary", () => {
     expect(money(1)).toBe("0.01")
     expect(money(Number.MAX_SAFE_INTEGER)).toBe("90,071,992,547,409.91")

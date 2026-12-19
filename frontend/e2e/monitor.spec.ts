@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import type { AlertEvent } from "../src/api";
 
 function tick(baseURL: string) {
@@ -213,7 +213,7 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   expect(failures).toEqual([]);
 });
 
-test("a rejected logout clears the workspace and permits a fresh login", async ({
+test("a rejected logout retries with the current session", async ({
   page,
 }) => {
   const password = page.getByLabel("管理密碼");
@@ -237,13 +237,107 @@ test("a rejected logout clears the workspace and permits a fresh login", async (
   await rejected;
   await expect(password).toHaveValue("");
   await expect(page.getByRole("navigation")).toHaveCount(0);
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
   await login();
   await logout.click();
   await expect(password).toBeVisible();
   expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
 });
 
-test("a second tab login makes the first tab recover from its stale session", async ({ page, context }) => {
+test("two rejected logout attempts keep the workspace and show a retryable error", async ({ page }) => {
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", { name: "登入" }).click();
+  const logout = page.getByRole("button", { name: "登出" });
+  let attempts = 0;
+  await page.route("**/api/v1/logout", route => {
+    attempts++;
+    return route.fulfill({ status: 403, json: {} });
+  });
+  await logout.click();
+  await expect(page.getByText("登出未完成，請稍後再試")).toBeVisible();
+  await expect(page.getByRole("navigation")).toBeVisible();
+  await expect(page.getByLabel("管理密碼")).toHaveCount(0);
+  expect(attempts).toBe(2);
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(200);
+
+  await page.unroute("**/api/v1/logout");
+  await logout.click();
+  await expect(page.getByLabel("管理密碼")).toBeVisible();
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
+});
+
+function gate() {
+  let release!: () => void;
+  const pending = new Promise<void>(resolve => { release = resolve; });
+  return { pending, release };
+}
+
+async function pauseRequest(page: Page, pattern: string) {
+  const pause = gate();
+  await page.route(pattern, async route => {
+    await pause.pending;
+    await route.continue();
+  });
+  return { started: page.waitForRequest(pattern), release: pause.release };
+}
+
+async function createManualTask(page: Page) {
+  const click = (name: string) => page.getByRole("button", { name, exact: true }).click();
+  await click("新增任務");
+  await page.getByLabel("任務名稱").fill("工作階段測試");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("KIX");
+  await page.getByLabel("啟用排程").uncheck();
+  await click("建立任務");
+  await expect(page).toHaveURL(/\/tasks\//);
+}
+
+test("a stale save after logout cannot trigger task recovery during the next login", async ({ page }) => {
+  const click = (name: string) => page.getByRole("button", { name, exact: true }).click();
+  const password = page.getByLabel("管理密碼");
+  await page.goto("/");
+  await password.fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await createManualTask(page);
+  await click("編輯任務");
+  await page.getByLabel("任務名稱").fill("舊工作階段");
+  const saved = gate();
+  const deliver = gate();
+  await page.route("**/api/v1/tasks/*", async route => {
+    if (route.request().method() !== "PUT") return route.continue();
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    saved.release();
+    await deliver.pending;
+    await route.fulfill({ response });
+  });
+  await click("儲存變更");
+  await saved.pending;
+  await click("取消");
+  // The runs page never requests task details, even after signing in again.
+  await page.getByRole("link", { name: "執行紀錄", exact: true }).click();
+  await click("登出");
+  await password.fill(process.env.WEB_TEST_PASSWORD!);
+  const unexpected: string[] = [];
+  page.on("request", request => {
+    if (request.method() === "GET" && /\/api\/v1\/tasks\/[^/]+$/.test(request.url()))
+      unexpected.push(request.url());
+  });
+  const login = await pauseRequest(page, "**/api/v1/login");
+  await click("登入");
+  await login.started;
+  const received = page.waitForResponse(response => response.request().method() === "PUT");
+  deliver.release();
+  await (await received).finished();
+  await expect(password).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  login.release();
+  await expect(page.getByRole("heading", { name: "執行紀錄" })).toBeVisible();
+  expect(unexpected).toEqual([]);
+});
+
+test("logout retries the new tab's session despite a concurrent stale write", async ({ page, context }) => {
   await page.goto("/");
   await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
   await page.getByRole("button", { name: "登入" }).click();
@@ -253,6 +347,7 @@ test("a second tab login makes the first tab recover from its stale session", as
   await page.keyboard.press("Enter");
   await expect(page.locator("#main-content")).toBeFocused();
 
+  await createManualTask(page);
   const second = await context.newPage();
   await second.goto("/");
   await expect(second.getByRole("button", { name: "登出" })).toBeVisible();
@@ -262,8 +357,25 @@ test("a second tab login makes the first tab recover from its stale session", as
   await second.getByRole("button", { name: "登入" }).click();
   await expect(second.getByRole("button", { name: "登出" })).toBeVisible();
 
+  let logouts = 0;
+  page.on("request", request => {
+    if (request.url().endsWith("/api/v1/logout")) logouts++;
+  });
+  const write = await pauseRequest(page, "**/api/v1/tasks/*/runs?*");
+  const refresh = await pauseRequest(page, "**/api/v1/session");
+  await page.getByRole("button", { name: "立即執行" }).click();
+  await write.started;
   await page.getByRole("button", { name: "登出" }).click();
+  await refresh.started;
+  write.release();
+  await expect(page.locator("article").getByRole("alert")).toContainText("請重新登入");
+  refresh.release();
   await expect(page.getByLabel("管理密碼")).toBeVisible();
+  expect(logouts).toBe(2);
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
+  await page.reload();
+  await expect(page.getByLabel("管理密碼")).toBeVisible();
+  expect((await page.request.get("/api/v1/tasks")).status()).toBe(401);
   await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
   await page.getByRole("button", { name: "登入" }).click();
   await expect(page.getByRole("button", { name: "登出" })).toBeVisible();
@@ -280,18 +392,27 @@ test("failed refreshes hide stale results and allow recovery", async ({ page, ba
   await page.getByLabel("目的地").fill("KIX");
   await page.getByLabel("查詢模式").selectOption("detail");
   await button("建立任務").click();
+  await expect(page).toHaveURL(/\/tasks\//);
+  const taskURL = page.url();
   await button("立即執行").click();
+  await expect(button("取消執行")).toBeVisible();
   tick(baseURL!);
   await expect(page.locator("article")).toContainText("成功");
   await page.reload();
   await expect(page.getByRole("table", { name: "票價歷史" })).toBeVisible();
   await expect(page.getByText("已取得完整紀錄中的最低價")).toBeVisible();
 
+  const revisitTask = async () => {
+    // Let the cached data become stale, then return to this exact task.
+    await page.waitForTimeout(2100);
+    await page.getByRole("link", { name: "執行紀錄", exact: true }).click();
+    await expect(page.getByRole("heading", { name: "執行紀錄" })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(taskURL);
+  };
   await page.route("**/api/v1/tasks/*/calendar?*", route => route.fulfill({ status: 409, json: {} }));
   await page.route("**/api/v1/runs?*", route => route.fulfill({ status: 500, json: {} }));
-  await page.waitForTimeout(2100);
-  await page.getByRole("link", { name: "執行紀錄", exact: true }).click();
-  await page.getByRole("link", { name: "監控總覽", exact: true }).click();
+  await revisitTask();
   await expect(button("重新載入票價日曆")).toBeVisible();
   await expect(page.getByText("已取得完整紀錄中的最低價")).toHaveCount(0);
   await expect(page.getByRole("table", { name: "票價歷史" })).toHaveCount(0);
@@ -306,9 +427,7 @@ test("failed refreshes hide stale results and allow recovery", async ({ page, ba
   await expect(button("立即執行")).toBeEnabled();
 
   await page.route("**/api/v1/tasks/*/prices?*", route => route.fulfill({ status: 500, json: {} }));
-  await page.waitForTimeout(2100);
-  await page.getByRole("link", { name: "執行紀錄", exact: true }).click();
-  await page.getByRole("link", { name: "監控總覽", exact: true }).click();
+  await revisitTask();
   await expect(button("重新載入票價歷史")).toBeVisible();
   await expect(page.getByRole("table", { name: "票價歷史" })).toHaveCount(0);
   await page.unroute("**/api/v1/tasks/*/prices?*");

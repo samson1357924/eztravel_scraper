@@ -1,7 +1,7 @@
 import { useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useSearchParams } from "react-router-dom"
-import { api, type AlertEvent, type Channel, type Delivery } from "./api"
+import { api, StaleSessionError, type AlertEvent, type Channel, type Delivery } from "./api"
 import { channelNames, money, stamp, status } from "./format"
 import { Feedback, Modal, Pager } from "./ui"
 
@@ -95,7 +95,9 @@ function RecoverDelivery({
       onError(error)
       setConfirming(false)
     },
-    onSettled: () => client.invalidateQueries({queryKey:["events"]}),
+    onSettled: (_, error) => {
+      if (!(error instanceof StaleSessionError)) return client.invalidateQueries({queryKey:["events"]})
+    },
   })
   return <>
     <button
