@@ -208,3 +208,16 @@ def test_damaged_prior_snapshot_defers_delivery_without_charging_attempts(series
     assert not deliver_due(store, NOW + timedelta(hours=1), lambda *_: pytest.fail("sent"))
     (pending,) = store.list_deliveries(event["id"])
     assert pending["attempts"] == 0 and pending["status"] == "pending"
+
+
+def test_first_event_belongs_to_run_despite_damaged_task_key(series):
+    store, _, run = series
+    (first,) = run(0, 400, 500)
+    other = store.create_task(SPEC.model_copy(update={"name": "other"}), NOW)["id"]
+    with store.engine.begin() as conn:
+        conn.exec_driver_sql(
+            "UPDATE notification_events SET task_id=? WHERE id=?", (other, first["id"])
+        )
+    assert not run(1, 400, 500)
+    (low,) = run(2, 300, 500)
+    assert low["rule"] == "history_low"
