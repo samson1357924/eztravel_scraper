@@ -8,6 +8,11 @@ x-monitor: &monitor
     - /tmp:size=64m,noexec,nosuid,nodev
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
+  logging:
+    driver: local
+    options:
+      max-size: "10m"
+      max-file: "3"
   cpus: 1
   mem_limit: 512m
   pids_limit: 128
@@ -53,6 +58,7 @@ services:
     command: ["sh", "-ec", "touch /tmp/worker-start && exec python -m backend.worker --data-dir /data"]
     networks: [outbound]
     environment:
+      EZTRAVEL_PARTIAL_WARNING_THRESHOLD: "${EZTRAVEL_PARTIAL_WARNING_THRESHOLD:-0}"
       EZTRAVEL_ALLOW_LIVE: "${EZTRAVEL_ALLOW_LIVE:-0}"
     stop_grace_period: 5m
     healthcheck:

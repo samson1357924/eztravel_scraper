@@ -44,6 +44,39 @@ class ErrorResponse(BaseModel):
 
 class Health(BaseModel):
     heartbeat_at: AwareDatetime | None
+    live_enabled: bool | None
+    activity: (
+        Literal["idle", "collecting", "evaluating", "testing", "warning", "delivering"]
+        | None
+    )
+    heartbeat_timeout_seconds: int
+    partial_warning_threshold: int | None
+    running_id: str | None
+    running_completed: int | None
+    running_planned: int | None
+    worker_status: Literal["offline", "idle", "busy"]
+    pause_reasons: list[
+        Literal[
+            "ledger",
+            "budget",
+            "in_flight",
+            "restriction",
+            "cooldown",
+            "state",
+            "live_disabled",
+        ]
+    ]
+    daily_remaining: int | None
+    daily_demand: int | None
+    max_partial_streak: int
+    latest_completed: int
+    latest_planned: int
+    latest_cache_hits_estimate: int
+    pending_deliveries: int
+    pending_evaluations: int
+    oldest_queued_at: AwareDatetime | None
+    oldest_delivery_at: AwareDatetime | None
+    oldest_evaluation_at: AwareDatetime | None
     queue_depth: int
     next_run_at: AwareDatetime | None
     last_success_at: AwareDatetime | None

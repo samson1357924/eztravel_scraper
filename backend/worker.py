@@ -61,6 +61,13 @@ class Worker:
         # worker_lock itself mutates interrupted runs and writes a heartbeat.
         if not self.store.schema_ready():
             raise SchemaNotReady(_SCHEMA_ERROR)
+        self.live_enabled = os.environ.get("EZTRAVEL_ALLOW_LIVE") == "1"
+        threshold = os.environ.get("EZTRAVEL_PARTIAL_WARNING_THRESHOLD", "0")
+        if not (
+            threshold.isascii() and threshold.isdecimal() and 0 <= int(threshold) <= 100
+        ):
+            raise ValueError("invalid partial warning threshold")
+        self.partial_warning_threshold = int(threshold)
         self.now, self.timeout = now, timeout
         self.stop = threading.Event()
         self._deferred = {}
@@ -82,7 +89,7 @@ class Worker:
 
             with self.provider_factory(
                 self.data_dir,
-                allow_live=os.environ.get("EZTRAVEL_ALLOW_LIVE") == "1",
+                allow_live=self.live_enabled,
             ) as provider:
                 if isinstance(provider, DetailProvider):
                     provider.deadline = deadline
@@ -100,7 +107,7 @@ class Worker:
                 raise InterruptedError()
             if index % 64 == 0 or current >= next_check:
                 next_check = current + 5
-                self._heartbeat()
+                self._heartbeat("collecting")
                 if self.store.get_run(run_id)["cancel_requested"]:
                     raise InterruptedError()
 
@@ -163,7 +170,7 @@ class Worker:
                 )
             with self._provider(spec, start, end, run_id, deadline) as provider:
                 for day, source in self._pairs(run, spec, start, end):
-                    self._heartbeat()
+                    self._heartbeat("collecting")
                     if (
                         self.stop.is_set()
                         or self.store.get_run(run_id)["cancel_requested"]
@@ -228,6 +235,7 @@ class Worker:
             error=error,
         )
         if finished["status"] in ("succeeded", "partial"):
+            self._heartbeat("evaluating")
             self.evaluate(run_id)
         return finished
 
@@ -276,15 +284,55 @@ class Worker:
                 raise
         self.store.evaluation_complete(run_id)
 
-    def _heartbeat(self):
+    def _heartbeat(self, activity="idle"):
         now = self.now()
         try:
-            self.store.heartbeat(now)
+            self.store.heartbeat(
+                now,
+                live_enabled=self.live_enabled,
+                activity=activity,
+                partial_warning_threshold=self.partial_warning_threshold,
+            )
         except (OSError, sqlite3.OperationalError, OperationalError):
             _log("heartbeat_error")
         return now
 
+    def _warn(self, finished):
+        try:
+            if finished["status"] in ("failed", "config_error"):
+                self._heartbeat("warning")
+                self.channels.warn_failure(finished, self.now())
+            elif finished["status"] == "partial" and self.partial_warning_threshold:
+                warn = getattr(self.channels, "warn_partial", None)
+                threshold = self.partial_warning_threshold
+                if (
+                    warn
+                    and self.store.partial_streak(
+                        finished["task_id"], finished["task_version"], threshold
+                    )
+                    >= threshold
+                ):
+                    task = self.store.get_task(
+                        finished["task_id"], version=finished["task_version"]
+                    )
+                    spec = TaskSpec.model_validate(task["spec"])
+                    if not spec.enabled or spec.expired(self.now()):
+                        return
+                    self._heartbeat("warning")
+                    warn(finished, self.now(), threshold)
+        except (Conflict, NotFound):
+            # A newer version or deletion superseded the completed run.
+            return
+        except (ConfigUnavailable, *DATA_ERRORS, *STORAGE_ERRORS):
+            _log("worker_warning_error")
+
     def tick(self):
+        try:
+            return self._tick()
+        finally:
+            self._heartbeat()
+
+    def _tick(self):
         from .alerts import DeliveryReadError, deliver_due
 
         self._heartbeat()
@@ -300,12 +348,14 @@ class Worker:
         for run_id in pending:
             if self.stop.is_set():
                 return None
+            self._heartbeat("evaluating")
             self.evaluate(run_id)
         try:
             self.store.enqueue_due(self.now())
         except STORAGE_ERRORS:
             _log("schedule_error")
         try:
+            self._heartbeat("testing")
             self.channels.send_tests()
         except (OSError, ValueError, RecursionError):
             _log("channel_test_error")
@@ -338,11 +388,8 @@ class Worker:
                 requests=finished["requests"],
             )
         if not self.stop.is_set():
-            if finished and finished["status"] in ("failed", "config_error"):
-                try:
-                    self.channels.warn_failure(finished, self.now())
-                except (OSError, ValueError, RecursionError, ConfigUnavailable):
-                    _log("worker_warning_error")
+            if finished:
+                self._warn(finished)
             sender = (
                 self.channels
                 if isinstance(self.channels, Channels)
@@ -359,11 +406,11 @@ class Worker:
                     self._pending_result.clear()
                 deliveries = deliver_due(
                     self.store,
-                    self._heartbeat(),
+                    self._heartbeat("delivering"),
                     sender,
                     limit=5,
                     clock=self.now,
-                    heartbeat=self._heartbeat,
+                    heartbeat=lambda: self._heartbeat("delivering"),
                     pending_result=self._pending_result,
                     on_invalid=lambda key: _log("alert_invalid_data", delivery_id=key),
                 )

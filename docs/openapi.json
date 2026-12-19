@@ -686,6 +686,25 @@
       },
       "Health": {
         "properties": {
+          "activity": {
+            "anyOf": [
+              {
+                "enum": [
+                  "idle",
+                  "collecting",
+                  "evaluating",
+                  "testing",
+                  "warning",
+                  "delivering"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Activity"
+          },
           "blocked": {
             "title": "Blocked",
             "type": "boolean"
@@ -702,9 +721,31 @@
             ],
             "title": "Cooldown Until"
           },
+          "daily_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Demand"
+          },
           "daily_limit": {
             "title": "Daily Limit",
             "type": "integer"
+          },
+          "daily_remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Remaining"
           },
           "daily_used": {
             "anyOf": [
@@ -733,6 +774,10 @@
             ],
             "title": "Heartbeat At"
           },
+          "heartbeat_timeout_seconds": {
+            "title": "Heartbeat Timeout Seconds",
+            "type": "integer"
+          },
           "last_failure_at": {
             "anyOf": [
               {
@@ -757,6 +802,33 @@
             ],
             "title": "Last Success At"
           },
+          "latest_cache_hits_estimate": {
+            "title": "Latest Cache Hits Estimate",
+            "type": "integer"
+          },
+          "latest_completed": {
+            "title": "Latest Completed",
+            "type": "integer"
+          },
+          "latest_planned": {
+            "title": "Latest Planned",
+            "type": "integer"
+          },
+          "live_enabled": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Live Enabled"
+          },
+          "max_partial_streak": {
+            "title": "Max Partial Streak",
+            "type": "integer"
+          },
           "next_run_at": {
             "anyOf": [
               {
@@ -769,13 +841,146 @@
             ],
             "title": "Next Run At"
           },
+          "oldest_delivery_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldest Delivery At"
+          },
+          "oldest_evaluation_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldest Evaluation At"
+          },
+          "oldest_queued_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oldest Queued At"
+          },
+          "partial_warning_threshold": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Partial Warning Threshold"
+          },
+          "pause_reasons": {
+            "items": {
+              "enum": [
+                "ledger",
+                "budget",
+                "in_flight",
+                "restriction",
+                "cooldown",
+                "state",
+                "live_disabled"
+              ],
+              "type": "string"
+            },
+            "title": "Pause Reasons",
+            "type": "array"
+          },
+          "pending_deliveries": {
+            "title": "Pending Deliveries",
+            "type": "integer"
+          },
+          "pending_evaluations": {
+            "title": "Pending Evaluations",
+            "type": "integer"
+          },
           "queue_depth": {
             "title": "Queue Depth",
             "type": "integer"
+          },
+          "running_completed": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Running Completed"
+          },
+          "running_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Running Id"
+          },
+          "running_planned": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Running Planned"
+          },
+          "worker_status": {
+            "enum": [
+              "offline",
+              "idle",
+              "busy"
+            ],
+            "title": "Worker Status",
+            "type": "string"
           }
         },
         "required": [
           "heartbeat_at",
+          "live_enabled",
+          "activity",
+          "heartbeat_timeout_seconds",
+          "partial_warning_threshold",
+          "running_id",
+          "running_completed",
+          "running_planned",
+          "worker_status",
+          "pause_reasons",
+          "daily_remaining",
+          "daily_demand",
+          "max_partial_streak",
+          "latest_completed",
+          "latest_planned",
+          "latest_cache_hits_estimate",
+          "pending_deliveries",
+          "pending_evaluations",
+          "oldest_queued_at",
+          "oldest_delivery_at",
+          "oldest_evaluation_at",
           "queue_depth",
           "next_run_at",
           "last_success_at",

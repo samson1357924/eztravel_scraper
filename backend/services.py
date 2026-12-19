@@ -6,7 +6,7 @@ import stat
 from threading import Lock
 import time
 
-from sqlalchemy import select
+from sqlalchemy import LargeBinary, func, select
 
 import cli_policy
 import request_ledger
@@ -15,10 +15,16 @@ import state_util
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
-from .database import _get
+from .database import _get, normalized_due
 from .history import calendar_rows
-from .schema import monitor_tasks as tasks, runs
-from .store import RUN_ORDER, Conflict, NotFound, Store
+from .schema import (
+    deliveries,
+    monitor_tasks as tasks,
+    notification_events,
+    pending_evaluations,
+    runs,
+)
+from .store import RUN_ORDER, Conflict, NotFound, Store, warning_partial
 
 __all__ = ["ChannelTestCooldown", "Conflict", "MonitorService", "NotFound"]
 
@@ -28,7 +34,12 @@ def _request_status(data_dir: Path, now: datetime):
         used = request_ledger.read_used(data_dir / request_ledger.LEDGER_FILENAME)
     except (OSError, request_ledger.UnverifiableClockRollbackError):
         used = None
-    blocked = used is None or used >= request_ledger.DAILY_REQUEST_BUDGET
+    limit = request_ledger.DAILY_REQUEST_BUDGET
+    reasons = []
+    if used is None:
+        reasons.append("ledger")
+    elif used >= limit:
+        reasons.append("budget")
     in_flight = False
     until = None
     state_path = data_dir / ".scraper_state.json"
@@ -37,27 +48,109 @@ def _request_status(data_dir: Path, now: datetime):
             raise ValueError("invalid state file")
         state = state_util._read_dict_strict(state_path)
         in_flight = state.get("request_blocked") == "detail_in_flight"
-        blocked |= "request_blocked" in state
-        blocked |= cli_policy._active_cooldown_state_unverifiable(state, now.timestamp())
+        if "request_blocked" in state:
+            reasons.append("in_flight" if in_flight else "restriction")
+        if cli_policy._active_cooldown_state_unverifiable(state, now.timestamp()):
+            reasons.append("state")
         for key in ("rate_limit_issued_at", "rate_limit_until"):
             value = state.get(key, 0)
             if type(value) not in (float, int):
                 raise ValueError("invalid cooldown")
             if value > now.timestamp():
-                blocked = True
                 if key == "rate_limit_until":
                     until = datetime.fromtimestamp(value, UTC)
+                    reasons.append("cooldown")
+                elif "state" not in reasons:
+                    reasons.append("state")
     except FileNotFoundError:
         pass
     except (ValueError, OSError, OverflowError):
-        blocked = True
+        if "state" not in reasons:
+            reasons.append("state")
     return {
-        "daily_limit": request_ledger.DAILY_REQUEST_BUDGET,
+        "daily_limit": limit,
         "daily_used": used,
-        "blocked": blocked,
+        "daily_remaining": None if used is None else max(0, limit - used),
+        "pause_reasons": reasons,
+        "blocked": bool(reasons),
         "detail_in_flight": in_flight,
         "cooldown_until": until,
     }
+
+
+def _task_metrics(conn, now):
+    """Read only current versions. Each indexed lookup stops after 100 final runs."""
+    t = tasks.c
+    query = select(t.id, t.version, t.spec.cast(LargeBinary)).where(~t.deleted)
+    demand = completed = planned = savings = longest = 0
+    valid = True
+    for task_id, version, raw in conn.execute(query):
+        try:
+            spec = TaskSpec.model_validate_json(raw)
+            if not spec.enabled or spec.expired(now):
+                continue
+            start, end = spec.run_dates(now, now)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            valid = False
+            continue
+        if spec.mode == "detail":
+            pairs = ((end - start).days + 1) * len(spec.sources)
+            demand += pairs * (
+                (1440 + spec.interval_minutes - 1) // spec.interval_minutes
+            )
+        # task_version_runs orders each task version by insertion, even if the
+        # wall clock moved backwards. Stop at the first non-partial result.
+        with conn.exec_driver_sql(
+            "SELECT status, error, completed, planned, requests FROM runs "
+            "WHERE task_id=? AND task_version=? AND status NOT IN ('queued','running') "
+            "ORDER BY rowid DESC LIMIT 100",
+            (task_id, version),
+        ) as recent:
+            streak = 0
+            for status, error, done, total, requests in recent:
+                if streak == 0:
+                    completed += done
+                    planned += total
+                    if spec.mode == "detail":
+                        savings += max(0, done - requests)
+                if not warning_partial(status, error):
+                    break
+                streak += 1
+            longest = max(longest, streak)
+    return dict(
+        daily_demand=demand if valid else None,
+        latest_completed=completed,
+        latest_planned=planned,
+        latest_cache_hits_estimate=savings,
+        max_partial_streak=longest,
+    )
+
+
+def _backlog(conn):
+    r, d, e = runs.c, deliveries.c, notification_events.c
+    deliveries_count, oldest_delivery = conn.execute(
+        select(func.count(), func.min(e.created_at).cast(LargeBinary))
+        .select_from(deliveries.join(notification_events, d.event_id == e.id))
+        .where(d.status.in_(("pending", "retry")))
+    ).one()
+    evaluations, oldest_evaluation = conn.execute(
+        select(func.count(), func.min(r.finished_at).cast(LargeBinary)).select_from(
+            pending_evaluations.join(runs, pending_evaluations.c.run_id == r.id)
+        )
+    ).one()
+    return dict(
+        pending_deliveries=deliveries_count,
+        oldest_delivery_at=normalized_due(oldest_delivery),
+        pending_evaluations=evaluations,
+        oldest_evaluation_at=normalized_due(oldest_evaluation),
+        oldest_queued_at=normalized_due(
+            conn.scalar(
+                select(func.min(r.created_at).cast(LargeBinary)).where(
+                    r.status == "queued"
+                )
+            )
+        ),
+    )
 
 
 class MonitorService(Store):
@@ -70,7 +163,24 @@ class MonitorService(Store):
         self._exports = ExportCache()
 
     def health(self):
-        return super().health() | _request_status(self.path.parent, datetime.now(UTC))
+        with self.engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN")
+            now = datetime.now(UTC)
+            result = self._health(conn, now)
+            result.update(_task_metrics(conn, now))
+            result.update(_backlog(conn))
+        result.update(_request_status(self.path.parent, now))
+        beat = result["heartbeat_at"]
+        age = (now - datetime.fromisoformat(beat)).total_seconds() if beat else -1
+        if not 0 <= age < result["heartbeat_timeout_seconds"]:
+            result["worker_status"] = "offline"
+        else:
+            result["worker_status"] = (
+                "idle" if result["activity"] in (None, "idle") else "busy"
+            )
+        if result["live_enabled"] is False:
+            result["pause_reasons"].append("live_disabled")
+        return result
 
     def channel_summary(self):
         return self.channels.summary()

@@ -48,6 +48,7 @@ runs = Table(
     Column("error", Text),
     CheckConstraint("0 <= completed AND completed <= planned AND requests >= 0"),
     Index("task_runs", "task_id", "created_at"),
+    Index("task_version_runs", "task_id", "task_version"),
     Index("queue", "status", "created_at"),
     Index(
         "active_task",
@@ -91,6 +92,9 @@ worker_state = Table(
     metadata,
     Column("id", Integer, primary_key=True),
     Column("heartbeat_at", Text, nullable=False),
+    Column("live_enabled", Boolean),
+    Column("activity", Text),
+    Column("partial_warning_threshold", Integer),
 )
 
 notification_events = Table(

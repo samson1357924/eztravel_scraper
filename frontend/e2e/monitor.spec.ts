@@ -54,6 +54,13 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   await expect(page.getByRole("alert")).toBeVisible();
   await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
   await button("登入").click();
+  const report = page.getByRole("region", {name:"背景服務狀態"});
+  await page.locator(".worker summary").click();
+  await expect(report.getByText("今日已用 / 上限", {exact:false})).toContainText("0 / 800");
+  await expect(report).toContainText("服務離線");
+  await expect(report).toContainText("待投遞");
+  await fits();
+  await page.locator(".worker summary").click();
   await button("新增任務").click();
   await page.getByLabel("任務名稱").fill("大阪・冬季旅行");
   await page.getByLabel("出發地").fill("TPE");

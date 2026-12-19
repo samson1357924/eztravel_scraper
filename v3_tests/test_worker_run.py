@@ -148,8 +148,8 @@ def test_cancel_before_calendar_import(tmp_path, monkeypatch, during_scan):
         heartbeat = worker.store.heartbeat
         checks = []
 
-        def cancel_on_second_check(now):
-            heartbeat(now)
+        def cancel_on_second_check(now, **kwargs):
+            heartbeat(now, **kwargs)
             checks.append(now)
             if len(checks) == 2:
                 worker.store.cancel(run["id"], NOW)
@@ -220,3 +220,76 @@ def test_queued_window_elapsed_without_provider_or_failure(tmp_path, rolling, ca
     assert result["error"] is None
     assert result["planned"] == result["completed"] == result["requests"] == 0
     assert "run_window_expired" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", ["-1", "101", "1.0", "", "３"])
+def test_bad_warning_threshold(tmp_path, monkeypatch, bad):
+    migrate(tmp_path / "monitor.sqlite3")
+    monkeypatch.setenv("EZTRAVEL_PARTIAL_WARNING_THRESHOLD", bad)
+    with pytest.raises(ValueError, match="threshold"):
+        Worker(tmp_path)
+
+
+def test_partial_worker_warning_across_restarts(tmp_path, monkeypatch, capsys):
+    from contextlib import nullcontext
+    from datetime import timedelta
+    from backend.channels import Channels as RealChannels
+
+    migrate(tmp_path / "monitor.sqlite3")
+    now = NOW
+    sent = []
+    monkeypatch.setenv("EZTRAVEL_PARTIAL_WARNING_THRESHOLD", "2")
+
+    class Degraded:
+        def fetch(self, spec, day, source, observed):
+            assert worker.store.health()["activity"] == "collecting"
+            return dict(
+                status="price",
+                price_minor=2000,
+                complete=source == "Ct",
+                verified=False,
+                observed_at=observed,
+                requests=0,
+            )
+
+    def send(self, channel, text, *, revision):
+        assert worker.store.health()["activity"] == "warning"
+        sent.append(text)
+        return True
+
+    monkeypatch.setattr(RealChannels, "send", send)
+    spec = TaskSpec(name="private", origin="TPE", destination="NRT", rolling_days=1)
+    for hour in (0, 1, 2, 3, 8, 9, 10):
+        now = NOW + timedelta(hours=hour)
+        worker = Worker(
+            tmp_path,
+            now=lambda: now,
+            provider_factory=lambda *a, **kw: nullcontext(Degraded()),
+        )
+        if not hour:
+            key = worker.store.create_task(spec, now)["id"]
+        if hour == 2:
+            assert not (tmp_path / ".worker-partial-alert.json").exists()
+            worker.channels.update(
+                "line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fake", LINE_USER_ID="secret")
+            )
+        if hour == 9:
+            worker.store.update_task(key, spec, 1, now)
+        result = worker.tick()
+        assert result["status"] == "partial"
+        assert len(sent) == (0 if hour < 2 else 1 if hour < 8 else 2)
+        assert worker.store.health()["partial_warning_threshold"] == 2
+        if hour == 9:
+            assert worker.store.partial_streak(key, 2) == 1
+    assert "連續至少 2 輪" in sent[0]
+    assert "secret" not in capsys.readouterr().err
+    monkeypatch.setenv("EZTRAVEL_PARTIAL_WARNING_THRESHOLD", "0")
+    now += timedelta(hours=7)
+    worker = Worker(
+        tmp_path,
+        now=lambda: now,
+        provider_factory=lambda *a, **kw: nullcontext(Degraded()),
+    )
+    assert worker.tick()["status"] == "partial"
+    assert worker.store.health()["partial_warning_threshold"] == 0
+    assert len(sent) == 2

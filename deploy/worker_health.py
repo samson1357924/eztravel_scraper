@@ -15,7 +15,7 @@ def healthy(database: Path, started: Path) -> bool:
         uri = database.absolute().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=3)) as connection:
             row = connection.execute(
-                "SELECT heartbeat_at FROM worker_state WHERE id = 1"
+                "SELECT heartbeat_at, activity FROM worker_state WHERE id = 1"
             ).fetchone()
         if not row:
             return False
@@ -23,7 +23,13 @@ def healthy(database: Path, started: Path) -> bool:
         if stamp.utcoffset() is None:
             return False
         observed = stamp.timestamp()
-        return minimum <= observed and 0 <= time.time() - observed < 90
+        timeout = (
+            300
+            if row[1]
+            in ("collecting", "evaluating", "testing", "delivering", "warning")
+            else 90
+        )
+        return minimum <= observed and 0 <= time.time() - observed < timeout
     except (sqlite3.Error, OSError, TypeError, ValueError, OverflowError):
         return False
 

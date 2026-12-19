@@ -72,7 +72,7 @@ function Rules({ spec }: { spec?: TaskSpec }) {
 }
 
 export function DetailEstimate({pairs, interval, health}: {
-  pairs: number, interval: number, health?: Pick<Health, "daily_used" | "daily_limit" | "blocked">
+  pairs: number, interval: number, health?: Pick<Health, "daily_used" | "daily_limit" | "blocked"> & Partial<Pick<Health,"daily_demand" | "live_enabled" | "worker_status">>
 }) {
   const mins = Number.isFinite(interval) ? Math.max(60, interval) : 60
   const daily = pairs * Math.ceil(1440 / mins)
@@ -88,6 +88,9 @@ export function DetailEstimate({pairs, interval, health}: {
           今日共享額度{remaining == null ? "未知" : `剩餘 ${remaining} 筆`}。
         </span>
       </>}
+      {health?.daily_demand != null && <span>目前已儲存的啟用任務合計每日約 {health.daily_demand} 筆。</span>}
+      {health?.worker_status === "offline" ? <span className="warning">背景服務離線。</span>
+        : health?.live_enabled === false && <span className="warning">背景服務未啟用明細查價。</span>}
       {health?.blocked && <span className="warning">目前暫停對外查詢。</span>}
     </p>
     <p className={pairs > capacity ? "warning" : ""}>
@@ -111,7 +114,7 @@ export default function TaskEditor({ task, close }: Props) {
   const [timezone, setTimezone] = useState(spec?.timezone ?? "Asia/Taipei")
   const [enabled, setEnabled] = useState(spec?.enabled ?? true)
   const [interval, setIntervalMinutes] = useState(spec?.interval_minutes ?? 60)
-  const { data: health } = useQuery({ queryKey: ["health"], queryFn: api.health })
+  const { data: health, error: healthError } = useQuery({ queryKey: ["health"], queryFn: api.health })
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
   const valid = length >= 1 && length <= limit && (calendar || sources.length > 0)
@@ -210,7 +213,7 @@ export default function TaskEditor({ task, close }: Props) {
             {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
           </p>}
           最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid &&
-            <DetailEstimate pairs={length * sources.length} interval={interval} health={health}/>}
+            <DetailEstimate pairs={length * sources.length} interval={interval} health={healthError ? undefined : health}/>}
         </div>
       </div>
       <details className="conditions" onInvalidCapture={event => { event.currentTarget.open = true }}>
