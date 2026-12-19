@@ -881,9 +881,9 @@ def _assert_behavioral_documentation_contract(doc_name):
         '排程器固定診斷事件': (
             '固定通用錯誤事件', 'message sink', 'allowlist'),
     }
-    if doc_name == 'README.md':
-        history = Path(ROOT, 'CHANGELOG.md').read_text(encoding='utf-8')
-        assert all(term in history for term in ('通知結果詳細化與標頭加固', 'Email', 'FROM_CITY'))
+    history = (Path(ROOT, 'CHANGELOG.md').read_text(encoding='utf-8')
+               if doc_name == 'README.md' else content)
+    assert all(term in history for term in ('通知結果詳細化與標頭加固', 'Email', 'FROM_CITY'))
     missing = {
         name: [term for term in terms if term not in content]
         for name, terms in contracts.items()

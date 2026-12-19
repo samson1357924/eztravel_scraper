@@ -139,6 +139,7 @@ secring.gpg~
 __pycache__/
 *.pyc
 .venv/
+.venv-v3/
 venv/
 env/
 .pytest_cache/
