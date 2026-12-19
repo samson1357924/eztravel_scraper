@@ -814,3 +814,112 @@ def test_ledger_failure_after_first_price_uses_partial_warning_policy(
     assert ledger.read_bytes() == b"broken"
     channels.warn_failure.assert_not_called()
     assert channels.warn_partial.call_count == threshold
+
+
+def test_direct_winning_flight_and_cache_partition(tmp_path, post):
+    direct = TASK.model_copy(update={"direct_only": True})
+    post.return_value = response([
+        {"isDirectFlight": False, "prices": [{"price": 500}]},
+        {"stopCount": 0, "flightNo": "AB123", "prices": [{"price": 2200}]},
+        {"isDirectFlight": True, "segments": [{
+            "airlineCode": "AK", "flightNo": "AK123",
+            "departureTime": "2030-01-01T08:15:00+08:00",
+            "arrivalTime": "2030-01-01T10:30",
+            "private": "not stored",
+        }], "prices": [{"price": 2100}, {"price": 1900}]},
+    ])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        any_fare = provider.fetch(TASK, DAY, "Ct", NOW)
+        fare = provider.fetch(direct, DAY, "Ct", NOW)
+        assert any_fare["price_minor"] == 50000
+        assert "flight" not in any_fare
+        assert fare["complete"] and fare["price_minor"] == 190000
+        assert fare["flight"] == {
+            "airline": "AK", "flight_number": "AK123",
+            "departure": "2030-01-01T08:15:00+08:00", "arrival": "2030-01-01T10:30:00",
+        }
+        assert provider.fetch(direct, DAY, "Ct", NOW) == dict(fare, requests=0)
+        assert provider.fetch(TASK, DAY, "Ct", NOW) == dict(any_fare, requests=0)
+    assert [call.kwargs["json"]["data"]["isDirectFlight"] for call in post.call_args_list] == [False, True]
+
+
+@pytest.mark.parametrize("fields", [
+    {}, {"isDirectFlight": "true"}, {"stopCount": False}, {"stopCount": -1},
+    {"isDirectFlight": True, "stopCount": 1},
+    {"isDirectFlight": False, "stopCount": 0},
+    {"isDirectFlight": True, "segments": [{}, {}]},
+    {"isDirectFlight": True, "segments": [{"stopCount": 2}]},
+    {"isDirectFlight": True, "segments": None},
+    {"segments": [{}]}, {"isDirectFlight": False}, {"stopCount": 1},
+])
+def test_unconfirmed_direct_not_price_or_sold_out(tmp_path, post, fields):
+    post.return_value = response([dict(fields, prices=[{"price": 500}])])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK.model_copy(update={"direct_only": True}), DAY, "Ct", NOW)
+    assert row["status"] == "error" and row["price_minor"] is None
+    assert not row["complete"]
+
+
+def test_flight_metadata_omits_invalid_and_never_borrows_from_other_fare(tmp_path, post):
+    post.return_value = response([
+        {"stopCount": 0, "airlineCode": "AK", "prices": [{"price": 7000}]},
+        {"stopCount": 0, "airlineCode": "A\nK", "flightNo": "9"*500,
+         "arrivalTime": "2030-02-30T12:45", "departureTime": "hidden",
+         "prices": [{"price": 5000}]},
+    ])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK.model_copy(update={"direct_only": True}), DAY, "Ct", NOW)
+    assert row["complete"] and row["price_minor"] == 500000
+    assert "flight" not in row
+
+
+def sector(**updates):
+    return {
+        "departureCityCode": TASK.origin, "arrivalCityCode": TASK.destination,
+        "departureDate": DAY.isoformat(), "transitType": 0, "transferStayMinutes": 0,
+        "stopList": [], "airlineCode": "XX", "flightNo": "XX1234",
+        "goTime": "2030-01-01 19:10:00", "toTime": "2030-01-01 22:45:00",
+        **updates,
+    }
+
+
+def test_direct_sector_low_and_labels(tmp_path, post):
+    post.return_value = response([
+        {"sectors": [sector(), sector()], "prices": [{"price": 1}]},
+        {"sectors": [sector(stopList=[{}])], "prices": [{"price": 2}]},
+        {"sectors": [sector(transferStayMinutes=20)], "prices": [{"price": 3}]},
+        {"sectors": [sector(transitType=1)], "prices": [{"price": 4}]},
+        {"departureDate": "1月1日", "sectors": [sector()], "prices": [{"price": 2000}]},
+    ])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK.model_copy(update={"direct_only": True}), DAY, "Ct", NOW)
+    assert row["complete"] and row["price_minor"] == 200000
+    assert row["flight"] == {
+        "airline": "XX", "flight_number": "XX1234",
+        "departure": "2030-01-01T19:10:00", "arrival": "2030-01-01T22:45:00",
+    }
+
+
+@pytest.mark.parametrize("fields", [
+    {"departureCityCode": "XYZ"}, {"arrivalCityCode": "XYZ"},
+    {"departureDate": "2030-01-02"}, {"goTime": "2030-01-02 19:10:00"},
+    {"transitType": False}, {"stopList": None}, {"transferStayMinutes": "0"},
+    {"stopCount": 1}, {"isDirectFlight": False},
+])
+def test_invalid_or_contradictory_sector(tmp_path, post, fields):
+    post.return_value = response([
+        {"sectors": [sector(**fields)], "prices": [{"price": 500}]},
+        {"departureDate": "1月1日", "sectors": [sector()], "prices": [{"price": 2000}]},
+    ])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK.model_copy(update={"direct_only": True}), DAY, "Ct", NOW)
+    assert row["status"] == "error" and row["price_minor"] is None
+    assert not row["complete"]
+
+def test_direct_header_date_mismatch(tmp_path, post):
+    post.return_value = response([
+        {"departureDate": "1月2日", "sectors": [sector()], "prices": [{"price": 1000}]},
+    ])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK.model_copy(update={"direct_only": True}), DAY, "Ct", NOW)
+    assert row["status"] == "error" and not row["complete"]

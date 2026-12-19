@@ -108,6 +108,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
   const [remove, setRemove] = useState(false)
   const [message, setMessage] = useState("")
   const [calendar, setCalendar] = useState(spec?.mode !== "detail")
+  const [directOnly, setDirectOnly] = useState(spec?.direct_only ?? false)
   const [sources, setSources] = useState<TaskSpec["sources"]>(spec?.sources ?? ["Ct", "EzTravel"])
   const [rolling, setRolling] = useState(!spec?.start_date)
   const [days, setDays] = useState(spec?.rolling_days ?? 7)
@@ -176,7 +177,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
       name: field("name"), origin, destination, timezone: field("timezone"),
       mode: calendar ? "calendar" : "detail", sources: calendar ? ["EzTravel"] : sources,
       start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
-      enabled, interval_minutes: interval,
+      enabled, interval_minutes: interval, direct_only: !calendar && directOnly,
       target_price_minor: amount("target"), min_drop_minor: amount("drop"),
       relative_drop_pct: Number(field("percent")) || null, rearm_pct: Number(field("rearm")) || null,
       alert_ttl_minutes: Number(field("ttl")),
@@ -197,7 +198,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
         <label className="col-span-full">任務名稱<input name="name" required maxLength={200} defaultValue={spec?.name}/></label>
         <label>出發地<input name="origin" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} defaultValue={spec?.origin} placeholder="TPE"/></label>
         <label>目的地<input name="destination" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} defaultValue={spec?.destination} placeholder="KIX"/></label>
-        <label>查詢模式<select value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
+        <label>查詢模式<select disabled={spec?.direct_only} value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
           <option value="detail">明細票價</option><option value="calendar">日曆參考價</option>
         </select></label>
         <fieldset><legend>票價來源</legend>
@@ -208,6 +209,11 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
             </label>)}
           </div>
         </fieldset>
+        {!calendar && <div className="col-span-full">
+          <label><input type="checkbox" checked={directOnly} disabled={!!task}
+            onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
+          <p className="muted">建立後若要變更直飛條件，請另建任務以分開比價。{directOnly && "無法確認直飛的航班不列入最低價。"}</p>
+        </div>}
         <label>日期區間<select value={rolling ? "rolling" : "fixed"} onChange={e => setRolling(e.target.value === "rolling")}>
           <option value="rolling">從今天起滾動</option><option value="fixed">固定日期</option>
         </select></label>

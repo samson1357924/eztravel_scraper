@@ -17,6 +17,24 @@ def iso_date(value):
     raise ValueError("date must be YYYY-MM-DD")
 
 
+class FlightInfo(BaseModel):
+    """Optional display labels for the selected fare, never search inputs."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, str_max_length=64)
+
+    airline: str | None = None
+    flight_number: str | None = None
+    departure: str | None = None
+    arrival: str | None = None
+
+    @field_validator("*")
+    @classmethod
+    def printable(cls, value):
+        if value is not None and (not value.strip() or not value.isprintable()):
+            raise ValueError("invalid flight label")
+        return value
+
+
 class TaskSpec(BaseModel):
     model_config = ConfigDict(
         frozen=True, extra="forbid", revalidate_instances="always"
@@ -25,6 +43,7 @@ class TaskSpec(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     origin: str = Field(pattern=r"^[A-Z]{3,4}$")
     destination: str = Field(pattern=r"^[A-Z]{3,4}$")
+    direct_only: bool = Field(default=False, strict=True)
     enabled: bool = Field(default=True, strict=True)
     mode: Literal["detail", "calendar"] = "detail"
     start_date: date | None = None
@@ -95,6 +114,8 @@ class TaskSpec(BaseModel):
             and (self.end_date - self.start_date).days + 1 > limit
         ):
             raise ValueError("date range exceeds mode limit")
+        if self.mode == "calendar" and self.direct_only:
+            raise ValueError("direct flights require detail mode")
         if self.mode == "calendar" and self.sources != ("EzTravel",):
             raise ValueError("calendar supports only EzTravel")
         if not self.sources or len(set(self.sources)) != len(self.sources):

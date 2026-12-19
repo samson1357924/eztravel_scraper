@@ -21,6 +21,16 @@
             "title": "Destination",
             "type": "string"
           },
+          "flight": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FlightInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -684,6 +694,62 @@
         "title": "EventPayload",
         "type": "object"
       },
+      "FlightInfo": {
+        "additionalProperties": false,
+        "description": "Optional display labels for the selected fare, never search inputs.",
+        "properties": {
+          "airline": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Airline"
+          },
+          "arrival": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Arrival"
+          },
+          "departure": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Departure"
+          },
+          "flight_number": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Flight Number"
+          }
+        },
+        "title": "FlightInfo",
+        "type": "object"
+      },
       "Health": {
         "properties": {
           "activity": {
@@ -1048,6 +1114,16 @@
           "destination": {
             "title": "Destination",
             "type": "string"
+          },
+          "flight": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FlightInfo"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "id": {
             "title": "Id",
@@ -1463,6 +1539,11 @@
             "title": "Destination",
             "type": "string"
           },
+          "direct_only": {
+            "default": false,
+            "title": "Direct Only",
+            "type": "boolean"
+          },
           "enabled": {
             "default": true,
             "title": "Enabled",
@@ -1624,6 +1705,7 @@
           "name",
           "origin",
           "destination",
+          "direct_only",
           "enabled",
           "mode",
           "start_date",
@@ -1672,6 +1754,11 @@
             "pattern": "^[A-Z]{3,4}$",
             "title": "Destination",
             "type": "string"
+          },
+          "direct_only": {
+            "default": false,
+            "title": "Direct Only",
+            "type": "boolean"
           },
           "enabled": {
             "default": true,

@@ -41,6 +41,7 @@
 !migrations/versions/0006_delivery_recovery.py
 !migrations/versions/0007_detail_progress.py
 !migrations/versions/0008_worker_activity.py
+!migrations/versions/0009_flight_info.py
 !deploy/worker_health.py
 !frontend/.node-version
 !frontend/package.json

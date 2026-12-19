@@ -180,7 +180,7 @@ def _history(conn, run, criteria, spec, today):
         if payload["generation"] == state.alert["generation"]:
             state.seen.add(payload["price_minor"])
 
-    if spec.mode == "detail":
+    if spec.mode == "detail" and not spec.direct_only:
         b = legacy_baselines.c
         baseline = select(legacy_baselines).where(
             b.source_confirmed.is_(True),
@@ -414,13 +414,15 @@ def _money(amount):
     return f"TWD {amount // 100:,}.{amount % 100:02d}"
 
 
-def format_alert(payload):
+def format_alert(payload, *, direct_only=False):
     """Only structured fields are rendered. Never interpolate settings or errors."""
     origin, destination = payload["origin"], payload["destination"]
     day = date.fromisoformat(payload["departure_date"])
     reasons = payload["reasons"]
     amount = payload["price_minor"]
     mode = "日曆參考價" if payload["mode"] == "calendar" else "明細價"
+    if direct_only:
+        mode = "直飛明細價"
     lines = [
         f"{origin} → {destination}　{day.isoformat()} 出發",
         "、".join(_LABELS[r] for r in reasons),
@@ -458,7 +460,8 @@ def format_alert(payload):
             if payload["verified"]
             else "尚未驗證，票價未保證可下單，請以訂購頁為準。",
             f"https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/"
-            f"?outbounddate={day.strftime('%d%%2F%m%%2F%Y')}",
+            f"?outbounddate={day.strftime('%d%%2F%m%%2F%Y')}"
+            + ("&direct=true&adults=1&cabintype=any" if direct_only else ""),
         )
     )
     return "\n".join(lines)
@@ -516,7 +519,7 @@ def deliver_due(
             if spec is None or created_at is None:
                 raise ValueError("invalid stored event")
             payload = event["payload"]
-            text = format_alert(payload)
+            text = format_alert(payload, direct_only=spec.direct_only)
         except (
             ValueError,
             TypeError,
