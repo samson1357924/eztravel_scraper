@@ -9,8 +9,8 @@ import { useHealth } from "./useHealth"
 
 type Props = { task?: Task, close: () => void }
 
-export function TaskAction({ task, close, remove = false, done }: Required<Props> & {
-  remove?: boolean, done?: () => void,
+export function TaskAction({ task, close, remove = false, done, blocked }: Required<Props> & {
+  remove?: boolean, done?: () => void, blocked?: string,
 }) {
   const navigate = useNavigate()
   const client = useQueryClient()
@@ -24,16 +24,13 @@ export function TaskAction({ task, close, remove = false, done }: Required<Props
     },
     onSuccess: async () => {
       if (remove) {
-        await client.cancelQueries({queryKey: ["tasks"]})
+        await Promise.all([["tasks", "list"], ["tasks", task.id]].map(queryKey => client.cancelQueries({queryKey})))
         client.setQueriesData<TaskListItem[]>({queryKey: ["tasks","list"]}, list => list?.filter(item => item.id !== task.id))
         // Keep the detail observer settled until navigation unmounts it.
         // Removing an observed query would refetch the deleted task.
         client.setQueryData(["tasks",task.id], null)
-        navigate("/", {replace:true})
       }
-      await client.invalidateQueries({queryKey: remove ? ["tasks","list"] : ["tasks"]})
-      close()
-      done?.()
+      void client.invalidateQueries({queryKey: remove ? ["tasks","list"] : ["tasks"]})
     },
   })
   return <Modal title={action + "任務"} compact close={close}>
@@ -42,11 +39,15 @@ export function TaskAction({ task, close, remove = false, done }: Required<Props
       ? "請先取消或完成執行。刪除後無法復原任務，歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。"
       : enabled ? "停止後續排程，已排隊或執行中的工作仍會繼續，待送通知仍可能送出。"
         : schedulePreview({...task.spec, enabled:true},task)}</p>
-    <Feedback error={mutation.error}/>
+    {blocked ? <p role="alert">{blocked}</p> : <Feedback error={mutation.error}/>}
     <div className="actions">
       <button onClick={close}>返回</button>
-      <button className={remove || enabled ? "danger" : "primary"} disabled={mutation.isPending || cannotEnable}
-        onClick={() => mutation.mutate()}>確認{action}</button>
+      <button className={remove || enabled ? "danger" : "primary"} disabled={mutation.isPending || cannotEnable || !!blocked}
+        onClick={() => mutation.mutate(undefined, { onSuccess: () => {
+          if (remove) navigate("/", {replace:true})
+          close()
+          done?.()
+        } })}>確認{action}</button>
     </div>
   </Modal>
 }
@@ -102,7 +103,7 @@ export function DetailEstimate({pairs, interval, health}: {
   </>
 }
 
-export default function TaskEditor({ task, close }: Props) {
+export default function TaskEditor({ task, close, blocked }: Props & { blocked?: string }) {
   const spec = task?.spec
   const [remove, setRemove] = useState(false)
   const [message, setMessage] = useState("")
@@ -131,9 +132,13 @@ export default function TaskEditor({ task, close }: Props) {
     onError: async error => {
       if (task && error instanceof ApiError && error.status === 409) {
         try {
+          const key = ["tasks", task.id]
+          const before = client.getQueryState(key)
           const latest = await api.task(task.id)
+          // A newer poll (including a failed one) supersedes this recovery.
+          if (!before || client.getQueryState(key) !== before) return
+          client.setQueryData(key, latest)
           if (latest.version === task.version) {
-            client.setQueryData(["tasks", task.id], latest)
             setMessage("排程已變更，請確認更新後的預覽，再次儲存。")
           } else {
             setMessage("任務設定已變更，請重新整理後再編輯。")
@@ -144,15 +149,14 @@ export default function TaskEditor({ task, close }: Props) {
       }
     },
     onSuccess: async result => {
-      client.setQueryData(["tasks", result.id], result)
+      if (!task) client.setQueryData(["tasks", result.id], result)
       await client.invalidateQueries({queryKey: ["tasks"]})
-      navigate("/tasks/" + result.id)
-      close()
     },
   })
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (blocked || save.isPending) return
     const form = new FormData(event.currentTarget)
     const field = (key: string) => String(form.get(key)).trim()
     const amount = (key: string) => Math.round(Number(field(key)) * 100) || null
@@ -178,6 +182,12 @@ export default function TaskEditor({ task, close }: Props) {
       alert_ttl_minutes: Number(field("ttl")),
       cooldown_minutes: Number(field("cooldown")), history_low: form.has("history"),
       range_lowest: form.has("lowest"), daily_summary: form.has("summary"), notify_first: form.has("first"),
+    }, {
+      // Per-call callbacks only run if this editor is still mounted.
+      onSuccess: result => {
+        navigate("/tasks/" + result.id)
+        close()
+      },
     })
   }
 
@@ -221,13 +231,13 @@ export default function TaskEditor({ task, close }: Props) {
         <summary>通知條件 <span className="muted">{spec ? "目前 · " + rules(spec) : "選填"}</span></summary>
         <Rules spec={spec}/>
       </details>
-      {message ? <p role="alert">{message}</p> : <Feedback error={save.error}/>}
+      {blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
       <div className="actions">
-        {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending} onClick={() => setRemove(true)}>刪除任務</button>}
+        {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending || !!blocked} onClick={() => setRemove(true)}>刪除任務</button>}
         <button type="button" onClick={close}>取消</button>
-        <button className="primary" disabled={save.isPending}>{task ? "儲存變更" : "建立任務"}</button>
+        <button className="primary" disabled={save.isPending || !!blocked}>{task ? "儲存變更" : "建立任務"}</button>
       </div>
     </form>
-    {remove && task && <TaskAction task={task} remove close={() => setRemove(false)} done={close}/>}
+    {remove && task && <TaskAction task={task} blocked={blocked} remove close={() => setRemove(false)} done={close}/>}
   </Modal>
 }
