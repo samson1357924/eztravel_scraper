@@ -1,0 +1,61 @@
+# 離線備份與還原演練
+
+在本機 Linux 與已安裝 V3 依賴的環境執行。以下只操作監控資料庫。若使用 Compose，先閱讀[隔離還原步驟](deploy.md)，以停用網路的 migrate 容器代替正式服務。
+
+## 先確認環境
+
+1. 記錄目前部署的 Git SHA、映像識別碼與資料庫版本。停止排程、CLI、Web 及 Worker，確認所有寫入者已離線。保留原資料目錄及其 SQLite WAL 和附屬檔案。不要用單獨複製主檔的方式備份。
+2. 確認備份目的地由執行者擁有，權限為 0700，使用支援硬連結的本機磁碟。用 `df -h` 與 `df -i` 檢查容量和 inode。至少為以下三份副本、WAL 和遷移暫存留出空間。若容量不足，另選磁碟，保留最後一份可還原備份。
+3. 另行加密保護登入資料、通知設定與標記、告警冷卻檔、日曆匯出、快取、`.request_ledger.json` 及 `.scraper_state.json`。還原演練不要放入憑證，也不要啟動 Web 或 Worker。只關閉明細查價仍可能送出通知。
+
+## 建立可檢查的副本
+
+以下命令在專案根目錄執行，請先核對 `source_db` 與 `archive`。使用新的私有目錄，所有步驟成功後保留演練結果。
+
+```bash
+(
+  set -eu
+  umask 077
+  source_db=/private/data/monitor.sqlite3
+  archive=/private/backups
+  test -s "$source_db"
+  trial=$(mktemp -d "$archive/drill.XXXXXXXX")
+  printf '演練目錄 %s\n' "$trial"
+  python -m backend.maintenance backup "$source_db" "$trial/before.sqlite"
+  python -m backend.maintenance restore "$trial/before.sqlite" "$trial/monitor.sqlite3"
+  python -m backend.maintenance migrate "$trial/monitor.sqlite3"
+  python -m backend.maintenance backup "$trial/monitor.sqlite3" "$trial/after.sqlite"
+  python - "$trial" <<'PY'
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+import sys
+
+from backend.database import Database
+
+root = Path(sys.argv[1])
+if not Database(root / "monitor.sqlite3").schema_ready():
+    raise SystemExit("遷移後版本不符")
+for name in ("before.sqlite", "after.sqlite"):
+    with closing(sqlite3.connect((root / name).as_uri() + "?mode=ro", uri=True)) as db:
+        print(name, db.execute("SELECT version_num FROM alembic_version").fetchone()[0])
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        for table in ("monitor_tasks", "runs", "price_observations", "notification_events",
+                      "deliveries", "pending_evaluations", "legacy_baselines"):
+            if table in tables:
+                print(table, db.execute(f"SELECT count(*) FROM {table}").fetchone()[0])
+        if "deliveries" in tables:
+            print(db.execute("SELECT status, count(*) FROM deliveries GROUP BY status").fetchall())
+PY
+)
+```
+
+備份成功表示完整性、外鍵及已知版本的資料表與索引檢查通過。核對兩份報表與[各版遷移說明](maintenance.md)，確認資料筆數與投遞狀態的變動均有解釋。抽查仍待評估的工作、歷史低點與已投遞事件。若需要查閱詳細資料，將輸出保留在私有環境。確認無誤後才對正式資料執行遷移。
+
+## 故障處置
+
+- 持續鎖競爭或反覆重啟複製導致約 5 秒未推進時，備份或還原會中止。每 256 頁檢查進度，單次磁碟操作與整份驗證仍可能超過 5 秒。請核對寫入者、磁碟延遲及權限後，選用新路徑重試。
+- 磁碟已滿、完整性不符或遷移失敗時，保持正式服務停止。保留錯誤紀錄與原檔，用新的空白目錄重新從升級前備份還原。若出現 `BackupPublishedDurabilityUnknown`，目標已發布但無法確認斷電後仍存在，須另做備份並驗證。
+- 回滾時選用與升級前備份相符的映像。保留最新帳本、停查及冷卻狀態，不能用舊備份重置請求額度。若資料庫時間點落後於實際投遞，先核對收件端與待送事件，避免重送。無法確認時維持 Worker 停止。
+
+執行 `python -m pytest v3_tests/test_recovery_drills.py v3_tests/test_backup_integrity.py -q` 可在暫存目錄重演互斥鎖、同步時空間不足、升級提交前失敗、舊版還原與再次升級，不會填滿實際磁碟或送出通知。

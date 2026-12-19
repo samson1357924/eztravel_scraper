@@ -149,6 +149,8 @@ from tempfile import TemporaryDirectory
 from backend.database import migrate
 from backend.maintenance import backup_database, restore_database
 from backend.store import Store
+import json
+import subprocess
 import sys
 with TemporaryDirectory(dir="/data") as tmp:
     saved = Path(tmp) / "backup.sqlite"
@@ -159,6 +161,20 @@ with TemporaryDirectory(dir="/data") as tmp:
     store = Store(restored)
     assert store.get_task(sys.argv[1])["spec"]["enabled"] is False
     assert {run["id"] for run in store.list_runs()} == set(sys.argv[2:])
+
+    def inspect_copy(command, *options):
+        result = subprocess.check_output(
+            [sys.executable, "-m", "backend.maintenance", command, str(restored), *options]
+        )
+        return json.loads(result)
+
+    status = inspect_copy("status")
+    assert status["rows"]["runs"] == 2 and status["database_bytes"] > 0
+    assert status["rows"]["price_observations"] == 2
+    cutoff = "2020-01-01T00:00:00+00:00"
+    preview = inspect_copy("retain", "--before", cutoff, "--runs-before", cutoff, "--dry-run")
+    assert preview["dry_run"] and preview["observations"] == preview["runs"] == 0
+    assert inspect_copy("status")["rows"] == status["rows"]
 """,
         task["id"],
         scheduled["id"],

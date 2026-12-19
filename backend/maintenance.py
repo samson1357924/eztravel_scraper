@@ -3,6 +3,7 @@
 from pathlib import Path
 import os
 import sqlite3
+import time
 from contextlib import closing
 
 
@@ -74,6 +75,30 @@ class BackupPublishedDurabilityUnknown(OSError):
     """The validated backup exists, but directory durability is unconfirmed."""
 
 
+_BACKUP_STALL_SECONDS = 5.0
+
+
+def _copy_pages(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
+    """Abort persistent lock retries and endless restarts without bounding DB size."""
+    best_remaining = None
+    last_progress = time.monotonic()
+
+    def progress(status, remaining, total):
+        nonlocal best_remaining, last_progress
+        now = time.monotonic()
+        # BUSY/LOCKED reports may have zero remaining despite no pages copied.
+        if status == sqlite3.SQLITE_OK and (
+            best_remaining is None or remaining < best_remaining
+        ):
+            best_remaining = remaining
+            last_progress = now
+        elif status in (sqlite3.SQLITE_OK, sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if now - last_progress >= _BACKUP_STALL_SECONDS:
+                raise TimeoutError("backup stalled; check database locks and writers")
+
+    src.backup(dst, pages=256, progress=progress, sleep=0.05)
+
+
 def backup_database(source: Path, destination: Path) -> None:
     """Publish a validated SQLite snapshot including committed WAL pages."""
     from tempfile import TemporaryDirectory
@@ -81,15 +106,21 @@ def backup_database(source: Path, destination: Path) -> None:
     source, destination = Path(source).resolve(), Path(destination).absolute()
     if not source.is_file():
         raise FileNotFoundError(source)
-    if destination.parent.stat().st_mode & 0o077:
+    parent = destination.parent.stat()
+    if parent.st_mode & 0o077 or (
+        os.name == "posix" and parent.st_uid != os.getuid()
+    ):
         raise PermissionError("destination directory must be private (0700)")
     _check_destination(destination)
     with TemporaryDirectory(dir=destination.parent, prefix=".backup-") as staging:
         snapshot = Path(staging) / "snapshot"
         snapshot.touch(mode=0o600, exist_ok=False)
-        with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as src:
+        # SQLite backup retries BUSY indefinitely even with a connection timeout.
+        with closing(
+            sqlite3.connect(source.as_uri() + "?mode=ro", uri=True, timeout=0)
+        ) as src:
             with closing(sqlite3.connect(snapshot)) as dst:
-                src.backup(dst)
+                _copy_pages(src, dst)
                 _validate_snapshot(dst)
         with snapshot.open("rb") as stream:
             os.fsync(stream.fileno())
@@ -217,13 +248,20 @@ def import_legacy(
     return len(entries)
 
 
-def retain_observations(store, before) -> int:
-    """Keep calendar results and the observations needed by future alerts."""
+def _cutoff(before):
     from datetime import UTC, datetime, timedelta
 
+    from backend.database import utc
+
+    if before.utcoffset() is None:
+        raise ValueError("expected timezone-aware cutoff")
+    return utc(min(before.astimezone(UTC), datetime.now(UTC) - timedelta(days=7)))
+
+
+def _expired_observations(cutoff):
+    """Keep calendar results and the observations needed by future alerts."""
     from sqlalchemy import case, func, literal_column, select
 
-    from backend.database import utc
     from backend.history import RUN_SEQUENCE, stable_observation
     from backend.schema import (
         notification_events,
@@ -232,9 +270,6 @@ def retain_observations(store, before) -> int:
         runs,
     )
 
-    if before.utcoffset() is None:
-        raise ValueError("expected timezone-aware cutoff")
-    cutoff = utc(min(before, datetime.now(UTC) - timedelta(days=7)))
     p, r, e = price_observations.c, runs.c, notification_events.c
     dimensions = (
         "origin",
@@ -258,6 +293,7 @@ def retain_observations(store, before) -> int:
         select(
             p.id,
             p.observed_at,
+            p.run_id,
             func.row_number()
             .over(partition_by=keys, order_by=RUN_SEQUENCE.desc())
             .label("latest"),
@@ -328,19 +364,153 @@ def retain_observations(store, before) -> int:
         ).label("keep"),
     ).cte()
     c = candidates.c
-    expired = select(c.id).where(
+    return select(c.id).where(
         c.observed_at < cutoff,
         c.latest > 1,
+        # Damaged event history uses the linked run's observations as evidence.
+        c.run_id.not_in(select(e.run_id)),
         c.id.not_in(select(protected.c.id).where(protected.c.keep)),
     )
-    with store.write() as conn:
-        conn.execute(price_observations.delete().where(p.id.in_(expired)))
+
+
+def _expired_runs(cutoff, expired=None):
+    """Only discard fully covered results with no surviving dependents."""
+    from sqlalchemy import func, select
+
+    from backend.history import RUN_SEQUENCE
+    from backend.schema import (
+        notification_events,
+        pending_evaluations,
+        price_observations,
+        runs,
+    )
+    from backend.store import RUN_ORDER
+
+    r, p = runs.c, price_observations.c
+    version = (r.task_id, r.task_version)
+    done = (
+        select(
+            r.id,
+            r.task_id,
+            r.status,
+            r.created_at,
+            r.finished_at,
+            r.completed,
+            r.planned,
+            # Preserve worker warning streaks and current-version coverage even
+            # when the clock moved backwards or the user edited the task.
+            func.row_number()
+            .over(partition_by=version, order_by=RUN_SEQUENCE.desc())
+            .label("recent"),
+            func.row_number()
+            .over(partition_by=version, order_by=RUN_ORDER)
+            .label("latest"),
+            # Preserve the calendar's latest usable result by wall clock,
+            # even after a long subsequent streak of failures.
+            func.row_number()
+            .over(partition_by=(*version, r.status), order_by=RUN_ORDER)
+            .label("latest_by_status"),
+        )
+        .where(r.status.not_in(("queued", "running")))
+        .subquery()
+    )
+    c = done.c
+    successful = ("succeeded", "empty")
+    pending = select(r.task_id).where(
+        r.status.in_(("queued", "running"))
+        | r.id.in_(select(pending_evaluations.c.run_id))
+    )
+    surviving = select(p.run_id)
+    if expired is not None:
+        surviving = surviving.where(p.id.not_in(expired))
+    last_success = select(func.max(r.finished_at)).where(r.status.in_(successful))
+    return select(c.id).where(
+        c.status.in_(successful),
+        c.created_at < cutoff,
+        c.finished_at < cutoff,
+        c.finished_at < last_success.scalar_subquery(),
+        c.completed == c.planned,
+        c.planned > 0,
+        c.recent > 100,
+        c.latest > 1,
+        c.task_id.not_in(pending),
+        c.latest_by_status > 1,
+        c.id.not_in(select(notification_events.c.run_id)),
+        c.id.not_in(surviving),
+    )
+
+
+def _retention(conn, cutoff, runs_cutoff=None, *, dry_run=False):
+    from sqlalchemy import func, select
+
+    from backend.schema import price_observations, runs
+
+    expired = _expired_observations(cutoff)
+
+    def prune(table, ids):
+        if dry_run:
+            return conn.scalar(select(func.count()).select_from(ids.subquery()))
+        conn.execute(table.delete().where(table.c.id.in_(ids)))
         return conn.exec_driver_sql("SELECT changes()").scalar_one()
+
+    observations = prune(price_observations, expired)
+    removed_runs = 0
+    if runs_cutoff:
+        # After deleting observations, protect every remaining price. A
+        # second pass of the retention policy might select different rows.
+        removed_runs = prune(
+            runs, _expired_runs(runs_cutoff, expired if dry_run else None)
+        )
+    return dict(
+        observations=observations,
+        runs=removed_runs,
+        before=cutoff,
+        runs_before=runs_cutoff,
+        dry_run=dry_run,
+    )
+
+
+def retain_observations(store, before) -> int:
+    with store.write() as conn:
+        return _retention(conn, _cutoff(before))["observations"]
+
+
+def retention_status(store):
+    from sqlalchemy import func, select
+
+    from backend.schema import deliveries, metadata, monitor_tasks
+
+    with store.engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+
+        def count(table, condition=True):
+            return conn.scalar(select(func.count()).select_from(table).where(condition))
+
+        try:
+            wal = Path(str(store.path) + "-wal").stat().st_size
+        except FileNotFoundError:
+            wal = 0
+        return dict(
+            database_bytes=store.path.stat().st_size,
+            wal_bytes=wal,
+            reusable_bytes=conn.exec_driver_sql("PRAGMA freelist_count").scalar_one()
+            * conn.exec_driver_sql("PRAGMA page_size").scalar_one(),
+            rows={name: count(table) for name, table in metadata.tables.items()},
+            terminal_deliveries=count(
+                deliveries, deliveries.c.status.in_(("failed", "sent"))
+            ),
+            deleted_tasks=count(monitor_tasks, monitor_tasks.c.deleted),
+            minimum_days=7,
+            protected_recent_runs_per_version=100,
+            runs_opt_in=True,
+            preserve_audit=True,
+        )
 
 
 def main(argv=None):
     """Offline maintenance CLI; no operation contacts a travel provider."""
     import argparse
+    import json
     from datetime import datetime
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -363,7 +533,14 @@ def main(argv=None):
     legacy.add_argument("json_file", type=Path)
     for flag in ("task-id", "origin", "destination", "source"):
         legacy.add_argument("--" + flag, required=True)
-    retention = sub.add_parser("retain")
+    sub.add_parser("status").add_argument("database", type=Path)
+    retention = sub.add_parser("retain", allow_abbrev=False)
+    retention.add_argument("--runs-before", help="optional timezone-aware run cutoff")
+    mode = retention.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true")
+    mode.add_argument(
+        "--backup", type=Path, help="create a new verified snapshot before deletion"
+    )
     retention.add_argument("database", type=Path)
     retention.add_argument(
         "--before", required=True, help="timezone-aware ISO timestamp"
@@ -396,11 +573,35 @@ def main(argv=None):
                 confirm_single_source=args.confirm_single_source,
                 now=datetime.now(timezone.utc),
             )
+        elif args.command == "status":
+            print(json.dumps(retention_status(store)))
+            return
         else:
-            before = datetime.fromisoformat(args.before)
-            if before.tzinfo is None or before.utcoffset() is None:
-                parser.error("--before requires a timezone")
-            count = retain_observations(store, before)
+            if args.runs_before is not None and not (args.dry_run or args.backup):
+                parser.error("--runs-before requires --dry-run or --backup")
+            try:
+                cutoff = _cutoff(datetime.fromisoformat(args.before))
+                runs_cutoff = (
+                    _cutoff(datetime.fromisoformat(args.runs_before))
+                    if args.runs_before is not None
+                    else None
+                )
+            except (ValueError, OverflowError):
+                parser.error("cutoffs must be timezone-aware ISO timestamps")
+            if args.dry_run:
+                with store.engine.connect() as conn:
+                    conn.exec_driver_sql("BEGIN")
+                    result = _retention(conn, cutoff, runs_cutoff, dry_run=True)
+            else:
+                with store.write() as conn:
+                    if args.backup:
+                        # Exclude concurrent writers between snapshot and cleanup.
+                        backup_database(store.path, args.backup)
+                    result = _retention(conn, cutoff, runs_cutoff)
+            if args.dry_run or args.backup:
+                print(json.dumps(result))
+                return
+            count = result["observations"]
         print(count)
     finally:
         store.engine.dispose()
