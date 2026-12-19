@@ -1,10 +1,11 @@
 import { type FormEvent, useState } from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { api, ApiError, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { rules } from "./format"
 import { expired, schedulePreview } from "./schedule"
 import { Modal, Feedback } from "./ui"
+import { useHealth } from "./useHealth"
 
 type Props = { task?: Task, close: () => void }
 
@@ -114,7 +115,7 @@ export default function TaskEditor({ task, close }: Props) {
   const [timezone, setTimezone] = useState(spec?.timezone ?? "Asia/Taipei")
   const [enabled, setEnabled] = useState(spec?.enabled ?? true)
   const [interval, setIntervalMinutes] = useState(spec?.interval_minutes ?? 60)
-  const { data: health, error: healthError } = useQuery({ queryKey: ["health"], queryFn: api.health })
+  const { current: health } = useHealth()
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
   const valid = length >= 1 && length <= limit && (calendar || sources.length > 0)
@@ -213,7 +214,7 @@ export default function TaskEditor({ task, close }: Props) {
             {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
           </p>}
           最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid &&
-            <DetailEstimate pairs={length * sources.length} interval={interval} health={healthError ? undefined : health}/>}
+            <DetailEstimate pairs={length * sources.length} interval={interval} health={health}/>}
         </div>
       </div>
       <details className="conditions" onInvalidCapture={event => { event.currentTarget.open = true }}>

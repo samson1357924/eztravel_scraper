@@ -119,14 +119,14 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | 欄位 | 判讀方式 |
 | --- | --- |
 | `worker_status`、`activity` | 閒置為 idle，執行操作為 busy。未收到心跳、心跳在未來或距今已達 `heartbeat_timeout_seconds` 時為 offline。閒置上限 90 秒，忙碌上限 300 秒。 |
-| `live_enabled`、`partial_warning_threshold` | Worker 最近回報的明細查詢開關與連續部分失敗告警門檻。尚未回報時為 null。離線時僅代表最後一次回報。0 表示關閉部分失敗告警。 |
+| `live_enabled`、`partial_warning_threshold` | Worker 最近回報的明細查詢開關與連續部分失敗告警門檻。尚未回報或個別設定損壞時為 null。未知活動也回傳 null，使用閒置期限。離線時僅代表最後一次回報。0 表示關閉部分失敗告警。 |
 | `running_id`、`running_completed`、`running_planned` | 資料庫中仍為 running 的工作與完成進度。中斷後可能要等到下次啟動才會清除。 |
 | `pause_reasons` | ledger 表示帳本無法驗證，budget 為額度用盡，in_flight 為明細請求進行中或異常中斷，restriction 為停查，cooldown 為冷卻，state 為狀態或時鐘異常，live_disabled 為 Worker 未開啟明細。最後一項獨立於共用檔案的 `blocked`。 |
 | `daily_demand` | 每個啟用且未過期的明細任務，以尚未過出發日的天數乘以來源數及向上取整的每日輪數，再加總。忽略快取、排程相位和停查，未計手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
 | `daily_remaining` | 共用上限減當日已用額度，最低為零，無法讀取時為 null。 |
-| `latest_completed`、`latest_planned`、`latest_cache_hits_estimate` | 每個啟用且未過期任務目前版本最近一次結束工作的完成與計劃數加總。完成數包括已處理的錯誤。明細任務各取完成數減請求數，最低為零，估算快取節省。未完成的請求可能使估算偏低。 |
+| `latest_completed`、`latest_planned`、`latest_cache_hits_estimate` | 每個啟用且未過期任務目前版本最近一次結束工作的完成與計劃數加總。完成數包括已處理的錯誤。明細任務各取完成數減請求數，最低為零，估算快取節省。未完成的請求可能使估算偏低。最近一輪計數損壞時，略過該輪的計數。 |
 | `max_partial_streak` | 同一批任務中最長連續部分失敗次數，最多 100。預算或設定原因會中止連續計數。 |
-| `queue_depth`、`pending_deliveries`、`pending_evaluations` | 等待執行、待送或待重試的管道筆數、待評估輪次。對應最早時間為 `oldest_queued_at`、`oldest_delivery_at`（事件建立時間）、`oldest_evaluation_at`（工作結束時間），沒有待辦或時間欄位損壞時為 null。若心跳時間損壞，會顯示離線並保留積壓筆數。 |
+| `queue_depth`、`pending_deliveries`、`pending_evaluations` | 等待執行、待送或待重試的管道筆數、待評估輪次。對應最早時間為 `oldest_queued_at`、`oldest_delivery_at`（事件建立時間）、`oldest_evaluation_at`（工作結束時間），以有效時間換算 UTC 後排序，沒有有效時間時為 null。若心跳時間損壞，會顯示離線並保留積壓筆數。 |
 
 ### 本機多分頁基準
 

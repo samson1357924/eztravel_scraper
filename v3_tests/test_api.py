@@ -779,3 +779,25 @@ def test_invalid_delivery_metadata_is_not_recoverable(client, exhausted_delivery
         client.post(API + f"/deliveries/{exhausted_delivery}/recover", json={"confirm": True}),
         409,
     )
+
+
+@pytest.mark.parametrize("activity", ["CAST(X'FF' AS TEXT)", "'future_activity'"])
+def test_health_isolates_invalid_worker_fields(client, activity):
+    from backend.contracts import TaskSpec
+
+    store = client.app.state.monitor
+    store.enqueue(store.create_task(TaskSpec(**SPEC), NOW)["id"], NOW)
+    store.heartbeat(datetime.now(UTC))
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            f"UPDATE worker_state SET activity={activity}, live_enabled='false', "
+            "partial_warning_threshold=1.5"
+        )
+    response = client.get(API + "/health")
+    assert response.status_code == 200
+    health = response.json()
+    assert health["activity"] is health["live_enabled"] is health["partial_warning_threshold"] is None
+    assert health["heartbeat_timeout_seconds"] == 90
+    assert health["worker_status"] == "idle"
+    assert health["queue_depth"] == 1
+    assert health["daily_remaining"] == health["daily_limit"]

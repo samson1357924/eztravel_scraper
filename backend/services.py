@@ -15,7 +15,7 @@ import state_util
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
-from .database import _get, normalized_due
+from .database import _get
 from .history import calendar_rows
 from .schema import (
     deliveries,
@@ -24,7 +24,7 @@ from .schema import (
     pending_evaluations,
     runs,
 )
-from .store import RUN_ORDER, Conflict, NotFound, Store, warning_partial
+from .store import RUN_ORDER, Conflict, NotFound, Store, recent_results
 
 __all__ = ["ChannelTestCooldown", "Conflict", "MonitorService", "NotFound"]
 
@@ -81,11 +81,12 @@ def _request_status(data_dir: Path, now: datetime):
 def _task_metrics(conn, now):
     """Read only current versions. Each indexed lookup stops after 100 final runs."""
     t = tasks.c
-    query = select(t.id, t.version, t.spec.cast(LargeBinary)).where(~t.deleted)
+    query = select(t.id.cast(LargeBinary), t.version, t.spec.cast(LargeBinary)).where(~t.deleted)
     demand = completed = planned = savings = longest = 0
     valid = True
     for task_id, version, raw in conn.execute(query):
         try:
+            task_id = task_id.decode()
             spec = TaskSpec.model_validate_json(raw)
             if not spec.enabled or spec.expired(now):
                 continue
@@ -100,20 +101,17 @@ def _task_metrics(conn, now):
             )
         # task_version_runs orders each task version by insertion, even if the
         # wall clock moved backwards. Stop at the first non-partial result.
-        with conn.exec_driver_sql(
-            "SELECT status, error, completed, planned, requests FROM runs "
-            "WHERE task_id=? AND task_version=? AND status NOT IN ('queued','running') "
-            "ORDER BY rowid DESC LIMIT 100",
-            (task_id, version),
-        ) as recent:
+        with recent_results(conn, task_id, version, 100) as recent:
             streak = 0
-            for status, error, done, total, requests in recent:
-                if streak == 0:
+            for partial, done, total, requests in recent:
+                if streak == 0 and all(
+                    x is not None and x >= 0 for x in (done, total, requests)
+                ):
                     completed += done
                     planned += total
                     if spec.mode == "detail":
                         savings += max(0, done - requests)
-                if not warning_partial(status, error):
+                if not partial:
                     break
                 streak += 1
             longest = max(longest, streak)
@@ -129,25 +127,27 @@ def _task_metrics(conn, now):
 def _backlog(conn):
     r, d, e = runs.c, deliveries.c, notification_events.c
     deliveries_count, oldest_delivery = conn.execute(
-        select(func.count(), func.min(e.created_at).cast(LargeBinary))
+        select(
+            func.count(), func.min(func.normalized_due(e.created_at.cast(LargeBinary)))
+        )
         .select_from(deliveries.join(notification_events, d.event_id == e.id))
         .where(d.status.in_(("pending", "retry")))
     ).one()
     evaluations, oldest_evaluation = conn.execute(
-        select(func.count(), func.min(r.finished_at).cast(LargeBinary)).select_from(
+        select(
+            func.count(), func.min(func.normalized_due(r.finished_at.cast(LargeBinary)))
+        ).select_from(
             pending_evaluations.join(runs, pending_evaluations.c.run_id == r.id)
         )
     ).one()
     return dict(
         pending_deliveries=deliveries_count,
-        oldest_delivery_at=normalized_due(oldest_delivery),
+        oldest_delivery_at=oldest_delivery,
         pending_evaluations=evaluations,
-        oldest_evaluation_at=normalized_due(oldest_evaluation),
-        oldest_queued_at=normalized_due(
-            conn.scalar(
-                select(func.min(r.created_at).cast(LargeBinary)).where(
-                    r.status == "queued"
-                )
+        oldest_evaluation_at=oldest_evaluation,
+        oldest_queued_at=conn.scalar(
+            select(func.min(func.normalized_due(r.created_at.cast(LargeBinary)))).where(
+                r.status == "queued"
             )
         ),
     )
@@ -169,6 +169,8 @@ class MonitorService(Store):
             result = self._health(conn, now)
             result.update(_task_metrics(conn, now))
             result.update(_backlog(conn))
+        # BEGIN is deferred. A heartbeat may commit before the first read.
+        now = datetime.now(UTC)
         result.update(_request_status(self.path.parent, now))
         beat = result["heartbeat_at"]
         age = (now - datetime.fromisoformat(beat)).total_seconds() if beat else -1
