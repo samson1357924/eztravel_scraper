@@ -676,3 +676,70 @@ test("hides stale health in the report and editor while a refresh is pending", a
     release()
   }
 })
+
+async function openManualEditor(page: Page) {
+  await page.clock.install();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", { name: "登入", exact: true }).click();
+  await createManualTask(page);
+  await page.getByRole("button", { name: "編輯任務", exact: true }).click();
+}
+
+test("task poll failure preserves the draft and blocks saving until recovery", async ({ page }) => {
+  await openManualEditor(page);
+  const name = page.getByLabel("任務名稱");
+  const save = page.getByRole("button", { name: "儲存變更", exact: true });
+  await name.fill("等待恢復");
+  await expect(save).toBeEnabled();
+  const task = "/api/v1" + new URL(page.url()).pathname;
+  await page.route(task, route => route.fulfill({ status: 503 }), { times: 1 });
+  const failed = page.waitForResponse(task);
+  await page.clock.fastForward(16_000);
+  expect((await failed).status()).toBe(503);
+  await expect(save).toBeDisabled();
+  await expect(name).toHaveValue("等待恢復");
+  const recovered = page.waitForResponse(task);
+  await page.clock.fastForward(16_000);
+  expect((await recovered).ok()).toBe(true);
+  await expect(save).toBeEnabled();
+  await expect(name).toHaveValue("等待恢復");
+  await save.click();
+  await expect(page.locator("article .task-name")).toHaveText("等待恢復");
+});
+
+for (const switchTasks of [false, true]) {
+  test(`late PUT after cancel cannot close a reopened editor (${switchTasks ? "other task" : "same task"})`, async ({ page }) => {
+    await openManualEditor(page);
+    const name = page.getByLabel("任務名稱");
+    const click = (label: string) => page.getByRole("button", { name: label, exact: true }).click();
+    const previousURL = page.url();
+    const previousName = switchTasks ? "其他任務的修改" : "前次修改";
+    const deliver = gate();
+    await page.route("**/api/v1/tasks/*", async route => {
+      if (route.request().method() !== "PUT") return route.continue();
+      await deliver.pending;
+      await route.continue();
+    });
+    const started = page.waitForRequest(request => request.method() === "PUT");
+    try {
+      await name.fill(previousName);
+      await click("儲存變更");
+      await started;
+      await click("取消");
+      if (switchTasks) {
+        await createManualTask(page);
+        await expect(page).not.toHaveURL(previousURL);
+      }
+      await click("編輯任務");
+      await name.fill("新草稿");
+    } finally {
+      deliver.release();
+    }
+    await expect(page.locator("aside .truncate")).toContainText([previousName]);
+    await expect(name).toHaveValue("新草稿");
+    const save = page.getByRole("button", { name: "儲存變更", exact: true });
+    if (switchTasks) await expect(save).toBeEnabled();
+    else await expect(save).toBeDisabled();
+  });
+}

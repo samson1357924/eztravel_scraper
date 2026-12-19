@@ -2,7 +2,7 @@ import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useParams } from "react-router-dom"
 import { ArrowRight, Pencil, Play, Plus } from "lucide-react"
-import { api, ApiError, type CalendarStatus, type Run, type Task, type TaskListItem } from "./api"
+import { api, ApiError, StaleSessionError, type CalendarStatus, type Run, type Task, type TaskListItem } from "./api"
 import { active, addDays, firstDay, intervalLabel, rules, runLabel, stamp, status } from "./format"
 import { expired, scheduleLabel } from "./schedule"
 import { Feedback, Pager } from "./ui"
@@ -80,7 +80,7 @@ export function liveEditorTask(editor: Task, task: Task): Task {
     : editor
 }
 
-function Detail({ task }: { task: Task }) {
+function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
   const { id, spec } = task
   const [editor, setEditor] = useState<Task>()
   const [toggle, setToggle] = useState<Task>()
@@ -95,7 +95,12 @@ function Detail({ task }: { task: Task }) {
   const start = firstDay(spec)
   const end = spec.end_date ?? (start && addDays(start, (spec.rolling_days ?? 1) - 1))
 
-  return <article>
+  // Keep the dialog at a stable position even when the stale detail is hidden.
+  const blocked = unavailable ? "暫時無法取得最新任務，連線恢復後才能儲存。"
+    : editor && editor.version !== task.version ? "任務設定已變更，請保留修改內容並重新開啟編輯器。" : undefined
+  return <>
+    {editor && <TaskEditor task={liveEditorTask(editor, task)} blocked={blocked} close={() => setEditor(undefined)}/>}
+    {!unavailable && <article>
     <div className="row title">
       <h1>{spec.origin} <ArrowRight aria-hidden/> {spec.destination}</h1>
       <div className="flex gap-2">
@@ -131,9 +136,9 @@ function Detail({ task }: { task: Task }) {
       : !end ? <p role="alert">日期超出支援範圍，請編輯任務並縮短查詢天數。</p>
         : <Prices key={[id,task.version,start].join()} task={task} start={start} end={end} latest={latest}/>}
     <Events taskId={id} compact/>
-    {editor && <TaskEditor task={liveEditorTask(editor, task)} close={() => setEditor(undefined)}/>}
     {toggle && <TaskAction task={toggle} close={() => setToggle(undefined)}/>}
-  </article>
+    </article>}
+  </>
 }
 
 export default function Dashboard() {
@@ -148,18 +153,18 @@ export default function Dashboard() {
     queryKey:["tasks", selected], queryFn:() => api.task(selected!), enabled:!!selected,
   })
 
+  const transient = current.error && !(current.error instanceof StaleSessionError) &&
+    (!(current.error instanceof ApiError) || current.error.status >= 500 || [408, 429].includes(current.error.status))
   const add = <button aria-label="新增任務" className="primary" onClick={() => setAdding(true)}><Plus/>新增任務</button>
-  if (!selected && !offset) return <section className="welcome">
+  return <>
+  {!selected && !offset ? <section className="welcome">
     <Feedback pending={tasks.isPending} error={tasks.error}/>
     {tasks.data && <>
       <h1>尚無監控任務</h1>
       <p className="muted">新增航線與出發日期，開始追蹤票價。</p>
       {add}
     </>}
-    {adding && <TaskEditor close={() => setAdding(false)}/>}
-  </section>
-
-  return <div className="dashboard">
+  </section> : <div className="dashboard">
     <aside aria-label="監控任務">
       <div className="row mb-3">
         <h2>監控任務</h2>{add}
@@ -171,8 +176,9 @@ export default function Dashboard() {
     <div>
       <Feedback error={current.error} pending={!!selected && current.isPending}/>
       {current.error && <Link to="/">回到監控總覽</Link>}
-      {current.data && !current.error && <Detail key={current.data.id} task={current.data}/>}
+      {current.data && (!current.error || transient) && <Detail key={current.data.id} task={current.data} unavailable={!!current.error}/>}
     </div>
-    {adding && <TaskEditor close={() => setAdding(false)}/>}
-  </div>
+  </div>}
+  {adding && <TaskEditor close={() => setAdding(false)}/>}
+  </>
 }
