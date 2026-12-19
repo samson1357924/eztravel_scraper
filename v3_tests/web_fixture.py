@@ -1,6 +1,7 @@
 """Loopback Playwright server and on-demand worker with no third-party I/O."""
 
 from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 import os
 from pathlib import Path
 import shutil
@@ -14,7 +15,8 @@ import uvicorn
 from backend.api import create_app
 from backend.auth import set_password
 from backend.channels import Channels
-from backend.store import migrate
+from backend.contracts import TaskSpec
+from backend.store import Store, migrate
 from backend.worker import Worker
 
 
@@ -36,10 +38,55 @@ class TestChannels(Channels):
         return True
 
 
+def seed_offers(root):
+    """One task with legacy, partial and complete results, without provider I/O."""
+    store = Store(root / "monitor.sqlite3")
+    now = datetime.now(UTC) - timedelta(minutes=5)
+    day = now.date() + timedelta(days=30)
+    spec = TaskSpec(
+        name="方案比較", origin="TPE", destination="KIX", direct_only=True,
+        start_date=day, end_date=day, enabled=False,
+    )
+    key = store.create_task(spec, now)["id"]
+    flight = dict(
+        airline="XA", flight_number="XA121",
+        departure=f"{day}T09:00:00", arrival=f"{day}T12:30:00",
+    )
+    cheap = dict(
+        source="Ct", price_minor=420000, flight=flight, overseas=True,
+        refundable=False, tax_included=True, ticketing_minutes=1440,
+        checked_baggage=False, change_fee_minor=123400, change_currency="TWD",
+    )
+    flex = dict(
+        cheap, price_minor=480000, checked_baggage=True, baggage_kg=20,
+    )
+    other = dict(source="EzTravel", price_minor=450000, flight=flight)
+    for kind in ("legacy", "partial", "full"):
+        now += timedelta(minutes=1)
+        rid = store.enqueue(key, now)["id"]
+        assert store.claim(now)["id"] == rid
+        store.record_price(
+            rid, day, "Ct", now, "price", 420000, flight=flight,
+            offers=None if kind == "legacy" else [cheap, flex],
+        )
+        if kind == "partial":
+            store.record_price(rid, day, "EzTravel", now, "error", complete=False)
+        else:
+            store.record_price(
+                rid, day, "EzTravel", now, "price", 450000, flight=flight,
+                offers=None if kind == "legacy" else [other],
+            )
+        store.finish(rid, "partial" if kind == "partial" else "succeeded", now, completed=2)
+    return key
+
+
 def main():
     name = UUID(os.environ["WEB_TEST_ID"])
     port = int(sys.argv[1])
     root = Path(gettempdir()) / f"monitor-e2e-{name}-{port}"
+    if sys.argv[2:] == ["offers"]:
+        print(seed_offers(root))
+        return
     if sys.argv[2:] == ["tick"]:
         Worker(
             root,

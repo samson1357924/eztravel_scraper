@@ -215,6 +215,7 @@ class PriceObservation(Observation):
 
 
 class Price(PriceObservation):
+    offer_comparison_available: bool = False
     run_status: RunStatus
     comparison_eligible: bool
 

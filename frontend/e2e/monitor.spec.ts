@@ -925,3 +925,44 @@ test("observe fares and pair a return flight for daily reports", async ({page}) 
   await expect(page.locator("article")).toContainText("自動觀察期");
   await expect(page.locator("article")).not.toContainText("每日配對摘要");
 })
+
+test("compare three offers across complete, partial and legacy runs", async ({page,baseURL}) => {
+  const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "offers"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  const external: string[] = [];
+  await page.route("**/*", route => {
+    if (new URL(route.request().url()).origin === baseURL) return route.continue();
+    external.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入",exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/" + task);
+
+  const runs = page.getByLabel("比較輪次");
+  const offers = page.getByRole("list", {name:"票價方案"}).getByRole("listitem");
+  await expect(offers).toHaveCount(3);
+  await expect(offers).toHaveText([/4,200/, /4,500/, /4,800/]);
+  for (const offer of await offers.all()) await expect(offer).toContainText("XA121");
+  for (const label of ["Ct","海外供應商","不可退票","1,234","付款後 24 小時出票"])
+    await expect(offers.first()).toContainText(label);
+  for (const label of ["EzTravel","供應商未知","託運未知"])
+    await expect(offers.nth(1)).toContainText(label);
+  await expect(offers.last()).toContainText("託運 20 kg");
+  await expect(page.getByRole("link", {name:"前往訂票"}).first()).toHaveAttribute("href", /direct=true/);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  await runs.selectOption({index:1});
+  await expect(page.getByText(/來源資料不完整/)).toBeVisible();
+  await expect(offers).toHaveCount(2);
+  await expect(offers).toHaveText([/4,200/, /4,800/]);
+  await runs.selectOption({index:2});
+  await expect(page.getByText(/無可用方案明細/)).toBeVisible();
+  await expect(offers).toHaveCount(0);
+  await runs.selectOption({index:0});
+  await expect(offers).toHaveCount(3);
+  await expect(page.getByText(/來源資料不完整/)).toHaveCount(0);
+  expect(external).toEqual([]);
+});

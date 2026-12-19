@@ -1209,6 +1209,11 @@
             "title": "Observed At",
             "type": "string"
           },
+          "offer_comparison_available": {
+            "default": false,
+            "title": "Offer Comparison Available",
+            "type": "boolean"
+          },
           "origin": {
             "title": "Origin",
             "type": "string"

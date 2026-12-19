@@ -774,6 +774,11 @@ export interface components {
              * Format: date-time
              */
             observed_at: string;
+            /**
+             * Offer Comparison Available
+             * @default false
+             */
+            offer_comparison_available: boolean;
             /** Origin */
             origin: string;
             /** Price Minor */
