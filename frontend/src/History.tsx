@@ -1,18 +1,72 @@
 import { type ReactNode, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight } from "lucide-react"
-import { api, ApiError, type CalendarRow, type Price, type Task } from "./api"
+import { api, ApiError, type CalendarRow, type OfferComparison, type Price, type Task } from "./api"
 import { money, stamp, status, taskToday } from "./format"
 import { booking, currentComparison, hasObservation, isStale } from "./prices-data"
 import { Feedback, Pager } from "./ui"
 
 function Flight({flight}: {flight: Price["flight"]}) {
   if (!flight) return <small className="block muted">未提供航班資訊</small>
+  const airline = flight.airline && !flight.flight_number?.startsWith(flight.airline) ? flight.airline : null
   return <small className="block wrap-anywhere">
-    {[flight.airline, flight.flight_number].filter(Boolean).join(" ") || "班號未提供"}
-    {flight.departure && <> · 起飛 {flight.departure.replace("T"," ")}</>}
-    {flight.arrival && <> · 抵達 {flight.arrival.replace("T"," ")}</>}
+    {[airline, flight.flight_number || "班號未提供"].filter(Boolean).join(" ")}
+     · 起飛 {flight.departure?.replace("T"," ") ?? "未知"}
+     · 抵達 {flight.arrival?.replace("T"," ") ?? "未知"}
   </small>
+}
+
+export function OfferCards({comparison}: {comparison: OfferComparison}) {
+  const missing = comparison.sources.filter(source => !comparison.covered_sources.includes(source))
+  return <>
+    {!comparison.complete && <p className="warning">來源資料不完整{missing.length ? "（缺少 " + missing.join("、") + "）" : ""}，無法確認全來源最低價。</p>}
+    {!comparison.offers.length ? <p className="muted">無可用方案明細。舊紀錄、售罄或缺漏的報價無法還原。</p> :
+      <ol className="fare-cards" aria-label="票價方案">
+        {comparison.offers.map((offer,index) => {
+          const minutes = offer.ticketing_minutes
+          const duration = minutes && minutes % 60 === 0 ? minutes / 60 + " 小時" : minutes + " 分鐘"
+          const baggage = offer.baggage_kg != null ? "託運 " + offer.baggage_kg + " kg"
+            : offer.checked_baggage == null ? "託運未知" : offer.checked_baggage ? "含託運，重量未知" : "不含免費託運"
+          const refund = offer.refundable == null ? "退票條件未知" : offer.refundable ? "可退票" : "不可退票"
+          const change = offer.change_fee_minor != null && offer.change_currency
+            ? "改票費 " + offer.change_currency + " " + money(offer.change_fee_minor) + " 起" : "改票費未知"
+          return <li key={index}>
+            <strong>#{index+1} · TWD {money(offer.price_minor)}</strong>
+            <p>{offer.source} · {offer.overseas ? "海外供應商" : "供應商未知"}</p>
+            <p>{offer.tax_included == null ? "含稅狀態未知" : offer.tax_included ? "含稅" : "未含稅"}</p>
+            <Flight flight={offer.flight}/>
+            <p className="mt-2">{baggage} · {refund}</p>
+            <p>{change}</p>
+            <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
+            <small className="muted">查價 <time dateTime={offer.observed_at} title={offer.observed_at}>{stamp(offer.observed_at,true)}</time></small>
+          </li>
+        })}
+      </ol>}
+  </>
+}
+
+function CompareRuns({task,day,data,revision}: {task:Task, day:string, data:Price[], revision:string}) {
+  const [selected,setSelected] = useState("")
+  const runs = new Map<string,Price>()
+  for (const row of data) if (!runs.has(row.run_id)) runs.set(row.run_id,row)
+  const run = runs.has(selected) ? selected : data[0].run_id
+  const result = useQuery({
+    queryKey:["offers",task.id,task.version,run,day,revision],
+    queryFn:() => api.offers(task.id,run,day,task.version),
+  })
+  const comparison = result.data
+  return <section className="mt-4">
+    <div className="row flex-wrap gap-2">
+      <h3>同輪方案比較</h3>
+      <select aria-label="比較輪次" value={run} onChange={event => setSelected(event.target.value)}>
+        {[...runs].map(([id,row]) => <option key={id} value={id}>{stamp(row.observed_at,true)} · {id.slice(0,8)}</option>)}
+      </select>
+    </div>
+    <p className="muted my-2">本頁所選輪次 · {task.spec.direct_only && "僅直飛 · "}合併任務所有來源，最多三筆歷史報價。票價與條件請至訂票頁核對。</p>
+    <Feedback error={result.error} pending={result.isPending}/>
+    {result.error && <button onClick={() => void result.refetch()}>重新載入方案</button>}
+    {!result.error && comparison && <OfferCards comparison={comparison}/>}
+  </section>
 }
 
 export function Trend({rows,sources,aggregate=false,candidates=false}: {
@@ -136,6 +190,7 @@ export default function History({task,day,rows,source,revision,defaultRange="",d
       }}>重新載入票價歷史</button>}
     {data?.length === 0 && <p className="empty">{aggregate ? "尚無可比較票價" : "此範圍尚無票價紀錄"}</p>}
     {!!data?.length && <>
+      {spec.mode === "detail" && <CompareRuns key={[revision,range,offset].join()} task={task} day={day} revision={revision} data={data}/>}
       <Trend rows={data} sources={sources} aggregate={aggregate} candidates={candidates && !aggregate}/>
       <div className="overflow-x-auto">
       <table aria-label="票價歷史">

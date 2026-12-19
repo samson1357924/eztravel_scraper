@@ -6,6 +6,7 @@ export type TaskSpec = Models["TaskSnapshot"];
 export type Task = Models["Task"];
 export type TaskListItem = Models["TaskListItem"];
 export type Run = Models["Run"];
+export type OfferComparison = Models["OfferComparison"];
 export type Price = Models["Price"];
 export type CalendarStatus = Models["CalendarStatus"];
 export type CalendarRow = Models["CalendarRow"];
@@ -183,6 +184,8 @@ export const api = {
     request<CalendarRow[]>(
       query("/tasks/" + key(id) + "/calendar", { start, end, version }),
     ),
+  offers: (id: string, run_id: string, departure_date: string, version: number) =>
+    request<OfferComparison>(query("/tasks/" + key(id) + "/offers", { run_id, departure_date, version })),
   prices: (
     id: string,
     start?: string,

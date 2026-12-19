@@ -229,3 +229,18 @@ button.icon { width: 2.5rem; padding: 0; }
 @media (max-width: 23.5rem) {
   .fields > fieldset,.fields label:has([name=timezone]),.fields label:has(select) { grid-column: 1/-1; }
 }
+
+.fare-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: .75rem;
+}
+.fare-cards li {
+  padding: .9rem;
+  border: 1px solid var(--line);
+  border-radius: .6rem;
+  background: var(--paper);
+  font-size: .875rem;
+}
+.fare-cards li:first-child { background: var(--wash); }
+.fare-cards strong { font-size: 1.07rem; color: var(--accent); }

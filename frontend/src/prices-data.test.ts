@@ -1,3 +1,4 @@
+import { OfferCards } from "./History"
 import { parseFareLink } from "./fare-import"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -267,6 +268,7 @@ it("links direct searches and shows the precise difference with matching flight 
   const html = renderPrices([row])
   expect(html).toContain("比歷史最低高 0.01")
   expect(html).toContain("AK123")
+  expect(html).not.toContain("AK AK123")
   expect(html).toContain("起飛 2028-02-28 10:00:00")
   expect(html).toContain("抵達 2028-02-28 12:00:00")
   expect(renderPrices([{...row,low_minor:null}])).toContain("尚無歷史基準")
@@ -277,4 +279,27 @@ it("links direct searches and shows the precise difference with matching flight 
     expect(markup).toContain("目前無可比較票價")
     expect(markup).not.toContain("AK123")
   }
+})
+
+describe("historical offer comparison", () => {
+  it("keeps same-flight variants and never infers terms from opaque codes", () => {
+    const offer = {
+      price_minor:"9007199254740993", source:"Ct" as const, observed_at:quote.observed_at,
+      flight:{flight_number:"XX123"}, baggage_code:3,
+    }
+    const html = renderToStaticMarkup(createElement(OfferCards,{comparison:{
+      task_id:"a",run_id:"b",departure_date:quote.departure_date,direct_only:true,
+      complete:false, sources:["Ct","EzTravel"], covered_sources:["Ct"], offers:[
+        offer,
+        {...offer, overseas:true, refundable:false, tax_included:true, baggage_kg:20,
+          change_currency:"TWD",change_fee_minor:12000,ticketing_minutes:1440},
+      ],
+    }}))
+    expect(html).toContain("90,071,992,547,409.93")
+    expect(html.match(/XX123/g)).toHaveLength(2)
+    for (const label of ["起飛 未知","抵達 未知","缺少 EzTravel","含稅狀態未知","供應商未知","託運未知","海外供應商","不可退票","託運 20 kg","改票費 TWD 120 起","付款後 24 小時出票"]) {
+      expect(html).toContain(label)
+    }
+    expect(html).not.toContain("3 kg")
+  })
 })

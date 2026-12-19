@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
+import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
@@ -16,7 +17,7 @@ from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 from . import best_fare
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
-from .database import normalized_due, utc
+from .database import NotFound, normalized_due, utc
 from .history import RUN_SEQUENCE, stable_observation
 from .observations import (
     CHANNELS,
@@ -27,6 +28,7 @@ from .observations import (
     decode_event,
     delivery_due_time,
 )
+from .offers import comparison
 from .schema import (
     deliveries,
     legacy_baselines,
@@ -470,6 +472,67 @@ def format_alert(payload, *, direct_only=False):
     return "\n".join(lines)
 
 
+def _offer_line(rank, item):
+    flight = item.get("flight") or {}
+    number = flight.get("flight_number", "")
+    if not re.fullmatch(r"[A-Z0-9]{1,8}", number):
+        number = "班號未知"
+    airline = flight.get("airline", "")
+    if re.fullmatch(r"[A-Z0-9]{2,3}", airline) and not number.startswith(airline):
+        number = f"{airline} {number}"
+
+    def stamp(key):
+        value = flight.get(key)
+        if not value:
+            return "未知"
+        try:
+            return datetime.fromisoformat(value).isoformat(" ", timespec="minutes")
+        except ValueError:
+            return "未知"
+
+    tax = {True: "含稅", False: "未稅"}.get(item.get("tax_included"), "稅費未知")
+    supplier = "海外供應商" if item.get("overseas") else "供應商未知"
+    baggage = {True: "含託運", False: "無免費託運"}.get(item.get("checked_baggage"), "託運未知")
+    if item.get("baggage_kg"):
+        baggage = f"託運 {item['baggage_kg']} kg"
+    refund = {True: "可退票", False: "不可退票"}.get(item.get("refundable"), "退票未知")
+    fee = item.get("change_fee_minor")
+    change = f"改票 {_money(fee)} 起" if fee else "改票費未知"
+    minutes = item.get("ticketing_minutes")
+    issue = "出票時間未知"
+    if minutes:
+        delay = f"{minutes // 60} 小時" if minutes % 60 == 0 else f"{minutes} 分鐘"
+        issue = f"付款後 {delay}出票"
+    observed = datetime.fromisoformat(item["observed_at"]).isoformat(" ", timespec="minutes")
+    return (
+        f"#{rank} {_money(item['price_minor'])} · {item['source']} · {supplier} · {tax}\n"
+        f"{number} {stamp('departure')} → {stamp('arrival')}\n"
+        f"{baggage} · {refund} · {change} · {issue}\n查價 {observed}"
+    )
+
+
+def _telegram_comparison(store, event, current, text):
+    """Only enrich the existing delivery. Do not refresh or enqueue fares."""
+    payload = event["payload"]
+    day = payload["departure_date"]
+    try:
+        group = comparison(store, payload["task_id"], event["run_id"], day, fresh_at=current)
+    except (NotFound, ValueError, TypeError, OverflowError, RecursionError):
+        # Historical observations may have been pruned. The original alert
+        # still carries its own validated payload and expiry.
+        return text, []
+    rows = group["offers"]
+    if not rows:
+        return text, []
+    title = "同輪最低方案" if group["complete"] else "同輪方案（資料不完整）"
+    lines = [_offer_line(i, item) for i, item in enumerate(rows, 1)]
+    body, link = text.rsplit("\n", 1)
+    enriched = "\n".join([body, title, *lines, link])
+    if len(enriched.encode("utf-16-le")) > 4096 * 2:
+        return text, []
+    return enriched, group["coverage"]
+
+
 _RETRIES = (timedelta(minutes=1), timedelta(minutes=5))
 
 
@@ -540,7 +603,11 @@ def deliver_due(
                 heartbeat()
             continue
 
+        companions = []
+        current = now
+
         def fresh(payload=payload, spec=spec, created_at=created_at):
+            nonlocal current
             if clock:
                 try:
                     current = clock()
@@ -557,6 +624,10 @@ def deliver_due(
             if not spec.alert_fresh(payload, current, created_at=created_at):
                 return False
             try:
+                # A companion can expire between rendering and Telegram I/O.
+                # Rebuild without it on the next tick instead of sending stale data.
+                if any(not spec.alert_fresh(item, current) for item in companions):
+                    raise ConfigUnavailable("comparison expired")
                 return not spec.best_fare or best_fare.coverage_fresh(
                     store, payload["task_id"], event["run_id"], spec, current
                 )
@@ -570,6 +641,11 @@ def deliver_due(
         try:
             if not fresh():
                 raise AlertExpired
+            if row["channel"] == "telegram" and spec.mode == "detail":
+                try:
+                    text, companions = _telegram_comparison(store, event, current, text)
+                except (OSError, sqlite3.OperationalError, OperationalError) as exc:
+                    raise ConfigUnavailable("comparison unavailable") from exc
             args = (row["channel"], text)
             if isinstance(sender, Channels):
                 sent = (
