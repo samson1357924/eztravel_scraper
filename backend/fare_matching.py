@@ -9,6 +9,10 @@ from .conditions import merge_conditions
 from .maintenance import legacy_price_minor
 
 
+# Beyond this bound we cannot safely retain all joins and detect collisions.
+MAX_DAILY_QUOTES = 2048
+
+
 def _handle(value):
     return value if (
         isinstance(value, str) and 0 < len(value) <= 8192
@@ -61,12 +65,17 @@ class FareMatching:
         self._tokens = defaultdict(dict)
         self._remarks = defaultdict(Counter)
         self._token_segments = {}
-        self._responses = {}
+        self._source_remarks = Counter()
+        self._quote_count = 0
+        self.disabled = False
         self._matches = {}
 
-    def route(self, query, routing):
-        segment = _segment(routing)
-        if segment is None:
+    def route(self, query, routing, *, eligible=True):
+        prices = routing["prices"]
+        self._quote_count += len(prices)
+        if self.disabled or self._quote_count > MAX_DAILY_QUOTES:
+            self.clear()
+            self.disabled = True
             return None
         common = dict(query)
         source = common.pop("resourceType")
@@ -74,24 +83,31 @@ class FareMatching:
             self._search = common
         elif common != self._search:
             return None
-        prices = routing["prices"]
+        # The penalties endpoint has no flight identifier. Even an excluded
+        # or unidentifiable flight can make its request ambiguous.
+        remarks = [_handle(p.get("remarkId")) for p in prices if isinstance(p, dict)]
+        self._source_remarks.update((source, remark) for remark in remarks if remark)
+        segment = _segment(routing)
         first = prices[0]
         token = _handle(first.get("routeSearchToken")) if isinstance(first, dict) else None
         if token:
             owner = self._token_segments.setdefault((source, token), segment)
             if owner != segment:
-                self._tokens[owner][source] = None
+                if owner is not None:
+                    self._tokens[owner][source] = None
                 token = None
+        if not eligible or segment is None:
+            return None
         tokens = self._tokens[segment]
         tokens[source] = token if source not in tokens else None
         # Include non-winners too. A collision anywhere in this segment
         # makes the source ambiguous even when only one quote ranked.
-        self._remarks[segment].update(
-            _handle(price.get("remarkId")) for price in prices if isinstance(price, dict)
-        )
+        self._remarks[segment].update(remarks)
         return segment
 
     def capture(self, segment, offer, price):
+        if self.disabled:
+            return
         key = _key(offer)
         # Distinct hidden identities may collapse to one publicly displayed offer.
         self._matches[key] = (
@@ -143,14 +159,17 @@ class FareMatching:
             if not item or not _same_quote(item, offer):
                 continue
             terms = item.get("farePenalties")
-            offer.update(merge_conditions(offer, terms, None))
+            original = offer.copy()
+            offer.update(merge_conditions(original, terms, None))
             engine = _handle(item.get("engineType"))
-            if engine:
-                pending.append((offer, remark, engine, terms))
-        for offer, remark, engine, terms in pending:
-            key = (offer["source"], remark, engine)
-            if key not in self._responses:
-                self._responses[key] = post("penalties", dict(
-                    remarkid=remark, engineType=engine, resourceType=offer["source"], scroll=True,
-                ))
-            offer.update(merge_conditions(offer, terms, self._responses[key]))
+            if engine and self._source_remarks[offer["source"], remark] == 1:
+                pending.append((offer, original, remark, engine, terms))
+        for offer, original, remark, engine, terms in pending:
+            penalties = post("penalties", dict(
+                remarkid=remark, engineType=engine, resourceType=offer["source"], scroll=True,
+            ))
+            # Reconcile both responses against the list, not the provisional
+            # prices projection retained above in case of an early stop.
+            merged = merge_conditions(original, terms, penalties)
+            offer.clear()
+            offer.update(merged)

@@ -123,11 +123,57 @@ def test_reused_route_handle_cannot_identify_flight(monkeypatch):
     post.assert_not_called()
 
 
-def test_identical_penalties_request_only_sent_once(monkeypatch):
+@pytest.mark.parametrize("amount", [90, 130])
+def test_shared_remark_preserves_only_flight_specific_terms(monkeypatch, amount):
     match = FareMatching()
     a = offer(100)
-    b = dict(offer(130), remarkId=a["remarkId"])
+    b = dict(offer(amount), remarkId=a["remarkId"])
     rows = {"Ct": collect(monkeypatch, match, "Ct", route("AB1", a), route("AB2", b))}
-    post = Mock(side_effect=[[expanded(a)], None, [expanded(b)]])
+
+    def respond(endpoint, data):
+        if endpoint == "penalties":
+            return {"rebookTag": "TWD500起"}
+        if data["ctripToken"] == a["routeSearchToken"]:
+            return [expanded(a)]
+        return [expanded(b, "成人20KG")]
+
+    post = Mock(side_effect=respond)
     match.enrich(rows, post)
-    assert [call.args[0] for call in post.call_args_list] == ["prices", "penalties", "prices"]
+    assert [call.args[0] for call in post.call_args_list] == ["prices", "prices"]
+    offers = rows["Ct"]["offers"]
+    assert all("change_tag" not in item for item in offers)
+    assert {item["price_minor"]: item["checked_baggage"] for item in offers} == {
+        10000: False, amount * 100: True,
+    }
+
+
+@pytest.mark.parametrize("case", ["nonwinner", "filtered", "unidentified"])
+def test_collisions_include_all_list_results(monkeypatch, case):
+    match = FareMatching()
+    a = offer(100)
+    b = dict(offer(500), remarkId=a["remarkId"])
+    other = route("AB2", b)
+    if case == "filtered":
+        other["isDirectFlight"] = False
+    if case == "unidentified":
+        del other["flightNo"]
+    rows = {"Ct": collect(monkeypatch, match, "Ct", route("AB1", a, offer(200), offer(300)), other)}
+    post = Mock(return_value=[expanded(a)])
+    match.enrich(rows, post)
+    assert [call.args[0] for call in post.call_args_list] == ["prices"]
+    assert rows["Ct"]["offers"][0]["checked_baggage"] is False
+
+
+def test_excessive_list_drops_all_handles_without_affecting_ranking(monkeypatch):
+    from backend import fare_matching
+
+    monkeypatch.setattr(fare_matching, "MAX_DAILY_QUOTES", 3)
+    match = FareMatching()
+    rows = {"Ct": collect(monkeypatch, match, "Ct", route("AB1", offer(100), offer(200), offer(300)),
+                          route("AB2", offer(500), offer(50)))}
+    assert match.disabled
+    assert [item["price_minor"] for item in rows["Ct"]["offers"]] == [5000, 10000, 20000]
+    post = Mock()
+    match.enrich(rows, post)
+    post.assert_not_called()
+    assert not match.disabled

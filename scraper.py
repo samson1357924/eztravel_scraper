@@ -1765,23 +1765,25 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if not isinstance(routing, dict):
             malformed_routings += 1
             continue
+        direct = True
         if direct_only:
             direct = _direct_status(routing, origin, destination, date_obj.strftime('%Y-%m-%d'))
             if direct is None:
                 return _QueryResult(False, None, "無法驗證直飛條件", {_CAUSE_STRUCT})
-            if not direct:
-                continue
         try:
             price_list = routing.get('prices')
         except Exception:
             malformed_routings += 1
             continue
+        if (matching is not None and not matching.disabled and to_minor is not None
+                and isinstance(price_list, list) and price_list):
+            segment = matching.route(payload['data'], routing, eligible=direct)
+        if not direct:
+            continue
         if not isinstance(price_list, list):
             malformed_routings += 1
             continue
         saw_prices_list = True
-        if matching is not None and price_list and to_minor is not None:
-            segment = matching.route(payload['data'], routing)
         if price_list:
             had_routings = True
         for price_info in price_list:
@@ -1805,10 +1807,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                     min_price = price
                 # Stable ties follow supplier order. Retain at most three distinct
                 # public projections, never tokens or full upstream objects.
-                if to_minor is not None and (matching is not None or len(offers) < 3
-                                             or price < offers[-1]['price_minor']):
+                # Equal-price projections can still disqualify a retained match.
+                capture = matching is not None and not matching.disabled
+                if to_minor is not None and (len(offers) < 3 or price < offers[-1]['price_minor']
+                                             or (capture and price == offers[-1]['price_minor'])):
                     offer = _fare_offer(price_info, routing, resource_type, price, to_minor)
-                    if matching is not None:
+                    if capture:
                         matching.capture(segment, offer, price_info)
                     if offer not in offers:
                         offers.append(offer)
