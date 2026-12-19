@@ -177,3 +177,13 @@ def test_excessive_list_drops_all_handles_without_affecting_ranking(monkeypatch)
     match.enrich(rows, post)
     post.assert_not_called()
     assert not match.disabled
+
+
+def test_penalties_reconcile_with_original_quote_not_provisional_summary(monkeypatch):
+    match = FareMatching()
+    a = offer(100)
+    rows = {"Ct": collect(monkeypatch, match, "Ct", route("AB1", a))}
+    post = Mock(side_effect=[[expanded(a)], {"baggageTag": "成人20KG", "refundTag": "可退票"}])
+    match.enrich(rows, post)
+    quote, = rows["Ct"]["offers"]
+    assert not quote.keys() & {"checked_baggage", "baggage_kg", "refundable"}

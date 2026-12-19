@@ -5,7 +5,7 @@ from decimal import Decimal
 
 from pydantic import ValidationError
 
-from .contracts import Baggage, FareOffer, Penalty
+from .contracts import PENALTY_PERIOD, Baggage, FareOffer, Penalty
 
 
 def _items(value):
@@ -26,7 +26,7 @@ def _passenger(value):
     }.get(_label(value).upper())
 
 
-def _allowance(value):
+def _allowance(value, passenger):
     if not isinstance(value, dict):
         return None
     for field in ("weightPieceText", "text"):
@@ -40,8 +40,9 @@ def _allowance(value):
             return match[1] + (match[2] or "")
         if text in ("無", "無免費託運行李", "不含免費託運行李", "不提供", "無免費託運"):
             return "無"
-        if re.fullmatch(r"(?:每成人|成人|行李每成人)?[1-9][0-9]?(?:件|KG)(?:每件[1-9][0-9]?KG)?", text):
-            return re.sub(r"^(?:行李每成人|每成人|成人)", "", text)
+        match = re.fullmatch(r"(行李每成人|每成人|成人)?([1-9][0-9]?(?:件(?:每件[1-9][0-9]?KG)?|KG))", text)
+        if match and (not match[1] or passenger == "adult"):
+            return match[2]
     return None
 
 
@@ -61,13 +62,14 @@ def _combined_kg(item):
 
 
 def _baggage(item):
+    passenger = _passenger(item.get("passengerType"))
     try:
         row = Baggage(
             segment=item.get("segmentNo"), sequence=item.get("sequenceNo"),
-            passenger=_passenger(item.get("passengerType")),
-            check_in=_allowance(item.get("checkIn")),
-            carry_on=_allowance(item.get("carryOn")),
-            personal=_allowance(item.get("personal")),
+            passenger=passenger,
+            check_in=_allowance(item.get("checkIn"), passenger),
+            carry_on=_allowance(item.get("carryOn"), passenger),
+            personal=_allowance(item.get("personal"), passenger),
             combined_kg=_combined_kg(item),
         ).model_dump(exclude_none=True)
         if row.keys() & {"check_in", "carry_on", "personal", "combined_kg"}:
@@ -89,7 +91,9 @@ def _fee(value, kind):
     )
     if match:
         currency, amount, fraction, suffix = match.groups()
-        return currency + amount.replace(",", "") + (fraction or "") + suffix
+        amount = amount.replace(",", "") + (fraction or "")
+        if Decimal(amount) > 0:
+            return currency + amount + suffix
 
 
 def _penalties(formats):
@@ -112,9 +116,7 @@ def _penalties(formats):
                 for group in _items(detail.get(key)):
                     for term in _items(group.get("penaltyFees")):
                         period = _label(term.get("timeDesc"))
-                        if not re.fullmatch(
-                            r"(?:航班|班機)?(?:起飛|出發)(?:前|後)(?:[0-9]{1,4}(?:小時|天|分鐘)(?:內|外|以上|或之前)?)?", period
-                        ):
+                        if not re.fullmatch(PENALTY_PERIOD, period):
                             period = None
                         desc = _label(term.get("penaltyDesc"))
                         fee = _fee(desc.removesuffix("/人"), kind)
@@ -125,7 +127,7 @@ def _penalties(formats):
                         allowed = term.get("allow")
                         if type(allowed) is not bool:
                             allowed = None
-                        if restriction:
+                        if restriction or (kind == "change" and desc in ("不可改票", "不可更改", "不可變更")):
                             if allowed is True:
                                 continue
                             allowed = False
@@ -134,54 +136,147 @@ def _penalties(formats):
                                           period=period, fee=fee, allowed=allowed, restriction=restriction)
 
 
-def merge_conditions(offer, prices_terms, penalties_terms):
-    """Use only positive evidence from prices.farePenalties and penalties.data."""
-    result = {k: v for k, v in offer.items() if v is not None}
-    bags = list(result.get("baggage", []))
-    penalties = list(result.get("penalties", []))
-    for terms in (prices_terms, penalties_terms):
-        if not isinstance(terms, dict):
-            continue
+def _unique(values):
+    known = {value for value in values if value is not None}
+    return next(iter(known)) if len(known) == 1 else None
+
+
+def _bag_tag(terms):
+    tag = _label(terms.get("baggageTag")).upper().replace("公斤", "KG")
+    if tag in ("無免費託運行李", "無免費託運", "不含免費託運行李"):
+        return "無"
+    if match := re.fullmatch(r"(?:行李)?(?:每)?成人([1-9][0-9]?KG)", tag):
+        return match[1]
+
+
+def _consistent_check_in(result, value):
+    if value == "無":
+        return "baggage_kg" not in result and result.get("checked_baggage") is not True
+    if result.get("checked_baggage") is False:
+        return False
+    return ("baggage_kg" not in result or "件" in value
+            or value == f"{result['baggage_kg']}KG")
+
+
+def _merge_bags(result, sources):
+    # Keep disagreements local to one traveler, leg and allowance. In particular,
+    # a missing or disputed checked bag says nothing about hand luggage.
+    groups = {}
+    for terms in sources:
         for item in _items(terms.get("baggageFormats")):
             bag = _baggage(item)
-            if bag and bag not in bags and len(bags) < 8:
-                bags.append(bag)
-        for penalty in _penalties(terms.get("penaltyFormat")):
-            if len(penalties) >= 12:
-                break
-            row = penalty.model_dump(exclude_none=True)
-            if row not in penalties:
-                penalties.append(row)
-        refund = _label(terms.get("refundTag"))
-        if refund in ("可退票", "不可退票", "不得退票"):
-            result.setdefault("refundable", refund == "可退票")
-        refund_fee = _fee(refund, "refund")
-        if refund_fee:
-            result.setdefault("refund_tag", refund_fee)
-        change = _label(terms.get("rebookTag"))
-        tag = _fee(change, "change")
-        if change in ("不可改票", "不可更改", "不可變更"):
-            tag = "不可改票"
-        if tag and "change_tag" not in result and "change_fee_minor" not in result:
-            result["change_tag"] = tag
-            if tag.startswith("TWD") and tag.endswith("起"):
-                amount = int(Decimal(tag[3:-1]) * 100)
-                if amount:
-                    result.update(change_fee_minor=amount, change_currency="TWD")
-        tag = _label(terms.get("baggageTag")).upper().replace("公斤", "KG")
-        if tag in ("無免費託運行李", "無免費託運", "不含免費託運行李") and "baggage_kg" not in result:
-            result.setdefault("checked_baggage", False)
-        elif match := re.fullmatch(r"(?:行李)?(?:每)?成人([1-9][0-9]?)KG", tag):
-            if result.setdefault("checked_baggage", True):
-                result.setdefault("baggage_kg", int(match[1]))
+            if bag:
+                key = (bag["segment"], bag.get("sequence"), bag["passenger"])
+                groups.setdefault(key, []).append(bag)
+    bags = []
+    adult = []
+    for (segment, sequence, passenger), rows in groups.items():
+        allowances = {}
+        for field in ("check_in", "carry_on", "personal", "combined_kg"):
+            value = _unique(row.get(field) for row in rows)
+            if passenger == "adult" and field == "check_in" and any(field in row for row in rows):
+                if value and not _consistent_check_in(result, value):
+                    value = None
+                adult.append(value)
+            if value is not None:
+                allowances[field] = value
+        if allowances:
+            bags.append(dict(segment=segment, sequence=sequence, passenger=passenger, **allowances))
     if bags:
-        result["baggage"] = bags
-        adult = [b.get("check_in") for b in bags if b["passenger"] == "adult"]
-        if adult and len(set(adult)) == 1 and adult[0]:
-            if adult[0] == "無" and "baggage_kg" not in result:
-                result.setdefault("checked_baggage", False)
-            elif result.setdefault("checked_baggage", True) and adult[0].endswith("KG") and "件" not in adult[0]:
-                result.setdefault("baggage_kg", int(adult[0][:-2]))
-    if penalties:
-        result["penalties"] = penalties
+        result["baggage"] = bags[:8]
+
+    # Explicit per-segment detail outranks broad labels. Only summarize an
+    # allowance shared by every adult segment, including those beyond the cap.
+    if adult:
+        summary = _unique(adult) if all(adult) else None
+    else:
+        summary = _unique(_bag_tag(terms) for terms in sources)
+    if summary and _consistent_check_in(result, summary):
+        result.setdefault("checked_baggage", summary != "無")
+        if summary.endswith("KG") and "件" not in summary:
+            result.setdefault("baggage_kg", int(summary[:-2]))
+
+
+def _merge_penalties(result, sources):
+    scoped = {}
+    for terms in sources:
+        for penalty in _penalties(terms.get("penaltyFormat")):
+            row = penalty.model_dump(exclude_none=True)
+            if penalty.kind == "service":
+                key = ("service", penalty.usage, penalty.service_for, penalty.fee)
+            else:
+                key = (penalty.kind, penalty.usage, penalty.passenger, penalty.period)
+            if key not in scoped:
+                if len(scoped) < 12:
+                    scoped[key] = row
+                continue
+            previous = scoped[key]
+            if previous:
+                if any(previous[k] != row[k] for k in previous.keys() & row.keys()):
+                    scoped[key] = None
+                else:
+                    previous.update(row)
+
+    rows = []
+    for row in scoped.values():
+        if not row or (row.get("allowed") is False and row.get("fee")):
+            continue
+        if row.get("passenger") == "adult":
+            allowed = row.get("allowed")
+            if row["kind"] == "refund" and "refundable" in result:
+                if allowed is not None and allowed != result["refundable"]:
+                    continue
+                if not result["refundable"] and row.get("fee"):
+                    continue
+            if (row["kind"] == "change" and "change_fee_minor" in result
+                    and allowed is False and "period" not in row):
+                continue
+        rows.append(row)
+    if rows:
+        result["penalties"] = rows
+
+
+def _change_tag(terms):
+    change = _label(terms.get("rebookTag"))
+    if change in ("不可改票", "不可更改", "不可變更"):
+        return "不可改票"
+    return _fee(change, "change")
+
+
+def _merge_tags(result, sources):
+    adult = [p for p in result.get("penalties", ()) if p.get("passenger") == "adult"]
+    refunds = [_label(terms.get("refundTag")) for terms in sources]
+    refundable = _unique(tag == "可退票" for tag in refunds if tag in ("可退票", "不可退票", "不得退票"))
+    fees = _unique(_fee(tag, "refund") for tag in refunds)
+    refund_rules = [p for p in adult if p["kind"] == "refund"]
+    prohibited = any(p.get("allowed") is False for p in refund_rules)
+    if refundable is True and not prohibited:
+        result.setdefault("refundable", True)
+    if refundable is False and not fees and not any(p.get("allowed") or p.get("fee") for p in refund_rules):
+        result.setdefault("refundable", False)
+    if fees and not prohibited and refundable is not False and result.get("refundable") is not False:
+        result.setdefault("refund_tag", fees)
+
+    change = _unique(_change_tag(terms) for terms in sources)
+    if not change or "change_tag" in result or "change_fee_minor" in result:
+        return
+    for row in adult:
+        if row["kind"] != "change":
+            continue
+        if change == "不可改票" and (row.get("allowed") or row.get("fee")):
+            return
+        if change != "不可改票" and row.get("allowed") is False and "period" not in row:
+            return
+    result["change_tag"] = change
+    if change.startswith("TWD") and change.endswith("起"):
+        result.update(change_fee_minor=int(Decimal(change[3:-1]) * 100), change_currency="TWD")
+
+
+def merge_conditions(offer, prices_terms, penalties_terms):
+    """Keep list facts, then prefer scoped details over supplemental summaries."""
+    result = {k: v for k, v in offer.items() if v is not None}
+    sources = [terms for terms in (prices_terms, penalties_terms) if isinstance(terms, dict)]
+    _merge_bags(result, sources)
+    _merge_penalties(result, sources)
+    _merge_tags(result, sources)
     return FareOffer.model_validate(result).model_dump(exclude_none=True)

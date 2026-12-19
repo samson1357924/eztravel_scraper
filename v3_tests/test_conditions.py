@@ -167,3 +167,115 @@ def test_conflicting_fee_type_is_not_reassigned():
     terms = dict(rebookTag="服務費TWD 350起", refundTag="更改費TWD 250起",
                  penaltyFormat={"ticketUsagePenalties": [usage]})
     assert merge_conditions(OFFER, terms, None) == OFFER
+
+
+def bag(passenger="ADT", check="20KG", **extra):
+    return dict(segmentNo=1, passengerType=passenger, checkIn={"text": check}, **extra)
+
+
+@pytest.mark.parametrize("passenger", ["ADT", "CHD", "INF"])
+def test_allowance_respects_explicit_passenger(passenger):
+    terms = dict(baggageFormats=[bag(passenger, "行李每成人20KG", carryOn={"text": "每人7公斤"})])
+    row, = merge_conditions(OFFER, terms, None)["baggage"]
+    assert row.get("check_in") == ("20KG" if passenger == "ADT" else None)
+    assert row["carry_on"] == "7KG"
+
+
+@pytest.mark.parametrize("base,check", [
+    (dict(checked_baggage=False), "20KG"),
+    (dict(checked_baggage=True), "無"),
+    (dict(baggage_kg=23), "20KG"),
+    (dict(baggage_kg=23), "無"),
+])
+def test_list_baggage_takes_precedence_without_losing_other_fields(base, check):
+    terms = dict(baggageFormats=[bag(check=check, carryOn={"text": "7KG"}), bag("CHD", "10KG")])
+    result = merge_conditions(OFFER | base, terms, None)
+    assert result == OFFER | base | {"baggage": [
+        dict(segment=1, passenger="adult", carry_on="7KG"),
+        dict(segment=1, passenger="child", check_in="10KG"),
+    ]}
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_baggage_conflict_is_scoped_and_order_independent(reverse):
+    a = dict(baggageFormats=[bag(sequenceNo=1, carryOn={"text": "7KG"})])
+    b = dict(baggageFormats=[
+        bag(check="無", sequenceNo=1, personal={"text": "1件"}), bag(sequenceNo=2),
+    ])
+    result = merge_conditions(OFFER, *([b, a] if reverse else [a, b]))
+    assert result == OFFER | {"baggage": [
+        dict(segment=1, passenger="adult", sequence=1, carry_on="7KG", personal="1件"),
+        dict(segment=1, passenger="adult", sequence=2, check_in="20KG"),
+    ]}
+
+
+def test_baggage_tag_cannot_override_conflicting_detail():
+    terms = dict(baggageTag="成人20KG", baggageFormats=[bag(check="無")])
+    result = merge_conditions(OFFER, terms, None)
+    assert "baggage_kg" not in result
+    assert result.get("checked_baggage") is not True
+
+
+def rules(*refunds, changes=()):
+    usage = dict(penaltyDetails=[dict(
+        paxType="ADT",
+        refundPenalties=[dict(penaltyFees=list(refunds))],
+        reissuePenalties=[dict(penaltyFees=list(changes))],
+    )])
+    return dict(penaltyFormat={"ticketUsagePenalties": [usage]})
+
+
+@pytest.mark.parametrize("amount", ["TWD0", "TWD0起", "USD0.00", "NT$0,000.0起"])
+def test_zero_fees_are_unknown_unless_explicitly_free(amount):
+    terms = rules(dict(penaltyDesc=amount + "/人"))
+    terms.update(refundTag=amount, rebookTag=amount)
+    assert merge_conditions(OFFER, terms, None) == OFFER
+    assert merge_conditions(OFFER, dict(refundTag="免收", rebookTag="免費"), None) == (
+        OFFER | dict(refund_tag="免費", change_tag="免費")
+    )
+
+
+@pytest.mark.parametrize("period", ["起飛前24小時以外", "起飛前24小時之前"])
+def test_additional_periods_survive_validation(period):
+    terms = rules(dict(penaltyDesc="TWD200/人", timeDesc=period))
+    row, = merge_conditions(OFFER, terms, None)["penalties"]
+    assert row["period"] == period
+
+
+def test_list_refund_and_change_evidence_outrank_conflicting_rules():
+    base = OFFER | dict(refundable=True, change_currency="TWD", change_fee_minor=50000)
+    terms = rules(dict(penaltyDesc="不可退票及退稅"), changes=[dict(penaltyDesc="不可改期")])
+    terms.update(refundTag="不可退票", rebookTag="不可改票")
+    assert merge_conditions(base, terms, None) == base
+    assert merge_conditions(OFFER | dict(refundable=False),
+                            rules(dict(allow=True, penaltyDesc="TWD500")), None) == OFFER | dict(refundable=False)
+
+
+def test_opposite_penalty_evidence_drops_only_same_scope():
+    a = rules(dict(timeDesc="起飛前", allow=True, penaltyDesc="TWD200"))
+    b = rules(dict(timeDesc="起飛前", allow=False), dict(timeDesc="起飛後", allow=False))
+    assert merge_conditions(OFFER, a, b)["penalties"] == [
+        dict(kind="refund", passenger="adult", allowed=False, period="起飛後")
+    ]
+
+
+def test_conflicting_tags_do_not_become_facts():
+    a = dict(rebookTag="TWD500起", refundTag="不可退票", baggageTag="成人20KG")
+    b = dict(rebookTag="不可改票", refundTag="可退票", baggageTag="無免費託運")
+    assert merge_conditions(OFFER, a, b) == merge_conditions(OFFER, b, a) == OFFER
+
+
+def test_carry_only_detail_preserves_known_checked_bag_tag():
+    terms = dict(baggageTag="成人20KG", baggageFormats=[bag(check="", carryOn={"text": "7KG"})])
+    result = merge_conditions(OFFER, terms, None)
+    assert result["baggage_kg"] == 20
+    assert result["baggage"] == [dict(segment=1, passenger="adult", carry_on="7KG")]
+
+
+def test_refund_fee_evidence_cannot_coexist_with_prohibition():
+    terms = rules(dict(penaltyDesc="TWD200/人"))
+    result = merge_conditions(OFFER, terms, dict(refundTag="不可退票"))
+    assert "refundable" not in result
+    assert result["penalties"][0]["fee"] == "TWD200/人"
+    conflict = rules(dict(penaltyDesc="不可退票"))
+    assert merge_conditions(OFFER, terms, conflict) == OFFER

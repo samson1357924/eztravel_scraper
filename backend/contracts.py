@@ -39,6 +39,10 @@ Passenger = Literal["adult", "child", "infant"]
 Allowance = Annotated[str, Field(pattern=r"^(?:無|[1-9][0-9]?(?:件|KG)(?:每件[1-9][0-9]?KG)?)$")]
 _FEE = r"(?:免費|(?:TWD|USD|JPY|HKD|EUR|CNY|GBP|SGD|AUD)[0-9]{1,9}(?:[.][0-9]{1,2})?起?)"
 FareFee = Annotated[str, Field(pattern=f"^{_FEE}$")]
+PENALTY_PERIOD = (
+    r"^(?:航班|班機)?(?:起飛|出發)(?:前|後)"
+    r"(?:[0-9]{1,4}(?:小時|天|分鐘)(?:內|外|以外|以上|之前|或之前)?)?$"
+)
 
 
 class Baggage(BaseModel):
@@ -59,9 +63,7 @@ class Penalty(BaseModel):
     kind: Literal["refund", "change", "service"]
     usage: str | None = Field(default=None, pattern=r"^(?:機票|客票|全程)?(?:完全未使用|全部未使用|部分使用|已使用|未使用)$")
     passenger: Passenger | None = None
-    period: str | None = Field(default=None, pattern=(
-        r"^(?:航班|班機)?(?:起飛|出發)(?:前|後)(?:[0-9]{1,4}(?:小時|天|分鐘)(?:內|外|以上|或之前)?)?$"
-    ))
+    period: str | None = Field(default=None, pattern=PENALTY_PERIOD)
     allowed: bool | None = None
     fee: str | None = Field(default=None, pattern=f"^{_FEE}(?:/人)?$")
     service_for: Literal["change", "refund"] | None = None
