@@ -5,7 +5,7 @@ import { active, runLabel, stamp } from "./format"
 import { Feedback, Pager } from "./ui"
 
 const errors: Record<string, string> = {
-  budget: "額度耗盡或帳本無法驗證", timeout: "執行逾時", rate_limited: "查詢頻率受限",
+  budget: "額度耗盡", timeout: "執行逾時", rate_limited: "查詢頻率受限",
   provider: "來源無法使用", config: "請檢查日期與來源設定", internal: "服務發生錯誤",
 }
 const triggers: Record<string, string> = { scheduled: "排程", manual: "手動", cli: "指令列" }
@@ -19,8 +19,11 @@ export function useRuns(taskId?: string, offset = 0) {
 }
 
 export function RunStatus({ run }: { run: Run }) {
+  const reason = run.error === "provider" && run.snapshot.mode === "detail"
+    ? "查價來源或本機帳本無法使用"
+    : run.error && (errors[run.error] ?? run.error)
   return <span className={run.error || ["interrupted", "partial", "failed", "config_error"].includes(run.status) ? "warning" : "accent"}>
-    {runLabel(run)}{run.error && " · " + (errors[run.error] ?? run.error)}
+    {runLabel(run)}{reason && " · " + reason}
     {run.error === "timeout" && run.completed < run.planned && run.snapshot.mode === "detail" &&
       <small className="block">尚有 {run.planned - run.completed} 筆未完成。同版本下輪依進度輪替。</small>}
   </span>

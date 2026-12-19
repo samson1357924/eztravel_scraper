@@ -309,11 +309,13 @@ def update_state(path, mutator, *, indent=None, fail_on_io_error=False):
     寫入失敗／開鎖失敗的例外往上拋；預設保留舊式容錯，將讀取失敗／壞 JSON／
     非 dict 根視為空狀態。fail_on_io_error=True 時只有真正缺檔可初始化為空；
     現存狀態的讀取或驗證錯誤均上拋、不執行 mutator 或寫入。
+    此模式和 update_state_strict 在 POSIX 上要求目錄同步，失敗時新檔可能已發布。
     """
     with state_lock(path):
         current = _read_dict(path, fail_on_io_error=fail_on_io_error)
         new = mutator(dict(current))
-        atomic_write_json(path, new, indent=indent)
+        atomic_write_json(path, new, indent=indent,
+                          require_dir_sync=fail_on_io_error and os.name == 'posix')
         return new
 
 
@@ -338,7 +340,7 @@ def update_state_strict(path, mutator, *, indent=None):
         if not isinstance(new, dict):
             raise ValueError(f'mutator 必須回傳 dict（型別 {type(new).__name__}）')
         _validate_strict_json_value(new)
-        atomic_write_json(path, new, indent=indent)
+        atomic_write_json(path, new, indent=indent, require_dir_sync=os.name == 'posix')
         return new
 
 

@@ -226,11 +226,7 @@ class DetailProvider:
             request_ledger.record_attempt(
                 self._ledger, budget=request_ledger.DAILY_REQUEST_BUDGET
             )
-        except (
-            request_ledger.BudgetExhausted,
-            request_ledger.InvalidLedgerError,
-            request_ledger.UnverifiableClockRollbackError,
-        ):
+        except request_ledger.BudgetExhausted:
             _finish_request(self._state)
             raise StopQuery("budget") from None
         except Exception:

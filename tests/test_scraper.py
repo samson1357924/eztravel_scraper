@@ -8286,7 +8286,7 @@ def test_unauthorized_stops_before_body_and_requires_manual_reset():
     assert 'request_blocked' not in result['first_state']
     assert len(result['sends']) == 1
     for message in (result['stdout'], result['sends'][0]):
-        assert '停用未寫入，請立即停機' in message
+        assert '停用狀態無法確認，請立即停機' in message
         assert '已停用' not in message
 
     # 暫時性失敗時僅補寫狀態，未追加任何 HTTP 查詢。
@@ -8303,7 +8303,7 @@ def test_unauthorized_stops_before_body_and_requires_manual_reset():
     assert result['first_posts'] == 1 and result['second_posts'] == 0
     assert result['first_state']['request_blocked'] == 'http_403'
     assert '已停用查詢' in result['sends'][0]
-    assert '停用未寫入' not in result['stdout']
+    assert '停用狀態無法確認' not in result['stdout']
 
 
 def test_http_stop_survives_broken_stdout_and_transient_state_write_failure():

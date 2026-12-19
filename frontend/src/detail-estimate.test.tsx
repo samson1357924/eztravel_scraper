@@ -39,3 +39,10 @@ it("only shows unfinished detail pairs when a timeout interrupted collection", (
   expect(renderToStaticMarkup(<RunStatus run={{...run, completed:124}}/>)).not.toContain("輪替")
   expect(renderToStaticMarkup(<RunStatus run={{...run, snapshot:{...run.snapshot, mode:"calendar"}}}/>)).not.toContain("輪替")
 })
+
+it("distinguishes an exhausted budget from a detail provider or ledger failure", () => {
+  const run = {snapshot:{mode:"detail"}, status:"failed", error:"provider"} as Run
+  expect(renderToStaticMarkup(<RunStatus run={run}/>)).toContain("查價來源或本機帳本無法使用")
+  expect(renderToStaticMarkup(<RunStatus run={{...run, error:"budget"}}/>)).not.toContain("帳本")
+  expect(renderToStaticMarkup(<RunStatus run={{...run, snapshot:{...run.snapshot, mode:"calendar"}}}/>)).not.toContain("帳本")
+})

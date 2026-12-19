@@ -253,7 +253,32 @@ def test_invalid_ledger_blocks_worker_without_reset(tmp_path, post, monkeypatch,
     worker = Worker(tmp_path, now=lambda: NOW)
     worker.store.create_task(TASK, NOW)
     result = worker.tick()
-    assert result["status"] == "failed" and result["error"] == "budget"
+    assert result["status"] == "failed" and result["error"] == "provider"
+    assert result["requests"] == 0 and result["completed"] == 0
+    assert path.read_bytes() == raw
+    assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+    post.assert_not_called()
+
+
+def test_clock_rollback_ledger_is_provider_not_budget(tmp_path, post, monkeypatch):
+    from backend.store import migrate
+    from backend.worker import Worker
+
+    # date_local is tomorrow (local), with no history entry for today: usage
+    # for today cannot be verified, so this is not a normal budget stop.
+    monkeypatch.setattr(request_ledger, "local_today_str", lambda now_ts=None: DAY.isoformat())
+    future = (DAY + timedelta(days=1)).isoformat()
+    raw = json.dumps(
+        {"version": 1, "date_local": future, "used": 0}
+    ).encode()
+    path = tmp_path / request_ledger.LEDGER_FILENAME
+    path.write_bytes(raw)
+    migrate(tmp_path / "monitor.sqlite3")
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    worker = Worker(tmp_path, now=lambda: NOW)
+    worker.store.create_task(TASK, NOW)
+    result = worker.tick()
+    assert result["status"] == "failed" and result["error"] == "provider"
     assert result["requests"] == 0 and result["completed"] == 0
     assert path.read_bytes() == raw
     assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
@@ -408,27 +433,36 @@ def test_failed_response_cache_write_preserves_guard_after_restart(
     assert post.call_count == 1
 
 
-def test_guard_directory_sync_failure_blocks_http(tmp_path, post, monkeypatch):
+@pytest.mark.parametrize("target", ["guard", "ledger"])
+def test_directory_sync_failure_blocks_http(tmp_path, post, monkeypatch, target):
     import os
     import stat
 
+    ledger = tmp_path / request_ledger.LEDGER_FILENAME
     sync = os.fsync
+    failed = False
 
     def fail_directory(fd):
-        if stat.S_ISDIR(os.fstat(fd).st_mode):
-            raise OSError("sync failed")
+        nonlocal failed
+        if not failed and stat.S_ISDIR(os.fstat(fd).st_mode):
+            if target == "guard" or ledger.exists():
+                failed = True
+                raise OSError("sync failed")
         sync(fd)
 
     monkeypatch.setattr(os, "fsync", fail_directory)
     with DetailProvider(tmp_path, allow_live=True) as provider:
-        with pytest.raises(StopQuery, match="provider"):
+        with pytest.raises(StopQuery, match="provider") as stop:
             provider.fetch(TASK, DAY, "Ct", NOW)
+    assert failed and stop.value.requests == 0
     post.assert_not_called()
-    assert not (tmp_path / request_ledger.LEDGER_FILENAME).exists()
-    assert (
-        json.loads((tmp_path / STATE).read_text())["request_blocked"]
-        == "detail_in_flight"
-    )
+    state = json.loads((tmp_path / STATE).read_text())
+    if target == "guard":
+        assert not ledger.exists()
+        assert state["request_blocked"] == "detail_in_flight"
+    else:
+        assert json.loads(ledger.read_text())["used"] == 1
+        assert "request_blocked" not in state
 
 
 def test_detail_price_is_exact_under_low_precision(tmp_path, post):
@@ -437,6 +471,17 @@ def test_detail_price_is_exact_under_low_precision(tmp_path, post):
     post.return_value = response([{"prices": [{"price": "NT$4,012.13"}]}])
     with localcontext(prec=2), DetailProvider(tmp_path, allow_live=True) as provider:
         assert provider.fetch(TASK, DAY, "Ct", NOW)["price_minor"] == 401213
+
+
+def test_partial_result_survives_broken_output(tmp_path, post, monkeypatch):
+    post.return_value = response([{}, {"prices": [{"price": 20}]}])
+    output = Mock(side_effect=BrokenPipeError)
+    monkeypatch.setattr(scraper, "print", output, raising=False)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+    output.assert_called_once()
+    assert row["price_minor"] == 2000 and not row["complete"]
+    assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
 
 
 @pytest.mark.parametrize("remaining,expected", [(4, 2), (80, 30)])
@@ -674,3 +719,30 @@ def test_body_read_crossing_deadline_discards_price_and_preserves_throttle(
     assert cache["last_response_at"] > 0
     assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
     assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+
+@pytest.mark.parametrize("reason", ["rate_limited", "budget"])
+def test_worker_preserves_late_stop_reason(tmp_path, post, monkeypatch, reason):
+    from backend.store import migrate
+    from backend.worker import Worker
+
+    migrate(tmp_path / "monitor.sqlite3")
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    worker = Worker(tmp_path, now=lambda: NOW, timeout=10)
+    worker.store.create_task(TASK, NOW)
+    clock = Mock(return_value=100.0)
+    monkeypatch.setattr(time, "monotonic", clock)
+
+    def late_stop(*args, **kwargs):
+        clock.return_value = 111.0
+        if reason == "budget":
+            raise request_ledger.BudgetExhausted(800, 800)
+        return response(status=429)
+
+    if reason == "budget":
+        monkeypatch.setattr(request_ledger, "record_attempt", late_stop)
+    else:
+        post.side_effect = late_stop
+    result = worker.tick()
+    assert result["status"] == "failed" and result["error"] == reason
+    assert result["requests"] == post.call_count == int(reason == "rate_limited")
