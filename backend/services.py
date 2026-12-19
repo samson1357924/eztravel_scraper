@@ -30,6 +30,16 @@ from .store import RUN_ORDER, Conflict, NotFound, Store, recent_results
 __all__ = ["ChannelTestCooldown", "Conflict", "MonitorService", "NotFound"]
 
 
+def _same_offer_search(current, original):
+    return (
+        current.origin == original.origin
+        and current.destination == original.destination
+        and current.direct_only == original.direct_only
+        and current.mode == original.mode
+        and set(current.sources) == set(original.sources)
+    )
+
+
 def _request_status(data_dir: Path, now: datetime):
     try:
         used = request_ledger.read_used(data_dir / request_ledger.LEDGER_FILENAME)
@@ -294,13 +304,7 @@ class MonitorService(Store):
         if run["task_id"] != task_id:
             raise NotFound("unknown run")
         original = TaskSpec.model_validate(run["snapshot"])
-        if (
-            current.origin != original.origin
-            or current.destination != original.destination
-            or current.direct_only != original.direct_only
-            or current.mode != original.mode
-            or set(current.sources) != set(original.sources)
-        ):
+        if not _same_offer_search(current, original):
             raise NotFound("different search")
         result = comparison(self, task_id, run_id, departure_date)
         self.get_task(task_id, version=task["version"])
@@ -335,6 +339,20 @@ class MonitorService(Store):
             limit=limit,
             offset=offset,
         )
+        current = TaskSpec.model_validate(spec)
+        run_ids = {row["run_id"] for row in rows}
+        compatible = {}
+        if run_ids:
+            with self.engine.connect() as conn:
+                snapshots = conn.execute(select(runs.c.id, runs.c.snapshot.cast(LargeBinary)).where(runs.c.id.in_(run_ids)))
+                for run_id, snapshot in snapshots:
+                    try:
+                        original = TaskSpec.model_validate_json(snapshot)
+                        compatible[run_id] = _same_offer_search(current, original)
+                    except (ValueError, TypeError, RecursionError):
+                        compatible[run_id] = False
+        for row in rows:
+            row["offer_comparison_available"] = compatible.get(row["run_id"], False)
         if version is not None:
             self.get_task(task_id, version=version)
         return rows

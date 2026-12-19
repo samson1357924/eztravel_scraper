@@ -533,6 +533,10 @@ def _telegram_comparison(store, event, current, text):
     return enriched, group["coverage"]
 
 
+class ComparisonExpired(ConfigUnavailable):
+    """Optional comparison expired before any provider I/O."""
+
+
 _RETRIES = (timedelta(minutes=1), timedelta(minutes=5))
 
 
@@ -625,9 +629,9 @@ def deliver_due(
                 return False
             try:
                 # A companion can expire between rendering and Telegram I/O.
-                # Rebuild without it on the next tick instead of sending stale data.
+                # The caller can retry without optional data before provider I/O.
                 if any(not spec.alert_fresh(item, current) for item in companions):
-                    raise ConfigUnavailable("comparison expired")
+                    raise ComparisonExpired("comparison expired")
                 return not spec.best_fare or best_fare.coverage_fresh(
                     store, payload["task_id"], event["run_id"], spec, current
                 )
@@ -641,19 +645,21 @@ def deliver_due(
         try:
             if not fresh():
                 raise AlertExpired
+            original_text = text
             if row["channel"] == "telegram" and spec.mode == "detail":
                 try:
                     text, companions = _telegram_comparison(store, event, current, text)
-                except (OSError, sqlite3.OperationalError, OperationalError) as exc:
-                    raise ConfigUnavailable("comparison unavailable") from exc
+                except (OSError, sqlite3.OperationalError, OperationalError):
+                    text, companions = original_text, []
             args = (row["channel"], text)
             if isinstance(sender, Channels):
-                sent = (
-                    sender.send_bound(
-                        *args, revision=row["channel_revision"], fresh=fresh
-                    )
-                    is True
-                )
+                try:
+                    sent = sender.send_bound(*args, revision=row["channel_revision"], fresh=fresh) is True
+                except ComparisonExpired:
+                    companions = []
+                    sent = sender.send_bound(
+                        row["channel"], original_text, revision=row["channel_revision"], fresh=fresh
+                    ) is True
             else:
                 sent = sender(*args) is True
         except ConfigUnavailable:

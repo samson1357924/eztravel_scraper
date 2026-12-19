@@ -49,21 +49,24 @@ function CompareRuns({task,day,data,revision}: {task:Task, day:string, data:Pric
   const [selected,setSelected] = useState("")
   const runs = new Map<string,Price>()
   for (const row of data) if (!runs.has(row.run_id)) runs.set(row.run_id,row)
-  const run = runs.has(selected) ? selected : data[0].run_id
+  const available = [...runs].filter(([,row]) => row.offer_comparison_available !== false)
+  const run = available.some(([id]) => id === selected) ? selected : available[0]?.[0] ?? ""
   const result = useQuery({
     queryKey:["offers",task.id,task.version,run,day,revision],
+    enabled: !!run,
     queryFn:() => api.offers(task.id,run,day,task.version),
   })
   const comparison = result.data
   return <section className="mt-4">
     <div className="row flex-wrap gap-2">
       <h3>同輪方案比較</h3>
-      <select aria-label="比較輪次" value={run} onChange={event => setSelected(event.target.value)}>
-        {[...runs].map(([id,row]) => <option key={id} value={id}>{stamp(row.observed_at,true)} · {id.slice(0,8)}</option>)}
-      </select>
+      {!!available.length && <select aria-label="比較輪次" value={run} onChange={event => setSelected(event.target.value)}>
+        {available.map(([id,row]) => <option key={id} value={id}>{stamp(row.observed_at,true)} · {id.slice(0,8)}</option>)}
+      </select>}
     </div>
+    {!available.length && <p className="warning">歷史輪次的來源或直飛設定與目前任務不同，請等待新的查價結果。</p>}
     <p className="muted my-2">本頁所選輪次 · {task.spec.direct_only && "僅直飛 · "}合併任務所有來源，最多三筆歷史報價。票價與條件請至訂票頁核對。</p>
-    <Feedback error={result.error} pending={result.isPending}/>
+    {!!run && <Feedback error={result.error} pending={result.isPending}/>}
     {result.error && <button onClick={() => void result.refetch()}>重新載入方案</button>}
     {!result.error && comparison && <OfferCards comparison={comparison}/>}
   </section>

@@ -747,6 +747,7 @@ export interface components {
         Price: {
             /** Comparison Eligible */
             comparison_eligible: boolean;
+            offer_comparison_available?: boolean;
             /** Complete */
             complete: boolean;
             /**

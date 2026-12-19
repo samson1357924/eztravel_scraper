@@ -292,7 +292,9 @@ def test_source_edit_filters_history_before_pagination(client):
     client.put(
         path, json={"spec": spec | {"sources": ["Ct"]}, "version": 1}
     ).raise_for_status()
-    assert client.get(prices).json()[0]["source"] == "Ct"
+    old = client.get(prices).json()[0]
+    assert old["source"] == "Ct"
+    assert old["offer_comparison_available"] is False
     assert client.get(prices + "&offset=1").json() == []
     assert client.get(prices + "&source=EzTravel").json() == []
 

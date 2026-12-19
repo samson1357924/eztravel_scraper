@@ -108,3 +108,31 @@ def test_sold_out_companion_must_still_be_fresh(tmp_path):
     deliver_due(store, NOW + MINUTE, lambda _, text: sent.append(text) or True)
     first, retry = sent
     assert "同輪最低方案" in first and "資料不完整" in retry
+
+
+def test_expired_comparison_falls_back_before_sending(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from backend.channels import Channels
+    import backend.channels as channels
+
+    store = collect(tmp_path, best=False, offset=9, sold=True)
+    sent = []
+    from backend.schema import deliveries
+    from sqlalchemy import update
+    with store.write() as conn:
+        conn.execute(update(deliveries).values(channel_revision="bound"))
+    sender = Channels.__new__(Channels)
+    monkeypatch.setattr(sender, "_recipient", lambda *_: {"binding": "bound", "values": {}})
+    monkeypatch.setattr(channels, "_bound", lambda _: True)
+
+    def provider(_config, text, *, subject, send_gate):
+        if send_gate():
+            sent.append(text)
+            return SimpleNamespace(telegram="sent")
+        return SimpleNamespace(telegram="failed")
+
+    monkeypatch.setattr(channels, "send_notification", provider)
+    times = iter([NOW + timedelta(seconds=59), NOW + MINUTE, NOW + MINUTE, NOW + MINUTE])
+    result = deliver_due(store, NOW, sender, clock=lambda: next(times))
+    assert result[0]["status"] == "sent"
+    assert len(sent) == 1 and "同輪最低方案" not in sent[0]
