@@ -92,7 +92,7 @@ export function dayInfo(rows: CalendarRow[], sources: number) {
 export function booking(origin: string, destination: string, date: string, directOnly = false) {
   const formatted = date.split("-").reverse().join("%2F")
   return "https://flight.eztravel.com.tw/tickets-oneway-" + origin.toLowerCase() + "-" +
-    destination.toLowerCase() + "/?outbounddate=" + formatted + (directOnly ? "&direct=true&adults=1&cabintype=any" : "")
+    destination.toLowerCase() + "/?outbounddate=" + formatted + (directOnly ? "&direct=true&adults=1&cabintype=any" : "&direct=false&adults=1&cabintype=any")
 }
 
 export function currentComparison(row: CalendarRow, interval: number, today: string | null, now = Date.now()) {

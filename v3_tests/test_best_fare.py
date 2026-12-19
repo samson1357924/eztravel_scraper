@@ -166,12 +166,13 @@ def test_recovery_rejects_expired_companion_without_consuming_retry(series):
     assert delivery['status'] == 'failed'
 
 
-def test_damaged_history_blocks_alert_until_repaired(series, caplog):
+@pytest.mark.parametrize("damaged", ["{}", "{", bytes([255])])
+def test_damaged_history_blocks_alert_until_repaired(series, caplog, damaged):
     store, key, run = series
     (first,) = run(0, 400, 500)
     with store.write() as conn:
         original = conn.exec_driver_sql('SELECT snapshot FROM runs WHERE id = ?', (first['run_id'],)).scalar()
-        conn.exec_driver_sql("UPDATE runs SET snapshot = '{}' WHERE id = ?", (first['run_id'],))
+        conn.exec_driver_sql("UPDATE runs SET snapshot = CAST(? AS TEXT) WHERE id = ?", (damaged, first['run_id']))
     with pytest.raises(ValueError):
         run(1, 300, 500)
     assert first['run_id'] in caplog.text

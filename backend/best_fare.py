@@ -5,7 +5,7 @@ import logging
 from itertools import groupby
 from operator import itemgetter
 
-from sqlalchemy import select
+from sqlalchemy import LargeBinary, select
 
 from .contracts import TaskSpec
 from .history import RUN_SEQUENCE, stable_observation
@@ -17,7 +17,7 @@ def samples(store, task_id, spec):
     """Yield the winning observations in collection order, excluding reused quotes."""
     p, r = prices.c, runs.c
     query = (
-        select(prices, r.snapshot, r.finished_at, r.status.label("run_status"))
+        select(prices, r.snapshot.cast(LargeBinary).label("raw_snapshot"), r.finished_at, r.status.label("run_status"))
         .join(runs, p.run_id == r.id)
         .where(
             p.task_id == task_id,
@@ -54,7 +54,7 @@ def samples(store, task_id, spec):
                 continue
             # Later TTL changes must not alter which historical runs qualified.
             try:
-                original = TaskSpec.model_validate(head["snapshot"])
+                original = TaskSpec.model_validate_json(head["raw_snapshot"])
                 finished = datetime.fromisoformat(head["finished_at"])
             except (ValueError, TypeError, OverflowError, RecursionError):
                 logging.getLogger(__name__).warning("Unreadable fare history for run %s", head["run_id"])
