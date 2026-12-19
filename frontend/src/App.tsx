@@ -82,7 +82,7 @@ export function WorkerReport({data,now}: {data: Health, now: number}) {
     {data.cooldown_until && <p>冷卻至 {stamp(data.cooldown_until,true)}</p>}
     <strong>啟用中任務 · 各自最近一輪</strong>
     <p className="row">已完成 / 計畫<span>{data.latest_completed} / {data.latest_planned}</span></p>
-    <p className="row">估計明細快取命中<span>{data.latest_cache_hits_estimate} 筆</span></p>
+    <p className="row">估計淨節省請求數（扣除補查）<span>{data.latest_cache_hits_estimate} 筆</span></p>
     <p className="row">部分完成告警<span>{threshold == null ? "未知" : threshold ? "連續 " + threshold + " 輪" : "已關閉"}</span></p>
     <p className={threshold && streak >= threshold ? "row warning" : "row"}>最長連續部分完成<span>{streak === 100 && "至少 "}{streak} 輪</span></p>
     <strong>佇列 · 最久等待時間</strong>
