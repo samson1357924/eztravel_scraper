@@ -1,0 +1,133 @@
+"""Only synthetic, process-local placeholders. No provider requests."""
+from datetime import date
+import json
+from unittest.mock import Mock
+from uuid import uuid4
+
+import pytest
+
+import scraper
+from backend.detail import StopQuery
+from backend.fare_matching import FareMatching
+from backend.maintenance import legacy_price_minor
+from v3_tests.test_detail import response
+
+
+def offer(amount):
+    return dict(price=amount, remarkId=uuid4().hex, routeSearchToken=uuid4().hex)
+
+
+def route(number, *items):
+    return dict(
+        flightNo=number, departureTime="2030-10-12T14:00", arrivalTime="2030-10-12T16:00",
+        departureAirportCode="AAA", arrivalAirportCode="BBB", prices=list(items),
+        isDirectFlight=True,
+    )
+
+
+def collect(monkeypatch, match, source, *routes):
+    monkeypatch.setattr(scraper.requests, "post", Mock(return_value=response(list(routes))))
+    result = scraper.query_detail(
+        date(2030, 10, 12), source, origin="AAA", destination="BBB", direct_only=True,
+        matching=match, to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
+    )
+    assert result[0]
+    return dict(status="price", complete=True, offers=result.offers)
+
+
+def expanded(item, tag="無免費託運行李"):
+    return dict(item, routeSearchToken=uuid4().hex, engineType="Example",
+                farePenalties={"baggageTag": tag, "refundTag": "不可退票"})
+
+
+def test_selected_fares_same_segment_joined_by_identity_only(monkeypatch):
+    match = FareMatching()
+    first, other, skip, second = [offer(n) for n in [110, 160, 170, 120]]
+    rows = {
+        "Ct": collect(monkeypatch, match, "Ct", route("AB1", first, other), route("AB2", skip)),
+        "EzTravel": collect(monkeypatch, match, "EzTravel", route("AB1", second)),
+    }
+    post = Mock(side_effect=[
+        [expanded(other, "成人20KG"), expanded(second), expanded(first)],
+        {"rebookTag": "TWD20起"}, None, None,
+    ])
+    match.enrich(rows, post)
+    assert post.call_count == 4
+    endpoint, data = post.call_args_list[0].args
+    assert endpoint == "prices" and data["outboundDate"] == "12/10/2030"
+    assert data["ctripToken"] == first["routeSearchToken"]
+    assert data["eztravelToken"] == second["routeSearchToken"]
+    assert "resourceType" not in data and data["isDirectFlight"]
+    for call, item, source in zip(post.call_args_list[1:], [first, second, other], ["Ct", "EzTravel", "Ct"]):
+        assert call.args == ("penalties", dict(remarkid=item["remarkId"], engineType="Example",
+                                               resourceType=source, scroll=True))
+    a, b, c = rows["Ct"]["offers"]
+    assert a["change_fee_minor"] == 2000 and b["baggage_kg"] == 20 and "refundable" not in c
+    ez = rows["EzTravel"]["offers"][0]
+    assert ez["refundable"] is False and "change_fee_minor" not in ez
+    assert all(name not in json.dumps(rows) for name in ("remarkId", "Token", "engineType"))
+    match.enrich(rows, post)
+    assert post.call_count == 4
+
+
+@pytest.mark.parametrize("case", ["list_duplicate", "duplicate", "missing", "changed",
+                                   "invalid", "wrong_currency", "tax_change", "identical_display"])
+def test_no_guessing(monkeypatch, case):
+    match = FareMatching()
+    first = offer(130)
+    prices = [first]
+    if case == "list_duplicate":
+        prices.append(dict(first, price=200))
+    if case == "identical_display":
+        prices.append(offer(130))
+    item = expanded(first)
+    data = [item]
+    if case == "duplicate":
+        data.append(item)
+    if case == "missing":
+        del item["remarkId"]
+    if case == "changed":
+        item["price"] = 155
+    if case == "invalid":
+        data = {"unknown": True}
+    if case == "tax_change":
+        item["priceWithTax"] = 150
+    if case == "wrong_currency":
+        item["currency"] = "USD"
+    rows = {"Ct": collect(monkeypatch, match, "Ct", route("AB3", *prices))}
+    post = Mock(return_value=data)
+    match.enrich(rows, post)
+    assert post.call_count <= 1
+    assert "refundable" not in rows["Ct"]["offers"][0]
+
+
+def test_stop_preserves_prices_conditions_for_all_selected(monkeypatch):
+    match = FareMatching()
+    a, b = offer(300), offer(500)
+    rows = {"Ct": collect(monkeypatch, match, "Ct", route("AB4", a, b))}
+    post = Mock(side_effect=[[expanded(a), expanded(b)], StopQuery("rate_limited", 1)])
+    with pytest.raises(StopQuery):
+        match.enrich(rows, post)
+    assert "eztravelToken" not in post.call_args_list[0].args[1]
+    assert all(row["refundable"] is False for row in rows["Ct"]["offers"])
+    match.enrich(rows, post)
+    assert post.call_count == 2
+
+
+def test_reused_route_handle_cannot_identify_flight(monkeypatch):
+    match = FareMatching()
+    a = offer(100)
+    rows = {"Ct": collect(monkeypatch, match, "Ct", route("AB1", a), route("AB2", a))}
+    post = Mock()
+    match.enrich(rows, post)
+    post.assert_not_called()
+
+
+def test_identical_penalties_request_only_sent_once(monkeypatch):
+    match = FareMatching()
+    a = offer(100)
+    b = dict(offer(130), remarkId=a["remarkId"])
+    rows = {"Ct": collect(monkeypatch, match, "Ct", route("AB1", a), route("AB2", b))}
+    post = Mock(side_effect=[[expanded(a)], None, [expanded(b)]])
+    match.enrich(rows, post)
+    assert [call.args[0] for call in post.call_args_list] == ["prices", "penalties", "prices"]

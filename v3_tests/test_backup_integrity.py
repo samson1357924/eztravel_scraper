@@ -200,8 +200,11 @@ def test_direct_tasks_block_downgrade_to_unfiltered_client(tmp_path):
     assert store.get_task(task["id"])["spec"]["direct_only"]
 
 
-@pytest.mark.parametrize("active_table", [None, "monitor_tasks", "runs"])
-def test_downgrade_strips_defaults_and_protects_best_fare(tmp_path, active_table):
+@pytest.mark.parametrize("active_table, option", [
+    (None, None), ("monitor_tasks", "best_fare"), ("runs", "best_fare"),
+    ("monitor_tasks", "enrich_conditions"), ("runs", "enrich_conditions"),
+])
+def test_downgrade_strips_defaults_and_protects_options(tmp_path, active_table, option):
     from datetime import UTC, datetime
     import json
 
@@ -231,9 +234,9 @@ def test_downgrade_strips_defaults_and_protects_best_fare(tmp_path, active_table
         with store.write() as conn:
             conn.exec_driver_sql(
                 f"UPDATE {active_table} SET {column}=?",
-                (spec.model_copy(update={"best_fare": True}).model_dump_json(),),
+                (spec.model_copy(update={option: True}).model_dump_json(),),
             )
-        with pytest.raises(RuntimeError, match="best_fare"), store.engine.begin() as conn:
+        with pytest.raises(RuntimeError, match=option), store.engine.begin() as conn:
             config.attributes["connection"] = conn
             command.downgrade(config, "0008")
         assert store.schema_ready()

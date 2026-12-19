@@ -244,3 +244,6 @@ button.icon { width: 2.5rem; padding: 0; }
 }
 .fare-cards li:first-child { background: var(--wash); }
 .fare-cards strong { font-size: 1.07rem; color: var(--accent); }
+.fare-conditions { margin-block: .5rem; overflow-wrap: anywhere; }
+.fare-conditions summary { padding-block: .625rem; font-weight: 600; }
+.fare-conditions > div { border-top: 1px solid var(--line); padding-block: .5rem; }

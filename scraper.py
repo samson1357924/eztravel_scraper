@@ -1545,7 +1545,7 @@ def _fare_offer(info, routing, source, price, to_minor):
 
 
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
-                 to_minor=None, get_timeout=None, deadline=None, direct_only=False):
+                 to_minor=None, get_timeout=None, deadline=None, direct_only=False, matching=None):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
 
     get_timeout 在送出前取得本次連線與讀取逾時秒數，若拋出例外則不送出請求。
@@ -1780,6 +1780,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             malformed_routings += 1
             continue
         saw_prices_list = True
+        if matching is not None and price_list and to_minor is not None:
+            segment = matching.route(payload['data'], routing)
         if price_list:
             had_routings = True
         for price_info in price_list:
@@ -1803,8 +1805,11 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                     min_price = price
                 # Stable ties follow supplier order. Retain at most three distinct
                 # public projections, never tokens or full upstream objects.
-                if to_minor is not None and (len(offers) < 3 or price < offers[-1]['price_minor']):
+                if to_minor is not None and (matching is not None or len(offers) < 3
+                                             or price < offers[-1]['price_minor']):
                     offer = _fare_offer(price_info, routing, resource_type, price, to_minor)
+                    if matching is not None:
+                        matching.capture(segment, offer, price_info)
                     if offer not in offers:
                         offers.append(offer)
                         offers.sort(key=lambda item: item['price_minor'])

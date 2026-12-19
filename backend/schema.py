@@ -46,6 +46,9 @@ class _FlightData(TypeDecorator):
                 return None
 
 
+_MAX_OFFER_BYTES = 32768
+
+
 class _OfferData(TypeDecorator):
     """Keep malformed optional comparisons from hiding the observation itself."""
 
@@ -55,12 +58,12 @@ class _OfferData(TypeDecorator):
     def process_bind_param(self, value, dialect):
         if value is not None:
             raw = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode()
-            if len(raw) > 8192:
+            if len(raw) > _MAX_OFFER_BYTES:
                 raise ValueError("oversized offer data")
             return raw
 
     def process_result_value(self, value, dialect):
-        if not isinstance(value, bytes) or len(value) > 8192:
+        if not isinstance(value, bytes) or len(value) > _MAX_OFFER_BYTES:
             return None
         try:
             rows = json.loads(value)

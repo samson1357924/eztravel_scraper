@@ -473,6 +473,44 @@ def format_alert(payload, *, direct_only=False):
     return "\n".join(lines)
 
 
+def _condition_lines(item):
+    passengers = {"adult": "成人", "child": "兒童", "infant": "嬰兒"}
+    if item.get("penalties") and not item.get("baggage"):
+        yield "行李明細未知"
+    for bag in item.get("baggage", ()):
+        parts = [f"航段 {bag['segment']}", passengers[bag["passenger"]]]
+        if "sequence" in bag:
+            parts.append(f"序號 {bag['sequence']}")
+        for key, label in (("check_in", "託運"), ("carry_on", "手提"), ("personal", "個人物品")):
+            parts.append(f"{label} {bag.get(key, '未知')}")
+        if "combined_kg" in bag:
+            parts.append(f"手提與個人物品合計上限 {bag['combined_kg']} kg")
+        yield " · ".join(parts)
+
+    actions = {"change": "改票", "refund": "退票"}
+    if item.get("baggage") and not item.get("penalties"):
+        yield "退改明細未知"
+    for rule in item.get("penalties", ()):
+        usage = rule.get("usage", "使用狀態未知")
+        fee = rule.get("fee", "費用未知")
+        if rule["kind"] == "service":
+            action = actions.get(rule.get("service_for"), "用途未知 · ")
+            yield f"{usage} · {action}服務費 {rule.get('fee', '未知')}"
+            continue
+        passenger = passengers.get(rule.get("passenger"), "旅客未知")
+        period = rule.get("period", "時段未知")
+        action = actions[rule["kind"]]
+        if rule.get("allowed") is False:
+            status = rule.get("restriction") or f"不可{action}"
+            if "fee" in rule:
+                status += f" · {fee}"
+        elif rule.get("allowed") is True:
+            status = f"{action} {fee}" if "fee" in rule else f"可{action} · 費用未知"
+        else:
+            status = f"{action}許可未知 · {fee}"
+        yield f"{usage} · {passenger} · {period} · {status}"
+
+
 def _offer_line(rank, item):
     flight = item.get("flight") or {}
     number = flight.get("flight_number", "")
@@ -493,12 +531,16 @@ def _offer_line(rank, item):
 
     tax = {True: "含稅", False: "未稅"}.get(item.get("tax_included"), "稅費未知")
     supplier = "海外供應商" if item.get("overseas") else "供應商未知"
-    baggage = {True: "含託運", False: "無免費託運"}.get(item.get("checked_baggage"), "託運未知")
+    baggage = {True: "含託運，重量未知", False: "無免費託運"}.get(item.get("checked_baggage"), "託運未知")
     if item.get("baggage_kg"):
         baggage = f"託運 {item['baggage_kg']} kg"
     refund = {True: "可退票", False: "不可退票"}.get(item.get("refundable"), "退票未知")
+    if item.get("refund_tag"):
+        refund += f" · 退票費 {item['refund_tag']}"
     fee = item.get("change_fee_minor")
     change = f"改票 {_money(fee)} 起" if fee else "改票費未知"
+    if tag := item.get("change_tag"):
+        change = tag if tag == "不可改票" else f"改票費 {tag}"
     minutes = item.get("ticketing_minutes")
     issue = "出票時間未知"
     if minutes:
@@ -510,6 +552,11 @@ def _offer_line(rank, item):
         f"{number} {stamp('departure')} → {stamp('arrival')}\n"
         f"{baggage} · {refund} · {change} · {issue}\n查價 {observed}"
     )
+
+
+def _fits_telegram(text):
+    # notification_util truncates at 4000 characters, before Telegram's own limit.
+    return len(text) <= 4000 and len(text.encode("utf-16-le")) <= 4096 * 2
 
 
 def _telegram_comparison(store, event, current, text):
@@ -528,8 +575,15 @@ def _telegram_comparison(store, event, current, text):
     title = "同輪最低方案" if group["complete"] else "同輪方案（資料不完整）"
     lines = [_offer_line(i, item) for i, item in enumerate(rows, 1)]
     body, link = text.rsplit("\n", 1)
-    enriched = "\n".join([body, title, *lines, link])
-    if len(enriched.encode("utf-16-le")) > 4096 * 2:
+    detailed = [
+        "\n".join([summary, *_condition_lines(item)])
+        for summary, item in zip(lines, rows)
+    ]
+    enriched = "\n".join([body, title, *detailed, link])
+    if not _fits_telegram(enriched):
+        notice = "行李與退改明細過長，請至 WebUI 查看。"
+        enriched = "\n".join([body, title, *lines, notice, link])
+    if not _fits_telegram(enriched):
         return text, []
     return enriched, group["coverage"]
 

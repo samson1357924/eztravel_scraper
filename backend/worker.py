@@ -22,6 +22,7 @@ from .providers import CalendarProvider, Provider
 from .store import Conflict, NotFound, Store
 
 
+_STOP_REASONS = ("rate_limited", "config", "provider", "budget", "timeout")
 _SCHEMA_ERROR = "schema not ready, run migrate first"
 STORAGE_ERRORS = (OSError, sqlite3.OperationalError, OperationalError)
 DATA_ERRORS = (
@@ -149,6 +150,27 @@ class Worker:
                 return pairs[cursor:] + pairs[:cursor]
         return pairs
 
+    def _enrich_day(self, run_id, day, matching, rows, post):
+        # A missing price projection could change which offers make the top three.
+        if not all(
+            row["complete"] and (
+                row["status"] == "sold_out"
+                or (row["status"] == "price" and row.get("offers"))
+            )
+            for row in rows.values()
+        ):
+            matching.clear()
+            return
+        try:
+            matching.enrich(rows, post)
+        except (ValueError, TypeError, LookupError, OverflowError):
+            _log("conditions_invalid", run_id=run_id)
+        finally:
+            # Even a stop during penalties must retain trusted prices data.
+            for source, row in rows.items():
+                if row.get("offers"):
+                    self.store.enrich_offers(run_id, day, source, row["offers"])
+
     def run_one(self, run):
         from .detail import StopQuery
 
@@ -156,6 +178,22 @@ class Worker:
         completed = requests = good = errors = prices = 0
         error = None
         deadline = time.monotonic() + self.timeout
+        pending = {}
+
+        def post(endpoint, data):
+            nonlocal requests
+            self._heartbeat("collecting")
+            if self.stop.is_set() or self.store.get_run(run_id)["cancel_requested"]:
+                raise InterruptedError()
+            if time.monotonic() >= deadline:
+                raise StopQuery("timeout")
+            before = provider.extra_requests
+            try:
+                return provider.post(endpoint, data)
+            finally:
+                requests += provider.extra_requests - before
+                self.store.progress(run_id, completed=completed, requests=requests)
+
         try:
             spec = TaskSpec.model_validate(run["snapshot"])
             start, end = spec.run_dates(
@@ -189,7 +227,17 @@ class Worker:
                     if time.monotonic() >= deadline:
                         error = "timeout"
                         raise TimeoutError()
-                    value = provider.fetch(spec, day, source, self.now())
+                    if spec.enrich_conditions:
+                        from .fare_matching import FareMatching
+
+                        # Rotation may split one date across the start and end.
+                        if day not in pending:
+                            pending[day] = (FareMatching(), {})
+                        matching, rows = pending[day]
+                        value = provider.fetch(spec, day, source, self.now(), matching=matching)
+                        rows[source] = value
+                    else:
+                        value = provider.fetch(spec, day, source, self.now())
                     requests += value.pop("requests")
                     self.store.record_price(
                         run_id, day, source, value.pop("observed_at"), **value
@@ -204,14 +252,21 @@ class Worker:
                     else:
                         errors += 1
                     self.store.progress(run_id, completed=completed, requests=requests)
+                    if spec.enrich_conditions and len(rows) == len(spec.sources):
+                        del pending[day]
+                        try:
+                            self._enrich_day(run_id, day, matching, rows, post)
+                        except StopQuery as exc:
+                            # The callback counted this attempt. A supplementary
+                            # stop cannot invalidate a complete base comparison.
+                            reason = exc.reason if exc.reason in _STOP_REASONS else "provider"
+                            _log("conditions_stopped", run_id=run_id, error=reason)
+                            if completed < run["planned"]:
+                                raise StopQuery(reason) from None
+                            break
         except StopQuery as exc:
             requests += exc.requests
-            error = (
-                exc.reason
-                if exc.reason
-                in ("rate_limited", "config", "provider", "budget", "timeout")
-                else "provider"
-            )
+            error = exc.reason if exc.reason in _STOP_REASONS else "provider"
             errors += 1
         except TimeoutError:
             error = "timeout"
@@ -219,6 +274,9 @@ class Worker:
         except Exception:
             error = "internal"
             errors += 1
+        finally:
+            for matching, _ in pending.values():
+                matching.clear()
         if self.stop.is_set() or self.store.get_run(run_id)["cancel_requested"]:
             return self.store.finish(
                 run_id, "cancelled", self.now(), completed=completed, requests=requests

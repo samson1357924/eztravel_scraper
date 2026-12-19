@@ -1,0 +1,127 @@
+"""Supplementary lookups use the same live guards, pacing and durable budget."""
+
+import json
+from unittest.mock import Mock
+
+import pytest
+import requests
+
+from backend import detail
+from backend.detail import DetailProvider, StopQuery
+import request_ledger
+from v3_tests.test_detail import DAY, NOW, STATE, TASK, response
+
+
+def reply(content=b'{"head":{"code":0},"data":[{}]}', status=200):
+    return Mock(
+        status_code=status, headers={"Retry-After": "50"},
+        iter_content=Mock(return_value=[content]),
+    )
+
+
+@pytest.fixture
+def active(tmp_path, monkeypatch):
+    post = Mock(return_value=response())
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(detail.time, "sleep", Mock())
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.fetch(TASK, DAY, "Ct", NOW)
+        post.reset_mock()
+        yield provider, post
+
+
+def test_pacing_headers_budget_and_ephemeral_data(active, tmp_path, capsys):
+    provider, post = active
+    post.side_effect = [reply(), reply(b'{"head":{"code":0},"data":null}')]
+    assert provider.post("prices", {"dummy": "private-marker"}) == [{}]
+    assert provider.post("penalties", {}) is None
+    assert detail.time.sleep.call_count == 2
+    assert provider.extra_requests == 2
+    assert json.loads((tmp_path / request_ledger.LEDGER_FILENAME).read_text())["used"] == 3
+    ids = set()
+    for call, endpoint in zip(post.call_args_list, ("prices", "penalties")):
+        assert call.args == ("https://flight.eztravel.com.tw/apiv2/flight/" + endpoint,)
+        args = call.kwargs
+        assert args["stream"] and not args["allow_redirects"]
+        assert 0 < args["timeout"] <= detail.scraper.API_TIMEOUT
+        head, headers = args["json"]["head"], args["headers"]
+        assert head["appid"] == headers["appid"] == "10101"
+        assert head["clientID"] == headers["clientid"]
+        assert head["transactionID"] == headers["transactionid"]
+        ids.add(head["transactionID"])
+    assert len(ids) == 2
+    for path in tmp_path.iterdir():
+        assert b"private-marker" not in path.read_bytes()
+    assert "private-marker" not in str(capsys.readouterr())
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 503])
+def test_stop_before_body_and_survives_restart(active, tmp_path, status):
+    provider, post = active
+    res = reply(status=status)
+    post.return_value = res
+    with pytest.raises(StopQuery, match="rate_limited") as exc:
+        provider.post("prices", {})
+    assert exc.value.requests == provider.extra_requests == 1
+    res.iter_content.assert_not_called()
+    res.close.assert_called_once()
+    with pytest.raises(StopQuery, match="rate_limited"):
+        provider.post("penalties", {})
+    with pytest.raises(StopQuery, match="rate_limited"):
+        detail._check_cooldown(json.loads((tmp_path / STATE).read_text()))
+    assert post.call_count == 1
+
+
+def test_failed_requests_and_size_cap_are_optional(active, monkeypatch):
+    provider, post = active
+    monkeypatch.setattr(detail, "MAX_CONDITION_BYTES", 40)
+    redirected = reply(status=302)
+    post.side_effect = [
+        reply(b'{"head":{"code":0},"data":[{}]}' + b' ' * 50),
+        requests.Timeout("sensitive"), reply(b'invalid'), redirected,
+        reply(b'{"head":{"code":false},"data":[{}]}'), reply(),
+    ]
+    for _ in range(5):
+        assert provider.post("prices", {}) is None
+    assert provider.post("penalties", {}) == [{}]
+    redirected.iter_content.assert_not_called()
+    assert provider.extra_requests == 6
+
+
+def test_budget_preflight_and_endpoint_scope(active, monkeypatch):
+    provider, post = active
+    with pytest.raises(StopQuery, match="config"):
+        provider.post("https://other.invalid", {})
+    monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", 1)
+    with pytest.raises(StopQuery, match="budget"):
+        provider.post("prices", {})
+    assert provider.extra_requests == 0
+    post.assert_not_called()
+
+
+def test_deadline_after_response(active):
+    provider, post = active
+    def late(*args, **kwargs):
+        provider.deadline = 0
+        return reply()
+    post.side_effect = late
+    with pytest.raises(StopQuery, match="timeout"):
+        provider.post("prices", {})
+    assert provider.extra_requests == 1
+    assert "request_blocked" not in json.loads(provider._state.read_text())
+
+
+def test_post_requires_lock_and_live_context(tmp_path):
+    provider = DetailProvider(tmp_path)
+    with pytest.raises(StopQuery, match="provider"):
+        provider.post("prices", {})
+    with provider, pytest.raises(StopQuery, match="config"):
+        provider.post("prices", {})
+
+
+def test_invalid_decimal_does_not_strand_guard(active):
+    provider, post = active
+    post.side_effect = [reply(b'{"data":1e99999999999999999999999}'), reply()]
+    assert provider.post("prices", {}) is None
+    assert "request_blocked" not in json.loads(provider._state.read_text())
+    assert provider.post("prices", {}) == [{}]

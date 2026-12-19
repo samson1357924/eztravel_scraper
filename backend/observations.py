@@ -325,6 +325,44 @@ class Observations(Database):
                 )
             return row
 
+    def enrich_offers(self, run_id, day, source, offers):
+        """Only add conditions to an existing, still-active ranked observation."""
+        allowed = {
+            "checked_baggage", "baggage_kg", "refundable", "change_fee_minor",
+            "change_currency", "baggage", "penalties", "refund_tag", "change_tag",
+        }
+        with self.write() as conn:
+            run = _get(conn, runs, run_id)
+            if run["status"] != "running" or not TaskSpec.model_validate(
+                run["snapshot"]
+            ).enrich_conditions:
+                raise Conflict("not an active conditions run")
+            row = conn.execute(
+                select(prices.c.id, prices.c.offers, prices.c.price_minor).where(
+                    prices.c.run_id == run_id,
+                    prices.c.departure_date == _day(day),
+                    prices.c.source == source,
+                    prices.c.mode == "detail",
+                    prices.c.status == "price",
+                    prices.c.complete.is_(True),
+                )
+            ).first()
+            if not row or not row.offers:
+                return
+            try:
+                updated = validate_offers(offers, source, row.price_minor)
+            except (TypeError, ValueError):
+                # Two distinct list offers might collapse after adding facts.
+                return
+            if len(updated) != len(row.offers) or updated == row.offers:
+                return
+            for old, new in zip(row.offers, updated):
+                if new.keys() - old.keys() - allowed or any(
+                    new.get(key) != value for key, value in old.items()
+                ):
+                    return
+            conn.execute(prices.update().where(prices.c.id == row.id).values(offers=updated))
+
     def list_prices(
         self,
         task_id,

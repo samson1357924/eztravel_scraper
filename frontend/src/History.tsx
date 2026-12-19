@@ -16,6 +16,43 @@ function Flight({flight}: {flight: Price["flight"]}) {
   </small>
 }
 
+type Offer = OfferComparison["offers"][number]
+type Rule = NonNullable<Offer["penalties"]>[number]
+const passenger = {adult:"成人", child:"兒童", infant:"嬰兒"}
+const action = {change:"改票", refund:"退票"}
+
+function penaltyText(rule: Rule) {
+  if (rule.kind === "service") {
+    const scope = rule.service_for ? action[rule.service_for] : "用途未知的"
+    return scope + "服務費 " + (rule.fee ?? "費用未知")
+  }
+  const label = action[rule.kind]
+  if (rule.allowed === false) {
+    return (rule.restriction ?? "不可" + label) + (rule.fee ? " · " + rule.fee : "")
+  }
+  if (rule.allowed == null) return label + "許可未知 · " + (rule.fee ?? "費用未知")
+  return rule.fee ? label + " " + rule.fee : "可" + label + " · 費用未知"
+}
+
+function FareConditions({offer}: {offer: Offer}) {
+  if (!offer.baggage?.length && !offer.penalties?.length) return null
+  return <details className="fare-conditions">
+    <summary>行李與退改明細</summary>
+    {!offer.baggage?.length && <p className="muted">行李明細未知</p>}
+    {offer.baggage?.map((bag,i) => <div key={i}>
+      <p className="muted">航段 {bag.segment} · {passenger[bag.passenger]}{bag.sequence != null && " · 序號 " + bag.sequence}</p>
+      <p>託運 {bag.check_in ?? "未知"} · 手提 {bag.carry_on ?? "未知"} · 個人物品 {bag.personal ?? "未知"}</p>
+      {bag.combined_kg != null && <p>手提與個人物品合計上限 {bag.combined_kg} kg</p>}
+    </div>)}
+    {!offer.penalties?.length && <p className="muted">退改明細未知</p>}
+    {offer.penalties?.map((rule,i) => <div key={i}>
+      <p className="muted">{rule.usage ?? "使用狀態未知"}{rule.kind !== "service" &&
+        <> · {rule.passenger ? passenger[rule.passenger] : "旅客未知"} · {rule.period ?? "時段未知"}</>}</p>
+      <p>{penaltyText(rule)}</p>
+    </div>)}
+  </details>
+}
+
 export function OfferCards({comparison}: {comparison: OfferComparison}) {
   const missing = comparison.sources.filter(source => !comparison.covered_sources.includes(source))
   return <>
@@ -28,15 +65,18 @@ export function OfferCards({comparison}: {comparison: OfferComparison}) {
           const baggage = offer.baggage_kg != null ? "託運 " + offer.baggage_kg + " kg"
             : offer.checked_baggage == null ? "託運未知" : offer.checked_baggage ? "含託運，重量未知" : "不含免費託運"
           const refund = offer.refundable == null ? "退票條件未知" : offer.refundable ? "可退票" : "不可退票"
-          const change = offer.change_fee_minor != null && offer.change_currency
+          const change = offer.change_tag === "不可改票" ? offer.change_tag
+            : offer.change_tag ? "改票費 " + offer.change_tag
+            : offer.change_fee_minor != null && offer.change_currency
             ? "改票費 " + offer.change_currency + " " + money(offer.change_fee_minor) + " 起" : "改票費未知"
           return <li key={index}>
             <strong>#{index+1} · TWD {money(offer.price_minor)}</strong>
             <p>{offer.source} · {offer.overseas ? "海外供應商" : "供應商未知"}</p>
             <p>{offer.tax_included == null ? "含稅狀態未知" : offer.tax_included ? "含稅" : "未含稅"}</p>
             <Flight flight={offer.flight}/>
-            <p className="mt-2">{baggage} · {refund}</p>
+            <p className="mt-2">{baggage} · {refund}{offer.refund_tag && " · 退票費 " + offer.refund_tag}</p>
             <p>{change}</p>
+            <FareConditions offer={offer}/>
             <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
             <small className="muted">查價 <time dateTime={offer.observed_at} title={offer.observed_at}>{stamp(offer.observed_at,true)}</time></small>
           </li>

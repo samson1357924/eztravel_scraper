@@ -841,9 +841,18 @@ test("direct-only task retains its filter in the editor and booking link", async
   await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
   await click("登入");
   await click("新增任務");
+  const enrich = page.getByRole("checkbox", { name: "補查購票條件" });
+  await expect(enrich).toHaveCount(0);
   await expect(page.getByLabel("僅限直飛")).toHaveCount(0);
   await page.getByLabel("查詢模式").selectOption("detail");
   await page.getByLabel("僅限直飛").check();
+  await page.getByLabel("天數").fill("1");
+  await expect(enrich).not.toBeChecked();
+  await expect(page.getByText(/每輪最多 2 筆請求，每日約 48 筆/)).toBeVisible();
+  await enrich.check();
+  await expect(page.getByText(/每輪每個出發日最多增加 6 筆請求/)).toBeVisible();
+  await expect(page.getByText(/每輪最多 8 筆請求，每日約 192 筆/)).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.getByLabel("任務名稱").fill("亞庇直飛測試");
   await page.getByLabel("出發地").fill("TPE");
   await page.getByLabel("目的地").fill("BKI");
@@ -855,9 +864,14 @@ test("direct-only task retains its filter in the editor and booking link", async
   await expect(page.getByLabel("僅限直飛")).toBeChecked();
   await expect(page.getByLabel("僅限直飛")).toBeDisabled();
   await expect(page.getByLabel("查詢模式")).toBeDisabled();
+  await expect(enrich).toBeChecked();
+  await enrich.uncheck();
   await page.getByLabel("任務名稱").fill("亞庇直飛測試更新");
   await click("儲存變更");
   await expect(page.locator("article .task-name")).toHaveText("亞庇直飛測試更新");
+  await page.reload();
+  await click("編輯任務");
+  await expect(enrich).not.toBeChecked();
 })
 
 test("preview and apply a one-way link with best fare alerts", async ({page, baseURL}) => {
@@ -950,7 +964,15 @@ test("compare three offers across complete, partial and legacy runs", async ({pa
     await expect(offers.first()).toContainText(label);
   for (const label of ["EzTravel","供應商未知","託運未知"])
     await expect(offers.nth(1)).toContainText(label);
+  await expect(offers.nth(1)).toContainText("改票費未知");
   await expect(offers.last()).toContainText("託運 20 kg");
+  await offers.last().getByText("行李與退改明細").click();
+  for (const label of ["航段 1 · 成人", "託運 20KG", "手提 1件", "個人物品 未知",
+    "手提與個人物品合計上限 7 kg", "起飛前24小時或之前", "改票 TWD1234/人",
+    "改票服務費 TWD500", "不可退票及退稅"])
+    await expect(offers.last().getByText(label)).toBeVisible();
+  await expect(offers.first()).not.toContainText("改票服務費");
+  expect(await offers.last().evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   await expect(page.getByRole("link", {name:"前往訂票"}).first()).toHaveAttribute("href", /direct=true/);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 

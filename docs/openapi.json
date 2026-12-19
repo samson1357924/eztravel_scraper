@@ -1,6 +1,94 @@
 {
   "components": {
     "schemas": {
+      "Baggage": {
+        "additionalProperties": false,
+        "properties": {
+          "carry_on": {
+            "anyOf": [
+              {
+                "pattern": "^(?:無|[1-9][0-9]?(?:件|KG)(?:每件[1-9][0-9]?KG)?)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Carry On"
+          },
+          "check_in": {
+            "anyOf": [
+              {
+                "pattern": "^(?:無|[1-9][0-9]?(?:件|KG)(?:每件[1-9][0-9]?KG)?)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Check In"
+          },
+          "combined_kg": {
+            "anyOf": [
+              {
+                "maximum": 99.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Combined Kg"
+          },
+          "passenger": {
+            "enum": [
+              "adult",
+              "child",
+              "infant"
+            ],
+            "title": "Passenger",
+            "type": "string"
+          },
+          "personal": {
+            "anyOf": [
+              {
+                "pattern": "^(?:無|[1-9][0-9]?(?:件|KG)(?:每件[1-9][0-9]?KG)?)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Personal"
+          },
+          "segment": {
+            "maximum": 99.0,
+            "minimum": 0.0,
+            "title": "Segment",
+            "type": "integer"
+          },
+          "sequence": {
+            "anyOf": [
+              {
+                "maximum": 99.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sequence"
+          }
+        },
+        "required": [
+          "segment",
+          "passenger"
+        ],
+        "title": "Baggage",
+        "type": "object"
+      },
       "CalendarRow": {
         "properties": {
           "complete": {
@@ -1158,6 +1246,119 @@
         "title": "OfferComparison",
         "type": "object"
       },
+      "Penalty": {
+        "additionalProperties": false,
+        "properties": {
+          "allowed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Allowed"
+          },
+          "fee": {
+            "anyOf": [
+              {
+                "pattern": "^(?:免費|(?:TWD|USD|JPY|HKD|EUR|CNY|GBP|SGD|AUD)[0-9]{1,9}(?:[.][0-9]{1,2})?起?)(?:/人)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fee"
+          },
+          "kind": {
+            "enum": [
+              "refund",
+              "change",
+              "service"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "passenger": {
+            "anyOf": [
+              {
+                "enum": [
+                  "adult",
+                  "child",
+                  "infant"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Passenger"
+          },
+          "period": {
+            "anyOf": [
+              {
+                "pattern": "^(?:航班|班機)?(?:起飛|出發)(?:前|後)(?:[0-9]{1,4}(?:小時|天|分鐘)(?:內|外|以上|或之前)?)?$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Period"
+          },
+          "restriction": {
+            "anyOf": [
+              {
+                "enum": [
+                  "不可退票及退稅",
+                  "不可改期",
+                  "不可退票"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Restriction"
+          },
+          "service_for": {
+            "anyOf": [
+              {
+                "enum": [
+                  "change",
+                  "refund"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Service For"
+          },
+          "usage": {
+            "anyOf": [
+              {
+                "pattern": "^(?:機票|客票|全程)?(?:完全未使用|全部未使用|部分使用|已使用|未使用)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Usage"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "Penalty",
+        "type": "object"
+      },
       "Price": {
         "properties": {
           "comparison_eligible": {
@@ -1309,6 +1510,21 @@
       "RankedOffer": {
         "additionalProperties": false,
         "properties": {
+          "baggage": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Baggage"
+                },
+                "maxItems": 8,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baggage"
+          },
           "baggage_code": {
             "anyOf": [
               {
@@ -1364,6 +1580,22 @@
             ],
             "title": "Change Fee Minor"
           },
+          "change_tag": {
+            "anyOf": [
+              {
+                "pattern": "^(?:免費|(?:TWD|USD|JPY|HKD|EUR|CNY|GBP|SGD|AUD)[0-9]{1,9}(?:[.][0-9]{1,2})?起?)$",
+                "type": "string"
+              },
+              {
+                "const": "不可改票",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Change Tag"
+          },
           "checked_baggage": {
             "anyOf": [
               {
@@ -1401,6 +1633,21 @@
             ],
             "title": "Overseas"
           },
+          "penalties": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Penalty"
+                },
+                "maxItems": 12,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Penalties"
+          },
           "price_minor": {
             "anyOf": [
               {
@@ -1414,6 +1661,18 @@
               }
             ],
             "title": "Price Minor"
+          },
+          "refund_tag": {
+            "anyOf": [
+              {
+                "pattern": "^(?:免費|(?:TWD|USD|JPY|HKD|EUR|CNY|GBP|SGD|AUD)[0-9]{1,9}(?:[.][0-9]{1,2})?起?)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refund Tag"
           },
           "refundable": {
             "anyOf": [
@@ -1799,6 +2058,11 @@
             ],
             "title": "End Date"
           },
+          "enrich_conditions": {
+            "default": false,
+            "title": "Enrich Conditions",
+            "type": "boolean"
+          },
           "history_low": {
             "default": false,
             "title": "History Low",
@@ -1977,6 +2241,7 @@
           "observe_until",
           "pair_with",
           "direct_only",
+          "enrich_conditions",
           "enabled",
           "mode",
           "start_date",
@@ -2052,6 +2317,11 @@
               }
             ],
             "title": "End Date"
+          },
+          "enrich_conditions": {
+            "default": false,
+            "title": "Enrich Conditions",
+            "type": "boolean"
           },
           "history_low": {
             "default": false,
