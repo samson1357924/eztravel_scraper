@@ -84,6 +84,8 @@ python -m backend.maintenance migrate monitor-data/monitor.sqlite3
 
 ## 升級與回滾
 
+使用 v1.0.0 請先閱讀[升級指南](docs/upgrade-from-v1.md)，核對資料庫 0005 至 0008 的遷移、通知與 API 相容性。
+
 **先停機，再備份。** 停止排程器、CLI、Web 和 Worker，備份私有資料目錄、設定、狀態及當日請求帳本。升級 V3 前先在副本[演練還原](docs/recovery.md)和[資料庫遷移](docs/maintenance.md)，同步更新 Web 與 Worker。請核對[收件設定變更](docs/alerts.md#收件設定變更)，舊版未綁定的排隊通知不會補送。
 
 舊版可能忽略 HTTP 401、`request_blocked` 或超過一小時的冷卻。停查標記仍在、冷卻未滿或狀態無法確認時，禁止降版查詢。回滾須保留最新帳本與限制，確認許可和狀態相容後才能恢復。不可刪檔重置額度。
