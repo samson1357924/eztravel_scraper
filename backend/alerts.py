@@ -464,7 +464,7 @@ def format_alert(payload, *, direct_only=False):
             else "尚未驗證，票價未保證可下單，請以訂購頁為準。",
             f"https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/"
             f"?outbounddate={day.strftime('%d%%2F%m%%2F%Y')}"
-            + ("&direct=true&adults=1&cabintype=any" if direct_only else ""),
+            + f"&direct={str(direct_only).lower()}&adults=1&cabintype=any",
         )
     )
     return "\n".join(lines)

@@ -596,6 +596,10 @@ class Observations(Database):
                 )
             except (ValueError, TypeError, KeyError, RecursionError):
                 raise Conflict("delivery cannot be recovered") from None
+            if fresh and spec.best_fare:
+                from .best_fare import coverage_fresh
+
+                fresh = coverage_fresh(self, event["run_id"], spec, now, conn=conn)
             if not fresh:
                 raise Conflict("alert expired")
             conn.execute(

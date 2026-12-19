@@ -1,6 +1,7 @@
 """One comparable fare per complete single-day detail run."""
 
 from datetime import datetime
+import logging
 from itertools import groupby
 from operator import itemgetter
 
@@ -52,8 +53,12 @@ def samples(store, task_id, spec):
             ):
                 continue
             # Later TTL changes must not alter which historical runs qualified.
-            original = TaskSpec.model_validate(head["snapshot"])
-            finished = datetime.fromisoformat(head["finished_at"])
+            try:
+                original = TaskSpec.model_validate(head["snapshot"])
+                finished = datetime.fromisoformat(head["finished_at"])
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                logging.getLogger(__name__).warning("Unreadable fare history for run %s", head["run_id"])
+                raise
             if not all(original.alert_fresh(row, finished) for row in batch):
                 continue
             candidates = [row for row in batch if row["status"] == "price"]
@@ -66,6 +71,10 @@ def evaluate(store, run, spec, now, channels):
     """Emit at most one first or strict new low across all selected sources."""
     if run["status"] != "succeeded":
         return []
+    with store.engine.connect() as conn:
+        first_sent = conn.scalar(select(notification_events.c.id).where(
+            notification_events.c.task_id == run["task_id"]
+        ).limit(1)) is not None
     low = None
     winner = None
     for row in samples(store, run["task_id"], spec):
@@ -77,7 +86,7 @@ def evaluate(store, run, spec, now, channels):
             low = row["price_minor"]
     if (
         winner is None
-        or (low is not None and winner["price_minor"] >= low)
+        or (first_sent and low is not None and winner["price_minor"] >= low)
         or not spec.alert_fresh(winner, now)
         or not spec.alert_fresh(dict(winner, observed_at=winner["oldest_at"]), now)
     ):
@@ -92,17 +101,17 @@ def evaluate(store, run, spec, now, channels):
     try:
         event = store.queue_event(
             winner["id"],
-            {"first" if low is None else "history_low"},
+            {"first" if not first_sent else "history_low"},
             channels,
             now,
-            baseline_minor=low,
+            baseline_minor=low if first_sent else None,
         )
     except UnreadableIntent:
         return []
     return [event]
 
 
-def coverage_fresh(store, run_id, spec, now):
+def coverage_fresh(store, run_id, spec, now, *, conn=None):
     """Retries must also expire when the oldest source quote expires."""
     p = prices.c
     query = (
@@ -114,7 +123,10 @@ def coverage_fresh(store, run_id, spec, now):
             stable_observation(),
         )
     )
-    with store.engine.connect() as conn:
+    if conn is None:
+        with store.engine.connect() as connection:
+            rows = connection.execute(query).mappings().all()
+    else:
         rows = conn.execute(query).mappings().all()
     return {r["source"] for r in rows} == set(spec.sources) and all(
         spec.alert_fresh(r, now) for r in rows
