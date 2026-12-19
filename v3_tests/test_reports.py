@@ -246,3 +246,34 @@ def test_daily_slots_survive_restore_to_new_directory(store, tmp_path):
     assert not send_reports(restored, channel, NOW + HOUR)
     assert send_reports(restored, channel, NOW + 24 * HOUR) == 1
     assert len(channel.messages) == 2
+
+
+@pytest.mark.parametrize("timeout", [False, True], ids=["rejected", "response-lost"])
+def test_telegram_report_retry_after_provider_failure(store, monkeypatch, timeout):
+    from types import SimpleNamespace
+
+    from backend.channels import Channels
+
+    create(store, observe=True, observe_until=NOW)
+    channels = Channels(store.path.parent)
+    channels.update(
+        "telegram",
+        True,
+        {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"},
+    )
+    attempts = []
+
+    def post(*args, **kwargs):
+        attempts.append(1)
+        if len(attempts) == 1 and timeout:
+            raise TimeoutError("response lost")
+        return SimpleNamespace(status_code=200, json=lambda: {"ok": len(attempts) > 1})
+
+    monkeypatch.setattr("notification_util._http_post", post)
+    assert send_reports(store, channels, NOW) == 0
+    assert send_reports(store, channels, NOW + timedelta(minutes=4)) == 0
+    assert len(attempts) == 1
+    # A timeout may mean the first delivery succeeded despite the lost reply.
+    assert send_reports(store, channels, NOW + timedelta(minutes=5)) == 1
+    assert send_reports(store, channels, NOW + HOUR) == 0
+    assert len(attempts) == 2
