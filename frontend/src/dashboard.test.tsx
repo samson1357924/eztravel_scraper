@@ -119,6 +119,7 @@ function makePrice(overrides: Partial<Price>): Price {
     price_minor: 100000,
     complete: true,
     run_status: "succeeded",
+    offer_comparison_available: true,
     comparison_eligible: true,
     ...overrides,
   }
