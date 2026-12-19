@@ -743,3 +743,94 @@ for (const switchTasks of [false, true]) {
     else await expect(save).toBeDisabled();
   });
 }
+
+for (const failure of [false, true]) {
+  test(`late 409 recovery cannot override a newer ${failure ? "failure" : "version"}`, async ({ page }) => {
+    await openManualEditor(page);
+    const task = "/api/v1" + new URL(page.url()).pathname;
+    const click = (name: string) => page.getByRole("button", { name, exact: true }).click();
+    const held = gate();
+    const started = gate();
+    let reads = 0;
+    await page.route(task, async route => {
+      if (route.request().method() === "PUT") return route.fulfill({status: 409});
+      const read = ++reads;
+      if (read === 3 && failure) return route.fulfill({status: 503});
+      const response = await route.fetch();
+      const data = await response.json();
+      if (read === 1) {
+        started.release();
+        await held.pending;
+      }
+      await route.fulfill({response, json: {...data, version: data.version + (read === 3 ? 2 : 1)}});
+    });
+    const name = page.getByLabel("任務名稱");
+    const save = page.getByRole("button", {name: "儲存變更", exact: true});
+    const remove = page.getByRole("button", {name: "刪除任務", exact: true});
+    try {
+      await name.fill("原草稿");
+      await save.click();
+      await started.pending;
+      await click("取消");
+      const poll = page.waitForResponse(task);
+      await page.clock.fastForward(16_000);
+      await poll;
+      await click("編輯任務");
+      await name.fill("新草稿");
+      await expect(save).toBeEnabled();
+      await page.clock.fastForward(16_000);
+      await expect(save).toBeDisabled();
+      await expect(remove).toBeDisabled();
+      const late = page.waitForResponse(task);
+      held.release();
+      await (await late).finished();
+    } finally {
+      held.release();
+    }
+    await page.clock.fastForward(500);
+    await expect(name).toHaveValue("新草稿");
+    await expect(save).toBeDisabled();
+    await expect(remove).toBeDisabled();
+  });
+}
+
+test("a delayed delete cannot navigate away from another draft", async ({page}) => {
+  await openManualEditor(page);
+  const click = (name: string) => page.getByRole("button", { name, exact: true }).click();
+  const task = "/api/v1" + new URL(page.url()).pathname;
+  const held = gate();
+  await page.route(url => url.pathname === task, async route => {
+    if (route.request().method() === "DELETE") await held.pending;
+    await route.continue();
+  });
+  const started = page.waitForRequest(request => request.method() === "DELETE");
+  try {
+    await click("刪除任務");
+    await click("確認刪除");
+    await started;
+    await click("返回");
+    await click("取消");
+    await createManualTask(page);
+    await click("編輯任務");
+    await page.getByLabel("任務名稱").fill("保留新任務");
+    const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === "/api/v1/tasks");
+    held.release();
+    await refreshed;
+    await expect(page.getByLabel("任務名稱")).toHaveValue("保留新任務");
+  } finally {
+    held.release();
+  }
+});
+
+test("toggle confirmation stays blocked during a failed poll", async ({page}) => {
+  await openManualEditor(page);
+  await page.getByRole("button", {name: "取消", exact: true}).click();
+  await page.getByRole("button", {name: "啟用", exact: true}).click();
+  const confirm = page.getByRole("button", {name: "確認啟用"});
+  const task = "/api/v1" + new URL(page.url()).pathname;
+  await page.route(task, route => route.fulfill({status: 503}), {times: 1});
+  await page.clock.fastForward(16_000);
+  await expect(confirm).toBeDisabled();
+  await page.clock.fastForward(16_000);
+  await expect(confirm).toBeEnabled();
+});
