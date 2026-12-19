@@ -1,0 +1,171 @@
+name: Container
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag on the selected main commit (vX.Y.Z or vX.Y.Z-rc.N)
+        required: true
+        type: string
+      publish:
+        description: Push both tested platforms to GHCR
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: container-release
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ inputs.tag }}
+  IMAGE: ghcr.io/samson1357924/eztravel_scraper
+
+jobs:
+  build:
+    if: github.repository == 'samson1357924/eztravel_scraper' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      ARCH: ${{ matrix.arch }}
+      MONITOR_IMAGE: eztravel-monitor:${{ github.sha }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify selected tag, checkout and main CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          n='(0|[1-9][0-9]*)'
+          pattern="^v$n\\.$n\\.$n(-rc\\.$n)?$"
+          [[ ${#TAG} -le 128 && "$TAG" =~ $pattern ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -m scripts.check_release "$GITHUB_SHA" --tag "$TAG"
+      - name: Build and smoke-test the native image
+        run: |
+          set -euo pipefail
+          docker build --pull --platform "linux/$ARCH" --provenance=false \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$MONITOR_IMAGE" .
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$MONITOR_IMAGE")" = "linux/$ARCH"
+          python3 scripts/smoke_compose.py --no-build
+      - name: Generate SBOM and scan the tested image
+        run: |
+          set -euo pipefail
+          bash scripts/scan_image.sh "$MONITOR_IMAGE" "$RUNNER_TEMP/reports"
+          test -s "$RUNNER_TEMP/reports/sbom.cdx.json"
+          test -s "$RUNNER_TEMP/reports/scan.json"
+      - name: Preserve available reports even when the scan fails
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: reports-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/reports/
+          if-no-files-found: error
+      - name: Save tested image
+        run: docker save -o "$RUNNER_TEMP/$ARCH.tar" "$MONITOR_IMAGE"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/${{ matrix.arch }}.tar
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    if: inputs.publish && github.repository == 'samson1357924/eztravel_scraper' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+      - name: Load both tested images and verify metadata
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            docker load -i "$RUNNER_TEMP/images/$arch.tar"
+            ref="eztravel-monitor:$GITHUB_SHA-$arch"
+            docker image inspect "$ref" | jq -e --arg arch "$arch" --arg sha "$GITHUB_SHA" \
+              --arg source "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" '
+                .[0] | .Os == "linux" and .Architecture == $arch and
+                .Config.Labels["org.opencontainers.image.revision"] == $sha and
+                .Config.Labels["org.opencontainers.image.source"] == $source'
+          done
+      - name: Recheck tag and main CI, then publish by digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -m scripts.check_release "$GITHUB_SHA" --tag "$TAG"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io' EXIT
+
+          sources=()
+          for arch in amd64 arm64; do
+            ref="$IMAGE:run-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
+            docker tag "eztravel-monitor:$GITHUB_SHA-$arch" "$ref"
+            docker push --platform "linux/$arch" "$ref"
+            digest=$(docker buildx imagetools inspect "$ref" --raw | sha256sum | awk '{print "sha256:" $1}')
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            sources+=("$IMAGE@$digest")
+          done
+
+          # Only a missing manifest permits creating a tag. Authentication,
+          # rate-limit and transport failures must never allow replacement.
+          token=$(curl -fsS -u "$GITHUB_ACTOR:$GH_TOKEN" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:$GITHUB_REPOSITORY:pull" | jq -er .token)
+          echo "::add-mask::$token"
+          status() {
+            curl -sS --head -o /dev/null -w '%{http_code}' \
+              -H "Authorization: Bearer $token" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://ghcr.io/v2/$GITHUB_REPOSITORY/manifests/$1"
+          }
+          tags=(-t "$IMAGE:$TAG")
+          case "$(status "sha-$GITHUB_SHA")" in
+            404) tags+=(-t "$IMAGE:sha-$GITHUB_SHA") ;;
+            200) echo "Keeping existing SHA alias" >> "$GITHUB_STEP_SUMMARY" ;;
+            *) exit 1 ;;
+          esac
+          if [[ $(status "$TAG") != 404 ]]; then
+            echo "::error::Release tag already exists or could not be checked"
+            exit 1
+          fi
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          index="$RUNNER_TEMP/index.json"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --raw | tee "$index" | sha256sum | awk '{print "sha256:" $1}')
+          jq -e --arg amd "${sources[0]#*@}" --arg arm "${sources[1]#*@}" '
+            [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+              [["linux", "amd64", $amd], ["linux", "arm64", $arm]]' "$index"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "$IMAGE:$TAG → $IMAGE@$digest" >> "$GITHUB_STEP_SUMMARY"
