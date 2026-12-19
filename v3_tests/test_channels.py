@@ -359,3 +359,103 @@ def test_each_legacy_channel_binds_all_fields(tmp_path, monkeypatch, channel, va
         assert not settings.enabled()
         with pytest.raises(RecipientChanged):
             settings.send_bound(channel, "old", revision=binding)
+
+
+def test_partial_warning_has_independent_persistent_cooldown(tmp_path, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime(2028, 1, 1, tzinfo=UTC)
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    sent = []
+    monkeypatch.setattr(
+        Channels,
+        "send",
+        lambda self, channel, text, *, revision: sent.append(text) is None,
+    )
+    run = dict(id="abc", status="partial", error=None, completed=1, planned=2)
+    settings.warn_partial(run, now, threshold=3)
+    Channels(tmp_path).warn_partial(run, now + timedelta(hours=5), threshold=3)
+    settings.warn_failure({**run, "status": "failed", "error": "provider"}, now)
+    settings.warn_partial(
+        {**run, "error": "budget"}, now + timedelta(hours=7), threshold=3
+    )
+    assert len(sent) == 2
+    settings.warn_partial(run, now + timedelta(hours=6), threshold=3)
+    assert len(sent) == 3
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "oversized", "duplicate"])
+@pytest.mark.parametrize("partial", [True, False])
+def test_unsafe_warning_state_blocks_only_its_warning(tmp_path, monkeypatch, kind, partial):
+    import os
+    from datetime import UTC, datetime
+    from unittest.mock import Mock
+
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    path = tmp_path / (".worker-partial-alert.json" if partial else ".worker-alert.json")
+    old = '"sent":"2020-01-01T00:00:00+00:00"'
+    if kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "symlink":
+        path.symlink_to(tmp_path / "absent")
+    elif kind == "duplicate":
+        path.write_text("{" + old + "," + old + "}")
+    else:
+        path.write_text("{" + old + "}" + " " * 4096)
+    send = Mock(return_value=True)
+    monkeypatch.setattr(settings, "send", send)
+    run = dict(id="abc", status="partial", error=None, completed=1, planned=2)
+    now = datetime(2028, 1, 1, tzinfo=UTC)
+    failed = {**run, "status": "failed"}
+    if partial:
+        settings.warn_partial(run, now, threshold=3)
+        send.assert_not_called()
+        settings.warn_failure(failed, now)
+    else:
+        settings.warn_failure(failed, now)
+        send.assert_not_called()
+        settings.warn_partial(run, now, threshold=3)
+    send.assert_called_once()
+
+
+def test_invalid_warning_diagnostics_are_rate_limited_and_independent(tmp_path, monkeypatch, capsys):
+    import json
+    from datetime import UTC, datetime
+    from unittest.mock import Mock
+    import backend.channels as channels
+
+    settings = Channels(tmp_path)
+    settings.update("line", True, LINE)
+    send = Mock(return_value=True)
+    monkeypatch.setattr(settings, "send", send)
+    current = [100.0]
+    monkeypatch.setattr(channels.time, "monotonic", lambda: current[0])
+    now = datetime(2028, 1, 1, tzinfo=UTC)
+    partial = dict(id="private", status="partial", error=None, completed=1, planned=2)
+    failed = {**partial, "status": "failed"}
+    path = tmp_path / ".worker-partial-alert.json"
+    path.write_text('{"secret":"do-not-log", "sent": null}')
+    settings.warn_partial(partial, now, threshold=3)
+    settings.warn_partial(partial, now, threshold=3)
+    entries = capsys.readouterr().err.splitlines()
+    assert len(entries) == 1
+    entry = json.loads(entries[0])
+    assert entry["event"] == "warning_state_invalid" and entry["kind"] == "partial"
+    assert "secret" not in entries[0] and str(tmp_path) not in entries[0]
+    settings.warn_failure(failed, now)
+    send.assert_called_once()
+    current[0] += 300
+    settings.warn_partial(partial, now, threshold=3)
+    assert len(capsys.readouterr().err.splitlines()) == 1
+    (tmp_path / ".worker-alert.json").write_text("invalid")
+    settings.warn_failure(failed, now)
+    failure = json.loads(capsys.readouterr().err)
+    assert failure["event"] == "warning_state_invalid" and failure["kind"] == "failure"
+    # A valid state within its cooldown clears the diagnostic suppression.
+    path.write_text(json.dumps({"sent": now.isoformat()}))
+    settings.warn_partial(partial, now, threshold=3)
+    path.write_text("invalid")
+    settings.warn_partial(partial, now, threshold=3)
+    assert len(capsys.readouterr().err.splitlines()) == 1
