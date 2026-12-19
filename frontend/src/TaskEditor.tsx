@@ -271,6 +271,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
                 onChange={e => setSources(e.target.checked ? [...sources, source] : sources.filter(v => v !== source))}/>{source}
             </label>)}
           </div>
+          {!calendar && <p className="muted">Ct 和 EzTravel 是查價來源代碼。抽樣中 Ct 報價有「由海外供應商提供」標示，仍須逐筆核對。未標示時供應商身分未知。</p>}
         </fieldset>
         {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={directOnly} disabled={!!task}

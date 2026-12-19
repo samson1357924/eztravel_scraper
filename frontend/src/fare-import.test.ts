@@ -15,3 +15,12 @@ it.each([
 ])("rejects changing %s to %s", (old, next) => {
   expect(parseFareLink(link.replace(old,next))).toBeNull()
 })
+
+it("allows the search box marker without changing criteria", () => {
+  expect(parseFareLink(link + "&searchbox=t")).toEqual(parseFareLink(link))
+})
+it.each(["", "T", "f", "1", "t&searchbox=t", "t&%73earchbox=t", "t&airline=BR", "t&unsupported=1"])(
+  "rejects invalid or repeated search box parameters %s", value => {
+    expect(parseFareLink(link + "&searchbox=" + value)).toBeNull()
+  },
+)

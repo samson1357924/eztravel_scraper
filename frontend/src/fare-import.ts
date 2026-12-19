@@ -8,7 +8,7 @@ export function parseFareLink(link: string) {
   const destination = parts[2].toUpperCase()
   if (origin === destination) return null
   const fixed = new Map(Object.entries({
-    adults:"1", children:"0", infants:"0", airline:"", cabintype:"any", dport:"", aport:"",
+    adults:"1", children:"0", infants:"0", airline:"", cabintype:"any", dport:"", aport:"", searchbox:"t",
   }))
   const args = new URLSearchParams(parts[3])
   for (const [key, value] of args) {
