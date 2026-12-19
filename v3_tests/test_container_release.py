@@ -1,7 +1,11 @@
 """Exercise the manual workflow's shell gates without Docker, GitHub or network."""
 
+from hashlib import sha256
+from io import BytesIO
+import json
 from pathlib import Path
 import subprocess
+import tarfile
 from textwrap import dedent
 
 import pytest
@@ -89,3 +93,121 @@ source "$1" local:test reports
     reports = tmp_path / "reports"
     for name in ("sbom.cdx.json", "scan.json"):
         assert (reports / name).is_file() == (failure in ("findings", "none"))
+
+
+def _image_fixture(tmp_path, arch, failure):
+    # Docker's containerd store can report a manifest or index as the image
+    # ID. The actual config is inside the archive produced by docker save.
+    config = json.dumps({"architecture": arch, "os": "linux"}).encode()
+    digest = sha256(config).hexdigest()
+    path = f"blobs/sha256/{digest}" if arch == "amd64" else f"{digest}.json"
+    contents = {"manifest.json": json.dumps([{"Config": path}]).encode(), path: config}
+    with tarfile.open(tmp_path / "images" / f"{arch}.tar", "w") as archive:
+        for name, data in contents.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            archive.addfile(info, BytesIO(data))
+    if failure == "config" and arch == "arm64":
+        digest = "f" * 64
+    manifest = json.dumps({"config": {"digest": f"sha256:{digest}"}}).encode()
+    (tmp_path / arch).write_bytes(manifest)
+    return "sha256:" + sha256(manifest).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "success",
+        "keep-alias",
+        "push",
+        "ambiguous",
+        "manifest",
+        "config",
+        "sha-failure",
+        "tag-failure",
+        "exists",
+        "index",
+    ],
+)
+def test_publish_verified_digests_only(tmp_path, scenario):
+    (tmp_path / "images").mkdir()
+    digests = {a: _image_fixture(tmp_path, a, scenario) for a in ("amd64", "arm64")}
+    index = {
+        "manifests": [
+            {"platform": {"architecture": arch, "os": "linux"}, "digest": digest}
+            for arch, digest in digests.items()
+        ]
+    }
+    if scenario == "index":
+        index["manifests"].pop()
+    (tmp_path / "registry-index").write_text(json.dumps(index))
+    script = dedent(
+        WORKFLOW.split("      - name: Recheck tag", 1)[1].split("run: |\n", 1)[1]
+    )
+    stubs = r"""
+git() { echo "$GITHUB_SHA"; }
+python3() { :; }
+docker() {
+    case "$1" in
+        login) cat >/dev/null ;;
+        tag|logout) return 0 ;;
+        push)
+            local arch=${4##*-}
+            echo "${4##*:}: digest: ${!arch} size: 100"
+            if [[ $scenario == push ]]; then return 1; fi
+            if [[ $scenario == ambiguous ]]; then echo "${4##*:}: digest: $arm64 size: 100"; fi ;;
+        buildx)
+            case "$3 $4" in
+                "inspect $IMAGE@$amd64") cat amd64 ;;
+                "inspect $IMAGE@$arm64")
+                    cat arm64
+                    if [[ $scenario == manifest ]]; then echo; fi ;;  # Valid JSON, wrong digest.
+                "inspect $IMAGE:run-"*) cat arm64 ;;  # Mutable tag was replaced.
+                "inspect $IMAGE:$TAG") cat registry-index ;;
+                "create "*) echo "$*" > created ;;
+                *) return 2 ;;
+            esac ;;
+        *) return 2 ;;
+    esac
+}
+curl() {
+    case "${!#}" in
+        */token\?*) echo '{"token":"test"}' ;;
+        */sha-*)
+            if [[ $scenario == keep-alias ]]; then echo 200; else echo 404; fi
+            if [[ $scenario == sha-failure ]]; then return 56; fi ;;
+        */"$TAG")
+            if [[ $scenario == exists ]]; then echo 200; else echo 404; fi
+            if [[ $scenario == tag-failure ]]; then return 56; fi ;;
+        *) return 2 ;;
+    esac
+}
+"""
+    result = subprocess.run(
+        ["bash", "-c", stubs + script],
+        cwd=tmp_path,
+        env={
+            **digests,
+            "scenario": scenario,
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_SHA": "abc",
+            "GITHUB_ACTOR": "actor",
+            "GH_TOKEN": "test",
+            "GITHUB_REPOSITORY": "repo",
+            "GITHUB_RUN_ID": "12",
+            "GITHUB_RUN_ATTEMPT": "1",
+            "GITHUB_STEP_SUMMARY": "summary",
+            "IMAGE": "registry/repo",
+            "TAG": "v1.2.0",
+        },
+        capture_output=True,
+        text=True,
+    )
+    success = scenario in ("success", "keep-alias")
+    assert (result.returncode == 0) == success, result.stderr
+    created = tmp_path / "created"
+    assert created.exists() == (success or scenario == "index")
+    if created.exists():
+        args = created.read_text().split()
+        assert args[-2:] == [f"registry/repo@{d}" for d in digests.values()]
+        assert ("registry/repo:sha-abc" in args) == (scenario != "keep-alias")

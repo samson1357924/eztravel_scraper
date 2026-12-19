@@ -23,7 +23,7 @@ import sqlite3
 assert os.geteuid() != 0
 for name in ("node", "npm", "npx", "ruff", "pytest"):
     assert not shutil.which(name), name
-for name in ("pytest", "ruff", "httpx2"):
+for name in ("pytest", "ruff", "httpx2", "pip"):
     assert find_spec(name) is None, name
 data = Path("/data")
 for path in (data, data / "monitor.sqlite3", data / "web-auth.sqlite3"):

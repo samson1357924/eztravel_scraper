@@ -24,16 +24,13 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
     },
     onSuccess: async () => {
       if (remove) {
-        await client.cancelQueries({queryKey: ["tasks"]})
+        await Promise.all([["tasks", "list"], ["tasks", task.id]].map(queryKey => client.cancelQueries({queryKey})))
         client.setQueriesData<TaskListItem[]>({queryKey: ["tasks","list"]}, list => list?.filter(item => item.id !== task.id))
         // Keep the detail observer settled until navigation unmounts it.
         // Removing an observed query would refetch the deleted task.
         client.setQueryData(["tasks",task.id], null)
-        navigate("/", {replace:true})
       }
-      await client.invalidateQueries({queryKey: remove ? ["tasks","list"] : ["tasks"]})
-      close()
-      done?.()
+      void client.invalidateQueries({queryKey: remove ? ["tasks","list"] : ["tasks"]})
     },
   })
   return <Modal title={action + "任務"} compact close={close}>
@@ -46,7 +43,11 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
     <div className="actions">
       <button onClick={close}>返回</button>
       <button className={remove || enabled ? "danger" : "primary"} disabled={mutation.isPending || cannotEnable || !!blocked}
-        onClick={() => mutation.mutate()}>確認{action}</button>
+        onClick={() => mutation.mutate(undefined, { onSuccess: () => {
+          if (remove) navigate("/", {replace:true})
+          close()
+          done?.()
+        } })}>確認{action}</button>
     </div>
   </Modal>
 }
@@ -131,8 +132,12 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
     onError: async error => {
       if (task && error instanceof ApiError && error.status === 409) {
         try {
+          const key = ["tasks", task.id]
+          const before = client.getQueryState(key)
           const latest = await api.task(task.id)
-          client.setQueryData(["tasks", task.id], latest)
+          // A newer poll (including a failed one) supersedes this recovery.
+          if (!before || client.getQueryState(key) !== before) return
+          client.setQueryData(key, latest)
           if (latest.version === task.version) {
             setMessage("排程已變更，請確認更新後的預覽，再次儲存。")
           } else {
@@ -144,7 +149,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
       }
     },
     onSuccess: async result => {
-      client.setQueryData(["tasks", result.id], result)
+      if (!task) client.setQueryData(["tasks", result.id], result)
       await client.invalidateQueries({queryKey: ["tasks"]})
     },
   })

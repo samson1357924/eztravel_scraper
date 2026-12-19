@@ -2254,13 +2254,16 @@ def _run_scraper_core_body(start_date_str, end_date_str):
             _report(f"[{summary_time}] Found {len(new_items)} new flights under budget!")
             delivered = []
             persist_failed = False
+            batch_number = 0
             for _idx, _batch in enumerate(batches):
                 try:
                     _batch = _current_flights(_batch)
                     if not _batch:
                         continue
+                    # Later batches may expire before delivery.
+                    batch_number += 1
                     if len(batches) > 1:
-                        msg = build_found_message(_batch, batch_index=_idx + 1, batch_total=len(batches))
+                        msg = build_found_message(_batch, batch_index=batch_number)
                     else:
                         msg = build_found_message(_batch)
                     if suffix and _idx == len(batches) - 1:
