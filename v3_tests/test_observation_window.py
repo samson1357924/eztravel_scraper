@@ -159,3 +159,13 @@ def test_timezone_edit_cannot_reopen_completed_observation(series):
     with pytest.raises(Conflict):
         store.update_task(key, changed, 1, end + HOUR)
     assert not send_reports(Store(store.path), channel, end + timedelta(days=1))
+
+
+def test_silent_window_establishes_low_even_without_an_alert(series):
+    store, key, quote = series
+    assert not quote(1, 100)
+    assert not quote(96, 120)
+    assert not quote(97, 100)
+    (event,) = quote(98, 99)
+    assert event["rule"] == "history_low"
+    assert event["payload"]["baseline_minor"] == 100

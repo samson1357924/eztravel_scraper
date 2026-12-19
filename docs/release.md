@@ -104,7 +104,7 @@ rm "$manifest"
 
 - 停止舊 CLI、Web 和 Worker，備份整個私有資料目錄及舊版映像。依[部署指引](deploy.md)隔離還原，記錄遷移前後版本、筆數、磁碟空間與耗時。先在副本驗證成功再遷移正式資料一次。
 - [0008](../migrations/versions/0008_worker_activity.py) 在 `worker_state` 新增查價開關、活動與部分失敗警告門檻，並新增任務版本索引。同步重建 Web 與 Worker，核對 `/readyz`、新心跳與進度。部分失敗警告預設關閉。詳見[各版遷移說明](maintenance.md)。
-- [0009](../migrations/versions/0009_flight_info.py) 新增航班資料。啟用報表後，請將 [`reports.json`](maintenance.md#telegram-報表紀錄) 納入停機備份。核對還原時間點、已送報表及收件設定後再啟動 Worker。
+- [0009](../migrations/versions/0009_flight_info.py) 新增航班資料。核對舊任務預設不限直飛，另建僅直飛的任務，確認快取和歷史不混用。回滾限制見[維護指南](maintenance.md#升級至-0009)。啟用報表後，請將 [`reports.json`](maintenance.md#telegram-報表紀錄) 納入停機備份。核對還原時間點、已送報表及收件設定後再啟動 Worker。
 - 升級失敗時停機並保留錯誤紀錄。回到 0007 會失去新增欄位與索引。使用相符的舊映像和升級前完整備份還原，勿用舊程式直接讀取新版資料庫。保留最新請求帳本、停查及冷卻狀態。先核對待送事件與實際投遞，再啟動 Worker。停用查價仍可能送出通知。
 
 ## 發行紀錄範本

@@ -102,6 +102,13 @@ def _cache_hit(row):
         or (status == "error" and complete)
     ):
         raise StopQuery("provider")
+    flight = None
+    if status == "price" and "flight" in row:
+        try:
+            flight = FlightInfo.model_validate(row["flight"]).model_dump(exclude_none=True)
+        except ValueError:
+            # Optional display labels cannot invalidate a checked fare.
+            pass
     return dict(
         status=status,
         price_minor=price,
@@ -109,8 +116,7 @@ def _cache_hit(row):
         verified=False,
         observed_at=datetime.fromisoformat(row["observed_at"]),
         requests=0,
-        **({"flight": FlightInfo.model_validate(row["flight"]).model_dump(exclude_none=True)}
-           if "flight" in row else {}),
+        **({"flight": flight} if flight else {}),
     )
 
 

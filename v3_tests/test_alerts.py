@@ -73,6 +73,7 @@ def test_merges_per_date_rules_and_never_calls_a_drop_a_sale(store):
     assert payload["reasons"] == ["history_low", "relative_drop"]
     assert payload["baseline_minor"] == 600000
     text = format_alert(payload)
+    assert "&direct=false&adults=1&cabintype=any" in text
     for fragment in (
         "TPE → KIX",
         "2027-03-01",

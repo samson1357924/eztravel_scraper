@@ -4,7 +4,8 @@ from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from .contracts import TaskSpec
-from .database import NotFound
+from .database import NotFound, _get
+from .schema import monitor_tasks
 
 
 def _estimate(start, departure):
@@ -43,10 +44,10 @@ def deadline(task, spec, rows):
     return fallback
 
 
-def allows(store, task_id, snapshot, rows, run_id, now):
+def allows(store, task_id, snapshot, rows, run_id, now, *, conn=None):
     """Respect both collection and dispatch settings, even on worker replay."""
     try:
-        task = store.get_task(task_id)
+        task = store.get_task(task_id) if conn is None else _get(conn, monitor_tasks, task_id)
         current = TaskSpec.model_validate(task["spec"])
     except (NotFound, ValueError, TypeError):
         return False

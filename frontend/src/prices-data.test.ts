@@ -1,3 +1,4 @@
+import { parseFareLink } from "./fare-import"
 import { createElement } from "react"
 import { renderToStaticMarkup } from "react-dom/server"
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
@@ -155,7 +156,8 @@ describe("calendar", () => {
     expect(addDays("9999-12-31",1)).toBeNull()
   })
   it("uses the provider day-month-year link format", () => {
-    expect(booking("TPE","KIX","2028-02-29")).toEqual("https://flight.eztravel.com.tw/tickets-oneway-tpe-kix/?outbounddate=29%2F02%2F2028")
+    expect(parseFareLink(booking("TPE","KIX","2028-02-29"))).toEqual({origin:"TPE", destination:"KIX", day:"2028-02-29", direct:false})
+    expect(parseFareLink(booking("TPE","KIX","2028-02-29", true))?.direct).toBe(true)
   })
   it("only shortens exact intervals", () => {
     expect(intervalLabel(90)).toEqual("每 90 分鐘")

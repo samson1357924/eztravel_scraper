@@ -250,7 +250,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
       </label>
       {link && <div className="col-span-full">
         {parsed ? <>
-          <p role="status">{parsed.origin} → {parsed.destination} · {parsed.day} · 成人 1 人 · 不限艙等 · {parsed.direct ? "僅直飛" : "不限直飛"}</p>
+          <p role="status">{parsed.origin} → {parsed.destination} · {parsed.day} · 任務條件為成人 1 人、不限艙等 · {parsed.direct ? "僅直飛" : "不限直飛"}</p>
           <button type="button" onClick={applyLink}>套用至表單</button>
         </> : <p role="alert">請貼上含日期及直飛條件的易遊網單程網址，限一位成人、不限艙等、機場與航空公司。</p>}
         <button type="button" onClick={() => setLink("")}>清除網址</button>
@@ -275,7 +275,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
         {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={directOnly} disabled={!!task}
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
-          <p className="muted">建立後若要變更直飛條件，請另建任務以分開比價。{directOnly && "無法確認直飛的航班不列入最低價。"}</p>
+          <p className="muted">建立後若要變更直飛條件，請另建任務以分開比價。{directOnly && "若任一航程無法確認是否直飛，該來源當天的報價都不採用。"}</p>
         </div>}
         {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={best} disabled={!!task} onChange={e => {

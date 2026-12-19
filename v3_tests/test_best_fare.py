@@ -117,4 +117,65 @@ def test_retention_keeps_companion_quotes_without_alerts(series):
     assert not run(1, 300, 200, channels=())
     assert retain_observations(store, NOW + timedelta(days=1)) == 0
     assert [row["price_minor"] for row in samples(store, key, SPEC)] == [100, 200]
-    assert not run(2, 150, 300)
+    (event,) = run(2, 150, 300)
+    assert event["rule"] == "first"
+
+
+def test_delayed_evaluation_sends_latest_first_once(series):
+    store, key, run = series
+    assert not run(0, 450000, 470000, channels=())
+    (event,) = run(1, 450000, 470000)
+    assert event["rule"] == "first"
+    assert not run(2, 450000, 470000)
+    (event,) = run(3, 440000, 470000)
+    assert event["rule"] == "history_low"
+    assert event["payload"]["baseline_minor"] == 450000
+
+@pytest.mark.parametrize('second', [450000, 460000, 440000])
+def test_pending_runs_emit_current_first(series, second):
+    store, key, _ = series
+    ids = []
+    for hour, price in enumerate((450000, second)):
+        now = NOW + timedelta(hours=hour)
+        rid = store.enqueue(key, now)['id']
+        store.claim(now)
+        for source in SPEC.sources:
+            store.record_price(rid, DAY, source, now, 'price', price, complete=True)
+        store.finish(rid, 'succeeded', now, completed=2)
+        ids.append(rid)
+    now = NOW + timedelta(hours=1)
+    assert not evaluate_run(store, ids[0], now, ['telegram'])
+    (event,) = evaluate_run(store, ids[1], now, ['telegram'])
+    assert event['rule'] == 'first'
+    assert event['payload']['price_minor'] == second
+    assert not evaluate_run(Store(store.path), ids[1], now, ['telegram'])
+
+
+def test_recovery_rejects_expired_companion_without_consuming_retry(series):
+    from backend.database import Conflict
+
+    store, _, run = series
+    revisions = {'telegram': 'v1:' + 'a' * 64}
+    (event,) = run(0, 400, 300, offset=20, channels=revisions)
+    for minute in (0, 1, 6):
+        (delivery,) = deliver_due(store, NOW + timedelta(minutes=minute), lambda *a: False)
+    with pytest.raises(Conflict):
+        store.recover_delivery(delivery['id'], NOW + timedelta(minutes=10), revisions)
+    (delivery,) = store.list_deliveries(event['id'])
+    assert delivery['recovered_at'] is None
+    assert delivery['status'] == 'failed'
+
+
+@pytest.mark.parametrize("damaged", ["{}", "{", bytes([255])])
+def test_damaged_history_blocks_alert_until_repaired(series, caplog, damaged):
+    store, key, run = series
+    (first,) = run(0, 400, 500)
+    with store.write() as conn:
+        original = conn.exec_driver_sql('SELECT snapshot FROM runs WHERE id = ?', (first['run_id'],)).scalar()
+        conn.exec_driver_sql("UPDATE runs SET snapshot = CAST(? AS TEXT) WHERE id = ?", (damaged, first['run_id']))
+    with pytest.raises(ValueError):
+        run(1, 300, 500)
+    assert first['run_id'] in caplog.text
+    with store.write() as conn:
+        conn.exec_driver_sql('UPDATE runs SET snapshot = ? WHERE id = ?', (original, first['run_id']))
+    assert [row['price_minor'] for row in samples(store, key, SPEC)] == [400, 300]
