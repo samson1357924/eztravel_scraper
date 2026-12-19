@@ -10,6 +10,7 @@
 pytest 收集器獨立、確定性。收集結果在行程內快取，三支測試共用
 一次子行程收集。
 
+README 含拆分後的 CLI 參考文件、開發指南及 CHANGELOG。
 parser 只釘住「現行主張」句型（見 ``_extract_claims``）：README 的
 測試段總數行、測試段單檔行、檔案結構樹行、changelog 的
 ``測試共``／V2.3 歷史 ``V2.3 時點共``，以及歷史註記內「已由現行 N 個取代」
@@ -25,6 +26,7 @@ V2.3 歷史 ``V2.3 時點共 N 個測試``。V2.2／V2.1 時點數值（162／49
 """
 from collections import Counter
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -392,18 +394,33 @@ def _extract_claims_from_lines(doc_name, lines):
     return claims
 
 
+def _document_parts(doc_name):
+    """保留 README 拆分前的檢查範圍，並讓每個檔案獨立解析 Markdown。"""
+    paths = (
+        'README.md', 'docs/cli-reference.md', 'docs/cli-notifications.md',
+        'docs/development.md', 'docs/cli-maintenance.md', 'CHANGELOG.md',
+    ) if doc_name == 'README.md' else (doc_name,)
+    for path in paths:
+        yield path, Path(ROOT, path).read_text(encoding='utf-8')
+
+
+def _document_text(doc_name):
+    return '\n'.join(text for _, text in _document_parts(doc_name))
+
+
 def _extract_claims(doc_name):
-    """萃取現行與釘住的歷史主張，保留行號和句型標籤以利定位。"""
-    path = os.path.join(ROOT, doc_name)
-    with open(path, 'r', encoding='utf-8') as fh:
-        lines = fh.read().splitlines()
-    return _extract_claims_from_lines(doc_name, lines)
+    """萃取現行與釘住的歷史主張，保留實際來源檔、行號和句型標籤。"""
+    claims = []
+    for path, text in _document_parts(doc_name):
+        for claim in _extract_claims_from_lines(doc_name, text.splitlines()):
+            claims.append({**claim, 'path': path})
+    return claims
 
 
 def _check_claims(doc_name, claims, actual_total, actual_counts, complete_kinds=()):
     mismatches = []
     for claim in claims:
-        prefix = f"{doc_name}:{claim['line']} [{claim['label']}]"
+        prefix = f"{claim.get('path', doc_name)}:{claim['line']} [{claim['label']}]"
         if claim['malformed'] is not None:
             mismatches.append(f'{prefix} {claim["malformed"]}（claimed vs actual 無法比對）')
             continue
@@ -498,8 +515,7 @@ def _assert_parser_contract():
 
     # README 的命令清單故意不含大型 scraper／scheduler 檔案；不可只釘
     # 14 行數量，否則複製另一條正確命令即可取代遺失的命令。
-    with open(os.path.join(ROOT, 'README.md'), 'r', encoding='utf-8') as fh:
-        readme_lines = fh.read().splitlines()
+    readme_lines = _document_text('README.md').splitlines()
     state_command = next(
         index for index, line in enumerate(readme_lines)
         if 'python tests/test_state_util.py' in line)
@@ -845,9 +861,7 @@ def _assert_partial_changelog_contract(doc_name, claims):
 
 
 def _assert_behavioral_documentation_contract(doc_name):
-    path = os.path.join(ROOT, doc_name)
-    with open(path, 'r', encoding='utf-8') as fh:
-        content = fh.read()
+    content = _document_text(doc_name)
 
     contracts = {
         '嚴格城市碼驗證': (
@@ -899,9 +913,7 @@ def _assert_behavioral_documentation_contract(doc_name):
 
 def _assert_rc7_documentation_contract(doc_name):
     """README／SKILL 的七個停止標記與排程器通知豁免須一致。"""
-    path = os.path.join(ROOT, doc_name)
-    with open(path, 'r', encoding='utf-8') as fh:
-        lines = fh.read().splitlines()
+    lines = _document_text(doc_name).splitlines()
 
     if doc_name == 'README.md':
         summaries = [line for line in lines if line.startswith('| 7 |')]

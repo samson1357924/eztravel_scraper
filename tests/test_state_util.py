@@ -46,7 +46,7 @@ def _increment(cur):
 
 
 def remove_key_strict(key):
-    # 本地嚴格等價版 mutator（Stage2b 改抽取 README 版；規格：notified 非 dict →
+    # 本地嚴格等價版 mutator（Stage2b 改抽取維護指南版；規格：notified 非 dict →
     # ValueError、目標鍵不在 → ValueError（含「未執行」字樣）、否則回刪鍵後的完整 state）
     def mutator(state):
         notified = state.get('notified')
@@ -61,7 +61,7 @@ def remove_key_strict(key):
 
 
 def clear_notified_strict():
-    # 本地嚴格等價版 mutator（Stage2b 改抽取 README 版；規格：notified 非 dict →
+    # 本地嚴格等價版 mutator（Stage2b 改抽取維護指南版；規格：notified 非 dict →
     # ValueError、已空 → ValueError、否則 notified={} 且其餘鍵原樣保留）
     def mutator(state):
         notified = state.get('notified')
@@ -1272,10 +1272,12 @@ def test_backup_state_large_file_chunks_preserved():
         _cleanup(d)
 
 
+_MAINTENANCE_DOC = os.path.join(ROOT, 'docs', 'cli-maintenance.md')
+
+
 def _readme_maintenance_block():
-    # 從 README.md 找同時含 def remove_key 與 def clear_notified 的 fenced python 區塊原文
-    readme_path = os.path.join(ROOT, 'README.md')
-    with open(readme_path, 'r', encoding='utf-8') as f:
+    # 找同時含 def remove_key 與 def clear_notified 的 fenced python 區塊原文
+    with open(_MAINTENANCE_DOC, 'r', encoding='utf-8') as f:
         lines = f.read().splitlines()
     blocks = []
     in_block = False
@@ -1299,18 +1301,18 @@ def _readme_maintenance_block():
     for block in blocks:
         if 'def remove_key' in block and 'def clear_notified' in block:
             return block
-    raise AssertionError('README 備忘找不到同時含 remove_key/clear_notified 的 python 區塊')
+    raise AssertionError('維護指南找不到同時含 remove_key/clear_notified 的 python 區塊')
 
 
 def _readme_maintenance_namespace():
-    # exec README 備忘區塊（__name__ 非 __main__，不觸發 main）；每次呼叫為全新 REMOVED
+    # exec 維護指南區塊（__name__ 非 __main__，不觸發 main）；每次呼叫為全新 REMOVED
     namespace = {'__name__': 'readme_maintenance'}
-    exec(compile(_readme_maintenance_block(), 'README.md', 'exec'), namespace)
+    exec(compile(_readme_maintenance_block(), _MAINTENANCE_DOC, 'exec'), namespace)
     return namespace
 
 
 def test_readme_maintenance_block_uses_strict_primitives():
-    # P2-2b 防漂移守衛：README 備忘區塊必須用嚴格原語（backup_state/update_state_strict），
+    # P2-2b 防漂移守衛：維護指南區塊必須用嚴格原語（backup_state/update_state_strict），
     # 不得含寬容舊寫法 pop(KEY, None) 或固定 .bak 的 cp 殼命令；改回舊版必在此轉紅
     block = _readme_maintenance_block()
     assert 'backup_state' in block
@@ -1396,7 +1398,7 @@ def test_readme_maintenance_extracted_mutators_drive_strict_update():
 
 
 def test_readme_maintenance_main_mode_dispatch_fail_closed():
-    # P2-2b 複核：README main() 的 MODE 分派 fail-closed——未知 MODE 在備份之前
+    # P2-2b 複核：維護指南 main() 的 MODE 分派 fail-closed——未知 MODE 在備份之前
     # 拒絕（SystemExit 非零、零副作用）；合法 remove-one-key 主路徑正常刪除並印成功訊息
     d = _tmp()
     try:
