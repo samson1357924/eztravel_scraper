@@ -20,7 +20,9 @@ def samples(store, task_id, spec, *, conn=None):
     p, r = prices.c, runs.c
     query = (
         select(
-            prices,
+            # Reports materialize this entire series. Keep per-offer details
+            # out of history scans and read them only for a requested comparison.
+            *(column for column in p if column.name != "offers"),
             r.snapshot.cast(LargeBinary).label("raw_snapshot"),
             r.finished_at,
             r.status.label("run_status"),

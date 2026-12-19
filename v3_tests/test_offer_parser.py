@@ -7,6 +7,7 @@ import pytest
 
 import scraper
 from backend.detail import DetailProvider
+from backend.store import Store, migrate
 from v3_tests.test_detail import DAY, NOW, TASK, response
 
 
@@ -81,6 +82,39 @@ def test_old_or_damaged_cache_uses_only_legacy_price(tmp_path, monkeypatch, dama
         hit = provider.fetch(TASK, DAY, "Ct", NOW)
     assert post.call_count == 1
     assert hit["price_minor"] == row["price_minor"] and "offers" not in hit
+
+
+@pytest.mark.parametrize("flight", [{}, {"airline": None, "flight_number": None}])
+def test_empty_flights_on_cache_hit_still_record_price(tmp_path, monkeypatch, flight):
+    post = Mock(return_value=response([{"prices": [{"price": 500}]}]))
+    monkeypatch.setattr(scraper.requests, "post", post)
+    path = tmp_path / ".scraper_state.json.detail"
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        original = provider.fetch(TASK, DAY, "Ct", NOW)
+        cache = json.loads(path.read_text())
+        entry = next(iter(cache["entries"].values()))
+        entry["flight"] = entry["offers"][0]["flight"] = flight
+        path.write_text(json.dumps(cache))
+        hit = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert hit.pop("requests") == 0 and post.call_count == 1
+    db = tmp_path / "db"
+    migrate(db)
+    store = Store(db)
+    task = store.create_task(TASK, NOW)["id"]
+    run = store.enqueue(task, NOW)["id"]
+    store.claim(NOW)
+    store.record_price(run, DAY, "Ct", **hit)
+    saved = store.list_prices(task)[0]
+    assert saved["flight"] is None and saved["price_minor"] == 50000
+    assert saved["offers"] == original["offers"]
+
+
+def test_zero_change_fee_and_missing_fee_both_remain_unknown(tmp_path, monkeypatch):
+    prices = [{"price": 500}, {"price": 500, "changeCurrency": "TWD", "changeFee": 0}]
+    monkeypatch.setattr(scraper.requests, "post", Mock(return_value=response([{"prices": prices}])))
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert row["offers"] == [{"source": "Ct", "price_minor": 50000}]
 
 
 def test_legacy_query_does_not_collect_offers(monkeypatch):

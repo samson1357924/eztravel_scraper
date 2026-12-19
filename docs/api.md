@@ -149,4 +149,6 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 登入後以 `GET /api/v1/tasks/{id}/offers?run_id=…&departure_date=2030-03-31&version=1` 讀取[同日最低三筆](detail.md#同日最低三筆方案)。請沿用票價列的任務、執行 ID 和出發日。建議帶目前任務的 `version` 避免切換任務或編輯時錯配資料。此查詢只讀取本機資料庫。
 
-`sources` 為該輪選取的來源，`covered_sources` 表示有可用方案資料或明確售罄的來源。`complete=false` 時，只能將傳回的報價作為局部資訊。空陣列也可能是舊資料缺乏明細。每筆方案附上來源和原始觀測時間，`price_minor`、`change_fee_minor` 是新台幣百分之一元，超出 JavaScript 安全整數的值以十進位字串提供。缺少的票規欄位表示未知。
+`sources` 為該輪選取的來源，`covered_sources` 只列出解析完整、有可用方案或明確售罄，且在該輪結束時仍有效的來源。依該輪快照，觀測到結束的時間差須小於 `alert_ttl_minutes`，結束當地日期不得晚於出發日。解析不完整或已過期的來源不列入 `offers`。日後查閱時不重新計算時效。
+
+`complete=false` 時，只能將傳回的報價作為局部資訊。空陣列也可能是舊資料缺乏明細。每筆方案附上來源和原始觀測時間，`price_minor`、`change_fee_minor` 是新台幣百分之一元，超出 JavaScript 安全整數的值以十進位字串提供。缺少的票規欄位表示未知。

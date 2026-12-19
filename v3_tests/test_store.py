@@ -867,6 +867,7 @@ def test_offer_storage_validation_and_masking(store):
         [], offers + [quote], [quote, quote], [dict(quote, source="EzTravel")],
         [dict(quote, price_minor=100)], [quote, dict(quote, price_minor=300)],
         [dict(quote, overseas=1)], [dict(quote, overseas=False)],
+        [dict(quote, tax_included=False)], [quote, dict(quote, flight={})],
         [dict(quote, change_fee_minor=99)], [dict(quote, ticketing_minutes=10081)],
         [dict(quote, checked_baggage=False, baggage_kg=3)], [dict(quote, token="secret")],
     ):

@@ -200,7 +200,8 @@ def _history(conn, run, criteria, spec, today):
         select(RUN_SEQUENCE).where(r.id == run["id"]).correlate(None).scalar_subquery()
     )
     query = (
-        select(prices)
+        # Only the observed minimum participates in alert history.
+        select(*(column for column in p if column.name != "offers"))
         .join(runs, p.run_id == r.id)
         .where(
             p.task_id == task_id,
