@@ -1360,34 +1360,51 @@ def _unverified_direct(reason):
     return None
 
 
+# Only these city queries can be confirmed by a different airport code.
+# Require an explicit city field as well. Never infer a city from an airport.
+_DIRECT_CITY_AIRPORTS = {
+    'SPK': {'CTS', 'OKD'},
+    'TYO': {'NRT', 'HND'},
+    'OSA': {'KIX', 'ITM'},
+}
+
+
 def _matches_direct_endpoint(fields, prefix, expected):
-    """Check the route header and its single leg without guessing city aliases."""
+    """True for a match, False for an explicit other endpoint, None if unverified."""
     city_key, airport_key = prefix + 'CityCode', prefix + 'AirportCode'
-    cities, airports = set(), set()
+    codes = {}
     for obj in fields:
-        for key, codes in ((city_key, cities), (airport_key, airports)):
-            if key in obj:
-                value = obj[key]
-                if not isinstance(value, str) or not re.fullmatch(r'[A-Z]{3,4}', value):
-                    return False
-                codes.add(value)
-    if len(airports) > 1 or len(cities - airports) > 1:
-        return False
-    if not cities and not airports:
+        for key in (city_key, airport_key):
+            if key not in obj:
+                continue
+            value = obj[key]
+            if not isinstance(value, str) or not re.fullmatch(r'[A-Z]{3,4}', value):
+                return None
+            if key in codes and codes[key] != value:
+                return None
+            codes[key] = value
+    if not codes:
         return True  # Legacy flag-only format.
-    # An airport-specific query cannot be satisfied by a city field
-    # repeating the requested code alongside a different actual airport.
-    if expected in {'NRT', 'HND', 'KIX', 'CTS', 'ITM'} and airports and expected not in airports:
-        return False
-    if cities == {expected}:
-        return True
-    if (len(fields) > 1 and cities == airports and expected not in cities
+
+    city, airport = codes.get(city_key), codes.get(airport_key)
+    if len(fields) == 1 and city is None and airport == expected:
+        return True  # Legacy header with an exact airport and no city claim.
+    if (len(fields) > 1 and city == airport and city != expected
             and all(city_key in obj and airport_key in obj for obj in fields)):
         # Both header and leg explicitly identify a different city/airport.
+        return False
+    if city == expected:
+        # A city echo cannot override a different airport for an unknown code.
+        if not airport or airport == expected or airport in _DIRECT_CITY_AIRPORTS.get(city, ()):
+            return True
         return None
-    # A different city code requires the concrete airport on the leg itself.
-    # A header alone cannot establish that the leg uses the requested airport.
-    return all(obj.get(airport_key) == expected for obj in fields[1:] or fields)
+    if city in _DIRECT_CITY_AIRPORTS and expected not in _DIRECT_CITY_AIRPORTS[city]:
+        return None
+    # A header alone cannot resolve a city mismatch. Require the airport
+    # on every single-leg representation supplied by the source.
+    if len(fields) > 1 and all(obj.get(airport_key) == expected for obj in fields[1:]):
+        return True
+    return None
 
 
 def _direct_status(routing, origin, destination, departure_day):
@@ -1416,9 +1433,9 @@ def _direct_status(routing, origin, destination, departure_day):
     unrelated = False
     for prefix, expected in (('departure', origin), ('arrival', destination)):
         match = _matches_direct_endpoint(fields, prefix, expected)
-        if match is False:
-            return _unverified_direct(prefix + "_code")
         if match is None:
+            return _unverified_direct(prefix + "_code")
+        if not match:
             unrelated = True
     for obj in fields:
         if 'departureDate' in obj and obj['departureDate'] != departure_day:
@@ -1803,7 +1820,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return _QueryResult(False, None, f"回應結構異常：有航班資料但價格全部解析失敗（ezTravel 回應格式可能已變更）{_malformed_note}", {_CAUSE_PARSE} | _struct_causes)
 
     if direct_only and routings and not saw_prices_list:
-        _unverified_direct("no_matching_route")
+        _unverified_direct("structure" if malformed_routings else "no_matching_route")
         return _QueryResult(False, None, "查無可驗證的直飛票價", {_CAUSE_STRUCT})
     if routings and not saw_prices_list:
         _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")
