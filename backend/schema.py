@@ -8,12 +8,41 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
+    TypeDecorator,
     MetaData,
     Table,
     Text,
     UniqueConstraint,
     text,
 )
+
+from .contracts import FlightInfo
+
+
+class _FlightData(TypeDecorator):
+    """Bad optional labels should never block an otherwise valid fare."""
+
+    impl = LargeBinary
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is not None:
+            return (
+                FlightInfo.model_validate(value)
+                .model_dump_json(exclude_none=True)
+                .encode()
+            )
+
+    def process_result_value(self, value, dialect):
+        if value is not None:
+            try:
+                return FlightInfo.model_validate_json(value).model_dump(
+                    exclude_none=True
+                )
+            except (ValueError, TypeError):
+                return None
+
 
 metadata = MetaData()
 
@@ -77,6 +106,7 @@ price_observations = Table(
     Column("complete", Boolean, nullable=False),
     Column("verified", Boolean, nullable=False),
     Column("price_minor", Integer),
+    Column("flight", _FlightData()),
     Column("currency", Text, nullable=False),
     CheckConstraint(
         "(status = 'price' AND typeof(price_minor) = 'integer' AND price_minor > 0) OR "

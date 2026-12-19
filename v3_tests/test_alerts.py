@@ -648,7 +648,7 @@ def test_downgrade_0005_rejects_pending_or_retry_and_clean_succeeds(tmp_path, re
     from backend.database import MIGRATIONS
 
     path = tmp_path / "v5.sqlite3"
-    migrate(path, "0005")
+    migrate(path)
     old = Store(path)
     key = task(
         old,
@@ -658,11 +658,22 @@ def test_downgrade_0005_rejects_pending_or_retry_and_clean_succeeds(tmp_path, re
         target_price_minor=500000,
     )
     collect(old, key, 0, 400000, channels={"line": "a" * 32})
-    if retry:
-        with old.write() as conn:
-            conn.exec_driver_sql("UPDATE deliveries SET status='retry'")
     config = Config()
     config.set_main_option("script_location", str(MIGRATIONS))
+    # Generate the delivery with the current schema, then recreate a v5 queue.
+    with old.write() as conn:
+        conn.exec_driver_sql("UPDATE deliveries SET status='sent'")
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET spec=json_remove(spec, '$.alert_ttl_minutes')"
+        )
+        conn.exec_driver_sql(
+            "UPDATE runs SET snapshot=json_remove(snapshot, '$.alert_ttl_minutes')"
+        )
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0005")
+        conn.exec_driver_sql(
+            "UPDATE deliveries SET status=?", ("retry" if retry else "pending",)
+        )
     with (
         pytest.raises(RuntimeError, match="cannot remove recipient binding with pending"),
         old.write() as conn,
@@ -1650,3 +1661,14 @@ def test_clock_rollback_keeps_alerting_successor_in_order(store, tmp_path, monke
     worker.tick()
     assert not store.unfinished_evaluations()
     assert [event["run_id"] for event in store.list_events()] == [first]
+
+
+def test_direct_alert_uses_frozen_search_filter(store):
+    key = task(store, direct_only=True, history_low=True)
+    assert not collect(store, key, 0, 500000)
+    collect(store, key, 1, 400000)
+    messages = []
+    deliver_due(store, NOW + HOUR, lambda _, text: messages.append(text) is None)
+    assert len(messages) == 1
+    assert "直飛明細價" in messages[0]
+    assert "outbounddate=01%2F03%2F2027&direct=true&adults=1&cabintype=any" in messages[0]

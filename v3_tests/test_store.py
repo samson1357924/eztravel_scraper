@@ -710,3 +710,50 @@ def test_empty_existing_database_is_not_a_new_install(tmp_path):
         Store(path)
     with pytest.raises(ValueError):
         migrate(path)
+
+
+def test_direct_only_immutable_and_no_legacy_baseline(store, tmp_path):
+    from backend.maintenance import import_legacy
+
+    direct = SPEC.model_copy(update={"direct_only": True})
+    key = store.create_task(direct, NOW)["id"]
+    unrestricted = store.create_task(SPEC, NOW)["id"]
+    with pytest.raises(Conflict):
+        store.update_task(key, SPEC.model_copy(update={"enabled": False}), 1, NOW)
+    with pytest.raises(Conflict):
+        store.update_task(unrestricted, direct, 1, NOW)
+    with pytest.raises(ValueError):
+        store.create_task(direct.model_copy(update={"mode": "calendar", "sources": ("EzTravel",)}), NOW)
+    path = tmp_path / "state.json"
+    path.write_text('{"notified":{"TPE->NRT|2026-10-08":1234}}')
+    with pytest.raises(ValueError, match="task does not match"):
+        import_legacy(
+            store, path, task_id=key, origin="TPE", destination="NRT",
+            source="Ct", now=NOW, confirm_single_source=True,
+        )
+
+
+def test_flight_labels_persist_and_are_masked_with_stale_price(store):
+    from backend.history import calendar_rows
+
+    spec = SPEC.model_copy(update={"direct_only": True})
+    task = store.create_task(spec, NOW)["id"]
+    rid = store.enqueue(task, NOW)["id"]
+    store.claim(NOW)
+    info = {"airline": "AK", "flight_number": "AK123", "departure": "2026-10-08T12:00"}
+    with pytest.raises(ValueError):
+        store.record_price(rid, DAY, "Ct", NOW, "missing", flight=info)
+    with pytest.raises(ValueError):
+        store.record_price(rid, DAY, "Ct", NOW, "price", 500, flight={"airline": "AK\n"})
+    store.record_price(rid, DAY, "Ct", NOW, "price", 500, flight=info)
+    store.finish(rid, "partial", NOW, completed=1)
+    assert store.list_prices(task, audit=True)[0]["flight"] == info
+    assert calendar_rows(store, task, DAY, DAY)[0]["flight"] == info
+    second = store.enqueue(task, LATER)["id"]
+    store.claim(LATER)
+    store.finish(second, "failed", LATER, error="provider")
+    row = calendar_rows(store, task, DAY, DAY)[0]
+    assert row["status"] == "missing" and row["flight"] is None
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE price_observations SET flight=X'FF'")
+    assert store.list_prices(task)[0]["flight"] is None

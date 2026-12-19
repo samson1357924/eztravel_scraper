@@ -220,6 +220,7 @@ def import_legacy(
             or spec["destination"] != destination
             or source not in spec["sources"]
             or spec["mode"] != "detail"
+            or spec.get("direct_only", False)
         ):
             raise ValueError("task does not match legacy mapping")
         from sqlalchemy.dialects.sqlite import insert

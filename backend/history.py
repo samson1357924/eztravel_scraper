@@ -173,6 +173,7 @@ def _mask_uncollected(conn, task_id, rows):
                     complete=False,
                     verified=False,
                     price_minor=None,
+                    flight=None,
                 )
                 del remaining[key]
         if not remaining:

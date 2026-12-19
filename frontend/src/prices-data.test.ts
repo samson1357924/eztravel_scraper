@@ -254,3 +254,25 @@ it("separates stale-only, missing-source, combined, and empty-task warnings in P
   expect(pastReview).not.toContain("筆資料過期或時間異常")
   expect(pastReview).not.toContain("部分日期或來源資料缺漏")
 })
+
+it("links direct searches and shows the precise difference with matching flight details", () => {
+  expect(booking("TPE","BKI","2027-01-25",true)).toContain("outbounddate=25%2F01%2F2027&direct=true")
+  const row: CalendarRow = {
+    ...quote, departure_date:"2028-02-28", observed_at:"2028-02-28T00:00:00Z",
+    price_minor:"9223372036854775807",low_minor:"9223372036854775806",
+    flight:{airline:"AK",flight_number:"AK123",departure:"2028-02-28T10:00:00",arrival:"2028-02-28T12:00:00"},
+  }
+  const html = renderPrices([row])
+  expect(html).toContain("比歷史最低高 0.01")
+  expect(html).toContain("AK123")
+  expect(html).toContain("起飛 2028-02-28 10:00:00")
+  expect(html).toContain("抵達 2028-02-28 12:00:00")
+  expect(renderPrices([{...row,low_minor:null}])).toContain("尚無歷史基準")
+  expect(renderPrices([{...row,low_minor:row.price_minor}])).toContain("持平歷史最低")
+  expect(renderPrices([{...row,flight:null}])).toContain("未提供航班資訊")
+  for (const invalid of [{...row,complete:false},{...row,observed_at:"2028-02-26T00:00:00Z"}]) {
+    const markup = renderPrices([invalid])
+    expect(markup).toContain("目前無可比較票價")
+    expect(markup).not.toContain("AK123")
+  }
+})

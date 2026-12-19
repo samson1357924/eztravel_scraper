@@ -384,6 +384,7 @@ export interface components {
             departure_date: string;
             /** Destination */
             destination: string;
+            flight?: components["schemas"]["FlightInfo"] | null;
             /** Id */
             id: string;
             /** Low Minor */
@@ -607,6 +608,20 @@ export interface components {
             /** Version */
             version: number;
         };
+        /**
+         * FlightInfo
+         * @description Optional display labels for the selected fare, never search inputs.
+         */
+        FlightInfo: {
+            /** Airline */
+            airline?: string | null;
+            /** Arrival */
+            arrival?: string | null;
+            /** Departure */
+            departure?: string | null;
+            /** Flight Number */
+            flight_number?: string | null;
+        };
         /** Health */
         Health: {
             /** Activity */
@@ -707,6 +722,7 @@ export interface components {
             departure_date: string;
             /** Destination */
             destination: string;
+            flight?: components["schemas"]["FlightInfo"] | null;
             /** Id */
             id: string;
             /**
@@ -860,6 +876,11 @@ export interface components {
             /** Destination */
             destination: string;
             /**
+             * Direct Only
+             * @default false
+             */
+            direct_only: boolean;
+            /**
              * Enabled
              * @default true
              */
@@ -941,6 +962,11 @@ export interface components {
             daily_summary: boolean;
             /** Destination */
             destination: string;
+            /**
+             * Direct Only
+             * @default false
+             */
+            direct_only: boolean;
             /**
              * Enabled
              * @default true

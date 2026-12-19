@@ -2,9 +2,18 @@ import { type ReactNode, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight } from "lucide-react"
 import { api, ApiError, type CalendarRow, type Price, type Task } from "./api"
-import { money, stamp, status } from "./format"
-import { booking, hasObservation, isStale } from "./prices-data"
+import { money, stamp, status, taskToday } from "./format"
+import { booking, currentComparison, hasObservation, isStale } from "./prices-data"
 import { Feedback, Pager } from "./ui"
+
+function Flight({flight}: {flight: Price["flight"]}) {
+  if (!flight) return <small className="block muted">未提供航班資訊</small>
+  return <small className="block wrap-anywhere">
+    {[flight.airline, flight.flight_number].filter(Boolean).join(" ") || "班號未提供"}
+    {flight.departure && <> · 起飛 {flight.departure.replace("T"," ")}</>}
+    {flight.arrival && <> · 抵達 {flight.arrival.replace("T"," ")}</>}
+  </small>
+}
 
 export function Trend({rows,sources,aggregate=false,candidates=false}: {
   rows:Price[], sources:string[], aggregate?:boolean, candidates?:boolean
@@ -82,19 +91,28 @@ export default function History({task,day,rows,source,revision,defaultRange="",d
     queryFn:() => aggregate ? api.priceTrend(id,day,source,task.version)
       : api.prices(id,day,day,source,offset,task.version,since),
   })
+  const today = taskToday(spec.timezone)
   const sources = source ? [source] : spec.sources
   const data = (history.error ? undefined : history.data)?.filter(row => sources.includes(row.source))
   return <section className="section">
     <div className="row">
       <h2>票價歷史</h2>
-      <a className="flex items-center gap-1" href={booking(spec.origin,spec.destination,day)}
+      <a className="flex items-center gap-1" href={booking(spec.origin,spec.destination,day,spec.direct_only)}
         rel="noopener noreferrer" target="_blank">前往訂票<ArrowUpRight/></a>
     </div>
     <p className="muted mt-2">{day} 出發 · TWD · 任務時區 {spec.timezone} · 畫面時間 {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
     <div className="flex flex-wrap gap-x-6 mt-2">
-      {rows.map(row => <span key={row.id}>{row.source} 歷史最低&emsp;{money(row.low_minor)} · {hasObservation(row)
-        ? <>最新觀測 {stamp(row.observed_at,true)}{isStale(row,spec.interval_minutes) && <strong className="warning">（已過期或時間異常）</strong>}</>
-        : "本輪缺漏"}</span>)}
+      {rows.map(row => {
+        const comparison = currentComparison(row,spec.interval_minutes,today)
+        return <div key={row.id}>
+          <span>{row.source} 歷史最低&emsp;{money(row.low_minor)} · {hasObservation(row)
+            ? <>最新觀測 {stamp(row.observed_at,true)}{isStale(row,spec.interval_minutes) && <strong className="warning">（已過期或時間異常）</strong>}</>
+            : "本輪缺漏"}</span>
+          <p>{comparison ?? "目前無可比較票價"}</p>
+          {comparison && row.mode === "detail" && <Flight flight={row.flight}/>}
+        </div>
+      })}
+      {rows.length === 0 && <p className="muted">目前無可比較票價</p>}
     </div>
     <div className="flex flex-wrap items-center gap-4 mt-4">
       <select aria-label="歷史觀測範圍" value={range} onChange={event => {
@@ -130,7 +148,8 @@ export default function History({task,day,rows,source,revision,defaultRange="",d
             <td className={row.comparison_eligible || validSoldOut ? "" : "warning"}>{row.complete ? "完整" : "不完整"}
               <small className="block">{row.comparison_eligible ? "可比較" : "不可比較"}</small>
               {!row.verified && row.price_minor !== null && <small className="block">未驗證</small>}</td>
-            <td>{row.price_minor == null ? status[row.status] : money(row.price_minor)}</td>
+            <td>{row.price_minor == null ? status[row.status] : money(row.price_minor)}
+              {row.mode === "detail" && row.price_minor != null && <Flight flight={row.flight}/>}</td>
           </tr>
         })}</tbody>
       </table>
