@@ -2895,6 +2895,17 @@ def test_telegram_status_mode_200_ok_false_and_non_dict_still_failed():
     assert canary not in joined
     assert 'HTTP 200' in joined and '(response body omitted)' in joined
 
+    # 非布林值不得讓 CLI 誤記為已送達。
+    for detail in ('status', 'masked_body'):
+        for ok in ('false', 'true', 1, [True]):
+            resp = CountingResp({'ok': ok})
+            with _patched(post=lambda *a, **k: resp, smtp_cls=_FakeSMTP):
+                result = notification_util.send_notification(
+                    lambda: cfg, '測試訊息', http_error_detail=detail)
+            assert result.telegram == 'failed'
+            assert result.any_sent is False
+            assert result.http_statuses == {'telegram': 200}
+
     # 200 + 非 dict body → failed
     resp = CountingResp(['not', 'a', 'dict'], text=f'raw {canary}')
     with _patched(post=lambda *a, **k: resp, smtp_cls=_FakeSMTP):

@@ -426,6 +426,65 @@ def _dates_in_message(text):
     return re.findall(r'日期: (\d{4}-\d{2}-\d{2})', text)
 
 
+def _midnight_round(days, advance_after_send=False, messages=None):
+    class Clock(datetime):
+        current = datetime(2031, 1, 1, 23, 59, 59)
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current if tz is None else cls.current.astimezone(tz)
+
+    sent = []
+    output = io.StringIO()
+
+    def query(date, resource):
+        if not advance_after_send:
+            Clock.current = datetime(2031, 1, 2, 0, 0, 1)
+        return True, 3999.0, None
+
+    def send(text, subject=None):
+        sent.append(_dates_in_message(text))
+        if messages is not None:
+            messages.append(text)
+        if advance_after_send:
+            # Simulate a suspended process resuming after the next departure.
+            Clock.current = datetime(2031, 1, 3, 0, 0, 1)
+        return True
+
+    with tempfile.TemporaryDirectory() as tmp, \
+            patch.object(scraper, 'datetime', Clock), \
+            patch.object(scraper, 'STATE_FILE', os.path.join(tmp, 'state.json')), \
+            patch.object(scraper, 'query_one_resource', side_effect=query), \
+            patch.object(scraper, 'send_notification_text', side_effect=send), \
+            patch.object(scraper, 'MAX_FLIGHTS_PER_MESSAGE', 1 if advance_after_send else 20), \
+            contextlib.redirect_stdout(output):
+        _, code = scraper.run_scraper('2031-01-01', f'2031-01-{days:02d}')
+        assert code == scraper.EXIT_OK
+        return sent, scraper.load_state().get('notified', {}), output.getvalue()
+
+
+def test_midnight_mixed_dates_skip_expired_before_delivery():
+    sent, notified, output = _midnight_round(2)
+    assert sent == [['2031-01-02']]
+    assert notified == {scraper.dedup_key('2031-01-02'): 3999.0}
+    assert '已送達 1 件 / 未送達 0 件' in output
+
+
+def test_midnight_all_expired_do_not_send_empty_notification():
+    sent, notified, _ = _midnight_round(1)
+    assert sent == [] and notified == {}
+
+
+def test_midnight_recheck_between_notification_batches():
+    messages = []
+    sent, notified, output = _midnight_round(3, advance_after_send=True, messages=messages)
+    assert "第 1 批" in messages[0] and "第 2 批" in messages[1]
+    assert sent == [['2031-01-01'], ['2031-01-03']]
+    # The first delivery is counted but its key ages out on persistence.
+    assert notified == {scraper.dedup_key('2031-01-03'): 3999.0}
+    assert '已送達 2 件 / 未送達 0 件' in output
+
+
 def test_run_scraper_25_cheap_dates_two_batches_all_marked():
     sends = []
     real_send = scraper.send_notification_text
@@ -2469,6 +2528,26 @@ def test_partial_failure_counts_day_as_partial_with_warning():
         scraper.STATE_FILE = real_state
         if os.path.exists(state_tmp):
             os.remove(state_tmp)
+
+
+def test_head_code_nonzero_underflow_does_not_count_as_success():
+    # An unquoted number can underflow before head.code validation.
+    response = scraper.requests.Response()
+    response.status_code = 200
+    response._content = b'{"head":{"code":1e-500},"data":{"routings":[]}}'
+    with patch.object(scraper.requests, 'post', return_value=response):
+        ok, price, error = scraper.query_one_resource(FakeDate(), 'Ct')
+    assert not ok and price is None and 'head.code=' in error
+
+    for code in ('1e-500', '-1e-500', 'Infinity', False, '0e-500'):
+        body = {'head': {'code': code}, 'data': {'routings': []}}
+        with patch.object(scraper.requests, 'post', return_value=fake_resp(body)):
+            ok, price, error = scraper.query_one_resource(FakeDate(), 'Ct')
+        assert price is None
+        if code == '0e-500':
+            assert ok and error is None
+        else:
+            assert not ok and 'head.code=' in error, code
 
 
 def test_head_code_string_zero_float_and_nan():
