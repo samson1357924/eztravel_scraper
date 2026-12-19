@@ -6,9 +6,12 @@ CLI 與 Worker 的資料目錄路徑不可含 `..`。請選用支援目錄 `fsyn
 
 ## Docker Compose
 
-映像使用 Node.js 26 建置前端，執行環境為 Python 3.15。需要 Docker Compose v2（支援 `--wait`）與 Docker Engine 28.0.0 以上版本；舊版可能讓同一網段主機存取發布到 loopback 的連接埠。在專案根目錄執行：
+映像使用 Node.js 26 建置前端，執行環境為 Python 3.15。建置時完成依賴檢查後即移除 pip。更新依賴請更換整個映像。需要 Docker Compose v2（支援 `--wait`）與 Docker Engine 28.0.0 以上版本；舊版可能讓同一網段主機存取發布到 loopback 的連接埠。在專案根目錄執行：
 
 ```sh
+# 切回本機建置時也要移除部署環境檔中的 MONITOR_IMAGE，避免下次重啟用回舊映像。
+export MONITOR_IMAGE=
+docker compose config --images  # 確認使用本機的 <專案名稱>-monitor:local
 docker compose build web
 # 從受保護的單行 UTF-8 秘密檔輸入；只在首次設定或重設時執行
 docker compose run --rm --no-deps -T web python -m backend.auth --data-dir /data --password-stdin < /run/secrets/monitor_password
@@ -20,6 +23,34 @@ Compose 的一次性 `migrate` 服務完成後才會啟動 web 與 worker；不�
 用 `docker compose ps` 查看服務健康狀態。Compose 以 `/readyz` 確認 Web 可讀取監控及登入資料庫，另以心跳檢查 Worker。若 `curl -f http://127.0.0.1:8000/healthz` 成功但 `/readyz` 回傳 503，請先核對遷移版本、管理員初始化與檔案權限。此檢查只驗證讀取與 schema，不能保證寫入可用；冷啟動缺少必要檔案時程序可能直接退出，無法回傳 503。登入後可查看 Worker 心跳、佇列及最近結果。
 
 以 `docker compose logs --tail=100 web worker` 查看日誌。每個容器使用 Docker local 日誌驅動，單檔 10 MB，最多保留 3 份。重建容器後生效。日誌可能含操作資訊，請限制存取。以 `docker stats --no-stream` 檢查各容器的 CPU、記憶體及磁碟 I/O，另以 `docker system df -v` 檢查映像及資料卷的空間用量。詳見 [Worker 與通知](worker.md)和[登入及權限](auth.md)。離線 Compose 驗證可執行 `python3 scripts/smoke_compose.py`，需要 Docker 和 Compose v2。
+
+### 改用預建映像
+
+僅適用於已有 [GHCR 發行紀錄](release.md) 的版本。請取得相同 Git 提交的 Compose 檔與腳本，保留原 Compose 專案名稱和資料卷。此路徑取代上方自行建置流程，勿執行 `docker compose build`。若套件為私有，請先用有套件讀取權的帳號登入 `docker login ghcr.io`，以提示輸入具 `read:packages` 的存取權杖，不要把權杖寫入專案或歷史紀錄。
+
+從可信任的發行紀錄取得**多架構索引**摘要，將 `index_digest` 設為含 `sha256:` 前綴的完整值。Compose 設定 `pull_policy: never`，須明確下載。Docker 會依主機選用 Linux amd64 或 arm64。先在專案根目錄執行下列檢查，核對平台及映像 revision 和 Git 提交。任一步失敗請停止。
+
+```sh
+set -eu
+new_image="ghcr.io/samson1357924/eztravel_scraper@${index_digest:?}"
+docker pull "$new_image"
+docker image inspect --format '{{.Os}}/{{.Architecture}}' "$new_image"
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$new_image")" = "$(git rev-parse HEAD)"
+MONITOR_IMAGE="$new_image" python3 scripts/smoke_compose.py --no-build
+```
+
+在相同 shell 繼續。下方密碼命令只用於首次部署。升級既有環境時請跳過密碼命令，保留原本的 `MONITOR_IMAGE`，先完成下方[隔離還原演練](#在全新-volume-演練還原)，用舊映像停機備份，用新映像在隔離副本驗證遷移。確認正式資料卷、版本和通知設定後才執行啟動命令。
+
+```sh
+# 首次部署限定
+MONITOR_IMAGE="$new_image" docker compose run --rm --no-deps -T web python -m backend.auth --data-dir /data --password-stdin < /run/secrets/monitor_password
+# 首次部署或完成升級演練後
+export MONITOR_IMAGE="${new_image:?}"
+docker compose up -d --no-build --wait
+docker compose ps
+```
+
+在後續維護、重啟及還原時也要保留同一個 `MONITOR_IMAGE` 設定，可存放在受保護的部署環境檔。回滾前停止服務並保留失敗現場，按[復原手冊](recovery.md)還原相容的升級前備份，保留最新帳本及停查限制。切回舊版 Compose 檔與原專案名稱，重新指定先前的索引摘要並下載舊映像，或取用先前保存的本機映像。核對資料與待送通知後再執行 `docker compose up -d --no-build --wait`。切勿刪除正式資料卷。
 
 ### 匯入日曆與查價限制
 
@@ -74,21 +105,25 @@ docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --wait
 
 以下在原專案根目錄執行。先停止原專案的 Web、Worker、舊 CLI 及所有會使用該資料庫的程序。請使用預設 Compose 設定和已建置的本機映像，確認沒有另設共用或外部 volume。此演練只驗證監控資料庫，其他狀態仍須依前節另行備份。備份含有私人資料，請在受保護的目錄執行。
 
+確認原專案的 Compose 仍指向正式環境的舊映像（含原本的 `MONITOR_IMAGE` 設定），且本機標籤尚未被新建置覆蓋。以下從原設定讀取 `old_image`。升級時，`new_image` 必須已設為上方驗證過的新映像或另一個已建置的本機標籤。只演練同版本還原時，先執行 `unset new_image`，下方會使用原映像。
+
 ```sh
 set -eu
 umask 077
-docker compose stop web worker
+old_image="$(docker compose config --format json | python3 -c 'import sys,json; print(json.load(sys.stdin)["services"]["migrate"]["image"])')"
+new_image=${new_image:-$old_image}
+docker image inspect "$old_image" "$new_image" --format '{{.Id}}'
+MONITOR_IMAGE="$old_image" docker compose stop web worker
 backup_dir=$(mktemp -d)
-docker compose run --rm --no-deps -T migrate sh -ec '
+MONITOR_IMAGE="$old_image" docker compose run --rm --no-deps -T migrate sh -ec '
   mkdir -m 700 /tmp/private
   python -m backend.maintenance backup /data/monitor.sqlite3 /tmp/private/snapshot.sqlite >&2
   cat /tmp/private/snapshot.sqlite
 ' > "$backup_dir/snapshot.sqlite"
 test -s "$backup_dir/snapshot.sqlite"
-export MONITOR_IMAGE="$(docker compose config --format json | python3 -c 'import sys,json; print(json.load(sys.stdin)["services"]["migrate"]["image"])')"
 trial="restore-$(python3 -c 'import secrets; print(secrets.token_hex(8))')"
 printf '演練專案 %s，備份 %s\n' "$trial" "$backup_dir"
-docker compose -p "$trial" run --rm --no-deps -T migrate sh -ec '
+MONITOR_IMAGE="$new_image" docker compose -p "$trial" run --rm --no-deps -T migrate sh -ec '
   cat > /tmp/snapshot.sqlite
   python -m backend.maintenance restore /tmp/snapshot.sqlite /data/monitor.sqlite3
   python -m backend.cli --data-dir /data init
