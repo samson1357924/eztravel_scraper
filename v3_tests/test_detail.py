@@ -783,3 +783,34 @@ def test_symlink_parent_cannot_split_state_ledger_and_sync(tmp_path, monkeypatch
     assert (b / STATE).is_file()
     assert request_ledger.read_used(b / request_ledger.LEDGER_FILENAME) == 1
     assert not (a / request_ledger.LEDGER_FILENAME).exists()
+
+
+@pytest.mark.parametrize("threshold", [0, 1])
+def test_ledger_failure_after_first_price_uses_partial_warning_policy(
+    tmp_path, post, monkeypatch, threshold
+):
+    from backend.store import migrate
+    from backend.worker import Worker
+
+    migrate(tmp_path / "monitor.sqlite3")
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    monkeypatch.delenv("EZTRAVEL_PARTIAL_WARNING_THRESHOLD", raising=False)
+    if threshold:
+        monkeypatch.setenv("EZTRAVEL_PARTIAL_WARNING_THRESHOLD", str(threshold))
+    channels = Mock()
+    channels.enabled.return_value = []
+    worker = Worker(tmp_path, now=lambda: NOW, channels=channels)
+    worker.store.create_task(TASK, NOW)
+    ledger = tmp_path / request_ledger.LEDGER_FILENAME
+
+    def first_price(*args, **kwargs):
+        ledger.write_bytes(b"broken")
+        return response([{"prices": [{"price": 20}]}])
+
+    post.side_effect = first_price
+    result = worker.tick()
+    assert result["status"] == "partial" and result["error"] == "provider"
+    assert result["requests"] == result["completed"] == post.call_count == 1
+    assert ledger.read_bytes() == b"broken"
+    channels.warn_failure.assert_not_called()
+    assert channels.warn_partial.call_count == threshold
