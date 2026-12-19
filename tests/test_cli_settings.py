@@ -360,3 +360,80 @@ def test_first_install_shows_json_setup_hint(app):
     assert result.returncode == 1
     assert 'config.json.example' in result.stdout + result.stderr
     assert 'RuntimeError' not in result.stdout + result.stderr
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='requires POSIX directory fsync')
+def test_ledger_directory_sync_failure_stops_before_http(app):
+    write_json(app, SETTINGS | dict(START_DATE='2099-01-01', END_DATE='2099-01-01'))
+    result = run(app, """
+import os, stat, scraper
+from unittest.mock import patch
+sync = os.fsync
+def fail_directory(fd):
+    if stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise OSError('directory sync failed')
+    sync(fd)
+with patch.object(os, 'fsync', fail_directory), patch('requests.post') as post:
+    code = scraper.main()
+    post.assert_not_called()
+    raise SystemExit(code)
+""")
+    assert result.returncode == 7, result.stdout + result.stderr
+    assert 'EZTRAVEL_STOP_REASON=ledger_record_failed' in result.stderr
+    # The replace succeeded. Never refund an attempt whose durability is unknown.
+    assert json.loads((app / '.request_ledger.json').read_text())['used'] == 1
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='requires POSIX directory fsync')
+def test_cooldown_directory_sync_failure_stops_scheduler(app):
+    write_json(app, SETTINGS | dict(START_DATE='2099-01-01', END_DATE='2099-01-01'))
+    (app / 'offline_child.py').write_text("""
+import os, stat, scraper
+from unittest.mock import patch
+sync = os.fsync
+def fail_after_response(fd):
+    if post.called and stat.S_ISDIR(os.fstat(fd).st_mode):
+        raise OSError('directory sync failed')
+    sync(fd)
+with patch('requests.post') as post, patch.object(os, 'fsync', fail_after_response):
+    post.return_value.status_code = 429
+    post.return_value.headers = {'Retry-After': '300'}
+    raise SystemExit(scraper.main())
+""")
+    result = run(app, """
+import run_schedule as scheduler
+from unittest.mock import patch
+assert scheduler.initialize_cli() == 0
+with patch.object(scheduler.subprocess, 'run', wraps=scheduler.subprocess.run) as child:
+    scheduler.run_script('offline_child.py', 'test')
+    assert scheduler._SAFETY_STOPPED
+    scheduler.run_script('offline_child.py', 'test')
+    child.assert_called_once()
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads((app / '.request_ledger.json').read_text())['used'] == 1
+    assert 'rate_limit_until' in json.loads((app / '.scraper_state.json').read_text())
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX symlink traversal')
+def test_rejects_ambiguous_data_directory_before_http(app):
+    write_json(app, SETTINGS | dict(START_DATE='2099-01-01', END_DATE='2099-01-01'))
+    a, b = app / 'A', app / 'B'
+    a.mkdir(mode=0o700)
+    b.mkdir(mode=0o700)
+    (b / 'sub').mkdir()
+    (a / 'current').symlink_to(b / 'sub')
+    result = run(app, """
+import os, scraper, request_ledger
+from unittest.mock import patch
+os.environ['EZTRAVEL_DATA_DIR'] = os.path.join(os.getcwd(), 'A', 'current', '..')
+with open('B/.request_ledger.json', 'w') as stream:
+    import json
+    json.dump(dict(version=1, date_local=request_ledger.local_today_str(), used=800), stream)
+with patch('requests.post') as post:
+    assert scraper.main() == scraper.EXIT_CONFIG_ERROR
+    post.assert_not_called()
+""")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (a / '.request_ledger.json').exists()
+    assert json.loads((b / '.request_ledger.json').read_text())['used'] == 800

@@ -176,7 +176,7 @@ def _validate_now_ts(value):
 
 def ledger_path_for_state_file(state_file):
     """與 STATE_FILE 同目錄的帳本路徑（STATE_FILE 每次呼叫時的當前目錄為準）。"""
-    return os.path.join(os.path.dirname(os.path.abspath(os.fspath(state_file))), LEDGER_FILENAME)
+    return os.path.join(state_util.state_directory(state_file), LEDGER_FILENAME)
 
 
 def default_ledger_path():
@@ -321,7 +321,8 @@ def record_attempt(path, *, today=None, now_ts=None, budget=None):
     在具可靠 ``fcntl`` flock 之 Unix 環境，鎖內單次取樣時鐘並重讀帳本以最新
     內容累計（沿用 state_util.state_lock 的 flock 模式），兩行程同時 record
     不遺失（無 fcntl 時退化為 no-op，僅原子 replace 防 torn write、不防並發
-    遺失更新，見模組 docstring）。損壞帳本、I/O 錯誤與無可驗證歷史之時鐘
+    遺失更新，見模組 docstring）。I/O 錯誤會上拋。若替換後目錄同步失敗，新用量可能已可見，
+    呼叫端不得送出請求或退回該筆用量。損壞帳本與無可驗證歷史之時鐘
     回撥（``UnverifiableClockRollbackError``）直接上拋且不寫入；可驗證回撥
     維持單調最大日期 ``date_local`` 不倒退；used 上限鉗制於 MAX_LEDGER_USED。
 
@@ -375,5 +376,5 @@ def record_attempt(path, *, today=None, now_ts=None, budget=None):
         }
         if history:
             payload['history'] = history
-        state_util.atomic_write_json(path, payload, indent=1)
+        state_util.atomic_write_json(path, payload, indent=1, require_dir_sync=os.name == 'posix')
         return new_used

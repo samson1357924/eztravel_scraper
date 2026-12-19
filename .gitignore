@@ -5,7 +5,7 @@
 # app.jks／app.keystore、id_rsa.pub（命中 `id_rsa*`，連公開金鑰一併保守攔截）、client.ovpn、client.ovpn.bak（命中 `*.ovpn.*`）、
 # service-account.json、service-account-key.json（命中 `*service-account*.json`）、serviceAccountKey.json（命中 `*serviceAccount*.json`）、firebase-adminsdk-abc123.json（命中 `firebase-adminsdk*.json`）、private.ppk（命中 `*.ppk`）、AuthKey_TEST.p8（命中 `*.p8`）、
 # app.log.1（命中 `*.log.*`）等合法 fixture 可能被誤擋，
-# 逃生法為 `git add -f <path>` 強制提交，或在對應 pattern 行後加例外規則（例如 `!<path>`），避免日後無聲漏提交。
+# 請先核對誤判原因。CI 會拒絕強制加入的忽略檔，測試資料請用虛構內容並改用安全檔名。
 # pattern 大小寫敏感（Linux/CI 語意），檔名請用小寫。
 config.py
 config.py.*
@@ -62,7 +62,7 @@ credentials.yml.*
 # --- 憑證/金鑰材料（不入庫）---
 # TLS 私鑰/憑證束（*.pem/*.key/*.p12/*.pfx/*.pkcs12/*.keystore/*.jks/*.ppk/*.p8）、SSH 私鑰（id_rsa/id_ed25519/id_ecdsa/id_dsa 同族，連 .pub 公開金鑰一併保守攔截）、VPN 與雲端服務帳戶金鑰；公開憑證鏈依常用公開憑證副檔名放行（*.crt/*.cer），不在此攔截範圍（但 *.pem 公開憑證會被保守攔截）；ignore 僅比對路徑/檔名，不檢查內容，亦非安全保證。
 # *.der 公開／私鑰皆可、屬模糊格式，與 *.crt/*.cer 同樣刻意不攔截（若 DER 實際含私鑰則有外洩風險，本規則非安全保證，建議改用明確副檔名或私有忽略）；.envrc 不被上方 .env.* 涵蓋（無 .env. 前綴分隔），須單獨列出；輪替 log（*.log.*）可能含敏感輸出，一併不入庫。
-# 備份/變體後綴（*.pem.*/*.key.* 等）與 service-account / Firebase（含 camelCase、firebase-adminsdk）名稱變體可能過寬誤擋合法 fixture，與既有 config.py.*／*.json.* 慣例相同，可用 git check-ignore -v 查決定規則後再以 git add -f 或 !<path> 放行。
+# 備份/變體後綴（*.pem.*/*.key.* 等）與 service-account / Firebase（含 camelCase、firebase-adminsdk）名稱變體可能過寬誤擋合法 fixture，與既有 config.py.*／*.json.* 慣例相同，可用 git check-ignore -v 查決定規則後再為虛構測試資料選擇安全檔名。
 *.pem
 *.pem.*
 *.key

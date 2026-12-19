@@ -979,24 +979,26 @@ def test_main_stops_after_later_scheduled_timeout_signal_without_another_scraper
         run_schedule._SAFETY_STOPPED = prior_safety_stop
 
 
-def test_stable_legacy_permissions_allow_query_log_but_block_notification(tmp_path):
+def test_stable_legacy_permissions_allow_query_log_but_block_notification():
+    from pathlib import Path
     import sanitize_util
     from unittest.mock import patch
 
-    path = tmp_path / 'config.py'
-    path.write_text('TARGET_PRICE = 4000')
-    path.chmod(0o644)
-    key = sanitize_util._stat_key(str(path))
-    result = subprocess.CompletedProcess([], 0, 'fare 3999', 'permission warning')
-    with patch.object(sanitize_util, '_config_ok_key', key), \
-            patch.object(sanitize_util, '_config_file_key', return_value=key), \
-            patch.object(sanitize_util, '_module_origin', return_value=str(path)), \
-            patch.object(subprocess, 'run', return_value=result), \
-            patch.object(run_schedule, 'logger') as log:
-        assert sanitize_util.config_permission_blocked(key)[0]
-        run_schedule.run_script('script', 'test', 600, expected_version=key)
-        log.info.assert_any_call('  fare 3999')
-        log.warning.assert_any_call('  permission warning')
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp, 'config.py')
+        path.write_text('TARGET_PRICE = 4000')
+        path.chmod(0o644)
+        key = sanitize_util._stat_key(str(path))
+        result = subprocess.CompletedProcess([], 0, 'fare 3999', 'permission warning')
+        with patch.object(sanitize_util, '_config_ok_key', key), \
+                patch.object(sanitize_util, '_config_file_key', return_value=key), \
+                patch.object(sanitize_util, '_module_origin', return_value=str(path)), \
+                patch.object(subprocess, 'run', return_value=result), \
+                patch.object(run_schedule, 'logger') as log:
+            assert sanitize_util.config_permission_blocked(key)[0]
+            run_schedule.run_script('script', 'test', 600, expected_version=key)
+            log.info.assert_any_call('  fare 3999')
+            log.warning.assert_any_call('  permission warning')
 
 
 def test_job_does_not_forward_failure_to_replaced_config():
@@ -1063,6 +1065,52 @@ def test_child_rejects_config_changed_before_scraper_startup():
                     patch.object(scraper, '_acquire_run_lock', return_value=(None, 6)) as lock:
                 assert scraper.main() == scraper.EXIT_CONFIG_ERROR
                 lock.assert_not_called()
+
+
+def test_explicit_expected_version_still_resolves_default_timeout():
+    from unittest.mock import patch
+
+    result = subprocess.CompletedProcess([], 0, '', '')
+    with patch.object(run_schedule.sanitize_util, 'config_source_changed', return_value=False), \
+            patch.object(run_schedule.sanitize_util, 'config_version_blocked', return_value=(False, None)), \
+            patch.object(run_schedule, '_resolve_job_timeout_seconds', return_value=731) as resolve, \
+            patch.object(subprocess, 'run', return_value=result) as child:
+        run_schedule.run_script(run_schedule.SCRAPER_PATH, 'test', expected_version=(1,))
+        resolve.assert_called_once_with()
+        assert child.call_args.kwargs['timeout'] == 731
+
+
+def test_real_child_timeout_uses_explicit_timeout_before_default():
+    from pathlib import Path
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        child_script = Path(tmp, 'slow_child.py')
+        child_script.write_text('import time\ntime.sleep(30)\n', encoding='utf-8')
+        real_run = subprocess.run
+        passed_timeouts = []
+        expired_count = 0
+
+        def run_and_record_timeout(*args, **kwargs):
+            nonlocal expired_count
+            passed_timeouts.append(kwargs['timeout'])
+            try:
+                return real_run(*args, **kwargs)
+            except subprocess.TimeoutExpired:
+                expired_count += 1
+                raise
+
+        with patch.object(run_schedule.sanitize_util, 'config_source_changed', return_value=False), \
+                patch.object(run_schedule, '_resolve_job_timeout_seconds', return_value=1.5) as resolve, \
+                patch.object(run_schedule, '_notify_job_failure'), \
+                patch.object(subprocess, 'run', side_effect=run_and_record_timeout):
+            run_schedule.run_script(str(child_script), 'explicit timeout', timeout_seconds=0.75,
+                                    expected_version=(1,))
+            run_schedule.run_script(str(child_script), 'default timeout', expected_version=(1,))
+
+        assert passed_timeouts == [0.75, 1.5], passed_timeouts
+        assert expired_count == 2, expired_count
+        resolve.assert_called_once_with()
 
 
 def test_run_script_sets_notify_detail_downgrade_env():
