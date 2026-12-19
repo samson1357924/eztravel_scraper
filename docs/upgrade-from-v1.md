@@ -25,21 +25,31 @@
 | [0007](maintenance.md#升級至-0007) | 新增 `detail_progress`，按任務版本記住下一個明細查詢位置，重啟後接續輪替。 |
 | [0008](maintenance.md#升級至-0008) | `worker_state` 新增實際查價開關、活動和部分失敗警告門檻。為 `runs` 建立任務版本索引。大型資料庫請用副本量測停機時間。 |
 
-本次離線演練使用 v1.0.0 建立的一筆合成日曆任務。升級副本到 `0008`，再從升級前快照另行還原到 `0005`。兩版的 `status` 都讀到一筆任務，ID 與版本相同。三份資料庫的 SQLite 完整性檢查均為 `ok`，外鍵檢查均無異常。此演練未測試真實通知或外部查價。
+### 離線演練紀錄
+
+2026-12-19 在 Linux x86_64、CPython 3.12.15、SQLite 3.53.1 下使用原始碼演練。舊版為 [v1.0.0](https://github.com/samson1357924/eztravel_scraper/commit/f7ef5818b5eebe1f6f9fb172bc0c0fac456130ba)，新版為 [main 的 0c7332d](https://github.com/samson1357924/eztravel_scraper/commit/0c7332d5ebbef7f8208024501a2faae13aaf45aa)。
+
+- 舊版建立一筆停用的合成日曆任務。新版工具建立升級前備份，還原到副本並遷移後再備份。另從升級前備份還原一份供舊版讀取。
+- 原庫、升級前備份及舊版還原副本均為 `0005`，升級副本和升級後備份均為 `0008`。五份資料庫的 `integrity_check` 均為 `ok`，`foreign_key_check` 均為零列。
+- 原庫、升級副本和舊版還原副本的 `status` 顯示相同的任務 ID、版本和原有設定。沒有執行、觀測、事件、投遞或待評估紀錄。
+
+此演練未測試容器映像、真實通知、外部查價或大量資料的遷移時間。正式發行前請在最終提交重新演練。
 
 ## 切換服務與通知
 
 - 依[部署指南](deploy.md#備份還原與升級)同步升級 Web 和 Worker。正式資料庫只安排一個遷移程序，使用 Compose 時由 `migrate` 服務處理。維持單一 Worker。使用預建映像時，核對[受測平台與映像摘要](release.md#雙架構映像發行)，保留上一版映像。
-- **關閉查價仍可能發送通知。** 啟動 Worker 前核對收件設定與既有投遞。只有舊版 `revision` 或缺少有效綁定的待送紀錄會標記失敗，未綁定的舊測試會取消。確認收件者後才重新要求測試，測試會實際發送。只有仍有效、收件設定相符且原因為 `exhausted` 的投遞可申請一次[人工補送](alerts.md#時效與人工補送)。
+- **關閉查價仍可能發送通知。** 啟動 Worker 前核對收件設定與既有投遞。僅帶舊版 `revision` 或缺少有效綁定的待送紀錄不會自動補送，未綁定的舊測試會取消。已綁定的投遞仍須在有效期內，且收件設定須與目前設定相符。確認收件者後才重新要求測試，測試會實際發送。只有仍有效、收件設定相符且原因為 `exhausted` 的投遞可申請一次[人工補送](alerts.md#時效與人工補送)。
 - 核對 Web 的 `/readyz`、任務和歷史低價，再等待本次 Worker 的新心跳，核對查價開關、佇列和進度。連續部分失敗警告預設關閉，確認管道後可選擇設定 `EZTRAVEL_PARTIAL_WARNING_THRESHOLD`。
 
 ## 自訂 API 用戶端
 
 請比對 [v1.0.0 契約](https://github.com/samson1357924/eztravel_scraper/blob/v1.0.0/docs/openapi.json) 和[目前契約](openapi.json)，重新產生型別並測試舊資料。路徑仍採 `/api/v1`，回應型別已有變更。
 
+**先暫停用舊客戶端編輯任務。** 任務和快照新增 `alert_ttl_minutes`。嚴格依 v1.0.0 契約解析的客戶端可能拒收新欄位。若客戶端忽略新欄位，再用舊模型重建 `spec`，即使只改名稱且使用最新 `version`，PUT 仍會整份取代設定，讓原本 30 分鐘的提醒有效期變成預設的 1440 分鐘（24 小時）。變更影響之後新入隊的輪次，既有快照不會改寫。請更新客戶端，在測試環境將有效期設為 30 分鐘，改名儲存後重新讀取，確認仍為 30 分鐘再恢復編輯。
+
 - 日曆、觀測、事件中的票價、低點與比較基準以新台幣分計。大於 `9007199254740991` 的金額回傳十進位字串，請保留字串或以 `BigInt` 處理。
 - 損壞的事件可能回傳 `payload: null` 或 `created_at: null`，損壞的投遞可能回傳 `channel: null` 或 `updated_at: null`。投遞新增 `failure_reason` 和 `recovered_at`。健康狀態也新增 Worker、排隊與額度欄位。
-- 任務和快照新增 `alert_ttl_minutes`。更新任務時可送出預覽使用的 `expected_next_run_at`，明確的 `null` 也會比對。若收到 HTTP 409 `schedule_conflict`，請重新取得任務及確認排程。
+- 更新任務時可送出預覽使用的 `expected_next_run_at`，明確的 `null` 也會比對。若收到 HTTP 409 `schedule_conflict`，請重新取得任務及確認排程。此錯誤碼見 [API 指南](api.md)，目前未列入 OpenAPI。
 - `prices` 新增 `observed_since` 篩選，回應含 `run_status`、`comparison_eligible`。使用後者判定能否納入比價。新增日曆覆蓋、歷史趨勢與投遞補送端點，詳見 [API 指南](api.md)。
 
 ## 失敗時回滾
