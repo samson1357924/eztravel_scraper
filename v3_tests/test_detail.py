@@ -923,3 +923,45 @@ def test_direct_header_date_mismatch(tmp_path, post):
     with DetailProvider(tmp_path, allow_live=True) as provider:
         row = provider.fetch(TASK.model_copy(update={"direct_only": True}), DAY, "Ct", NOW)
     assert row["status"] == "error" and not row["complete"]
+
+
+@pytest.mark.parametrize("segment", [True, False])
+@pytest.mark.parametrize("local_day", ["2030-01-01", "2030-01-02"])
+def test_direct_fallback_departure_uses_local_day(tmp_path, post, segment, local_day):
+    # Converting the departure to UTC would move it to the previous day.
+    flight = {
+        "flightNo": "XX100",
+        "departureTime": f"{local_day}T00:30:00+08:00",
+        "arrivalTime": "2030-01-02T01:30:00+08:00",
+    }
+    route = {"segments": [flight]} if segment else flight
+    post.return_value = response([
+        {"stopCount": 0, "flightNo": "XX200", "prices": [{"price": 2000}]},
+        dict(route, isDirectFlight=True, prices=[{"price": 500}]),
+    ])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK.model_copy(update={"direct_only": True}), DAY, "Ct", NOW)
+    if local_day == DAY.isoformat():
+        assert row["complete"] and row["price_minor"] == 50000
+        assert row["flight"]["flight_number"] == "XX100"
+        assert row["flight"]["arrival"] == flight["arrivalTime"]
+    else:
+        assert row["status"] == "error" and row["price_minor"] is None
+        assert not row["complete"] and "flight" not in row
+
+
+@pytest.mark.parametrize("priced", [True, False])
+def test_cache_ignores_unusable_flight_labels_and_continues(tmp_path, post, priced):
+    if priced:
+        post.return_value = response([{"prices": [{"price": 500}]}])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        original = provider.fetch(TASK, DAY, "Ct", NOW)
+        path = tmp_path / ".scraper_state.json.detail"
+        cache = json.loads(path.read_text())
+        entry = next(iter(cache["entries"].values()))
+        entry["flight"] = {"flight_number": "XX\n100" if priced else "XX100"}
+        path.write_text(json.dumps(cache))
+        assert provider.fetch(TASK, DAY, "Ct", NOW) == dict(original, requests=0)
+        assert post.call_count == 1
+        provider.fetch(TASK, DAY + timedelta(days=1), "Ct", NOW)
+        assert post.call_count == 2
