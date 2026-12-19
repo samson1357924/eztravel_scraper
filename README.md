@@ -23,7 +23,7 @@
 
 監控設定檔指定的單程航線（cabinType=Any，未限制艙等）在一段日期範圍內的票價，當當日最低可比較價不高於（≤）你設定的門檻時，透過 LINE / Email / Telegram 發出通知，幫助你抓住最優惠的機票價格。
 
-> Python 版本：最低需求 3.10+，已測試於 3.15；建議使用仍在維護期內的 Python 版本。
+> 單航線 CLI 的 CI 涵蓋 Python 3.10–3.15。多航線服務 V3 在 Linux 上驗證 Python 3.12 與 3.15，正式映像採用 3.15。
 
 ## 自架監控服務（V3，選用）
 
@@ -470,7 +470,7 @@ token 須符合 `數字:secret` 形狀（如 `123456789:AAxxxx...`），`chat_id
 
 ## 🧪 測試
 
-加入 Compose 部署時，Linux 與 Python 3.12 的離線驗證涵蓋下方 CLI 套件及另外 115 項 V3 測試。前端以 Node 24.24.0 執行 11 項 Vitest 和 2 項 Chromium 桌機與手機流程。詳見[前後端驗證步驟](docs/web.md)。另以 `python3 scripts/smoke_compose.py` 驗證乾淨部署和重新建立容器後的資料保留。這些測試使用模擬資料，不代表真實網站或通知管道可用。
+V3 另用 `python -m pytest v3_tests -q` 執行離線測試。前端建置、Vitest 和 Chromium 桌機與手機流程使用 [`frontend/.node-version`](frontend/.node-version) 指定的 Node.js 26。詳見[前後端驗證步驟](docs/web.md)。每次發行請依[發行指南](docs/release.md)記錄該提交的通過、失敗與跳過數量。另以 `python3 scripts/smoke_compose.py` 驗證乾淨部署和重新建立容器後的資料保留。這些測試使用模擬資料，不代表真實網站或通知管道可用。
 
 前置：先啟用 venv，runtime 與 dev 依賴皆以 hash lock 安裝（不要只裝浮動的 `requirements-dev.txt`）：
 
@@ -684,7 +684,13 @@ if __name__ == '__main__':
 
 ## 📝 Changelog
 
-### [Unreleased] - 2026-12-16
+### [Unreleased]
+
+- **背景服務與共享額度（#11）**。管理介面顯示 Worker 實際設定、工作進度、佇列與全站明細預估用量。連續部分完成告警預設關閉。升級前請停機備份，並依[維護指南](docs/maintenance.md)遷移至 0008。
+- **資料保留與復原（#12）**。管理命令新增容量統計、清理預覽及備份後清理選項。請先閱讀[離線復原演練](docs/recovery.md)及[多航線基準](docs/maintenance-benchmark.md)。
+- **建置與發行（#13）**。CI 核對 Python 矩陣、Node.js 版本和 TypeScript 編譯器。Docker 建置會檢查映像內的直譯器。發行前請核對[標籤、CI 與回滾紀錄](docs/release.md)。
+
+#### 2026-12-16
 - **通知結果詳細化與標頭加固（#10 前置切片）**：新增 `scraper.send_notification_text_detailed` 完整 `NotificationResult` API，bool 相容包裝回傳 `.any_sent`；Email own 欄位單次快照並由快照派生送出值，header 拒絕 C0/C1/DEL 控制字元；`FROM_CITY`／`TO_CITY` 型別或格式錯誤改為 exit 1、零查詢。
 - **每日滾動請求預算（#6／D3）**：跨輪累計的自然日（`time.localtime` 本地日期，手動與排程須同 `TZ`）實際嘗試上限 800 次（常數 `DAILY_REQUEST_BUDGET=800`）；開輪預檢「已用 + 計劃 > 800」整輪 rc7 拒絕、零查詢，且每次查詢前鎖內呼叫 `record_attempt(..., budget=DAILY_REQUEST_BUDGET)` 原子閘門記帳——若跨午夜／時鐘變動致 `used + 1 > 800`，`BudgetExhausted` 不寫入不計次並潔淨停輪（保留已取得便宜票、維持 `2/3/4 > 7 > 8` 優先序，mid-round 停止歸因與 `ledger_record_failed` 分開呈現）；順序為鎖 5/6 > 日期錯誤 rc1 > Retry-After 冷卻 rc7 > 帳本讀取／無歷史回撥 fail-closed rc7 > 預算 rc7；帳本 `.request_ledger.json`（與狀態檔同目錄、僅 POSIX 保證 0600，schema `version=1` 含選填 `history` 最近 7 日／讀取至多 16 筆且 `key < date_local`，缺欄位與舊版相容、顯式 `null`／非法值視同損壞）跨日自動重置。帳本缺檔時可初始化，既有帳本損壞、重複鍵、未知版本、超過 64 KiB、非一般檔案或讀取錯誤時保留原檔並停止查詢。時鐘回撥至 `history` 內日期沿用並僅更新 `history[today]`（`date_local`/`used` 單調不倒退），回撥至無可驗證歷史日期則拋 `UnverifiableClockRollbackError` fail-closed（`EZTRAVEL_STOP_REASON=clock_rollback_unverifiable`、不重發額度亦不動帳本，並觸發排程器失敗通知）；無 `fcntl` 平台下 singleton 與 `state_lock` 皆為 no-op；排程器僅對 `daily_budget_exhausted` 與 `partial_failure_alert_delivered` 記 `INFO`、不發失敗通知且不消耗告警冷卻（後者表示爬蟲端已送達部分失敗告警），其餘 5 個 `EZTRAVEL_STOP_REASON` token（`ledger_read_failed`、`ledger_record_failed`、`clock_rollback_unverifiable`、`rate_limit_cooldown`、`rate_limited_stop`）與未帶／無效標記 rc=7 仍發失敗通知（詳見「每日請求預算」段）。 測試共 2158 個（test_scraper 421 + test_request_ledger 117 + test_run_schedule 239 + test_state_util 52 + test_price_rules 203 等）。
 - **#3 階段一純規則引擎（尚未接線）**：新增 `price_rules.py`——`WatchRule`／`AlertEvent` frozen dataclasses 與 `evaluate_rule`／`evaluate_rules`／`is_in_cooldown`／`should_rearm` 純函式，支援目標價、歷史新低（同出發日）、相對前次有效價（近 N 天最後有效價基準，非 median）、區間最低等多規則合併；`scraper.py` 主路徑不 import 本模組（現行 `TARGET_PRICE` 門檻與 `notified` 去重不變），歷史由 W7 資料層提供、警報狀態持久化留待後續。

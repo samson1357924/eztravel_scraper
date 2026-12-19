@@ -22,6 +22,10 @@ from scripts.check_pr_ci import REQUIRED, check
         "moved",
         "incomplete",
         "unrelated",
+        "older_base",
+        "unassociated",
+        "wrong_head",
+        "different_pr",
     ],
 )
 def test_pr_verification(case):
@@ -38,7 +42,14 @@ def test_pr_verification(case):
         status="completed",
     )
     jobs = [
-        dict(name=name, head_sha="a", conclusion="success", status="completed")
+        dict(
+            name=name,
+            head_sha="a",
+            conclusion="success",
+            status="completed",
+            run_id=9,
+            run_attempt=1,
+        )
         for name in sorted(REQUIRED)
     ]
     runs = [run]
@@ -57,6 +68,19 @@ def test_pr_verification(case):
     if case == "unrelated":
         run["pull_requests"][0]["number"] = 5
 
+    if case in ("older_base", "unassociated", "wrong_head", "different_pr"):
+        newer = deepcopy(run)
+        newer.update(id=10, run_number=11)
+        runs.append(newer)
+        if case == "older_base":
+            newer["pull_requests"][0]["base"]["sha"] = "old"
+        elif case == "wrong_head":
+            newer["pull_requests"][0]["head"]["sha"] = "old"
+        elif case == "different_pr":
+            newer["pull_requests"][0]["number"] = 5
+        else:
+            newer["pull_requests"] = []
+
     def fetch(path):
         if path == "pulls/4":
             return deepcopy(pr)
@@ -69,7 +93,7 @@ def test_pr_verification(case):
             pr["head"]["sha"] = "other"
         return dict(jobs=jobs, total_count=len(jobs) + (case == "incomplete"))
 
-    if case == "success":
+    if case in ("success", "different_pr"):
         assert check(4, fetch) == ("a", "b", 9, 1)
     else:
         with pytest.raises(ValueError):

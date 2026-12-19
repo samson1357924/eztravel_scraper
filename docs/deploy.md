@@ -50,6 +50,8 @@ docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --wait
 
 ## 備份、還原與升級
 
+建立新版映像前，請先依[發行與重建清單](release.md)核對標籤、main CI 與建置輸入，記錄可回滾的映像及資料庫版本。
+
 升級前停止 web 和 worker，備份整個資料目錄至受保護的主機外位置，包含 `monitor.sqlite3`、登入資料、日曆匯出與設定；通知設定 `channels.json` 含秘密，應另外加密並限制存取。停止所有使用者後備份可避免 SQLite WAL 與其他檔案不一致。也可用 `python -m backend.maintenance backup SOURCE DESTINATION` 建立一致的 SQLite 備份；此命令不包含其他檔案。備份前記錄映像版本與 schema 版本，並定期在隔離環境驗證還原。
 
 **請保留最新的請求限制。** 不論還原或回退，先停止所有相關程序，包括舊 CLI。另存目前的 `.request_ledger.json`、`.scraper_state.json` 與相關鎖檔。請核對備份之後的請求紀錄，避免以舊快照覆蓋新用量、停查、冷卻或 `detail_in_flight` 標記。確認限制完整保留且回退版本能正確遵守所有現有停查和冷卻標記後才能恢復外部查價。還原驗收時也要停用通知並停止 Worker，因為停用查價不會停用通知。無法確認時請保持 `EZTRAVEL_ALLOW_LIVE=0`、停止舊 CLI，並依[未完成請求的復原流程](detail.md)處理。舊快照中的待送通知也可能重送，請在啟動 Worker 前核對管道與待送事件。

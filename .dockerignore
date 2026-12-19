@@ -42,6 +42,7 @@
 !migrations/versions/0007_detail_progress.py
 !migrations/versions/0008_worker_activity.py
 !deploy/worker_health.py
+!frontend/.node-version
 !frontend/package.json
 !frontend/package-lock.json
 !frontend/tsconfig.json
