@@ -105,6 +105,10 @@ def check_http(ports, password, compose):
     def heartbeat():
         health = json.loads(request("/api/v1/health"))
         assert health["queue_depth"] == 0 and health["heartbeat_at"]
+        assert health["live_enabled"] is False
+        assert health["partial_warning_threshold"] == 0
+        assert health["daily_demand"] == 0
+        assert health["pending_deliveries"] == 0
         return health["heartbeat_at"]
 
     assert json.loads(request("/api/v1/session", replica=1)) == session
@@ -389,6 +393,10 @@ def main():
     assert config["services"]["migrate"]["network_mode"] == "none"
     for name, service in config["services"].items():
         assert service["image"] == image
+        assert service["logging"] == {
+            "driver": "local",
+            "options": {"max-size": "10m", "max-file": "3"},
+        }
         mounts = service["volumes"]
         assert len(mounts) == 1 and mounts[0]["type"] == "volume"
         assert mounts[0]["source"] == "data" and mounts[0]["target"] == "/data"

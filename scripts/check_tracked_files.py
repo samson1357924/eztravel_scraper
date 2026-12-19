@@ -34,6 +34,7 @@ def private_path(name: str) -> bool:
                 ".scraper_state.json",
                 ".scheduler_state.json",
                 ".worker-alert.json",
+                ".worker-partial-alert.json",
             )
         )
         or path.name.startswith((".env.", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"))

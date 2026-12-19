@@ -111,3 +111,30 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 手動入隊、日曆、日曆匯入狀態（`calendar-status`）及歷史票價查詢可帶入任務的 `version`。工作台會在設定變更後拒絕舊版本的操作（HTTP 409），請先重新取得任務資料。
 
 每個 API 程序同時只執行一次資料庫就緒檢查。重疊的 `/readyz` 請求立即回傳 503，下一次探測會重新讀取狀態。請為反向代理設定探測頻率上限，並避免將多個探測器排在同一時間。僅確認程序存活請用 `/healthz`。
+
+## 背景服務狀態與輪詢
+
+登入後的 `GET /api/v1/health` 在同一筆 SQLite 讀取交易中彙整工作、任務和通知，結束交易後再讀共用帳本及停查檔。兩種資料可能相差一次寫入。讀取狀態不會查價、清除限制或觸發重試。
+
+| 欄位 | 判讀方式 |
+| --- | --- |
+| `worker_status`、`activity` | 閒置為 idle，執行操作為 busy。未收到心跳、心跳在未來或距今已達 `heartbeat_timeout_seconds` 時為 offline。閒置上限 90 秒，忙碌上限 300 秒。 |
+| `live_enabled`、`partial_warning_threshold` | Worker 最近回報的明細查詢開關與連續部分失敗告警門檻。尚未回報或個別設定損壞時為 null。未知活動也回傳 null，使用閒置期限。離線時僅代表最後一次回報。0 表示關閉部分失敗告警。 |
+| `running_id`、`running_completed`、`running_planned` | 資料庫中仍為 running 的工作與完成進度。中斷後可能要等到下次啟動才會清除。 |
+| `pause_reasons` | ledger 表示帳本無法驗證，budget 為額度用盡，in_flight 為明細請求進行中或異常中斷，restriction 為停查，cooldown 為冷卻，state 為狀態或時鐘異常，live_disabled 為 Worker 未開啟明細。最後一項獨立於共用檔案的 `blocked`。 |
+| `daily_demand` | 每個啟用且未過期的明細任務，以尚未過出發日的天數乘以來源數及向上取整的每日輪數，再加總。忽略快取、排程相位和停查，未計手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
+| `daily_remaining` | 共用上限減當日已用額度，最低為零，無法讀取時為 null。 |
+| `latest_completed`、`latest_planned`、`latest_cache_hits_estimate` | 每個啟用且未過期任務目前版本最近一次結束工作的完成與計劃數加總。完成數包括已處理的錯誤。明細任務各取完成數減請求數，最低為零，估算快取節省。未完成的請求可能使估算偏低。最近一輪計數損壞時，略過該輪的計數。 |
+| `max_partial_streak` | 同一批任務中最長連續部分失敗次數，最多 100。預算或設定原因會中止連續計數。 |
+| `queue_depth`、`pending_deliveries`、`pending_evaluations` | 等待執行、待送或待重試的管道筆數、待評估輪次。對應最早時間為 `oldest_queued_at`、`oldest_delivery_at`（事件建立時間）、`oldest_evaluation_at`（工作結束時間），以有效時間換算 UTC 後排序，沒有有效時間時為 null。若心跳時間損壞，會顯示離線並保留積壓筆數。 |
+
+### 本機多分頁基準
+
+在已安裝測試依賴的 Linux 環境執行 `python -m scripts.benchmark_health`。程式以暫存 SQLite 建立 100 個任務、36,500 筆已結束的合成工作。登入並暖機後，使用共用工作階段連續執行 40 次健康 API 請求。Python 3.15.2 實測如下。
+
+| 同時請求數 | 中位延遲 | 第 95 百分位延遲 |
+| --- | ---: | ---: |
+| 1 | 39.6 ms | 46.5 ms |
+| 4 | 118.4 ms | 159.3 ms |
+
+結果包括驗證、SQLite 查詢和 API 序列化，不含網路、其他頁面查詢或 Worker 同時寫入的影響。四個分頁各每 15 秒輪詢一次，平均每秒約 0.27 次健康查詢。此樣本支持保留現有刷新間隔，實際負載仍取決於任務數、歷史量及磁碟速度。

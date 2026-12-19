@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState, type FormEvent } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, NavLink, Navigate, Route, Routes, useMatch } from "react-router-dom"
 import { ArrowRight, LogOut, Send } from "lucide-react"
-import { api, ApiError } from "./api"
+import { api, ApiError, type Health } from "./api"
+import { useHealth } from "./useHealth"
 import { stamp } from "./format"
 import { Feedback } from "./ui"
 import Dashboard from "./Dashboard"
@@ -41,30 +42,72 @@ function Login({ expired }: { expired: boolean }) {
   </main>
 }
 
+const activities = {
+  idle:"閒置", collecting:"收集票價", evaluating:"評估提醒",
+  testing:"測試管道", delivering:"投遞通知", warning:"發送警告",
+}
+const reasons = {
+  ledger:"帳本無法驗證", budget:"額度耗盡", in_flight:"明細請求進行中或上次未完成",
+  restriction:"來源限制", cooldown:"冷卻中", state:"停查狀態異常", live_disabled:"明細查價未啟用",
+}
+
+function waiting(value: string | null, now: number) {
+  if (!value) return "時間未知"
+  const minutes = Math.floor((now - Date.parse(value)) / 60000)
+  if (!(minutes >= 0)) return "請核對時鐘"
+  return minutes < 1 ? "未滿 1 分鐘" : minutes < 60 ? minutes + " 分鐘" : Math.floor(minutes / 60) + " 小時"
+}
+
+export function WorkerReport({data,now}: {data: Health, now: number}) {
+  const threshold = data.partial_warning_threshold
+  const streak = data.max_partial_streak
+  const offline = data.worker_status === "offline"
+  return <>
+    <strong>服務與排程</strong>
+    <p className="row">最後心跳<span>{stamp(data.heartbeat_at,true)}</span></p>
+    <p className="row">心跳期限<span>{data.heartbeat_timeout_seconds} 秒</span></p>
+    {offline && <p className="warning">服務離線，設定與進度為最後回報。</p>}
+    {data.activity && <p className="row">操作<span>{activities[data.activity]}</span></p>}
+    {data.running_id && <p className="row">執行進度<span>{data.running_completed} / {data.running_planned}</span></p>}
+    <p className="row">上次成功<span>{stamp(data.last_success_at,true)}</span></p>
+    <p className="row">上次失敗<span>{stamp(data.last_failure_at,true)}</span></p>
+    <p className="row">下次排程<span>{stamp(data.next_run_at,true)}</span></p>
+    <strong>全站明細查價</strong>
+    <p className="row">查價開關<span>{data.live_enabled == null ? "未知" : data.live_enabled ? "已啟用" : "未啟用"}</span></p>
+    <p className="row">今日已用 / 上限<span>{data.daily_used ?? "—"} / {data.daily_limit}</span></p>
+    <p className="row">今日剩餘<span>{data.daily_remaining ?? "未知"}</span></p>
+    <p className="row">預估每日需求<span>{data.daily_demand ?? "未知"}</span></p>
+    {data.daily_demand != null && data.daily_demand > data.daily_limit && <p className="warning">預估需求超出每日上限</p>}
+    {!!data.pause_reasons.length && <p className="warning">查價限制 · {data.pause_reasons.map(reason => reasons[reason]).join("、")}</p>}
+    {data.cooldown_until && <p>冷卻至 {stamp(data.cooldown_until,true)}</p>}
+    <strong>啟用中任務 · 各自最近一輪</strong>
+    <p className="row">已完成 / 計畫<span>{data.latest_completed} / {data.latest_planned}</span></p>
+    <p className="row">估計明細快取命中<span>{data.latest_cache_hits_estimate} 筆</span></p>
+    <p className="row">部分完成告警<span>{threshold == null ? "未知" : threshold ? "連續 " + threshold + " 輪" : "已關閉"}</span></p>
+    <p className={threshold && streak >= threshold ? "row warning" : "row"}>最長連續部分完成<span>{streak === 100 && "至少 "}{streak} 輪</span></p>
+    <strong>佇列 · 最久等待時間</strong>
+    {([
+      ["待執行", data.queue_depth, data.oldest_queued_at],
+      ["待評估", data.pending_evaluations, data.oldest_evaluation_at],
+      ["待投遞", data.pending_deliveries, data.oldest_delivery_at],
+    ] as const).map(([name,count,time]) => <p className="row" key={name}>
+      {name}<span>{count} 筆{count > 0 && " · " + waiting(time,now)}</span>
+    </p>)}
+  </>
+}
+
 function Worker() {
-  const { data, error } = useQuery({ queryKey: ["health"], queryFn: api.health })
-  const [now, setNow] = useState(Date.now())
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer) }, [])
-  const heartbeat = data?.heartbeat_at
-  const age = heartbeat ? now - Date.parse(heartbeat) : NaN
-  const online = !error && age >= 0 && age < 90_000
+  const { data, error, stale, current, now } = useHealth()
+  const label = error ? "連線異常" : stale ? "資料過期" : !data ? "…"
+    : data.worker_status === "offline" ? "離線" : data.worker_status === "busy" ? "忙碌" : "閒置"
   return <details className="worker">
-    <summary className={online ? "online" : ""}>
-      背景服務{error ? "連線異常" : !data ? "…" : online ? "運作中" : "未回報"}
+    <summary className={current && current.worker_status !== "offline" ? "online" : ""}>
+      背景服務{label}
     </summary>
-    <div className="info">
+    <div className="info" tabIndex={0} role="region" aria-label="背景服務狀態">
       <Feedback error={error}/>
-      {data && <>
-        <p className="row">最後回報<span>{stamp(heartbeat)}</span></p>
-        <p className="row">上次成功<span>{stamp(data.last_success_at)}</span></p>
-        <p className="row">上次失敗<span>{stamp(data.last_failure_at)}</span></p>
-        <p className="row">下次排程<span>{stamp(data.next_run_at)}</span></p>
-        <p className="row">佇列<span>{data.queue_depth} 筆</span></p>
-        <p className="row">今日請求<span>{data.daily_used ?? "—"} / {data.daily_limit}</span></p>
-        {data.detail_in_flight && <p>可能有明細請求進行中</p>}
-        {data.blocked && <p className="warning">已暫停對外查詢</p>}
-        {data.cooldown_until && <p>冷卻至 {stamp(data.cooldown_until)}</p>}
-      </>}
+      {!error && stale && <p>資料已過期，等待更新。</p>}
+      {current && <WorkerReport data={current} now={now}/>}
     </div>
   </details>
 }

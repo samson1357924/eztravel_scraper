@@ -408,7 +408,7 @@ def test_heartbeat_failure_after_send_cannot_requeue(store, tmp_path, monkeypatc
     key = task(store, notify_first=True, target_price_minor=500000)
     (event,) = collect(store, key, 0, 460000)
 
-    def heartbeat(now):
+    def heartbeat(now, **kwargs):
         if adapter.send.called:
             assert store.list_deliveries(event["id"])[0]["status"] == "sent"
             raise OSError("unavailable")

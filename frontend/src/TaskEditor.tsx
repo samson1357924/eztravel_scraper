@@ -1,10 +1,11 @@
 import { type FormEvent, useState } from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { api, ApiError, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { rules } from "./format"
 import { expired, schedulePreview } from "./schedule"
 import { Modal, Feedback } from "./ui"
+import { useHealth } from "./useHealth"
 
 type Props = { task?: Task, close: () => void }
 
@@ -72,7 +73,7 @@ function Rules({ spec }: { spec?: TaskSpec }) {
 }
 
 export function DetailEstimate({pairs, interval, health}: {
-  pairs: number, interval: number, health?: Pick<Health, "daily_used" | "daily_limit" | "blocked">
+  pairs: number, interval: number, health?: Pick<Health, "daily_used" | "daily_limit" | "blocked"> & Partial<Pick<Health,"daily_demand" | "live_enabled" | "worker_status">>
 }) {
   const mins = Number.isFinite(interval) ? Math.max(60, interval) : 60
   const daily = pairs * Math.ceil(1440 / mins)
@@ -88,6 +89,9 @@ export function DetailEstimate({pairs, interval, health}: {
           今日共享額度{remaining == null ? "未知" : `剩餘 ${remaining} 筆`}。
         </span>
       </>}
+      {health?.daily_demand != null && <span>目前已儲存的啟用任務合計每日約 {health.daily_demand} 筆。</span>}
+      {health?.worker_status === "offline" ? <span className="warning">背景服務離線。</span>
+        : health?.live_enabled === false && <span className="warning">背景服務未啟用明細查價。</span>}
       {health?.blocked && <span className="warning">目前暫停對外查詢。</span>}
     </p>
     <p className={pairs > capacity ? "warning" : ""}>
@@ -111,7 +115,7 @@ export default function TaskEditor({ task, close }: Props) {
   const [timezone, setTimezone] = useState(spec?.timezone ?? "Asia/Taipei")
   const [enabled, setEnabled] = useState(spec?.enabled ?? true)
   const [interval, setIntervalMinutes] = useState(spec?.interval_minutes ?? 60)
-  const { data: health } = useQuery({ queryKey: ["health"], queryFn: api.health })
+  const { current: health } = useHealth()
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
   const valid = length >= 1 && length <= limit && (calendar || sources.length > 0)

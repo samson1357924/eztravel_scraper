@@ -17,7 +17,7 @@ Compose 的一次性 `migrate` 服務完成後才會啟動 web 與 worker；不�
 
 用 `docker compose ps` 查看服務健康狀態。Compose 以 `/readyz` 確認 Web 可讀取監控及登入資料庫，另以心跳檢查 Worker。若 `curl -f http://127.0.0.1:8000/healthz` 成功但 `/readyz` 回傳 503，請先核對遷移版本、管理員初始化與檔案權限。此檢查只驗證讀取與 schema，不能保證寫入可用；冷啟動缺少必要檔案時程序可能直接退出，無法回傳 503。登入後可查看 Worker 心跳、佇列及最近結果。
 
-以 `docker compose logs --tail=100 web worker` 查看日誌。日誌可能含操作資訊，請限制存取。詳見 [Worker 與通知](worker.md)和[登入及權限](auth.md)。離線 Compose 驗證可執行 `python3 scripts/smoke_compose.py`，需要 Docker 和 Compose v2。
+以 `docker compose logs --tail=100 web worker` 查看日誌。每個容器使用 Docker local 日誌驅動，單檔 10 MB，最多保留 3 份。重建容器後生效。日誌可能含操作資訊，請限制存取。以 `docker stats --no-stream` 檢查各容器的 CPU、記憶體及磁碟 I/O，另以 `docker system df -v` 檢查映像及資料卷的空間用量。詳見 [Worker 與通知](worker.md)和[登入及權限](auth.md)。離線 Compose 驗證可執行 `python3 scripts/smoke_compose.py`，需要 Docker 和 Compose v2。
 
 ### 匯入日曆與查價限制
 
@@ -92,7 +92,9 @@ docker compose -p "$trial" run --rm --no-deps -T migrate sh -ec '
 
 演練僅使用沒有網路的 migrate 服務，不啟動 Worker。保留演練的 volume 和備份供核對。先確認版本、任務、待送紀錄、真實收件者與最新帳本，切勿直接對演練專案執行 `up`。只想驗證原本 Web 時，可在完成 migration 並重設密碼後執行 `docker compose up -d --no-deps web`。
 
-Worker 的健康檢查要求本次容器啟動後有新心跳，且距今少於 90 秒。緩慢的 SMTP 或檔案操作也可能讓心跳逾時，請先檢查工作進度。停止寬限為 5 分鐘，超時強制結束仍可能造成已送達通知重送。備份前確認容器實際已停止。
+Worker 的健康檢查要求本次容器啟動後有新心跳。閒置時距今須少於 90 秒，收集、評估、測試通知、警告與投遞期間則須少於 300 秒。若狀態持續忙碌，請核對最近進度、SMTP、磁碟延遲及待送數。停止寬限為 5 分鐘，超時強制結束仍可能造成已送達通知重送。備份前確認容器實際已停止。
+
+升級至資料庫 0008 後請重新建立 Worker。連續部分失敗警告預設關閉（0）。若要啟用，請將 `EZTRAVEL_PARTIAL_WARNING_THRESHOLD` 設為 1 至 100 的整數並重新建立 Worker。例如設為 3 時，同一任務版本連續 3 次部分失敗就會透過已設定管道發出低頻警告。此設定不影響票價通知或共用查價上限。詳見[背景工作](worker.md)。
 
 本機 smoke 只接受 Unix socket 和 Docker Engine 28 以上，請先確認 socket 沒有轉送到外部主機，並使用本機預設 builder。腳本建立隨機專案和全新 volume，結束時刪除測試資源。建置時可能需要下載映像和套件。執行時只讀取合成日曆，停用外部查價，也不設定通知。
 

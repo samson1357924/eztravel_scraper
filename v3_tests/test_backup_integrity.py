@@ -8,13 +8,15 @@ from backend.database import Database, migrate
 
 
 @pytest.mark.parametrize(
-    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007"]
+    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008"]
 )
 def test_restore_then_upgrade(tmp_path, revision):
     source, copy = tmp_path / "source", tmp_path / "copy"
     migrate(source, revision)
     with closing(sqlite3.connect(source)) as db, db:
-        db.execute("INSERT INTO worker_state VALUES (1, '2026-01-01T00:00:00+00:00')")
+        db.execute(
+            "INSERT INTO worker_state (id, heartbeat_at) VALUES (1, '2026-01-01T00:00:00+00:00')"
+        )
     maintenance.restore_database(source, copy)
     with closing(sqlite3.connect(copy)) as db:
         assert db.execute("SELECT version_num FROM alembic_version").fetchone() == (
@@ -23,7 +25,7 @@ def test_restore_then_upgrade(tmp_path, revision):
     migrate(copy)
     assert Database(copy).schema_ready()
     with closing(sqlite3.connect(copy)) as db:
-        assert db.execute("SELECT * FROM worker_state").fetchall() == [
+        assert db.execute("SELECT id, heartbeat_at FROM worker_state").fetchall() == [
             (1, "2026-01-01T00:00:00+00:00")
         ]
 

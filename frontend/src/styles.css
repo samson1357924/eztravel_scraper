@@ -110,8 +110,10 @@ button.icon { width: 2.5rem; padding: 0; }
 .worker summary { display: flex; align-items: center; gap: .5rem; color: var(--secondary); min-height: 2.75rem; }
 .worker summary::before { content: ""; width: .5rem; height: .5rem; background: var(--warning); border-radius: 50%; }
 .worker .online::before { background: #518675; }
-.info { position: absolute; right: 0; z-index: 2; background: var(--paper); border: 1px solid var(--stroke); padding: 1.25rem; width: min(18rem, 78vw); line-height: 2; border-radius: .375rem; }
+.info { position: absolute; right: 0; z-index: 2; background: var(--paper); border: 1px solid var(--stroke); padding: 1.25rem; width: min(22rem, 78vw); max-height: min(40rem, 72dvh); overflow-y: auto; overscroll-behavior: contain; line-height: 2; border-radius: .375rem; }
 
+.worker .info strong { display: block; color: var(--accent); }
+.worker .info strong:not(:first-child) { border-top: 1px solid var(--line); margin-top: .75rem; padding-top: .75rem; }
 .dashboard { display: grid; grid-template-columns: 17rem minmax(0,1fr); gap: clamp(1.5rem,4vw,4rem); padding-block: 2.5rem 4rem; }
 .dashboard aside { padding-right: 1.5rem; border-right: 1px solid var(--line); min-width: 0; }
 .dashboard aside h2 { font-size: 1.125rem; }

@@ -40,6 +40,7 @@
 !migrations/versions/0005_delivery_revision.py
 !migrations/versions/0006_delivery_recovery.py
 !migrations/versions/0007_detail_progress.py
+!migrations/versions/0008_worker_activity.py
 !deploy/worker_health.py
 !frontend/package.json
 !frontend/package-lock.json
@@ -49,6 +50,7 @@
 !frontend/public/mark.svg
 !frontend/src/styles.css
 !frontend/src/api.ts
+!frontend/src/useHealth.ts
 !frontend/src/format.ts
 !frontend/src/schedule.ts
 !frontend/src/prices-data.ts

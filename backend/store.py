@@ -7,7 +7,7 @@ import os
 import stat
 from uuid import uuid4
 
-from sqlalchemy import LargeBinary, case, func, literal_column, select
+from sqlalchemy import LargeBinary, bindparam, case, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
@@ -202,6 +202,62 @@ def _updated_schedule(previous, spec, due, now):
 
 class ScheduleConflict(Conflict):
     """The worker advanced a schedule since the editor preview."""
+
+
+def health_counter(column):
+    return case(((func.typeof(column) == "integer") & (column >= 0), column)).label(
+        column.name
+    )
+
+
+def _recent_results():
+    r = runs.c
+    partial = (r.status == "partial") & func.coalesce(r.error, "").not_in(
+        ("budget", "config")
+    )
+    return (
+        select(
+            partial,
+            health_counter(r.completed),
+            health_counter(r.planned),
+            health_counter(r.requests),
+        )
+        .where(
+            r.task_id == bindparam("task"),
+            r.task_version == bindparam("version"),
+            r.status.not_in(ACTIVE),
+        )
+        .order_by(literal_column("runs.rowid").desc())
+        .limit(bindparam("amount"))
+    )
+
+
+RECENT_RESULTS = _recent_results()
+
+
+def recent_results(conn, task_id, version, limit):
+    return conn.execute(RECENT_RESULTS, dict(task=task_id, version=version, amount=limit))
+
+
+def _last_finished(conn, statuses):
+    # Avoid calling Python once per historic run on every health poll. UTC
+    # timestamps written by utc() sort chronologically. Fall back to parsing
+    # every value for mixed formats or an invalid maximum.
+    stamp = runs.c.finished_at
+    matches = runs.c.status.in_(statuses)
+    pattern = "????-??-??T??:??:??"
+    standard = stamp.bool_op("GLOB")(pattern + "+00:00") | stamp.bool_op("GLOB")(
+        pattern + ".??????+00:00"
+    )
+    raw, mixed = conn.execute(
+        select(func.max(stamp).cast(LargeBinary), func.max(~standard)).where(matches)
+    ).one()
+    latest = normalized_due(raw)
+    if not mixed and (latest is not None or raw is None):
+        return latest
+    return conn.scalar(
+        select(func.max(func.normalized_due(stamp.cast(LargeBinary)))).where(matches)
+    )
 
 
 class Store(Observations):
@@ -419,7 +475,7 @@ class Store(Observations):
             return _config_page(conn, query, runs.c.snapshot, limit, offset)
 
     @contextmanager
-    def worker_lock(self, now):
+    def worker_lock(self, now, *, live_enabled=None, partial_warning_threshold=None):
         """Hold for the entire worker lifetime. A previous owner's work cannot resume."""
         import fcntl
 
@@ -449,76 +505,147 @@ class Store(Observations):
                         finished_at=utc(now),
                     )
                 )
-            self.heartbeat(now)
+            self.heartbeat(
+                now,
+                live_enabled=live_enabled,
+                partial_warning_threshold=partial_warning_threshold,
+            )
             yield self
 
-    def heartbeat(self, now):
+    def heartbeat(
+        self, now, *, live_enabled=None, activity="idle", partial_warning_threshold=None
+    ):
+        state = dict(
+            heartbeat_at=utc(now),
+            live_enabled=live_enabled,
+            activity=activity,
+            partial_warning_threshold=partial_warning_threshold,
+        )
         with self.write() as conn:
-            stamp = utc(now)
             conn.execute(
                 insert(worker_state)
-                .values(id=1, heartbeat_at=stamp)
-                .on_conflict_do_update(
-                    index_elements=["id"], set_={"heartbeat_at": stamp}
-                )
+                .values(id=1, **state)
+                .on_conflict_do_update(index_elements=["id"], set_=state)
             )
+
+    def partial_streak(self, task_id, version, limit=100):
+        """Recent consecutive partial runs eligible for operator warnings."""
+        with self.engine.connect() as conn:
+            rows = recent_results(conn, task_id, version, limit).scalars()
+            count = 0
+            for partial in rows:
+                if not partial:
+                    break
+                count += 1
+            return count
 
     def health(self, now=None):
         current = datetime.now(UTC) if now is None else now
         utc(current)
         with self.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
-            rows = conn.execute(
-                select(
-                    tasks.c.spec.cast(LargeBinary).label("raw_spec"),
-                    tasks.c.next_run_at.cast(LargeBinary).label("raw_due"),
-                ).where(~tasks.c.deleted, tasks.c.next_run_at.is_not(None))
-            ).all()
-            valid_dues = []
-            for row in rows:
-                try:
-                    raw_spec, raw_due = row.raw_spec, row.raw_due
-                    if not isinstance(raw_spec, (bytes, bytearray)) or not isinstance(
-                        raw_due, (bytes, bytearray)
-                    ):
-                        continue
-                    spec = TaskSpec.model_validate_json(raw_spec)
-                    parsed = _parse_due(bytes(raw_due).decode("utf-8"))
-                    if (
-                        not spec.enabled
-                        or spec.expired(current)
-                        or parsed is None
-                        or spec.expired(parsed)
-                    ):
-                        continue
-                    valid_dues.append(parsed.astimezone(UTC))
-                except (
-                    ValueError,
-                    TypeError,
-                    RecursionError,
-                    OverflowError,
-                    UnicodeDecodeError,
+            return self._health(conn, current)
+
+    def _health(self, conn, current):
+        rows = conn.execute(
+            select(
+                tasks.c.spec.cast(LargeBinary).label("raw_spec"),
+                tasks.c.next_run_at.cast(LargeBinary).label("raw_due"),
+            ).where(~tasks.c.deleted, tasks.c.next_run_at.is_not(None))
+        ).all()
+        valid_dues = []
+        for row in rows:
+            try:
+                raw_spec, raw_due = row.raw_spec, row.raw_due
+                if not isinstance(raw_spec, (bytes, bytearray)) or not isinstance(
+                    raw_due, (bytes, bytearray)
                 ):
                     continue
-            return {
-                "heartbeat_at": conn.scalar(select(worker_state.c.heartbeat_at)),
-                "queue_depth": conn.scalar(
-                    select(func.count())
-                    .select_from(runs)
-                    .where(runs.c.status == "queued")
-                ),
-                "next_run_at": utc(min(valid_dues)) if valid_dues else None,
-                "last_success_at": conn.scalar(
-                    select(func.max(runs.c.finished_at)).where(
-                        runs.c.status.in_(("succeeded", "empty"))
-                    )
-                ),
-                "last_failure_at": conn.scalar(
-                    select(func.max(runs.c.finished_at)).where(
-                        runs.c.status.in_(("failed", "interrupted", "config_error"))
-                    )
-                ),
-            }
+                spec = TaskSpec.model_validate_json(raw_spec)
+                parsed = _parse_due(bytes(raw_due).decode("utf-8"))
+                if (
+                    not spec.enabled
+                    or spec.expired(current)
+                    or parsed is None
+                    or spec.expired(parsed)
+                ):
+                    continue
+                valid_dues.append(parsed.astimezone(UTC))
+            except (
+                ValueError,
+                TypeError,
+                RecursionError,
+                OverflowError,
+                UnicodeDecodeError,
+            ):
+                continue
+        # The local CLI can inspect an older store before migration.
+        # Read timestamp bytes before decoding. Corrupt UTF-8 in a single
+        # field must not prevent an operator from inspecting the backlog.
+        names = {
+            row.name for row in conn.exec_driver_sql("PRAGMA table_info(worker_state)")
+        }
+        columns = [worker_state.c.heartbeat_at.cast(LargeBinary).label("heartbeat_at")]
+        w = worker_state.c
+        if "activity" in names:
+            allowed = (
+                "idle",
+                "collecting",
+                "evaluating",
+                "testing",
+                "delivering",
+                "warning",
+            )
+            columns.append(
+                case((w.activity.in_(allowed), w.activity)).label("activity")
+            )
+        for column, maximum in (
+            (w.live_enabled, 1),
+            (w.partial_warning_threshold, 100),
+        ):
+            if column.name in names:
+                valid = (func.typeof(column) == "integer") & column.between(0, maximum)
+                columns.append(case((valid, column)).label(column.name))
+        state = (
+            conn.execute(select(*columns).where(worker_state.c.id == 1))
+            .mappings()
+            .first()
+            or {}
+        )
+        running = conn.execute(
+            select(
+                runs.c.id.cast(LargeBinary).label("id"),
+                health_counter(runs.c.completed),
+                health_counter(runs.c.planned),
+            ).where(runs.c.status == "running")
+        ).first()
+        try:
+            running_id = running.id.decode() if running and running.id else None
+        except UnicodeDecodeError:
+            running_id = None
+        live = state.get("live_enabled")
+        activity = state.get("activity")
+        return {
+            "heartbeat_at": normalized_due(state.get("heartbeat_at")),
+            "live_enabled": bool(live) if live is not None else None,
+            "activity": activity,
+            "heartbeat_timeout_seconds": 300
+            if activity
+            in ("collecting", "evaluating", "testing", "delivering", "warning")
+            else 90,
+            "partial_warning_threshold": state.get("partial_warning_threshold"),
+            "running_id": running_id,
+            "running_completed": running.completed if running else None,
+            "running_planned": running.planned if running else None,
+            "queue_depth": conn.scalar(
+                select(func.count()).select_from(runs).where(runs.c.status == "queued")
+            ),
+            "next_run_at": utc(min(valid_dues)) if valid_dues else None,
+            "last_success_at": _last_finished(conn, ("succeeded", "empty")),
+            "last_failure_at": _last_finished(
+                conn, ("failed", "interrupted", "config_error")
+            ),
+        }
 
     def claim(self, now):
         utc(now)

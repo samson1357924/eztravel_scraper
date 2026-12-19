@@ -378,7 +378,17 @@ class Channels:
         """The single worker sends operational warnings at most once per six hours."""
         if run["status"] not in ("failed", "config_error") or run["error"] == "budget":
             return
-        path = self.root / ".worker-alert.json"
+        self._warn(run, now, ".worker-alert.json", "執行失敗")
+
+    def warn_partial(self, run, now, threshold):
+        if run["status"] != "partial" or run["error"] in ("budget", "config"):
+            return
+        self._warn(
+            run, now, ".worker-partial-alert.json", f"連續至少 {threshold} 輪部分完成"
+        )
+
+    def _warn(self, run, now, filename, reason):
+        path = self.root / filename
         try:
             with path.open(encoding="utf-8") as stream:
                 state = json.load(stream)
@@ -395,7 +405,7 @@ class Channels:
         except (OSError, TypeError, ValueError, KeyError):
             return
         text = (
-            f"機票監控執行失敗（{run['id']}）。"
+            f"機票監控{reason}（{run['id']}）。"
             f"已完成 {run['completed']} / {run['planned']}，請檢查執行紀錄及服務存取權限。"
         )
         channels = self.enabled_revisions(warnings=True)

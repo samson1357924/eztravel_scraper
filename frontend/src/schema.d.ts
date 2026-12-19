@@ -609,26 +609,69 @@ export interface components {
         };
         /** Health */
         Health: {
+            /** Activity */
+            activity: ("idle" | "collecting" | "evaluating" | "testing" | "warning" | "delivering") | null;
             /** Blocked */
             blocked: boolean;
             /** Cooldown Until */
             cooldown_until: string | null;
+            /** Daily Demand */
+            daily_demand: number | null;
             /** Daily Limit */
             daily_limit: number;
+            /** Daily Remaining */
+            daily_remaining: number | null;
             /** Daily Used */
             daily_used: number | null;
             /** Detail In Flight */
             detail_in_flight: boolean;
             /** Heartbeat At */
             heartbeat_at: string | null;
+            /** Heartbeat Timeout Seconds */
+            heartbeat_timeout_seconds: number;
             /** Last Failure At */
             last_failure_at: string | null;
             /** Last Success At */
             last_success_at: string | null;
+            /** Latest Cache Hits Estimate */
+            latest_cache_hits_estimate: number;
+            /** Latest Completed */
+            latest_completed: number;
+            /** Latest Planned */
+            latest_planned: number;
+            /** Live Enabled */
+            live_enabled: boolean | null;
+            /** Max Partial Streak */
+            max_partial_streak: number;
             /** Next Run At */
             next_run_at: string | null;
+            /** Oldest Delivery At */
+            oldest_delivery_at: string | null;
+            /** Oldest Evaluation At */
+            oldest_evaluation_at: string | null;
+            /** Oldest Queued At */
+            oldest_queued_at: string | null;
+            /** Partial Warning Threshold */
+            partial_warning_threshold: number | null;
+            /** Pause Reasons */
+            pause_reasons: ("ledger" | "budget" | "in_flight" | "restriction" | "cooldown" | "state" | "live_disabled")[];
+            /** Pending Deliveries */
+            pending_deliveries: number;
+            /** Pending Evaluations */
+            pending_evaluations: number;
             /** Queue Depth */
             queue_depth: number;
+            /** Running Completed */
+            running_completed: number | null;
+            /** Running Id */
+            running_id: string | null;
+            /** Running Planned */
+            running_planned: number | null;
+            /**
+             * Worker Status
+             * @enum {string}
+             */
+            worker_status: "offline" | "idle" | "busy";
         };
         /** Login */
         Login: {
