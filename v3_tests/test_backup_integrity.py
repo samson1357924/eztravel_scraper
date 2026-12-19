@@ -200,6 +200,57 @@ def test_direct_tasks_block_downgrade_to_unfiltered_client(tmp_path):
     assert store.get_task(task["id"])["spec"]["direct_only"]
 
 
+@pytest.mark.parametrize("active_table", [None, "monitor_tasks", "runs"])
+def test_downgrade_strips_defaults_and_protects_best_fare(tmp_path, active_table):
+    from datetime import UTC, datetime
+    import json
+
+    from alembic import command
+    from alembic.config import Config
+
+    from backend.contracts import TaskSpec
+    from backend.database import MIGRATIONS
+    from backend.store import Store
+
+    path = tmp_path / "db"
+    migrate(path)
+    store = Store(path)
+    now = datetime(2027, 1, 1, tzinfo=UTC)
+    spec = TaskSpec(
+        name="trip", origin="TPE", destination="KIX",
+        start_date=now.date(), end_date=now.date(),
+        notify_first=True, history_low=True,
+    )
+    key = store.create_task(spec, now)["id"]
+    store.enqueue(key, now)
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    fields = {"monitor_tasks": "spec", "runs": "snapshot"}
+    if active_table:
+        column = fields[active_table]
+        with store.write() as conn:
+            conn.exec_driver_sql(
+                f"UPDATE {active_table} SET {column}=?",
+                (spec.model_copy(update={"best_fare": True}).model_dump_json(),),
+            )
+        with pytest.raises(RuntimeError, match="best_fare"), store.engine.begin() as conn:
+            config.attributes["connection"] = conn
+            command.downgrade(config, "0008")
+        assert store.schema_ready()
+        return
+
+    original = spec.model_dump(
+        mode="json",
+        exclude={"direct_only", "best_fare", "observe", "observe_until", "pair_with"},
+    )
+    with store.engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0008")
+        for table, column in fields.items():
+            raw = conn.exec_driver_sql(f"SELECT {column} FROM {table}").scalar_one()
+            assert json.loads(raw) == original
+
+
 def test_unfiltered_flight_blocks_downgrade_before_any_change(tmp_path):
     from datetime import UTC, datetime
 

@@ -73,6 +73,7 @@ def test_merges_per_date_rules_and_never_calls_a_drop_a_sale(store):
     assert payload["reasons"] == ["history_low", "relative_drop"]
     assert payload["baseline_minor"] == 600000
     text = format_alert(payload)
+    assert "&direct=false&adults=1&cabintype=any" in text
     for fragment in (
         "TPE → KIX",
         "2027-03-01",
@@ -1672,3 +1673,20 @@ def test_direct_alert_uses_frozen_search_filter(store):
     assert len(messages) == 1
     assert "直飛明細價" in messages[0]
     assert "outbounddate=01%2F03%2F2027&direct=true&adults=1&cabintype=any" in messages[0]
+
+
+def test_best_fare_rejects_single_source_legacy_baseline(store, tmp_path):
+    key = task(store, best_fare=True, history_low=True, notify_first=True)
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text(json.dumps({"notified": {"TPE->KIX|2027-03-01": 4800}}))
+    with pytest.raises(ValueError, match="task does not match"):
+        import_legacy(
+            store,
+            legacy,
+            confirm_single_source=True,
+            task_id=key,
+            origin="TPE",
+            destination="KIX",
+            source="EzTravel",
+            now=NOW,
+        )
