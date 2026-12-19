@@ -182,3 +182,21 @@ def test_calendar_accepts_only_identical_repeats_at_latest_time(store, clean, am
     record(store, key, 4, 10000, observed=START)
     (old,) = calendar_rows(store, key, DAY, DAY)
     assert not old["complete"]
+
+
+@pytest.mark.parametrize("damage", ["owner", "json"])
+def test_damaged_history_protects_post_alert_peak(store, damage):
+    key = task(store, notify_first=True, target_price_minor=10000, rearm_pct=10)
+    other = task(store)
+    record(store, key, 0, 20000)
+    assert record(store, key, 1, 10000) == ["target"]
+    record(store, key, 2, 12000)
+    record(store, key, 3, 10500)
+    with store.write() as conn:
+        if damage == "owner":
+            conn.exec_driver_sql("UPDATE notification_events SET task_id=?", (other,))
+        else:
+            conn.exec_driver_sql("UPDATE notification_events SET payload='{'")
+    assert retain_observations(store, CUTOFF) == 0
+    if damage == "owner":
+        assert record(store, key, 9, 10000) == ["rearm,target"]
