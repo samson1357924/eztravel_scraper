@@ -204,13 +204,20 @@ def test_damaged_history_protects_post_alert_peak(store, damage):
 
 @pytest.mark.parametrize("clean", [False, True])
 def test_equal_event_times_preserve_latest_alert_after_retention(store, clean):
-    key = task(store, notify_first=True, target_price_minor=7000, cooldown_minutes=0)
+    key = task(store, notify_first=True, target_price_minor=7000, rearm_pct=10, cooldown_minutes=0)
     first = record(store, key, 0, 6000, pending=True)
-    second = record(store, key, 1, 4800, pending=True)
+    record(store, key, 1, 8000, pending=True)
+    second = record(store, key, 2, 4800, pending=True)
     assert evaluate_run(store, first, START + timedelta(hours=2), ["line"])
     store.evaluation_complete(first)
     assert evaluate_run(store, second, START + timedelta(hours=2), ["line"])
     store.evaluation_complete(second)
+    # Complete the non-alert run after both same-time events were recorded.
+    pending = store.unfinished_evaluations()
+    for run_id in pending:
+        store.evaluation_complete(run_id)
+    assert record(store, key, 3, 5600) == []
+    assert record(store, key, 4, 5100) == []
     if clean:
-        retain_observations(store, CUTOFF)
-    assert record(store, key, 3, 5000) == []
+        assert retain_observations(store, CUTOFF) == 1
+    assert record(store, key, 5, 4800) == ["rearm,target"]

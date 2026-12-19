@@ -260,7 +260,7 @@ class Worker:
             _log("evaluation_deferred", run_id=run_id, error="data")
 
     def _evaluate(self, run):
-        from .alerts import evaluate_run
+        from .alerts import evaluate_run, evaluation_intent
 
         run_id = run["id"]
         try:
@@ -274,12 +274,13 @@ class Worker:
             except (OSError, ValueError, RecursionError):
                 raise ConfigUnavailable from None
             now = self.now()
-            finished_at = datetime.fromisoformat(run["finished_at"])
-            if now < finished_at:
-                # Resume as soon as the wall clock recovers, even for short TTLs.
-                self._future_evaluations[run_id] = finished_at
-                _log("evaluation_deferred", run_id=run_id, error="clock")
-                return
+            if evaluation_intent(run, channels) is not None:
+                finished_at = datetime.fromisoformat(run["finished_at"])
+                if now < finished_at:
+                    # Resume as soon as the wall clock recovers, even for short TTLs.
+                    self._future_evaluations[run_id] = finished_at
+                    _log("evaluation_deferred", run_id=run_id, error="clock")
+                    return
             evaluate_run(self.store, run_id, now, channels)
         except (NotFound, Conflict):
             # Deletion can race evaluation, including event insertion. Only discard
