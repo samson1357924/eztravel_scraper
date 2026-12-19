@@ -200,3 +200,17 @@ def test_damaged_history_protects_post_alert_peak(store, damage):
     assert retain_observations(store, CUTOFF) == 0
     if damage == "owner":
         assert record(store, key, 9, 10000) == ["rearm,target"]
+
+
+@pytest.mark.parametrize("clean", [False, True])
+def test_equal_event_times_preserve_latest_alert_after_retention(store, clean):
+    key = task(store, notify_first=True, target_price_minor=7000, cooldown_minutes=0)
+    first = record(store, key, 0, 6000, pending=True)
+    second = record(store, key, 1, 4800, pending=True)
+    assert evaluate_run(store, first, START + timedelta(hours=2), ["line"])
+    store.evaluation_complete(first)
+    assert evaluate_run(store, second, START + timedelta(hours=2), ["line"])
+    store.evaluation_complete(second)
+    if clean:
+        retain_observations(store, CUTOFF)
+    assert record(store, key, 3, 5000) == []

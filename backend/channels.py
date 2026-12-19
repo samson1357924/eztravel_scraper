@@ -11,7 +11,12 @@ import stat
 from types import SimpleNamespace
 
 from notification_util import channel_configured, send_notification
-from state_util import _object_pairs_no_duplicates, atomic_write_json, state_lock
+from state_util import (
+    _object_pairs_no_duplicates,
+    _read_dict_strict,
+    atomic_write_json,
+    state_lock,
+)
 
 from .observations import _bound
 
@@ -390,8 +395,7 @@ class Channels:
     def _warn(self, run, now, filename, reason):
         path = self.root / filename
         try:
-            with path.open(encoding="utf-8") as stream:
-                state = json.load(stream)
+            state = _read_dict_strict(path, max_bytes=4096)
             previous = datetime.fromisoformat(state["sent"])
             cooldown = (
                 timedelta(minutes=5)
