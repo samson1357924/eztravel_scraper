@@ -18,6 +18,14 @@ function local(ms: number) {
   return new Date(ms - date.getTimezoneOffset() * 60000).toISOString().slice(0,19)
 }
 
+function appliedTime(value: string) {
+  const ms = Date.parse(value)
+  const offset = -new Date(ms).getTimezoneOffset()
+  const two = (n: number) => String(n).padStart(2, "0")
+  return local(ms).replace("T", " ") + " UTC" + (offset < 0 ? "-" : "+") +
+    two(Math.floor(Math.abs(offset) / 60)) + ":" + two(Math.abs(offset) % 60)
+}
+
 function percentage({ rate, numerator, denominator }: Source["first_success"]) {
   return rate == null ? "資料不足" : Number((rate * 100).toFixed(2)) + "% (" + numerator + "/" + denominator + ")"
 }
@@ -45,8 +53,9 @@ function SourceCard({ row }: { row: Source }) {
 function Report({ data }: { data: Reliability }) {
   const r = data.runs
   return <>
+    <p>已套用時段 {appliedTime(data.start)} 至 {appliedTime(data.end)}</p>
     <p>明細共 {r.total} 輪 · 進行中或排隊 {r.active} · 取消 {r.cancelled} · 額度不足 {r.budget} · 來源停查 {r.rate_limited} · 整輪逾時 {r.timeout} · 其他中止 {r.other_stops}
-      {r.unknown > 0 && " · 另有 " + r.unknown + " 輪設定不明"}</p>
+      {r.unknown > 0 && " · 另有 " + r.unknown + " 輪資料不明"}</p>
     <p className="muted">出發日與來源只篩選觀測，不影響整輪統計。</p>
     <div className="source-cards">
       {data.sources.map(row => <SourceCard key={row.source} row={row}/>)}

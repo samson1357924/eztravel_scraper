@@ -288,3 +288,21 @@ def test_invalid_observation_text_keeps_valid_samples_and_scan_limit(client, mon
     assert ct["final_success"] == ratio(1, 1)
     monkeypatch.setattr("backend.reliability.MAX_ROWS", len(damaged))
     error(client.get(path(key), params=WINDOW | dict(source="Ct", departure_date=DAY)), 422)
+
+
+def test_offset_storage_cannot_move_samples_to_an_adjacent_window(client):
+    store = client.app.state.monitor
+    key = store.create_task(SPEC, NOW)["id"]
+    boundary = NOW + timedelta(days=1)
+    with store.write() as conn:
+        conn.execute(runs.insert(), [
+            run(key, "canonical", boundary),
+            dict(run(key, "offset", boundary), created_at="2031-04-01T20:00:00-04:00"),
+        ])
+        conn.execute(price_observations.insert(), [
+            row(key, rid, "price", dict(cached=False)) for rid in ("canonical", "offset")
+        ])
+    first = get(client, key)
+    assert first["runs"]["unknown"] == 1 and first["sources"][0]["observations"] == 0
+    second = get(client, key, start=WINDOW["end"], end="2031-04-03T00:00:00Z")
+    assert second["runs"]["total"] == second["sources"][0]["observations"] == 1

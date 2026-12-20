@@ -1332,6 +1332,13 @@ test.describe("reliability local time transitions", () => {
     await panel.getByRole("button", {name:"套用篩選"}).click();
     await expect.poll(() => reports.at(-1)?.searchParams.get("source")).toBe("Ct");
     expect(reports.at(-1)!.searchParams.get("end")).toBe("2024-11-03T06:30:00.000Z");
+    await expect(panel).toContainText("2024-11-03 01:30:00 UTC-05:00");
+    // The unchanged end retains the second 01:30, while a new local start
+    // selects the first occurrence. Both offsets must be visible.
+    await panel.getByLabel("起始時間").fill("2024-11-03T01:30");
+    await panel.getByRole("button", {name:"套用篩選"}).click();
+    await expect(panel).toContainText("2024-11-03 01:30:00 UTC-04:00 至 2024-11-03 01:30:00 UTC-05:00");
+    expect(reports.at(-1)!.searchParams.get("start")).toBe("2024-11-03T05:30:00.000Z");
     await panel.getByLabel("起始時間").fill("2024-03-10T02:30");
     await panel.getByLabel("結束時間").fill("2024-03-11T02:30");
     const before = reports.length;

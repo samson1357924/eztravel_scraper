@@ -102,8 +102,12 @@ def _runs(conn, task_id, start, end, retry_timeouts):
         if i >= MAX_RUNS:
             raise ValueError("too many runs")
         try:
-            key, spec, _ = _decode_run(*fields)
-            _, _, _, _, _, raw_status, _, _, raw_error = fields
+            key, spec, created = _decode_run(*fields)
+            _, _, raw_created, _, _, raw_status, _, _, raw_error = fields
+            # Only the writer's canonical UTC format has the same ordering
+            # as the indexed text range. Never count an offset in the wrong window.
+            if raw_created != utc(created).encode():
+                raise ValueError("noncanonical run timestamp")
             status = raw_status.decode()
             error = raw_error.decode() if raw_error else None
         except _INVALID_CONFIG:
