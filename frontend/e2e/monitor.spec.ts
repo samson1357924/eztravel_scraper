@@ -1014,6 +1014,11 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
   const hit = http.filter({hasText:"快取命中"});
   for (const fact of ["HTTP 錯誤", "耗時 215 ms", "原始時間", "快取到期", "不可比較"])
     await expect(hit).toContainText(fact);
+  for (const [row, seconds] of [[timeout,60], [hit,900]] as const) {
+    const observed = await row.locator("td:first-child time").getAttribute("datetime");
+    const expires = await row.locator(".diagnostic time").getAttribute("datetime");
+    expect(Date.parse(expires!) - Date.parse(observed!)).toBe(seconds * 1000);
+  }
   const valid = ct.filter({hasText:"HTTP 200"});
   await expect(valid).toContainText("5,123");
   await expect(valid).not.toContainText(/不可比較|逾時/);

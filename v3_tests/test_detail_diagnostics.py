@@ -35,7 +35,8 @@ def test_worker_preserves_per_source_facts_and_cached_origin(tmp_path, monkeypat
         diagnostics = {row["source"]: row["diagnostic"] for row in rows}
         for item in diagnostics.values():
             assert item["cached"] is cached
-            assert datetime.fromisoformat(item["cache_expires_at"]) == NOW + CACHE_TTL
+            expiry = 60 if item.get("reason") in {"read_timeout", "connect_timeout"} else 900
+            assert datetime.fromisoformat(item["cache_expires_at"]) == NOW + timedelta(seconds=expiry)
             assert item["duration_ms"] >= 0
         assert diagnostics["Ct"]["reason"] == "read_timeout"
         assert "http_status" not in diagnostics["Ct"]
@@ -57,7 +58,7 @@ def test_worker_preserves_per_source_facts_and_cached_origin(tmp_path, monkeypat
             assert private.encode() not in path.read_bytes()
 
 
-@pytest.mark.parametrize("value", [None, {"reason": "unsafe"}, {"duration_ms": -1}])
+@pytest.mark.parametrize("value", [None, {"reason": "unsafe"}, {"reason": "read_timeout", "duration_ms": -1}])
 def test_legacy_and_invalid_cached_diagnostics_are_unknown(tmp_path, monkeypatch, value):
     path = tmp_path / (STATE + ".detail")
     row = dict(observed_at=NOW.isoformat(), status="error", price_minor=None, complete=False)
@@ -67,7 +68,7 @@ def test_legacy_and_invalid_cached_diagnostics_are_unknown(tmp_path, monkeypatch
     post = Mock()
     monkeypatch.setattr(requests, "post", post)
     with DetailProvider(tmp_path, allow_live=True) as provider:
-        hit = provider.fetch(TASK, DAY, "Ct", NOW + timedelta(seconds=15))
+        hit = provider.fetch(TASK, DAY, "Ct", NOW + timedelta(seconds=899))
     assert hit["status"] == "error" and hit["requests"] == 0
     assert hit["observed_at"] == NOW
     assert hit["diagnostic"]["cached"] is True

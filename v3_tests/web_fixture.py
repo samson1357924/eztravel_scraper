@@ -115,7 +115,8 @@ def seed_diagnostics(root):
     rid = begin(now)
     store.record_price(
         rid, day, "Ct", now, "error", complete=False,
-        diagnostic=dict(cached=False, reason="read_timeout", duration_ms=30000),
+        diagnostic=dict(cached=False, reason="read_timeout", duration_ms=30000,
+                        cache_expires_at=(now + timedelta(seconds=60)).isoformat()),
     )
     http = dict(reason="http_error", http_status=502, duration_ms=215,
                 cache_expires_at=(now + timedelta(minutes=15)).isoformat())

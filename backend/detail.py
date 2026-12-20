@@ -20,6 +20,7 @@ from .contracts import DetailDiagnostic, FlightInfo, TaskSpec, validate_offers
 from .maintenance import legacy_price_minor
 
 CACHE_TTL = timedelta(minutes=15)
+TIMEOUT_CACHE_TTL = timedelta(seconds=60)
 MIN_DELAY_SECONDS = 1.0
 MAX_CONDITION_BYTES = 2_000_000
 _IN_FLIGHT = "detail_in_flight"
@@ -124,23 +125,37 @@ def _stop_response(response):
     )
 
 
-def _diagnostic(value, observed_at, *, cached):
-    # HTTP facts always describe the original list request. A cache hit
-    # cannot supply new timing evidence, nor extend the original expiry.
-    fields = {"cached": cached, "cache_expires_at": None}
+def _cache_policy(row):
+    # Only original, validated request evidence can shorten the lifetime.
+    # Stored expiry is display metadata, never the authority for cache reuse.
     try:
-        fields["cache_expires_at"] = observed_at + CACHE_TTL
+        info = DetailDiagnostic.model_validate(row.get("diagnostic"))
+    except ValueError:
+        return CACHE_TTL, None
+    if (
+        row.get("status") == "error"
+        and row.get("complete") is False
+        and "price_minor" in row and row["price_minor"] is None
+        and not info.cached
+        and info.reason in ("connect_timeout", "read_timeout")
+        and (info.http_status is None or (
+            info.reason == "read_timeout" and 200 <= info.http_status < 300
+        ))
+    ):
+        return TIMEOUT_CACHE_TTL, info
+    return CACHE_TTL, info
+
+
+def _diagnostic(row, observed_at, *, cached):
+    ttl, info = _cache_policy(row)
+    try:
+        expires = observed_at + ttl
     except OverflowError:
-        pass
-    if isinstance(value, dict):
-        try:
-            return DetailDiagnostic.model_validate(value | fields).model_dump(
-                mode="json", exclude_none=True
-            )
-        except ValueError:
-            # Damaged optional diagnostics cannot invalidate a trusted observation.
-            pass
-    return DetailDiagnostic.model_validate(fields).model_dump(mode="json", exclude_none=True)
+        expires = None
+    info = info or DetailDiagnostic(cached=cached)
+    return info.model_copy(update={"cached": cached, "cache_expires_at": expires}).model_dump(
+        mode="json", exclude_none=True
+    )
 
 
 def _cache_hit(row, source):
@@ -178,7 +193,7 @@ def _cache_hit(row, source):
         complete=complete,
         verified=False,
         observed_at=observed_at,
-        diagnostic=_diagnostic(row.get("diagnostic"), observed_at, cached=True),
+        diagnostic=_diagnostic(row, observed_at, cached=True),
         requests=0,
         **({"flight": flight} if flight else {}),
         **({"offers": offers} if offers else {}),
@@ -187,16 +202,20 @@ def _cache_hit(row, source):
 
 def _observation(result, now):
     ok, amount, _ = result
-    return dict(
+    row = dict(
         status="error" if not ok else "sold_out" if amount is None else "price",
         price_minor=amount,
         complete=ok and not result.causes,
         verified=False,
         observed_at=now,
-        diagnostic=_diagnostic(getattr(result, "diagnostic", None), now, cached=False),
         **({"flight": result.flight} if result.flight else {}),
         **({"offers": result.offers} if result.offers else {}),
     )
+    facts = getattr(result, "diagnostic", None)
+    if isinstance(facts, dict):
+        row["diagnostic"] = dict(facts, cached=False)
+    row["diagnostic"] = _diagnostic(row, now, cached=False)
+    return row
 
 
 class DetailProvider:
@@ -423,7 +442,7 @@ class DetailProvider:
             for k, v in cache.get("entries", {}).items()
             if timedelta(0)
             <= now - datetime.fromisoformat(v["observed_at"])
-            < CACHE_TTL
+            < _cache_policy(v)[0]
         }
         if not self._remaining():
             raise StopQuery("timeout")

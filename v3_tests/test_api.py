@@ -847,3 +847,39 @@ def test_request_diagnostic_belongs_to_one_observation(client):
         assert details["cached"] and details["duration_ms"] == 25995
         assert details["reason"] == "read_timeout" and details.get("http_status") is None
         assert datetime.fromisoformat(details["cache_expires_at"]) == NOW.replace(minute=15)
+
+
+def test_timeout_expiry_matches_original_request_across_api_runs(client, data, monkeypatch):
+    from unittest.mock import Mock
+    import requests
+    from backend.worker import Worker
+    from v3_tests.test_detail import response
+    from v3_tests.test_worker_run import Channels
+
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    stream = response()
+    stream.json.side_effect = requests.ReadTimeout()
+    post = Mock(side_effect=[stream, response([{"prices": [{"price": 50}]}]), response()])
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr("backend.detail.time.sleep", Mock())
+    task = client.post(API + "/tasks", json=dict(SPEC, rolling_days=1, enabled=False)).json()
+    path = API + "/tasks/" + task["id"]
+    for minute, second, count in [(0, 0, 2), (0, 59, 0), (1, 0, 1)]:
+        now = NOW.replace(minute=minute, second=second)
+        worker = Worker(data, now=lambda: now, channels=Channels())
+        worker.store.enqueue(task["id"], now)
+        run = worker.run_one(worker.store.claim(now))
+        assert run["requests"] == count
+        rows = {r["source"]: r for r in client.get(path + "/prices").json() if r["run_id"] == run["id"]}
+        assert rows["EzTravel"]["price_minor"] == 5000
+        assert rows["EzTravel"]["diagnostic"]["cached"] is (count != 2)
+        ct = rows["Ct"]["diagnostic"]
+        assert ct["cached"] is (not count)
+        assert ct["http_status"] == 200
+        if minute == 0:
+            assert ct["reason"] == "read_timeout"
+            assert datetime.fromisoformat(ct["cache_expires_at"]) == NOW.replace(minute=1)
+        else:
+            assert rows["Ct"]["status"] == "sold_out"
+            assert datetime.fromisoformat(ct["cache_expires_at"]) == NOW.replace(minute=16)
+    assert post.call_count == 3
