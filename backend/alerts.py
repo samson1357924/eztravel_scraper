@@ -15,7 +15,7 @@ from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
 from . import best_fare
-from .alert_rendering import render_alert
+from .alert_rendering import fits_telegram, render_alert
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import NotFound, normalized_due, utc
@@ -574,12 +574,7 @@ def _offer_line(rank, item):
     )
 
 
-def _fits_telegram(text):
-    # notification_util truncates at 4000 characters, before Telegram's own limit.
-    return len(text) <= 4000 and len(text.encode("utf-16-le")) <= 4096 * 2
-
-
-def _telegram_comparison(store, event, current, text):
+def _telegram_variants(store, event, current, text):
     """Only enrich the existing delivery. Do not refresh or enqueue fares."""
     payload = event["payload"]
     day = payload["departure_date"]
@@ -588,10 +583,10 @@ def _telegram_comparison(store, event, current, text):
     except (NotFound, ValueError, TypeError, OverflowError, RecursionError):
         # Historical observations may have been pruned. The original alert
         # still carries its own validated payload and expiry.
-        return text, []
+        return (), []
     rows = group["offers"]
     if not rows:
-        return text, []
+        return (), []
     title = "同輪最低方案" if group["complete"] else "同輪方案（資料不完整）"
     lines = [_offer_line(i, item) for i, item in enumerate(rows, 1)]
     body, link = text.rsplit("\n", 1)
@@ -599,13 +594,27 @@ def _telegram_comparison(store, event, current, text):
         "\n".join([summary, *_condition_lines(item)])
         for summary, item in zip(lines, rows)
     ]
-    enriched = "\n".join([body, "", title, "\n\n".join(detailed), "", link])
-    if not _fits_telegram(enriched):
-        notice = "行李與退改明細過長，請至 WebUI 查看。"
-        enriched = "\n".join([body, "", title, "\n\n".join(lines), notice, "", link])
-    if not _fits_telegram(enriched):
-        return text, []
-    return enriched, group["coverage"]
+    notice = "行李與退改明細過長，請至 WebUI 查看。"
+    full = "\n".join([body, "", title, "\n\n".join(detailed), "", link])
+    compact = "\n".join([body, "", title, "\n\n".join(lines), notice, "", link])
+    return (full, compact), group["coverage"]
+
+
+def _prepare_alert(channel, view, text, variants=(), coverage=()):
+    """Keep the full URL in the plain fallback, even when only the link label fits."""
+    plain = next((body for body in variants if fits_telegram(body)), text)
+    if view is not None:
+        for body in (*variants, text):
+            try:
+                rich = render_alert(channel, view, body)
+            except (ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError):
+                # Only optional formatting can fall back. Never retry provider I/O here.
+                break
+            if rich is not None:
+                return plain, rich, coverage if body != text else ()
+            if body == plain:
+                break
+    return plain, None, coverage if plain != text else ()
 
 
 class ComparisonExpired(ConfigUnavailable):
@@ -721,27 +730,30 @@ def deliver_due(
         try:
             if not fresh():
                 raise AlertExpired
-            original_text = text
-            if row["channel"] == "telegram" and spec.mode == "detail":
-                try:
-                    text, companions = _telegram_comparison(store, event, current, text)
-                except (OSError, sqlite3.OperationalError, OperationalError):
-                    text, companions = original_text, []
             channel = row["channel"]
-            if isinstance(sender, Channels):
-                def dispatch(body):
+            variants, coverage = (), ()
+            if channel == "telegram" and spec.mode == "detail":
+                try:
+                    variants, coverage = _telegram_variants(store, event, current, text)
+                except (OSError, sqlite3.OperationalError, OperationalError):
+                    pass
+            bound = isinstance(sender, Channels)
+            body, rich, companions = _prepare_alert(
+                channel, view if bound else None, text, variants, coverage
+            )
+            if bound:
+                def dispatch(body, rich):
                     return sender.send_bound(
-                        channel, body, revision=row["channel_revision"], fresh=fresh,
-                        rich=render_alert(channel, view, body),
+                        channel, body, revision=row["channel_revision"], fresh=fresh, rich=rich
                     ) is True
 
                 try:
-                    sent = dispatch(text)
+                    sent = dispatch(body, rich)
                 except ComparisonExpired:
-                    companions = []
-                    sent = dispatch(original_text)
+                    body, rich, companions = _prepare_alert(channel, view, text)
+                    sent = dispatch(body, rich)
             else:
-                sent = sender(channel, text) is True
+                sent = sender(channel, body) is True
         except ConfigUnavailable:
             current = now
             if clock:
