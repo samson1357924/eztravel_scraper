@@ -18,6 +18,7 @@ from .contracts import TaskSpec
 from .database import _get
 from .history import calendar_rows
 from .offers import comparison
+from .reliability import summarize
 from .schema import (
     deliveries,
     monitor_tasks as tasks,
@@ -313,6 +314,17 @@ class MonitorService(Store):
         result = comparison(self, task_id, run_id, departure_date)
         self.get_task(task_id, version=task["version"])
         return result
+
+    def reliability(
+        self, task_id, start, end, departure_date, source, retry_timeouts, *, version=None
+    ):
+        with self.engine.connect() as conn:
+            # A deferred read snapshot keeps the two indexed lookups consistent.
+            conn.exec_driver_sql("BEGIN")
+            task = _get(conn, tasks, task_id)
+            if version is not None and task["version"] != version:
+                raise Conflict("stale task version")
+            return summarize(conn, task_id, start, end, departure_date, source, retry_timeouts)
 
     def prices(
         self,

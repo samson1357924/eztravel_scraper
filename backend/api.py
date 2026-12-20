@@ -344,6 +344,22 @@ def create_app(
     ):
         return service.offers(id, run_id, departure_date, version=version)
 
+    @routes.get("/tasks/{id}/reliability", response_model=dto.Reliability)
+    def reliability(
+        id: str,
+        start: Since,
+        end: Since,
+        service: Service,
+        departure_date: Day | None = None,
+        source: dto.Source | None = None,
+        retry_timeouts: bool | None = None,
+        version: Version = None,
+    ):
+        """Detail list observations by run creation time [start, end), up to 31 days."""
+        return service.reliability(
+            id, start, end, departure_date, source, retry_timeouts, version=version
+        )
+
     @routes.get("/tasks/{id}/prices", response_model=list[dto.Price])
     def prices(
         id: str,

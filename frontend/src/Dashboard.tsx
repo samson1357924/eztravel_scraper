@@ -9,6 +9,7 @@ import { Feedback, Pager } from "./ui"
 import TaskEditor, { TaskAction } from "./TaskEditor"
 import { CancelRun, RunStatus, useRuns } from "./Runs"
 import Prices from "./Prices"
+import ReliabilityPanel from "./ReliabilityPanel"
 import { Events } from "./Notifications"
 
 function TaskList({ tasks, selected }: { tasks: TaskListItem[], selected?: string }) {
@@ -146,6 +147,7 @@ function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
     <Feedback error={runs.error || enqueue.error}/>
     {runs.error && <button onClick={() => runs.refetch()}>重新載入執行紀錄</button>}
     {spec.mode === "calendar" && <CalendarCheck key={task.version} task={task}/>}
+    {spec.mode === "detail" && <ReliabilityPanel key={task.version} task={task}/>}
     {!start ? <p role="alert">瀏覽器無法辨識時區「{spec.timezone}」，無法顯示票價。請編輯任務並選用支援的時區。</p>
       : !end ? <p role="alert">日期超出支援範圍，請編輯任務並縮短查詢天數。</p>
         : <Prices key={[id,task.version,start].join()} task={task} start={start} end={end} latest={latest}/>}

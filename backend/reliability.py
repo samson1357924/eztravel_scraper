@@ -1,0 +1,155 @@
+"""Bounded, read-only statistics for recorded detail list requests."""
+
+from collections import Counter
+from datetime import UTC, timedelta
+
+from sqlalchemy import LargeBinary, select
+
+from . import dto
+from .contracts import DetailDiagnostic, TaskSpec
+from .database import utc
+from .schema import price_observations, runs
+
+MAX_RUNS = 5000
+MAX_ROWS = 50000
+
+
+def _rate(numerator, denominator):
+    return dto.ReliabilityRate(
+        numerator=numerator, denominator=denominator,
+        rate=numerator / denominator if denominator else None,
+    )
+
+
+def _record(counts, row, spec):
+    counts["observations"] += 1
+    if (
+        row.diagnostic is None or row.source not in spec.sources
+        or row.status not in ("price", "sold_out", "error")
+    ):
+        counts["unknown"] += 1
+        return
+    facts = DetailDiagnostic.model_validate(row.diagnostic)
+    if facts.cached:
+        # A cached record can carry retry_count from the original run.
+        counts["cached"] += 1
+        return
+    if (
+        (facts.retry_count and not spec.retry_timeouts)
+        or facts.for_observation(row.status, row.complete) != facts
+    ):
+        counts["unknown"] += 1
+        return
+
+    counts["fresh"] += 1
+    if row.status == "error":
+        counts["errors"] += 1
+    elif not row.complete:
+        counts["incomplete"] += 1
+    else:
+        counts[row.status] += 1
+        counts["recovered"] += facts.retry_count
+
+    if facts.duration_ms is not None:
+        counts["duration_samples"] += 1
+        counts["duration_ms"] += facts.duration_ms
+
+    # Only a first list timeout permits a retry. The original subtype and
+    # elapsed time were not retained. Never count a recovered retry twice.
+    counts["retries"] += facts.retry_count
+    if row.status == "error" and facts.reason in (None, "unknown"):
+        counts["unclassified_final"] += 1
+        counts["unclassified_first"] += not facts.retry_count
+    if facts.reason in ("connect_timeout", "read_timeout"):
+        counts[facts.reason] += 1
+        counts["single_timeout"] += not facts.retry_count
+
+
+def _source(source, counts):
+    n = counts["fresh"]
+    success = counts["price"] + counts["sold_out"]
+    final_known = n - counts["unclassified_final"]
+    retries = counts["retries"]
+    samples = counts["duration_samples"]
+    return dto.SourceReliability(
+        source=source, observations=counts["observations"], fresh=n,
+        cached=counts["cached"], unknown=counts["unknown"], attempts=n + retries,
+        price=counts["price"], sold_out=counts["sold_out"],
+        incomplete=counts["incomplete"], errors=counts["errors"],
+        first_success=_rate(success - counts["recovered"], n),
+        final_success=_rate(success, n),
+        first_timeout=_rate(retries + counts["single_timeout"], n - counts["unclassified_first"]),
+        first_timeout_unknown_type=retries,
+        connect_timeout=_rate(counts["connect_timeout"], final_known),
+        read_timeout=_rate(counts["read_timeout"], final_known),
+        retry_recovery=_rate(counts["recovered"], retries),
+        duration_samples=samples,
+        average_duration_ms=counts["duration_ms"] / samples if samples else None,
+    )
+
+
+def _runs(conn, task_id, start, end, retry_timeouts):
+    r = runs.c
+    query = select(r.id, r.status, r.error, r.snapshot.cast(LargeBinary)).where(
+        r.task_id == task_id, r.created_at >= utc(start), r.created_at < utc(end)
+    ).limit(MAX_RUNS + 1)
+    specs = {}
+    counts = Counter()
+    for i, (key, status, error, raw) in enumerate(conn.execute(query)):
+        if i >= MAX_RUNS:
+            raise ValueError("too many runs")
+        try:
+            spec = TaskSpec.model_validate_json(raw)
+        except (ValueError, TypeError, OverflowError):
+            counts["unknown"] += 1
+            continue
+        if spec.mode != "detail" or (
+            retry_timeouts is not None and spec.retry_timeouts != retry_timeouts
+        ):
+            continue
+        specs[key] = spec
+        counts["total"] += 1
+        if status == "cancelled":
+            counts["cancelled"] += 1
+        elif error in ("budget", "rate_limited", "timeout"):
+            counts[error] += 1
+        elif error or status in ("interrupted", "config_error"):
+            counts["other_stops"] += 1
+    return specs, dto.ReliabilityRuns(**{
+        key: counts[key] for key in dto.ReliabilityRuns.model_fields
+    })
+
+
+def summarize(conn, task_id, start, end, departure_date, source, retry_timeouts):
+    try:
+        start, end = start.astimezone(UTC), end.astimezone(UTC)
+    except OverflowError:
+        raise ValueError("invalid time range") from None
+    if not start < end or end - start > timedelta(days=31):
+        raise ValueError("invalid time range")
+    specs, totals = _runs(conn, task_id, start, end, retry_timeouts)
+    counts = {key: Counter() for key in ([source] if source else ("Ct", "EzTravel"))}
+    day = departure_date.isoformat() if departure_date else None
+    # Use the unique (run_id, source, departure_date) index in small batches.
+    # Apply filters after the cap so sparse matches cannot hide a large scan.
+    ids = list(specs)
+    p = price_observations.c
+    remaining = MAX_ROWS
+    for offset in range(0, len(ids), 500):
+        query = select(
+            p.run_id, p.task_id, p.mode, p.source, p.departure_date,
+            p.status, p.complete, p.diagnostic,
+        ).where(p.run_id.in_(ids[offset:offset + 500])).limit(remaining + 1)
+        for row in conn.execute(query):
+            remaining -= 1
+            if remaining < 0:
+                raise ValueError("too many observations")
+            if (
+                row.task_id == task_id and row.mode == "detail"
+                and row.source in counts and (day is None or row.departure_date == day)
+            ):
+                _record(counts[row.source], row, specs[row.run_id])
+    return dto.Reliability(
+        start=start, end=end, runs=totals,
+        sources=[_source(key, values) for key, values in counts.items()],
+    )

@@ -15,6 +15,7 @@ export type ChannelName = Channel["channel"];
 export type Delivery = Models["Delivery"];
 export type AlertEvent = Models["Event"];
 export type Health = Models["Health"];
+export type Reliability = Models["Reliability"];
 
 export class ApiError extends Error {
   constructor(
@@ -178,6 +179,8 @@ export const api = {
   runs: (task_id?: string, offset = 0) =>
     request<Run[]>(query("/runs", { task_id, offset })),
   cancel: (id: string) => request<Run>("/runs/" + key(id) + "/cancel", "POST"),
+  reliability: (id: string, params: Params) =>
+    request<Reliability>(query("/tasks/" + key(id) + "/reliability", params)),
   calendarStatus: (id: string, version: number) =>
     request<CalendarStatus>(query("/tasks/" + key(id) + "/calendar-status", { version })),
   calendar: (id: string, start: string, end: string, version?: number) =>

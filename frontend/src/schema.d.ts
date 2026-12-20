@@ -330,6 +330,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tasks/{id}/reliability": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Reliability
+         * @description Detail list observations by run creation time [start, end), up to 31 days.
+         */
+        get: operations["reliability_api_v1_tasks__id__reliability_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tasks/{id}/runs": {
         parameters: {
             query?: never;
@@ -914,6 +934,48 @@ export interface components {
             /** Ok */
             ok: boolean;
         };
+        /** Reliability */
+        Reliability: {
+            /**
+             * End
+             * Format: date-time
+             */
+            end: string;
+            runs: components["schemas"]["ReliabilityRuns"];
+            /** Sources */
+            sources: components["schemas"]["SourceReliability"][];
+            /**
+             * Start
+             * Format: date-time
+             */
+            start: string;
+        };
+        /** ReliabilityRate */
+        ReliabilityRate: {
+            /** Denominator */
+            denominator: number;
+            /** Numerator */
+            numerator: number;
+            /** Rate */
+            rate: number | null;
+        };
+        /** ReliabilityRuns */
+        ReliabilityRuns: {
+            /** Budget */
+            budget: number;
+            /** Cancelled */
+            cancelled: number;
+            /** Other Stops */
+            other_stops: number;
+            /** Rate Limited */
+            rate_limited: number;
+            /** Timeout */
+            timeout: number;
+            /** Total */
+            total: number;
+            /** Unknown */
+            unknown: number;
+        };
         /** Run */
         Run: {
             /** Cancel Requested */
@@ -957,6 +1019,44 @@ export interface components {
         Session: {
             /** Csrf */
             csrf: string;
+        };
+        /** SourceReliability */
+        SourceReliability: {
+            /** Attempts */
+            attempts: number;
+            /** Average Duration Ms */
+            average_duration_ms: number | null;
+            /** Cached */
+            cached: number;
+            connect_timeout: components["schemas"]["ReliabilityRate"];
+            /** Duration Samples */
+            duration_samples: number;
+            /** Errors */
+            errors: number;
+            final_success: components["schemas"]["ReliabilityRate"];
+            first_success: components["schemas"]["ReliabilityRate"];
+            first_timeout: components["schemas"]["ReliabilityRate"];
+            /** First Timeout Unknown Type */
+            first_timeout_unknown_type: number;
+            /** Fresh */
+            fresh: number;
+            /** Incomplete */
+            incomplete: number;
+            /** Observations */
+            observations: number;
+            /** Price */
+            price: number;
+            read_timeout: components["schemas"]["ReliabilityRate"];
+            retry_recovery: components["schemas"]["ReliabilityRate"];
+            /** Sold Out */
+            sold_out: number;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "Ct" | "EzTravel";
+            /** Unknown */
+            unknown: number;
         };
         /** Task */
         Task: {
@@ -4237,6 +4337,152 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Price"][];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Length Required */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    reliability_api_v1_tasks__id__reliability_get: {
+        parameters: {
+            query: {
+                start: string;
+                end: string;
+                departure_date?: string | null;
+                source?: ("Ct" | "EzTravel") | null;
+                retry_timeouts?: boolean | null;
+                version?: number | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Reliability"];
                 };
             };
             /** @description Bad Request */
