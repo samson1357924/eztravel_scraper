@@ -421,6 +421,7 @@ export interface components {
             departure_date: string;
             /** Destination */
             destination: string;
+            diagnostic?: components["schemas"]["DetailDiagnostic"] | null;
             flight?: components["schemas"]["FlightInfo"] | null;
             /** Id */
             id: string;
@@ -563,6 +564,22 @@ export interface components {
              * @constant
              */
             confirm: true;
+        };
+        /**
+         * DetailDiagnostic
+         * @description Allow only bounded, structured facts about the original list request.
+         */
+        DetailDiagnostic: {
+            /** Cache Expires At */
+            cache_expires_at?: string | null;
+            /** Cached */
+            cached: boolean;
+            /** Duration Ms */
+            duration_ms?: number | null;
+            /** Http Status */
+            http_status?: number | null;
+            /** Reason */
+            reason?: ("connect_timeout" | "read_timeout" | "network_error" | "http_error" | "invalid_response" | "unknown") | null;
         };
         /** Error */
         Error: {
@@ -803,6 +820,7 @@ export interface components {
             departure_date: string;
             /** Destination */
             destination: string;
+            diagnostic?: components["schemas"]["DetailDiagnostic"] | null;
             flight?: components["schemas"]["FlightInfo"] | null;
             /** Id */
             id: string;

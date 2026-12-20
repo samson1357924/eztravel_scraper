@@ -11,7 +11,7 @@ from sqlalchemy import LargeBinary, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .alert_payload import parse_alert_payload, validate_delivery
-from .contracts import FlightInfo, TaskSpec, validate_offers
+from .contracts import DetailDiagnostic, FlightInfo, TaskSpec, validate_offers
 from .database import Conflict, Database, NotFound, _get, _page, normalized_due, utc
 from .history import history_query
 from .schema import (
@@ -237,6 +237,7 @@ class Observations(Database):
         verified=False,
         flight=None,
         offers=None,
+        diagnostic=None,
     ):
         if status not in PRICE_STATES or currency != "TWD":
             raise ValueError("invalid price status or currency")
@@ -265,6 +266,12 @@ class Observations(Database):
                 datetime.fromisoformat(run["created_at"]),
                 datetime.fromisoformat(run["started_at"]),
             )
+            if diagnostic is not None:
+                if spec.mode != "detail":
+                    raise ValueError("only detail observations can carry diagnostics")
+                diagnostic = DetailDiagnostic.model_validate(diagnostic).model_dump(
+                    mode="json", exclude_none=True
+                )
             if offers is not None:
                 if status != "price" or spec.mode != "detail":
                     raise ValueError("only detail prices can carry offers")
@@ -289,6 +296,7 @@ class Observations(Database):
                 verified=verified,
                 flight=flight,
                 offers=offers,
+                diagnostic=diagnostic,
             )
             old = (
                 conn.execute(

@@ -17,6 +17,33 @@ def iso_date(value):
     raise ValueError("date must be YYYY-MM-DD")
 
 
+class DetailDiagnostic(BaseModel):
+    """Allow only bounded, structured facts about the original list request."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
+
+    cached: bool
+    reason: Literal[
+        "connect_timeout", "read_timeout", "network_error", "http_error",
+        "invalid_response", "unknown",
+    ] | None = None
+    http_status: int | None = Field(default=None, ge=100, le=599)
+    duration_ms: int | None = Field(default=None, ge=0, le=2147483647)
+    cache_expires_at: AwareDatetime | None = None
+
+    @field_validator("cache_expires_at", mode="before")
+    @classmethod
+    def parse_expiry(cls, value):
+        if isinstance(value, str):
+            if not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+                r"(?:[.][0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})", value,
+            ):
+                raise ValueError("invalid cache expiry")
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return value
+
+
 class FlightInfo(BaseModel):
     """Optional display labels for the selected fare, never search inputs."""
 

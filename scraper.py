@@ -881,6 +881,7 @@ class _QueryResult(tuple):
         self = super().__new__(cls, (ok, price, error))
         self.flight = flight
         self.offers = offers
+        self.diagnostic = {}
         self._causes = frozenset(causes)
         self._deadline_timed_out = bool(deadline_timed_out)
         return self
@@ -896,8 +897,10 @@ class _QueryResult(tuple):
 
 try:
     import urllib3.exceptions as _urllib3_exceptions
+    _STREAM_TIMEOUT = (_urllib3_exceptions.ReadTimeoutError,)
     _TIMEOUT_ERRORS = (requests.Timeout, TimeoutError, _urllib3_exceptions.TimeoutError)
 except ImportError:
+    _STREAM_TIMEOUT = ()
     _TIMEOUT_ERRORS = (requests.Timeout, TimeoutError)
 
 
@@ -1544,6 +1547,21 @@ def _fare_offer(info, routing, source, price, to_minor):
     return offer
 
 
+def _request_failure(exc, default):
+    """Classify typed failures only. Never infer retryability from free text."""
+    if isinstance(exc, requests.ConnectTimeout):
+        return "connect_timeout"
+    if isinstance(exc, (requests.ReadTimeout, *_STREAM_TIMEOUT)):
+        return "read_timeout"
+    if isinstance(exc, requests.ConnectionError):
+        # Response.iter_content wraps urllib3's streamed read timeout.
+        if any(isinstance(arg, _STREAM_TIMEOUT) for arg in exc.args):
+            return "read_timeout"
+    if isinstance(exc, (requests.RequestException, TimeoutError)):
+        return "network_error"
+    return default
+
+
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
                  to_minor=None, get_timeout=None, deadline=None, direct_only=False, matching=None):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
@@ -1592,28 +1610,53 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         'Referer': f'https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/',
         'User-Agent': USER_AGENT,
     }
+    diagnostic = {}
+
+    def measured():
+        if to_minor is not None:
+            diagnostic["duration_ms"] = (time.monotonic_ns() - started) // 1_000_000
+
+    def result(ok, price, error, causes, *, reason="invalid_response", **kwargs):
+        if to_minor is not None and (not ok or causes):
+            status = diagnostic.get("http_status")
+            if status is not None and not 200 <= status < 300:
+                reason = "http_error"
+            diagnostic["reason"] = reason
+            if not ok:
+                error = reason
+        outcome = _QueryResult(ok, price, error, causes, **kwargs)
+        outcome.diagnostic = diagnostic
+        return outcome
+
     # Keep worker deadline failures outside the HTTP error conversion below.
     timeout = API_TIMEOUT if get_timeout is None else get_timeout()
     clamped = get_timeout is not None and timeout < API_TIMEOUT
+    started = time.monotonic_ns() if to_minor is not None else None
     try:
         response = requests.post(API_URL, headers=headers, json=payload, timeout=timeout, allow_redirects=False, stream=True)
-    except requests.RequestException as e:
-        if clamped and _is_timeout_error(e):
-            _close_quietly(getattr(e, "response", None))
-            return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
-        return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
     except Exception as e:
-        # 廣義例外契約：header 驗證 ValueError、RecursionError 等都不得中斷整個執行流程
-        # （BaseException 如 KeyboardInterrupt 不在此攔截範圍）
-        if clamped and _is_timeout_error(e):
-            _close_quietly(getattr(e, "response", None))
-            return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
-        return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
+        measured()
+        response = getattr(e, "response", None)
+        status = getattr(response, "status_code", None)
+        if type(status) is int and 100 <= status <= 599:
+            diagnostic["http_status"] = status
+        # Even a transport error must not bypass a known refusal. Fall
+        # through to the normal stop path without touching the body.
+        if to_minor is None or diagnostic.get("http_status") not in STOP_STATUSES:
+            if clamped and _is_timeout_error(e):
+                _close_quietly(response)
+                return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
+            if to_minor is not None:
+                _close_quietly(response)
+                return result(False, None, None, {_CAUSE_OTHER}, reason=_request_failure(e, "unknown"))
+            return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
 
     try:
         _status = response.status_code
     except Exception:
         _status = None
+    if to_minor is not None and type(_status) is int and 100 <= _status <= 599:
+        diagnostic["http_status"] = _status
     try:
         _is_stop_status = _status in STOP_STATUSES
     except Exception:
@@ -1688,9 +1731,13 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         else:
             body = response.json()
     except ValueError as e:
+        measured()
         if clamped and _is_timeout_error(e):
             _close_quietly(response)
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
+        if to_minor is not None:
+            _close_quietly(response)
+            return result(False, None, None, {_CAUSE_OTHER})
         try:
             body_snippet = _one_line(redact(response.text, 200), 200)
         except Exception:
@@ -1698,17 +1745,23 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         _close_quietly(response)
         return _QueryResult(False, None, f"HTTP {_status if _status is not None else '?'}，回應不是 JSON（前 200 字: {body_snippet}）", {_CAUSE_OTHER})
     except Exception as e:
+        measured()
         _close_quietly(response)
         if clamped and _is_timeout_error(e):
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
+        if to_minor is not None:
+            return result(False, None, None, {_CAUSE_OTHER}, reason=_request_failure(e, "invalid_response"))
         return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
 
+    measured()
     try:
-        _body_snippet = _one_line(redact(response.text, 200), 200)
+        _body_snippet = "***" if to_minor is not None else _one_line(redact(response.text, 200), 200)
     except Exception:
         _body_snippet = "***"
     _close_quietly(response)
 
+    if to_minor is not None and not 200 <= diagnostic.get("http_status", 0) < 300:
+        return result(False, None, None, {_CAUSE_OTHER})
     try:
         status_ok = 200 <= _status < 300
     except Exception as e:
@@ -1717,11 +1770,11 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return _QueryResult(False, None, f"HTTP {_status}，回應狀態非 2xx（前 200 字: {_body_snippet}）", {_CAUSE_OTHER})
 
     if not isinstance(body, dict):
-        return _QueryResult(False, None, f"HTTP {_status}，回應不是 JSON 物件（型別 {type(body).__name__}）", {_CAUSE_STRUCT})
+        return result(False, None, f"HTTP {_status}，回應不是 JSON 物件（型別 {type(body).__name__}）", {_CAUSE_STRUCT})
 
     head = body.get('head')
     if not isinstance(head, dict):
-        return _QueryResult(False, None, f"回應結構異常：head 型別 {type(head).__name__}", {_CAUSE_STRUCT})
+        return result(False, None, f"回應結構異常：head 型別 {type(head).__name__}", {_CAUSE_STRUCT})
     code = head.get('code')
     try:
         # Check a zero significand directly, independent of exponent magnitude.
@@ -1730,28 +1783,30 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         code_ok = False
     if not code_ok:
         # 400405 = 參數無效（程式 bug，不應重試）；其他錯誤也一律回報
+        if to_minor is not None:
+            return result(False, None, None, {_CAUSE_OTHER})
         code_display = _one_line(redact(code, 50), 50)
         msg_display = _one_line(redact(head.get('message', ''), 200), 200)
-        return _QueryResult(False, None, f"HTTP {_status}，head.code={code_display}，message={msg_display}", {_CAUSE_OTHER})
+        return result(False, None, f"HTTP {_status}，head.code={code_display}，message={msg_display}", {_CAUSE_OTHER})
 
     _missing = object()
     data = body.get('data', _missing)
     if data is _missing:
-        return _QueryResult(False, None, "回應結構異常：缺少 data 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+        return result(False, None, "回應結構異常：缺少 data 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
     if data is None:
         # 過去日期 / 無航班時 ezTravel 回 code:0 且 data:null，屬「當日無票」而非錯誤
-        return _QueryResult(True, None, None, frozenset())
+        return result(True, None, None, frozenset())
     if not isinstance(data, dict):
-        return _QueryResult(False, None, f"回應結構異常：data 型別 {type(data).__name__}", {_CAUSE_STRUCT})
+        return result(False, None, f"回應結構異常：data 型別 {type(data).__name__}", {_CAUSE_STRUCT})
     if 'routings' not in data:
-        return _QueryResult(False, None, "回應結構異常：data 缺少 routings 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+        return result(False, None, "回應結構異常：data 缺少 routings 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
 
     routings = data.get('routings')
     if routings is None:
         # 線上驗證（2026-12-15）：code=0 且 data 存在時 routings 可為 null（該來源當日無航班），屬合法空回應
-        return _QueryResult(True, None, None, frozenset())
+        return result(True, None, None, frozenset())
     if not isinstance(routings, list):
-        return _QueryResult(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
+        return result(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
 
     min_price = None
     offers = []
@@ -1769,7 +1824,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if direct_only:
             direct = _direct_status(routing, origin, destination, date_obj.strftime('%Y-%m-%d'))
             if direct is None:
-                return _QueryResult(False, None, "無法驗證直飛條件", {_CAUSE_STRUCT})
+                return result(False, None, "無法驗證直飛條件", {_CAUSE_STRUCT})
         try:
             price_list = routing.get('prices')
         except Exception:
@@ -1850,7 +1905,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if parse_failed:
             degraded.add(_CAUSE_PARSE)
         flight = offers[0].get('flight') if offers else None
-        return _QueryResult(True, min_price, None, degraded, flight=flight, offers=offers or None)
+        return result(True, min_price, None, degraded, flight=flight, offers=offers or None)
 
     if had_routings:
         _malformed_note = f"，另有結構異常 routings {malformed_routings} 筆" if malformed_routings else ""
@@ -1861,28 +1916,28 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 f"（幣別排除 {currency_excluded} 筆），無可比較票價{_malformed_note}"
             )
             _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {_err}")
-            return _QueryResult(False, None, _err, {_CAUSE_CURRENCY} | _struct_causes)
+            return result(False, None, _err, {_CAUSE_CURRENCY} | _struct_causes)
         if currency_excluded > 0 and parse_failed > 0:
             _err = (
                 f"{_CURRENCY_EXCLUDED_PREFIX}：有航班資料但價格無一可比較"
                 f"（幣別排除 {currency_excluded} 筆、解析失敗 {parse_failed} 筆），無可比較票價{_malformed_note}"
             )
             _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {_err}")
-            return _QueryResult(False, None, _err, {_CAUSE_CURRENCY, _CAUSE_PARSE} | _struct_causes)
+            return result(False, None, _err, {_CAUSE_CURRENCY, _CAUSE_PARSE} | _struct_causes)
         _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有航班資料但價格全部解析失敗，ezTravel 回應格式可能已變更")
-        return _QueryResult(False, None, f"回應結構異常：有航班資料但價格全部解析失敗（ezTravel 回應格式可能已變更）{_malformed_note}", {_CAUSE_PARSE} | _struct_causes)
+        return result(False, None, f"回應結構異常：有航班資料但價格全部解析失敗（ezTravel 回應格式可能已變更）{_malformed_note}", {_CAUSE_PARSE} | _struct_causes)
 
     if direct_only and routings and not saw_prices_list:
         _unverified_direct("structure" if malformed_routings else "no_matching_route")
-        return _QueryResult(False, None, "查無可驗證的直飛票價", {_CAUSE_STRUCT})
+        return result(False, None, "查無可驗證的直飛票價", {_CAUSE_STRUCT})
     if routings and not saw_prices_list:
         _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")
-        return _QueryResult(False, None, "回應結構異常：routings 無任何 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+        return result(False, None, "回應結構異常：routings 無任何 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
 
     if malformed_routings:
-        return _QueryResult(False, None, "回應結構異常：部分 routings 缺少合法 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+        return result(False, None, "回應結構異常：部分 routings 缺少合法 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
 
-    return _QueryResult(True, None, None, frozenset())
+    return result(True, None, None, frozenset())
 
 
 def query_one_resource(date_obj, resource_type):

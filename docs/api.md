@@ -158,3 +158,17 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 明細任務可在建立或更新時傳入 `enrich_conditions: true` 以啟用[購票條件補查](detail.md#購票條件補查)。省略時預設關閉。日曆任務不接受開啟此選項。`planned` 與 `completed` 仍按日期和來源計算，`requests` 包含補查，可能大於 `planned`。
 
 `offers[]` 的 `baggage` 依航段和旅客列出託運、手提、個人物品及共用重量上限（`combined_kg`）。`refund_tag`、`change_tag` 和 `penalties[].fee` 為顯示文字，保留原幣別和「起」或「/人」等單位。`penalties` 區分退票、改票和服務費，另列適用時段、旅客與限制。比較的 `complete` 僅代表票價涵蓋情形，無法保證票規齊全。
+
+### 明細查詢診斷
+
+`prices`、`price-trend` 和 `calendar` 的觀測可附帶 `diagnostic`。請依 `run_id`、`departure_date` 和 `source` 對應各筆結果。舊資料或未提供診斷時為 `null`。不要從輪次總秒數推定某來源逾時。
+
+| 欄位 | 意義 |
+| --- | --- |
+| `reason` | `connect_timeout` 連線逾時、`read_timeout` 讀取逾時、`network_error` 其他網路錯誤、`http_error` HTTP 錯誤、`invalid_response` 回應格式或驗證失敗、`unknown` 未知。請一併檢查觀測的狀態與完整性。 |
+| `http_status` | 僅在取得 HTTP 回應狀態時提供。即使為 200，資料也可能未通過驗證。 |
+| `duration_ms` | 原始清單請求以單調時鐘量測的毫秒數。 |
+| `cached` | 為真表示使用快取。觀測時間、狀態與耗時屬於原始查詢，本輪未因此發出 HTTP 請求。 |
+| `cache_expires_at` | 已知的快取到期時間。到期後仍受全域冷卻、停查、額度與排程限制。 |
+
+整輪因期限耗盡或限流提前停止時，未取得觀測的來源可能沒有資料列。請查閱執行紀錄的 `error`。這些欄位只描述明細清單查詢，不包含購票條件補查或通知。

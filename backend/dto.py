@@ -13,7 +13,7 @@ from pydantic import (
     field_validator,
 )
 
-from .contracts import FareOffer, FlightInfo, TaskSpec
+from .contracts import DetailDiagnostic, FareOffer, FlightInfo, TaskSpec
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
@@ -199,6 +199,7 @@ class OfferComparison(BaseModel):
 
 
 class PriceObservation(Observation):
+    diagnostic: DetailDiagnostic | None = None
     flight: FlightInfo | None = None
     id: str
     run_id: str

@@ -16,7 +16,7 @@ import request_ledger
 import scraper
 import state_util
 
-from .contracts import FlightInfo, TaskSpec, validate_offers
+from .contracts import DetailDiagnostic, FlightInfo, TaskSpec, validate_offers
 from .maintenance import legacy_price_minor
 
 CACHE_TTL = timedelta(minutes=15)
@@ -124,6 +124,25 @@ def _stop_response(response):
     )
 
 
+def _diagnostic(value, observed_at, *, cached):
+    # HTTP facts always describe the original list request. A cache hit
+    # cannot supply new timing evidence, nor extend the original expiry.
+    fields = {"cached": cached, "cache_expires_at": None}
+    try:
+        fields["cache_expires_at"] = observed_at + CACHE_TTL
+    except OverflowError:
+        pass
+    if isinstance(value, dict):
+        try:
+            return DetailDiagnostic.model_validate(value | fields).model_dump(
+                mode="json", exclude_none=True
+            )
+        except ValueError:
+            # Damaged optional diagnostics cannot invalidate a trusted observation.
+            pass
+    return DetailDiagnostic.model_validate(fields).model_dump(mode="json", exclude_none=True)
+
+
 def _cache_hit(row, source):
     status, price, complete = row["status"], row["price_minor"], row["complete"]
     if (
@@ -152,12 +171,14 @@ def _cache_hit(row, source):
         except (TypeError, ValueError):
             # Legacy or damaged optional details cannot replace the winner.
             pass
+    observed_at = datetime.fromisoformat(row["observed_at"])
     return dict(
         status=status,
         price_minor=price,
         complete=complete,
         verified=False,
-        observed_at=datetime.fromisoformat(row["observed_at"]),
+        observed_at=observed_at,
+        diagnostic=_diagnostic(row.get("diagnostic"), observed_at, cached=True),
         requests=0,
         **({"flight": flight} if flight else {}),
         **({"offers": offers} if offers else {}),
@@ -172,6 +193,7 @@ def _observation(result, now):
         complete=ok and not result.causes,
         verified=False,
         observed_at=now,
+        diagnostic=_diagnostic(getattr(result, "diagnostic", None), now, cached=False),
         **({"flight": result.flight} if result.flight else {}),
         **({"offers": result.offers} if result.offers else {}),
     )

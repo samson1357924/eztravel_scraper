@@ -19,7 +19,28 @@ from sqlalchemy import (
     text,
 )
 
-from .contracts import FlightInfo, validate_offers
+from .contracts import DetailDiagnostic, FlightInfo, validate_offers
+
+
+class _DiagnosticData(TypeDecorator):
+    """Corrupt optional diagnostics must not hide a valid observation."""
+
+    impl = LargeBinary
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is not None:
+            return DetailDiagnostic.model_validate(value).model_dump_json(exclude_none=True).encode()
+
+    def process_result_value(self, value, dialect):
+        if not isinstance(value, bytes) or len(value) > 512:
+            return None
+        try:
+            return DetailDiagnostic.model_validate_json(value).model_dump(
+                mode="json", exclude_none=True
+            )
+        except (ValueError, TypeError, OverflowError):
+            return None
 
 
 class _FlightData(TypeDecorator):
@@ -136,6 +157,7 @@ price_observations = Table(
     Column("price_minor", Integer),
     Column("flight", _FlightData()),
     Column("offers", _OfferData()),
+    Column("diagnostic", _DiagnosticData()),
     Column("currency", Text, nullable=False),
     CheckConstraint(
         "(status = 'price' AND typeof(price_minor) = 'integer' AND price_minor > 0) OR "

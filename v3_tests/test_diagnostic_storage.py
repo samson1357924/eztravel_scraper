@@ -1,0 +1,93 @@
+"""Offline coverage of the optional list diagnostics column."""
+
+from datetime import UTC, datetime, timedelta
+
+from alembic import command
+from alembic.config import Config
+import pytest
+
+from backend.contracts import DetailDiagnostic, TaskSpec
+from backend.database import MIGRATIONS
+from backend.history import calendar_rows
+from backend.maintenance import backup_database, restore_database
+from backend.store import Store, migrate
+
+NOW = datetime(2030, 1, 1, tzinfo=UTC)
+DAY = NOW.date()
+FACTS = dict(cached=False, http_status=200, duration_ms=2385,
+             cache_expires_at="2030-01-01T00:15:00Z")
+
+
+def start(path):
+    migrate(path)
+    store = Store(path)
+    spec = TaskSpec(name="demo", origin="AAA", destination="BBB", rolling_days=1)
+    key = store.create_task(spec, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    return store, key, rid
+
+
+def downgrade(store):
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with store.engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0010")
+
+
+def test_legacy_price_survives_downgrade_and_upgrade_without_inferred_reason(tmp_path):
+    store, key, rid = start(tmp_path / "db")
+    store.record_price(rid, DAY, "Ct", NOW, "error", complete=False)
+    downgrade(store)
+    migrate(store.path)
+    row, = store.list_prices(key)
+    assert row["status"] == "error" and row["diagnostic"] is None
+
+
+def test_diagnostics_survive_restore_and_guard_downgrade(tmp_path):
+    store, key, rid = start(tmp_path / "db")
+    facts = dict(FACTS, cached=True, http_status=502, reason="http_error")
+    for _ in range(2):
+        store.record_price(rid, DAY, "Ct", NOW, "error", complete=False, diagnostic=facts)
+    store.record_price(rid, DAY, "EzTravel", NOW, "price", 300, diagnostic=FACTS)
+    backup_database(store.path, tmp_path / "backup")
+    restore_database(tmp_path / "backup", tmp_path / "copy")
+    restored = Store(tmp_path / "copy")
+    with pytest.raises(RuntimeError, match="detail diagnostics"):
+        downgrade(restored)
+    assert restored.schema_ready()
+    assert {r["source"]: r["diagnostic"] for r in restored.list_prices(key)} == {
+        "Ct": facts, "EzTravel": FACTS,
+    }
+
+
+@pytest.mark.parametrize("invalid", [
+    {"reason": "private"}, {"raw": "private"}, {"http_status": 99},
+    {"http_status": 600}, {"cached": 1}, {"duration_ms": False},
+    {"duration_ms": -1}, {"duration_ms": 2**31}, {"cache_expires_at": "private"},
+    {"cache_expires_at": "2030-01-01T00:15:00"}, {"cache_expires_at": 2000000000},
+])
+def test_diagnostics_are_strict(invalid):
+    with pytest.raises(ValueError):
+        DetailDiagnostic.model_validate(FACTS | invalid)
+
+
+def test_corrupt_or_masked_diagnostic_never_hides_price_or_carries_forward(tmp_path):
+    store, key, rid = start(tmp_path / "db")
+    with pytest.raises(ValueError):
+        store.record_price(rid, DAY, "Ct", NOW, "price", 300, diagnostic=dict(FACTS, raw="private"))
+    store.record_price(rid, DAY, "Ct", NOW, "price", 300, diagnostic=FACTS)
+    store.finish(rid, "partial", NOW, completed=1)
+    assert calendar_rows(store, key, DAY, DAY)[0]["diagnostic"] == FACTS
+    later = NOW + timedelta(minutes=1)
+    second = store.enqueue(key, later)["id"]
+    store.claim(later)
+    store.finish(second, "failed", later, error="provider")
+    row = calendar_rows(store, key, DAY, DAY)[0]
+    assert row["status"] == "missing" and row["diagnostic"] is None
+    for raw in (b'{"cached":true,"raw":"private"}', b'\xff', b'x' * 513):
+        with store.write() as conn:
+            conn.exec_driver_sql("UPDATE price_observations SET diagnostic=?", (raw,))
+        row, = store.list_prices(key)
+        assert row["price_minor"] == 300 and row["diagnostic"] is None

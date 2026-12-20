@@ -822,3 +822,28 @@ def test_condition_enrichment_strict_opt_in_and_snapshot(client):
     task = client.put(path, json={"version": 1, "spec": spec}).json()
     assert task["spec"]["enrich_conditions"] is True
     assert client.post(path + "/runs").json()["snapshot"]["enrich_conditions"] is True
+
+
+def test_request_diagnostic_belongs_to_one_observation(client):
+    spec = dict(SPEC, rolling_days=None, start_date=DAY, end_date=DAY)
+    task = client.post(API + "/tasks", json=spec).json()
+    path = API + "/tasks/" + task["id"]
+    store = client.app.state.monitor
+    rid = store.enqueue(task["id"], NOW)["id"]
+    store.claim(NOW)
+    store.record_price(rid, NOW.date(), "Ct", NOW, "price", 11500)
+    store.record_price(
+        rid, NOW.date(), "EzTravel", NOW, "error", complete=False,
+        diagnostic=dict(reason="read_timeout", duration_ms=25995, cached=True,
+                        cache_expires_at="2031-04-01T00:15:00+00:00"),
+    )
+    store.finish(rid, "partial", NOW, completed=2)
+    for suffix in ("/prices", f"/calendar?start={DAY}&end={DAY}"):
+        rows = {r["source"]: r for r in client.get(path + suffix).json()}
+        assert rows["Ct"]["diagnostic"] is None and rows["Ct"]["price_minor"] == 11500
+        error_row = rows["EzTravel"]
+        assert error_row["run_id"] == rid and error_row["status"] == "error"
+        details = error_row["diagnostic"]
+        assert details["cached"] and details["duration_ms"] == 25995
+        assert details["reason"] == "read_timeout" and details.get("http_status") is None
+        assert datetime.fromisoformat(details["cache_expires_at"]) == NOW.replace(minute=15)
