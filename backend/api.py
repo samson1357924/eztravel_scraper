@@ -276,6 +276,7 @@ def create_app(
             )
         except FlightFilterConflict as exc:
             message = {
+                "omitted": "請明確提供 direct_only 與 best_fare，關閉已啟用的選項須傳入 false。",
                 "active": "任務正在排隊或執行，暫時無法變更直飛或跨來源最低價設定。",
                 "history": "任務已有執行紀錄或比價基準，請複製為新任務再變更設定。",
                 "paired": "此任務已配對回程，請先解除配對或複製為新任務。",

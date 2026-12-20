@@ -262,10 +262,9 @@ def _flight_filter_lock(task_id, *, repair=False):
           (prices, legacy_baselines, notification_events, detail_progress)),
     )
     # A change on the outbound leg must not invalidate a return silently.
-    # Keep this subquery independent of the page size and skip invalid JSON.
+    # A single uncorrelated subquery covers all pages, even for list_tasks.
     other = tasks.alias()
-    valid_spec = case((func.json_valid(other.c.spec), other.c.spec))
-    outbound_ids = select(func.json_extract(valid_spec, "$.pair_with")).where(~other.c.deleted)
+    outbound_ids = select(func.paired_outbound(_config_bytes(other.c.spec))).where(~other.c.deleted)
     return case(
         (active.exists(), "active"),
         (history, "history"),
@@ -493,6 +492,13 @@ class Store(Observations):
                     reason = flight_filter_lock(conn, task_id)
                     if reason:
                         raise FlightFilterConflict(reason)
+                    # Legacy clients omit these fields, which default to false.
+                    # Only an explicit false may disable a previously enabled flag.
+                    if (
+                        previous.direct_only and "direct_only" not in spec.model_fields_set
+                        or previous.best_fare and "best_fare" not in spec.model_fields_set
+                    ):
+                        raise FlightFilterConflict("omitted")
                 if previous.best_fare and spec.best_fare and (
                     previous.origin != spec.origin
                     or previous.destination != spec.destination

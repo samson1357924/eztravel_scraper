@@ -871,3 +871,24 @@ def test_outbound_filter_locked_until_return_unpaired(client):
     assert response.json()["error"]["code"] == "flight_filter_paired"
     client.put(url + "/" + inbound["id"], json=dict(spec=dict(back, pair_with=None), version=1)).raise_for_status()
     assert client.put(path, json=change).json()["flight_filter_lock"] is None
+
+
+def test_disabling_filters_requires_explicit_false_and_allows_combined_edit(client):
+    url = API + "/tasks"
+    spec = dict(name="去程", origin="TPE", destination="KIX", start_date=DAY, end_date=DAY,
+                history_low=True, notify_first=True, direct_only=True, best_fare=True)
+    task = client.post(url, json=spec).json()
+    path = url + "/" + task["id"]
+    renamed = dict(spec, name="改名")
+    for omitted in (("direct_only",), ("best_fare",), ("direct_only", "best_fare")):
+        partial = {k: v for k, v in renamed.items() if k not in omitted}
+        response = client.put(path, json=dict(version=1, spec=partial))
+        error(response, 409)
+        assert response.json()["error"]["code"] == "flight_filter_omitted"
+        assert client.get(path).json() == task
+
+    change = dict(renamed, destination="NRT", start_date="2031-05-01", end_date="2031-05-02",
+                  timezone="Asia/Tokyo", sources=["Ct"], best_fare=False, direct_only=False)
+    edited = client.put(path, json=dict(version=1, spec=change)).json()
+    assert edited["spec"] == task["spec"] | change
+    assert edited["version"] == 2

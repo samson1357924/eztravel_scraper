@@ -917,7 +917,8 @@ def test_condition_collision_preserves_independent_updates(store):
 @pytest.mark.parametrize("flags", [{"direct_only": True}, {"best_fare": True},
                                    {"best_fare": True, "direct_only": True}])
 def test_unused_legacy_task_can_toggle_filters_in_place(store, flags):
-    original = BEST_FARE.model_copy(update={"best_fare": False, "enrich_conditions": True})
+    # Legacy storage omits both flags, but the edit explicitly restores false.
+    original = BEST_FARE.model_copy(update={"best_fare": False, "direct_only": False, "enrich_conditions": True})
     task = store.create_task(original, NOW)
     key = task["id"]
     with store.write() as conn:
@@ -970,6 +971,11 @@ def test_legacy_import_locks_both_filters_without_runs(store, tmp_path):
     for changed in (BEST_FARE, spec.model_copy(update={"direct_only": True})):
         with pytest.raises(FlightFilterConflict):
             store.update_task(key, changed, 1, NOW)
+    copy = store.create_task(spec.model_copy(update={"enabled": False}), NOW)
+    assert copy["flight_filter_lock"] is None
+    with store.engine.connect() as conn:
+        rows = conn.exec_driver_sql("SELECT task_id, price_minor FROM legacy_baselines").all()
+    assert rows == [(key, 123400)]
 
 
 def test_outbound_filter_locked_until_unpaired(store):
@@ -1031,3 +1037,35 @@ def test_progress_alone_blocks_filter_change_but_not_a_new_task(store):
     assert copy["id"] != key and copy["flight_filter_lock"] is None
     assert store.detail_cursor(copy["id"], 1) == 0
     assert store.detail_cursor(key, 1) == 2
+
+
+@pytest.mark.parametrize("case", ["last_id", "last_null", "invalid_spec", "invalid_utf8", "non_string", "deleted"])
+def test_reverse_pair_lock_matches_loaded_return_spec(store, case):
+    key = store.create_task(BEST_FARE, NOW)["id"]
+    back = BEST_FARE.model_copy(update=dict(origin="NRT", destination="TPE", pair_with=key))
+    other = store.create_task(back, NOW)["id"]
+    raw = back.model_dump_json()
+    damaged = {
+        "last_id": '{"pair_with":null,' + raw[1:],
+        "last_null": raw[:-1] + ',"pair_with":null}',
+        "invalid_spec": '{"pair_with":"' + key + '"}',
+        "invalid_utf8": b"\xff",
+        "non_string": raw.replace(f'"{key}"', '12345'),
+        "deleted": raw,
+    }
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET spec=CAST(? AS TEXT), deleted=? WHERE id=?",
+            (damaged[case], case == "deleted", other),
+        )
+    expected = "paired" if case == "last_id" else None
+    assert store.get_task(key)["flight_filter_lock"] == expected
+    tasks = {task["id"]: task for task in store.list_tasks()}
+    assert tasks[key]["flight_filter_lock"] == expected
+    changed = BEST_FARE.model_copy(update={"direct_only": True})
+    if expected:
+        assert tasks[other]["spec"]["pair_with"] == key
+        with pytest.raises(FlightFilterConflict):
+            store.update_task(key, changed, 1, NOW)
+    else:
+        store.update_task(key, changed, 1, NOW)

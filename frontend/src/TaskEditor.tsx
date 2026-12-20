@@ -156,6 +156,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     o.origin === to.trim().toUpperCase() && o.destination === from.trim().toUpperCase() &&
     o.timezone === timezone.trim() && o.start_date && o.start_date <= start
   ) ?? []
+  const missingPair = best && !!pair && !outbound.some(o => o.id === pair)
+  const changedPairedFilter = missingPair && pair === task?.spec.pair_with && directOnly !== task.spec.direct_only
   const { current: health } = useHealth()
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
@@ -217,9 +219,19 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     setMessage("")
   }
 
+  function restoreFilters() {
+    if (!task) return
+    setDirectOnly(task.spec.direct_only)
+    setBest(task.spec.best_fare)
+    if (task.spec.direct_only || task.spec.best_fare) setCalendar(false)
+    setMessage("")
+    save.reset()
+  }
+
+  const cannotSave = !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (blocked || staleFilters || save.isPending || link) return
+    if (cannotSave) return
     const form = new FormData(event.currentTarget)
     const field = (key: string) => String(form.get(key) ?? "").trim()
     const amount = (key: string) => Math.round(Number(field(key)) * 100) || null
@@ -299,6 +311,9 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           <label><input type="checkbox" checked={directOnly} disabled={!!lock}
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
           {task && !staleFilters && <p className="muted">{lock ? filterReasons[lock] : "尚無歷史，可調整直飛與跨來源最低價設定。"}</p>}
+          {best && pair && !lock && (changedPairedFilter
+            ? <p role="alert">直飛條件與原配對不同，請改選相同條件的去程或選擇「不配對」。</p>
+            : <p className="muted">去回程的直飛條件須相同。如需變更，請一併改選去程或選擇「不配對」。</p>)}
           {directOnly && <p className="muted">若任一航程無法確認是否直飛，該來源當天的報價都不採用。</p>}
         </div>}
         {!calendar && <div className="col-span-full">
@@ -347,11 +362,11 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <label className="col-span-full">配對去程任務
           <select value={pair} onChange={e => setPair(e.target.value)}>
             <option value="">不配對</option>
-            {pair && !outbound.some(o => o.id === pair) && <option value={pair}>目前配對（尚未載入或條件不符）</option>}
+            {missingPair && <option value={pair}>目前配對（尚未載入或條件不符）</option>}
             {outbound.map(({id,spec:o}) => <option key={id} value={id}>{o.name} · {o.start_date}{expired(o) && "（已過期）"}{!o.enabled && "（已停用）"}</option>)}
           </select>
         </label>
-        {pair && options.isSuccess && !options.hasNextPage && !outbound.some(o => o.id === pair) &&
+        {missingPair && !changedPairedFilter && options.isSuccess && !options.hasNextPage &&
           <p className="col-span-full" role="alert">目前配對已失效，無法發送每日摘要。請改選去程或選擇「不配對」。仍可返回任務頁停用排程。</p>}
         {options.hasNextPage && <button type="button" disabled={options.isFetching} onClick={() => void options.fetchNextPage()}>載入更多去程</button>}
         <Feedback pending={options.isPending} error={options.error}/>
@@ -361,12 +376,15 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <summary>通知條件 <span className="muted">{best ? "首次與歷史新低" : spec && !spec.best_fare ? "目前 · " + rules(spec) : "選填"}</span></summary>
         <Rules spec={spec} best={best}/>
       </details>
-      {staleFilters ? <p role="alert">{filterReasons[lock]}請重新開啟編輯器。</p>
+      {staleFilters ? <>
+        <p role="alert">{filterReasons[lock]}還原後可保留其他修改。</p>
+        <button type="button" disabled={save.isPending} onClick={restoreFilters}>還原直飛與最低價設定</button>
+      </>
         : blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
       <div className="actions">
         {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending || !!blocked} onClick={() => setRemove(true)}>刪除任務</button>}
         <button type="button" onClick={close}>取消</button>
-        <button className="primary" disabled={!!link || save.isPending || !!blocked || !!staleFilters}>{task ? "儲存變更" : "建立任務"}</button>
+        <button className="primary" disabled={cannotSave}>{task ? "儲存變更" : "建立任務"}</button>
       </div>
     </form>
     {remove && task && <TaskAction task={task} blocked={blocked} remove close={() => setRemove(false)} done={close}/>}
