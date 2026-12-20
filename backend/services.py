@@ -16,7 +16,7 @@ from .calendar import Criteria, ExportCache, OfflineCalendar, Result
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
 from .database import _get
-from .history import calendar_rows, stable_observation, stable_price
+from .history import calendar_rows, scope_counts
 from .offers import comparison
 from .reliability import summarize
 from .schema import (
@@ -314,26 +314,16 @@ class MonitorService(Store):
                 raise ValueError("scope data requires detail searches")
             p = price_observations.c
             scopes = ("all", "direct", "connecting")
-            query = (
-                select(
-                    p.scope, func.min(p.observed_at).label("first_at"),
-                    func.count().label("total"),
-                    func.count().filter(stable_observation()).label("complete"),
-                    func.count().filter(stable_price()).label("comparable"),
-                )
-                .join(runs, p.run_id == runs.c.id)
-                .where(
-                    p.task_id == task_id, runs.c.task_id == task_id, p.mode == "detail",
-                    p.origin == spec.origin, p.destination == spec.destination,
-                    p.source.in_(spec.sources), p.currency == "TWD", p.scope.in_(scopes),
-                )
-                .group_by(p.scope)
+            query = select(price_observations).where(
+                p.task_id == task_id, runs.c.task_id == task_id, p.mode == "detail",
+                p.origin == spec.origin, p.destination == spec.destination,
+                p.source.in_(spec.sources), p.currency == "TWD", p.scope.in_(scopes),
             )
             if spec.start_date:
                 query = query.where(
                     p.departure_date.between(spec.start_date.isoformat(), spec.end_date.isoformat())
                 )
-            rows = {row["scope"]: dict(row) for row in conn.execute(query).mappings()}
+            rows = {row["scope"]: dict(row) for row in conn.execute(scope_counts(query)).mappings()}
             return dict(
                 current=spec.fare_scope,
                 retained_history=retained_history(conn, task_id, spec),

@@ -140,3 +140,24 @@ def test_no_fabricated_legacy_scopes_or_calendar_filter(client):
     error(client.get(base + "/calendar", params=dict(scope="all", **DATES)), 422)
     error(client.get(base + "/price-trend", params=dict(scope="all", departure_date=DAY)), 422)
     error(client.get(base + "/prices?scope=direct"), 422)
+
+
+def test_scope_counts_only_advancing_observations(client):
+    from datetime import timedelta
+    from v3_tests.test_scope_record import nonstop, others
+
+    path, key, _ = seed(client)
+    store = client.app.state.monitor
+    for minute, offset in enumerate((0, -1, 1), 1):
+        now = NOW + timedelta(minutes=minute)
+        run = store.enqueue(key, now)["id"]
+        assert store.claim(now)["id"] == run
+        store.record_price(
+            run, DAY, "Ct", NOW + timedelta(minutes=offset),
+            **projection([nonstop()], 408200), other_scopes=others(383400),
+        )
+        store.finish(run, "succeeded", now, completed=1, requests=1)
+    for item in read(client, path + "/fare-scopes")["scopes"]:
+        history = read(client, path + "/prices", scope=item["scope"])
+        assert item["total"] == item["complete"] == 4
+        assert item["comparable"] == sum(row["comparison_eligible"] for row in history) == 2
