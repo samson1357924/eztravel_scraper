@@ -1278,7 +1278,7 @@ test("detail reliability compares adjacent windows without writes", async ({page
   await click("最近 24 小時");
   await expect(panel.getByLabel("查價來源")).toHaveValue("");
   await expect(ez).toBeVisible();
-  expect(reports.at(-1)!.searchParams.get("source")).toBe("");
+  expect(reports.at(-1)!.searchParams.has("source")).toBe(false);
   await panel.getByLabel("查價來源").selectOption("Ct");
   await panel.getByLabel("執行時重試").selectOption("false");
   await expect(ct).toHaveCount(0);
@@ -1319,6 +1319,7 @@ test.describe("reliability local time transitions", () => {
     await page.goto("/");
     await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
     await page.getByRole("button", {name:"登入", exact:true}).click();
+    await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
     await page.goto("/tasks/" + task);
     await page.getByRole("button", {name:"查價可靠性", exact:true}).click();
     const panel = page.getByRole("region", {name:"查價可靠性統計"});
