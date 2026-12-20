@@ -8,11 +8,24 @@ from operator import itemgetter
 
 from sqlalchemy import LargeBinary, func, select
 
-from .contracts import TaskSpec
+from .contracts import TaskSpec, validate_scope
 from .history import HISTORY_COLUMNS, RUN_SEQUENCE, stable_observation
 from .observation_window import allows, deadline
 from .observations import UnreadableIntent
 from .schema import notification_events, price_observations as prices, runs, monitor_tasks as tasks
+
+
+def _itinerary_departure(conn, winner, spec):
+    """Read only a winning offer until the first known schedule is found."""
+    projection = {k: winner[k] for k in ("status", "complete", "price_minor", "flight")}
+    projection["offers"] = conn.scalar(select(prices.c.offers).where(prices.c.id == winner["id"]))
+    try:
+        valid = validate_scope(
+            winner["scope"], projection, winner["source"], spec, winner["departure_date"]
+        )
+    except ValueError:
+        return None  # Damaged optional details cannot override the date estimate.
+    return valid["offers"][0]["itinerary"]["legs"][0]["departure"]
 
 
 def samples(store, task_id, spec, *, conn=None):
@@ -21,7 +34,7 @@ def samples(store, task_id, spec, *, conn=None):
     query = (
         select(
             # Reports materialize this entire series. Keep per-offer details
-            # out of history scans and read them only for a requested comparison.
+            # out of history scans. Fetch a missing first departure separately.
             *HISTORY_COLUMNS,
             r.snapshot.cast(LargeBinary).label("raw_snapshot"),
             r.finished_at,
@@ -44,6 +57,7 @@ def samples(store, task_id, spec, *, conn=None):
         .order_by(RUN_SEQUENCE, p.source)
     )
     watermark = {}
+    itinerary_known = False
     with store.engine.connect() if conn is None else nullcontext(conn) as conn:
         rows = conn.execute(query).mappings()
         for _, group in groupby(rows, itemgetter("run_id")):
@@ -90,6 +104,11 @@ def samples(store, task_id, spec, *, conn=None):
                 # snapshot after validation and keep only the window settings.
                 sample = dict(winner)
                 del sample["raw_snapshot"], sample["round_complete"]
+                if original.retain_connecting and not itinerary_known:
+                    departure = _itinerary_departure(conn, winner, original)
+                    if departure:
+                        sample["itinerary_departure"] = departure
+                        itinerary_known = True
                 yield dict(
                     sample,
                     observe=original.observe,

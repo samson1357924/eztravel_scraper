@@ -7,6 +7,7 @@ import pytest
 from backend.alerts import evaluate_run
 from backend.best_fare import samples
 from backend.contracts import TaskSpec
+from backend.observation_window import deadline
 from backend.reports import _leg, send_reports
 from backend.store import Store, migrate
 from v3_tests.test_itinerary import nonstop, via
@@ -38,8 +39,8 @@ def switch(store, key, target, minute=1):
     return changed
 
 
-def record(store, key, minute, connecting, direct=408200):
-    now = NOW + timedelta(minutes=minute)
+def record(store, key, minute, connecting, direct=408200, *, start=NOW):
+    now = start + timedelta(minutes=minute)
     rid = store.enqueue(key, now)["id"]
     snapshot = TaskSpec.model_validate(store.claim(now)["snapshot"])
     rows = {}
@@ -97,6 +98,34 @@ def test_summary_scope_and_idempotency(store, amount):
     assert not send_reports(store, telegram, end + timedelta(minutes=1))
     switch(store, key, "direct", minute=6)
     assert not send_reports(store, telegram, end + timedelta(minutes=2))
+
+
+@pytest.mark.parametrize("scope", ["connecting", "all"])
+def test_first_leg_departure_sets_automatic_window(store, scope):
+    # Noon in Taipei. Midnight on departure day rounds to zero days,
+    # but a first leg departing at 21:00 rounds to a full day of observation.
+    start = NOW - timedelta(days=5) + timedelta(hours=4)
+    current = spec(observe=True).model_copy(update={
+        "direct_only": False, "connecting_only": scope == "connecting",
+    })
+    key = store.create_task(current, start)["id"]
+    run, now = record(store, key, 0, 100000, start=start)
+    rows = list(samples(store, key, current))
+    assert "offers" not in rows[0] and rows[0]["flight"] is None
+    assert deadline(store.get_task(key), current, rows) == start + timedelta(days=1)
+    assert not evaluate_run(store, run, now, ["telegram"])
+    assert not store.list_events(key)
+
+
+def test_late_first_itinerary_cannot_reopen_automatic_window(store):
+    start = NOW - timedelta(days=5) + timedelta(hours=4)
+    current = spec(observe=True).model_copy(update={"direct_only": False, "connecting_only": True})
+    key = store.create_task(current, start)["id"]
+    run, now = record(store, key, 24 * 60, 100000, start=start)
+    rows = list(samples(store, key, current))
+    assert deadline(store.get_task(key), current, rows) is None
+    event, = evaluate_run(store, run, now, ["telegram"])
+    assert event["rule"] == "first"
 
 
 @pytest.mark.parametrize("minute", [1, 4, 5])

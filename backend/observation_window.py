@@ -32,7 +32,7 @@ def deadline(task, spec, rows):
         # A late schedule must never reopen a completed observation period.
         if datetime.fromisoformat(row["finished_at"]) >= cutoff:
             break
-        raw = (row.get("flight") or {}).get("departure")
+        raw = row.get("itinerary_departure") or (row.get("flight") or {}).get("departure")
         if not isinstance(raw, str):
             continue
         try:
