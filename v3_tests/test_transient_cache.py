@@ -1,6 +1,7 @@
 """Cross-run expiry and request guards with fake HTTP and controlled clocks."""
 
 from datetime import datetime, timedelta
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -102,20 +103,49 @@ def test_expired_timeout_cannot_bypass_budget(tmp_path, http, monkeypatch):
     assert http.call_count == used(tmp_path) == 1
 
 
-@pytest.mark.parametrize("reason,status", [
-    ("connect_timeout", 200), ("read_timeout", 404), ("read_timeout", 503),
-])
-def test_inconsistent_timeout_metadata_cannot_shorten_ttl(tmp_path, http, reason, status):
-    import json
-
+def save_timeout(tmp_path, **facts):
     entry = dict(
         observed_at=NOW.isoformat(), price_minor=None, status="error", complete=False,
-        diagnostic=dict(cached=False, reason=reason, http_status=status, cache_expires_at=NOW.isoformat()),
+        diagnostic=dict(cached=False, reason="read_timeout") | facts,
     )
     (tmp_path / ".scraper_state.json.detail").write_text(
         json.dumps({"entries": {f"SPK>TPE|{DAY}|Ct": entry}})
     )
+
+
+@pytest.mark.parametrize("expiry", ["broken", "2030-01-01T00:00:00", "2040-01-01T00:00:00Z"])
+def test_stored_expiry_never_overrides_request_evidence(tmp_path, http, expiry):
+    save_timeout(tmp_path, http_status=200, duration_ms=30000, cache_expires_at=expiry)
+    http.return_value = response()
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        hit = provider.fetch(TASK, DAY, "Ct", NOW + timedelta(seconds=59))
+        assert hit["requests"] == 0 and hit["observed_at"] == NOW
+        assert hit["diagnostic"] == dict(
+            cached=True, reason="read_timeout", http_status=200, duration_ms=30000,
+            cache_expires_at="2030-01-01T00:01:00Z",
+        )
+        assert provider.fetch(TASK, DAY, "Ct", NOW + timedelta(seconds=60))["requests"] == 1
+    assert http.call_count == used(tmp_path) == 1
+
+
+@pytest.mark.parametrize("facts", [
+    dict(reason="connect_timeout", http_status=200),
+    dict(http_status=404), dict(http_status=503), dict(duration_ms=-1),
+])
+def test_inconsistent_timeout_metadata_cannot_shorten_ttl(tmp_path, http, facts):
+    save_timeout(tmp_path, cache_expires_at=NOW.isoformat(), **facts)
     with DetailProvider(tmp_path, allow_live=True) as provider:
         row = provider.fetch(TASK, DAY, "Ct", NOW + timedelta(minutes=14))
-    assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == NOW + timedelta(minutes=15)
+    assert row["diagnostic"] == dict(cached=True, cache_expires_at="2030-01-01T00:15:00Z")
     http.assert_not_called()
+
+
+@pytest.mark.parametrize("changes", [
+    dict(complete=True), dict(price_minor=8000), dict(diagnostic=dict(cached=True, reason="read_timeout")),
+])
+def test_short_ttl_requires_original_incomplete_error_without_price(changes):
+    row = dict(
+        status="error", complete=False, price_minor=None,
+        diagnostic=dict(cached=False, reason="read_timeout"),
+    )
+    assert detail._cache_policy(row | changes)[0] == detail.CACHE_TTL
