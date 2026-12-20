@@ -29,12 +29,12 @@ def spec(**settings):
     )
 
 
-def switch(store, key, target):
+def switch(store, key, target, minute=1):
     previous = store.get_task(key)
     changed = TaskSpec.model_validate(dict(
         previous["spec"], direct_only=target == "direct", connecting_only=target == "connecting",
     ))
-    store.update_task(key, changed, previous["version"], NOW + timedelta(minutes=1))
+    store.update_task(key, changed, previous["version"], NOW + timedelta(minutes=minute))
     return changed
 
 
@@ -93,7 +93,26 @@ def test_summary_scope_and_idempotency(store, amount):
     assert send_reports(store, telegram, end) == 1
     assert "直飛" in telegram.messages[0] and "4,082" in telegram.messages[0]
     assert "1,000" not in telegram.messages[0]
-    switch(store, key, "connecting")
-    assert not send_reports(store, telegram, end)
-    switch(store, key, "direct")
-    assert not send_reports(store, telegram, end)
+    switch(store, key, "connecting", minute=5)
+    assert not send_reports(store, telegram, end + timedelta(minutes=1))
+    switch(store, key, "direct", minute=6)
+    assert not send_reports(store, telegram, end + timedelta(minutes=2))
+
+
+@pytest.mark.parametrize("minute", [1, 4, 5])
+def test_end_report_uses_scope_change_time_between_runs(store, minute):
+    end = NOW + timedelta(minutes=4)
+    key = store.create_task(spec(observe=True, observe_until=end), NOW)["id"]
+    record(store, key, 0, 100000)
+    current = switch(store, key, "connecting", minute=minute)
+    # Another edit after the deadline must not obscure the switch time.
+    store.update_task(key, current.model_copy(update={"name": "renamed"}), 2, end + timedelta(minutes=1))
+    record(store, key, 5, 80000)
+    telegram = Telegram()
+    when = NOW + timedelta(minutes=6)
+    assert send_reports(Store(store.path), telegram, when) == int(minute < 4)
+    if minute < 4:
+        message, = telegram.messages
+        assert "轉機" in message and "1,000" in message
+        assert "4,082" not in message and "800.00" not in message
+    assert not send_reports(Store(store.path), telegram, when + timedelta(minutes=1))

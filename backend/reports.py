@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import LargeBinary, select
+from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from state_util import _read_dict_strict, atomic_write_json
@@ -124,22 +124,6 @@ def _end_slot(state, task_id, spec, end):
     return _slot(state, f"end:{task_id}:{end.astimezone(UTC).isoformat()}", spec)
 
 
-def _window_applies(store, key, spec, end):
-    """Do not replay an expired window after switching to a different scope.
-
-    Check even a failed or empty final run: it may have no comparable rows.
-    With no runs at all, retain the existing no-data summary.
-    """
-    with store.engine.connect() as conn:
-        snapshot = conn.scalar(
-            select(runs.c.snapshot.cast(LargeBinary))
-            .where(runs.c.task_id == key, runs.c.finished_at < end.astimezone(UTC).isoformat())
-            .order_by(RUN_SEQUENCE.desc())
-            .limit(1)
-        )
-    return snapshot is None or TaskSpec.model_validate_json(snapshot).fare_scope == spec.fare_scope
-
-
 def _task_reports(store, active, key, now, state):
     task, spec = active[key]
     local = now.astimezone(ZoneInfo(spec.timezone))
@@ -169,7 +153,10 @@ def _task_reports(store, active, key, now, state):
         return
     if end:
         summary_key = _end_slot(state, key, spec, end)
-        if state.get(summary_key) != "closed" and _window_applies(store, key, spec, end):
+        # A change between runs need not appear in any run snapshot. Never
+        # replay an elapsed window for a scope selected at or after its end.
+        changed = task["scope_changed_at"]
+        if state.get(summary_key) != "closed" and (changed is None or datetime.fromisoformat(changed) < end):
             yield summary_key, _summary(spec, rows, end), [task]
     if not daily:
         return

@@ -95,6 +95,7 @@ def _rebuild(scoped):
 
 def upgrade():
     _rebuild(True)
+    op.add_column("monitor_tasks", sa.Column("scope_changed_at", sa.Text()))
 
 
 def downgrade():
@@ -110,3 +111,4 @@ def downgrade():
         ).first():
             raise RuntimeError("cannot downgrade while tasks or runs use scoped fares")
     _rebuild(False)
+    op.drop_column("monitor_tasks", "scope_changed_at")

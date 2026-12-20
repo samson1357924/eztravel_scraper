@@ -104,6 +104,7 @@ monitor_tasks = Table(
     Column("next_run_at", Text, index=True),
     Column("created_at", Text, nullable=False),
     Column("updated_at", Text, nullable=False),
+    Column("scope_changed_at", Text),
     Column("deleted", Boolean, nullable=False, default=False),
 )
 

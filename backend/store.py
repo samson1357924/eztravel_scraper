@@ -586,6 +586,11 @@ class Store(Observations):
                 .values(
                     version=version + 1,
                     updated_at=utc(now),
+                    scope_changed_at=(
+                        utc(now)
+                        if previous is not None and previous.fare_scope != spec.fare_scope
+                        else tasks.c.scope_changed_at
+                    ),
                     spec=spec.model_dump(mode="json"),
                     next_run_at=next_run_at,
                 )
