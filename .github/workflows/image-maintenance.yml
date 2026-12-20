@@ -1,0 +1,146 @@
+name: Image maintenance
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-maintenance-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  invalid-dispatch:
+    if: github.event_name == 'workflow_dispatch' && (github.ref != 'refs/heads/main' || github.repository != 'samson1357924/eztravel_scraper')
+    permissions: {}
+    runs-on: ubuntu-24.04
+    steps:
+      - run: |
+          echo "::error::Dispatch Image maintenance from the upstream main branch."
+          exit 1
+
+  support:
+    if: github.repository == 'samson1357924/eztravel_scraper' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 scripts/image_policy.py --upstream
+
+  advisories:
+    outputs:
+      affected: ${{ steps.scan.outputs.affected }}
+    if: github.repository == 'samson1357924/eztravel_scraper' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: scan
+        run: python3 scripts/scan_openssl.py --advisories
+
+  patch:
+    if: github.repository == 'samson1357924/eztravel_scraper' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # Compare existing patch branches with their merge base.
+      - name: Verify signed release and prepare patch
+        env:
+          OPENSSL_RELEASES_TOKEN: ${{ github.token }}
+        id: prepare
+        shell: bash
+        run: |
+          test -z "$(git status --porcelain)"
+          version=$(python3 scripts/openssl_update.py apply)
+          python3 scripts/check_versions.py
+          python3 scripts/image_policy.py
+          git diff --check
+          if ! git diff --quiet; then
+            git diff > "$RUNNER_TEMP/openssl.patch"
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.prepare.outputs.version
+        with:
+          name: openssl-${{ steps.prepare.outputs.version }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/openssl.patch
+          if-no-files-found: error
+          retention-days: 14
+      - name: Propose a verified patch
+        if: steps.prepare.outputs.version
+        env:
+          GH_TOKEN: ${{ secrets.OPENSSL_UPDATE_TOKEN || github.token }}
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: bash scripts/propose_openssl.sh
+
+  alert:
+    needs: [support, advisories, patch]
+    if: always() && github.repository == 'samson1357924/eztravel_scraper' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Track unresolved maintenance failures
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUPPORT: ${{ needs.support.result }}
+          ADVISORIES: ${{ needs.advisories.result }}
+          PATCH: ${{ needs.patch.result }}
+          AFFECTED: ${{ needs.advisories.outputs.affected }}
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+
+          env = os.environ
+          repo = env["GITHUB_REPOSITORY"]
+          title = "[maintenance] OpenSSL security and support"
+          url = f"{env['GITHUB_SERVER_URL']}/{repo}/actions/runs/{env['GITHUB_RUN_ID']}/attempts/{env['GITHUB_RUN_ATTEMPT']}"
+          status = {job: env[job.upper()] for job in ("support", "advisories", "patch")}
+          events = {f"{job} {result}" for job, result in status.items() if result != "success"}
+          affected = env["AFFECTED"].split(",") if env["AFFECTED"] else []
+          summary = ", ".join(f"{job} {result}" for job, result in status.items())
+          report = f"[Latest check]({url}) — {summary}."
+          if affected:
+              report += " Affected by " + ", ".join(affected) + "."
+          instructions = "Follow docs/image-maintenance.md. Schedule migration within the support window and close after verification."
+          # Keep the current state even after recovery so a recurrence is reported.
+          events.update(affected)
+          marker = "<!-- image-maintenance "
+          body = f"{report}\n\n{instructions}\n\n{marker}{json.dumps(sorted(events))} -->"
+
+          def api(path, *args):
+              return subprocess.check_output(["gh", "api", f"repos/{repo}/issues{path}", *args], text=True)
+
+          rows = api("?creator=github-actions%5Bbot%5D&state=open&per_page=100", "--paginate", "--jq", ".[] | @json")
+          issue = next((item for item in map(json.loads, rows.splitlines()) if "pull_request" not in item
+                        and item["user"]["login"] == "github-actions[bot]" and item["title"] == title), None)
+          if issue:
+              path = f"/{issue['number']}"
+              _, delimiter, notes = (issue["body"] or "").partition(marker)
+              state, end, notes = notes.partition(" -->")
+              try:
+                  prior = json.loads(state) if delimiter and end else None
+              except ValueError:
+                  prior = None
+              if events.difference(prior or []):
+                  api(f"{path}/comments", "-f", f"body={report}")
+              body += notes if prior is not None else "\n\n" + (issue["body"] or "")
+              api(path, "--method", "PATCH", "-f", f"body={body}")
+          elif events:
+              api("", "-f", f"title={title}", "-f", f"body={body}", "-F", f"assignees[]={env['GITHUB_REPOSITORY_OWNER']}")
