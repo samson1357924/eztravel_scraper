@@ -9,6 +9,7 @@ import pytest
 import requests
 
 import request_ledger
+import state_util
 from backend.contracts import TaskSpec
 from backend.detail import DetailProvider, StopQuery
 from backend.store import migrate
@@ -292,3 +293,23 @@ def test_retry_reservation_protects_later_source_under_ledger_lock(trial, tmp_pa
     rows = {row["source"]: row for row in worker.store.list_prices(key, run_id=done["id"])}
     assert rows["Ct"]["diagnostic"]["reason"] == "read_timeout"
     assert rows["EzTravel"]["price_minor"] == 12300
+
+
+def test_skipped_retry_cache_sync_crosses_deadline(trial, tmp_path, monkeypatch):
+    worker, _, setup = trial
+    worker.timeout = 61  # Enough for the first request, too little for a retry.
+    path = tmp_path / (STATE + ".detail")
+    write = state_util.atomic_write_json
+
+    def slow_sync(target, payload, **kwargs):
+        write(target, payload, **kwargs)
+        if target == path and payload["entries"]:
+            time.sleep(worker.timeout)
+
+    monkeypatch.setattr(state_util, "atomic_write_json", slow_sync)
+    done, rows = setup()(requests.ReadTimeout())
+    assert done["error"] == "timeout" and done["requests"] == 1
+    assert done["completed"] == 0 and not rows
+    entry, = json.loads(path.read_text())["entries"].values()
+    assert entry["diagnostic"]["reason"] == "read_timeout"
+    assert not entry["diagnostic"].get("retry_count")

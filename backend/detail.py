@@ -550,4 +550,6 @@ class DetailProvider:
             raise StopQuery("timeout")
         entries[key] = dict(row, observed_at=now.isoformat())
         state_util.atomic_write_json(self._cache, cache, require_dir_sync=True)
+        if not self._remaining():
+            raise StopQuery("timeout")
         return dict(row, requests=1)
