@@ -19,6 +19,12 @@ NEXT = dict(
 OFFER = dict(price_minor=123400, source="Ct")
 
 
+def test_matching_transfer_legs_cannot_contradict_known_city_airports():
+    legs = [dict(LEG, arrival_airport="KUL"), dict(NEXT, departure_airport="KUL")]
+    with pytest.raises(ValueError, match="city and airport"):
+        FareOffer.model_validate(dict(OFFER, itinerary=dict(kind="connecting", legs=legs)))
+
+
 def test_roundtrip_itineraries_and_legacy_offers():
     offers = [
         OFFER,

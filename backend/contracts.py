@@ -133,6 +133,14 @@ class ItineraryLeg(BaseModel):
 
     @model_validator(mode="after")
     def check_leg(self):
+        from scraper import _DIRECT_CITY_AIRPORTS
+
+        for city, airport in (
+            (self.departure_city, self.departure_airport),
+            (self.arrival_city, self.arrival_airport),
+        ):
+            if city in _DIRECT_CITY_AIRPORTS and airport not in _DIRECT_CITY_AIRPORTS[city]:
+                raise ValueError("inconsistent itinerary city and airport")
         start, end = datetime.fromisoformat(self.departure), datetime.fromisoformat(self.arrival)
         if (
             self.departure_airport == self.arrival_airport
