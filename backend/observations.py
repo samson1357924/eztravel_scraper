@@ -269,7 +269,8 @@ class Observations(Database):
             if diagnostic is not None:
                 if spec.mode != "detail":
                     raise ValueError("only detail observations can carry diagnostics")
-                diagnostic = DetailDiagnostic.model_validate(diagnostic).model_dump(
+                facts = DetailDiagnostic.model_validate(diagnostic)
+                diagnostic = facts.for_observation(status, complete).model_dump(
                     mode="json", exclude_none=True
                 )
             if offers is not None:

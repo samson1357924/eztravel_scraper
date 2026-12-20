@@ -11,6 +11,7 @@ from pydantic import (
     PlainSerializer,
     SecretStr,
     field_validator,
+    model_validator,
 )
 
 from .contracts import DetailDiagnostic, FareOffer, FlightInfo, TaskSpec
@@ -215,6 +216,12 @@ class PriceObservation(Observation):
     ]
     complete: bool
     price_minor: MoneyMinor | None
+
+    @model_validator(mode="after")
+    def check_diagnostic(self):
+        if self.diagnostic is not None:
+            self.diagnostic = self.diagnostic.for_observation(self.status, self.complete)
+        return self
 
 
 class Price(PriceObservation):
