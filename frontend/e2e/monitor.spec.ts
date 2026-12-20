@@ -677,17 +677,21 @@ test("hides stale health in the report and editor while a refresh is pending", a
   }
 })
 
-async function openManualEditor(page: Page) {
+async function openManualEditor(page: Page, freshLoad = false) {
   await page.clock.install();
   await page.goto("/");
   await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
   await page.getByRole("button", { name: "登入", exact: true }).click();
   await createManualTask(page);
+  // A newly created task can render from mutation data while a GET is in
+  // flight. Start polling tests with an empty query cache so the editor
+  // cannot open until the initial GET has completed.
+  if (freshLoad) await page.reload();
   await page.getByRole("button", { name: "編輯任務", exact: true }).click();
 }
 
 test("task poll failure preserves the draft and blocks saving until recovery", async ({ page }) => {
-  await openManualEditor(page);
+  await openManualEditor(page, true);
   const name = page.getByLabel("任務名稱");
   const save = page.getByRole("button", { name: "儲存變更", exact: true });
   await name.fill("等待恢復");
@@ -823,7 +827,7 @@ test("a delayed delete cannot navigate away from another draft", async ({page}) 
 });
 
 test("toggle confirmation stays blocked during a failed poll", async ({page}) => {
-  await openManualEditor(page);
+  await openManualEditor(page, true);
   await page.getByRole("button", {name: "取消", exact: true}).click();
   await page.getByRole("button", {name: "啟用", exact: true}).click();
   const confirm = page.getByRole("button", {name: "確認啟用"});
@@ -1208,4 +1212,146 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(writes).toEqual([]);
   expect(external).toEqual([]);
+});
+
+test("detail reliability compares adjacent windows without writes", async ({page, baseURL}, info) => {
+  const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "diagnostics"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  const unexpected: string[] = [];
+  const reports: URL[] = [];
+  const endpoint = "/api/v1/tasks/" + task + "/reliability";
+  await page.route("**/*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== baseURL || (request.method() !== "GET" && url.pathname !== "/api/v1/login")) {
+      unexpected.push(request.method() + " " + url.pathname);
+      return route.abort();
+    }
+    if (url.pathname === endpoint) reports.push(url);
+    return route.continue();
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/" + task);
+  const panel = page.getByRole("region", {name:"查價可靠性統計"});
+  const ct = panel.getByRole("region", {name:"Ct", exact:true});
+  const ez = panel.getByRole("region", {name:"EzTravel", exact:true});
+  const click = (name: string) => panel.getByRole("button", {name, exact:true}).click();
+  const fits = async () => expect(await page.evaluate(() =>
+    document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  const open = page.getByRole("button", {name:"查價可靠性", exact:true});
+  await expect(open).toBeVisible();
+  expect(reports).toHaveLength(0);
+  await open.click();
+  await expect(panel).toContainText("Asia/Taipei");
+  await expect(ct).toContainText("首次成功率0% (0/2)");
+  await expect(ct).toContainText("最終成功率50% (1/2)");
+  await expect(ct).toContainText("有觀測紀錄的重試恢復率100% (1/1)");
+  await expect(ct).toContainText("讀取逾時率50% (1/2)");
+  await expect(ct).toContainText("最終平均耗時15410 ms · 2 筆");
+  await expect(ct).toContainText("可確認嘗試 3 次");
+  await expect(ez).toContainText("有觀測紀錄的重試恢復率0% (0/1)");
+  await expect(ez).toContainText("快取命中 1 · 無法辨識 1");
+  await expect(panel).toContainText("來源停查 1");
+  await expect(panel).toContainText("進行中或排隊 0");
+  await expect(panel).toContainText("已送出但在寫入觀測前中止的重試不計入，可能高估恢復率");
+  await expect(panel).toContainText("包含此任務歷次設定，可能涵蓋不同航線");
+  await fits();
+  if (process.env.WEB_PREVIEWS) {
+    await panel.screenshot({path:process.env.WEB_PREVIEWS + "/ez80-" + info.project.name + ".png"});
+  }
+
+  const initial = reports[0].searchParams;
+  const span = (query: URLSearchParams) => Date.parse(query.get("end")!) - Date.parse(query.get("start")!);
+  expect(span(initial)).toBe(86400000);
+  await click("前一段");
+  await expect(ct).toContainText("資料不足");
+  await expect(ct).not.toContainText("%");
+  const previous = reports.at(-1)!.searchParams;
+  expect(span(previous)).toBe(86400000);
+  expect(previous.get("end")).toBe(initial.get("start"));
+  await click("後一段");
+  await expect(ct).toContainText("50%");
+  await click("最近 7 天");
+  await expect.poll(() => span(reports.at(-1)!.searchParams)).toBe(7 * 86400000);
+  await expect(ct).toContainText("50%");
+
+  await panel.getByLabel("查價來源").selectOption("Ct");
+  await click("最近 24 小時");
+  await expect(panel.getByLabel("查價來源")).toHaveValue("");
+  await expect(ez).toBeVisible();
+  expect(reports.at(-1)!.searchParams.has("source")).toBe(false);
+  await panel.getByLabel("查價來源").selectOption("Ct");
+  await panel.getByLabel("執行時重試").selectOption("false");
+  await expect(ct).toHaveCount(0);
+  await click("套用篩選");
+  await expect(ct).toContainText("資料不足");
+  await expect(ez).toHaveCount(0);
+  expect(reports.at(-1)!.searchParams.get("retry_timeouts")).toBe("false");
+  await panel.getByLabel("執行時重試").selectOption("true");
+  await click("套用篩選");
+  await expect(ct).toContainText("50%");
+  await panel.getByLabel("起始時間").fill("2031-04-01T08:00");
+  await panel.getByLabel("結束時間").fill("2031-04-02T08:00");
+  await panel.getByLabel("出發日").fill("2031-04-21");
+  await click("套用篩選");
+  await expect(ct).toContainText("資料不足");
+  const custom = reports.at(-1)!.searchParams;
+  expect(Date.parse(custom.get("start")!)).toBe(Date.UTC(2031, 3, 1));
+  expect(span(custom)).toBe(86400000);
+  expect(custom.get("departure_date")).toBe("2031-04-21");
+  expect(custom.get("source")).toBe("Ct");
+  expect(custom.get("retry_timeouts")).toBe("true");
+  await fits();
+  expect(unexpected).toEqual([]);
+});
+
+test.describe("reliability local time transitions", () => {
+  test.use({ timezoneId: "America/New_York" });
+
+  test("preserves repeated-hour instant and rejects skipped local time", async ({page, baseURL}) => {
+    const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "diagnostics"],
+      {cwd:"..", encoding:"utf8"}).trim();
+    const reports: URL[] = [];
+    await page.route("**/reliability?*", route => {
+      reports.push(new URL(route.request().url()));
+      return route.continue();
+    });
+    await page.clock.setFixedTime(new Date("2024-11-03T06:30:00Z"));
+    await page.goto("/");
+    await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+    await page.getByRole("button", {name:"登入", exact:true}).click();
+    await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+    await page.goto("/tasks/" + task);
+    await page.getByRole("button", {name:"查價可靠性", exact:true}).click();
+    const panel = page.getByRole("region", {name:"查價可靠性統計"});
+    await expect(panel.getByLabel("結束時間")).toHaveValue(/^2024-11-03T01:30(?::00)?$/);
+    await panel.getByLabel("查價來源").selectOption("Ct");
+    await panel.getByRole("button", {name:"套用篩選"}).click();
+    await expect.poll(() => reports.at(-1)?.searchParams.get("source")).toBe("Ct");
+    expect(reports.at(-1)!.searchParams.get("end")).toBe("2024-11-03T06:30:00.000Z");
+    await expect(panel).toContainText("2024-11-03 01:30:00 UTC-05:00");
+    // The unchanged end retains the second 01:30, while a new local start
+    // selects the first occurrence. Both offsets must be visible.
+    await panel.getByLabel("起始時間").fill("2024-11-03T01:30");
+    await panel.getByRole("button", {name:"套用篩選"}).click();
+    await expect(panel).toContainText("2024-11-03 01:30:00 UTC-04:00 至 2024-11-03 01:30:00 UTC-05:00");
+    expect(reports.at(-1)!.searchParams.get("start")).toBe("2024-11-03T05:30:00.000Z");
+    await panel.getByLabel("起始時間").fill("2024-03-10T02:30");
+    await panel.getByLabel("結束時間").fill("2024-03-11T02:30");
+    const before = reports.length;
+    await panel.getByRole("button", {name:"套用篩選"}).click();
+    await expect(panel.getByRole("alert")).toContainText("請確認起訖時間有效");
+    expect(reports).toHaveLength(before);
+    await panel.getByRole("button", {name:"最近 24 小時"}).click();
+    await expect(panel.getByRole("alert")).toHaveCount(0);
+    await expect(panel.getByLabel("查價來源")).toHaveValue("Ct");
+    await panel.getByLabel("起始時間").fill("9999-12-30T00:00");
+    await panel.getByLabel("結束時間").fill("9999-12-31T00:00");
+    await panel.getByRole("button", {name:"套用篩選"}).click();
+    await expect(panel.getByRole("button", {name:"後一段"})).toBeDisabled();
+    await expect(panel.getByRole("button", {name:"前一段"})).toBeEnabled();
+  });
 });

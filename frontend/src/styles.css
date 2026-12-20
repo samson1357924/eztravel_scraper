@@ -261,3 +261,16 @@ button.icon { width: 2.5rem; padding: 0; }
   .detail-history th:last-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .detail-history .diagnostic { grid-column: 1/-1; width: auto; padding: .5rem 0; }
 }
+
+.reliability { margin-top: 1rem; font-size: .875rem; }
+.reliability form,.source-cards { display: grid; gap: .875rem; margin-block: 1rem; }
+.reliability form { grid-template-columns: repeat(auto-fit,minmax(min(100%,15rem),1fr)); align-items: end; }
+.reliability label { min-width: 0; }
+.source-cards { grid-template-columns: repeat(auto-fit,minmax(min(100%,19rem),1fr)); }
+.source-card { background: var(--paper); border: 1px solid var(--line); border-radius: .625rem; padding: 1rem; }
+.source-card h3 { color: var(--accent); }
+.source-card dl { margin-block: .75rem; border-block: 1px solid var(--line); }
+.source-card dl div { display: flex; flex-wrap: wrap; gap: .5rem; justify-content: space-between; padding: .375rem 0; }
+.source-card dl div:nth-child(2) { background: var(--wash); margin-inline: -.5rem; padding-inline: .5rem; color: var(--accent); font-weight: 600; }
+.source-card dd { margin-left: auto; }
+.source-card p { color: var(--secondary); }

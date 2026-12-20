@@ -34,6 +34,7 @@
 !backend/observation_window.py
 !backend/reports.py
 !backend/providers.py
+!backend/reliability.py
 !backend/schema.py
 !backend/services.py
 !backend/store.py
@@ -70,6 +71,7 @@
 !frontend/src/History.tsx
 !frontend/src/Notifications.tsx
 !frontend/src/Prices.tsx
+!frontend/src/ReliabilityPanel.tsx
 !frontend/src/Runs.tsx
 !frontend/src/TaskEditor.tsx
 !frontend/src/fare-import.ts

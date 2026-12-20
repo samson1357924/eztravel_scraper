@@ -1837,6 +1837,117 @@
         "title": "Readiness",
         "type": "object"
       },
+      "Reliability": {
+        "properties": {
+          "end": {
+            "format": "date-time",
+            "title": "End",
+            "type": "string"
+          },
+          "runs": {
+            "$ref": "#/components/schemas/ReliabilityRuns"
+          },
+          "sources": {
+            "items": {
+              "$ref": "#/components/schemas/SourceReliability"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
+          "start": {
+            "format": "date-time",
+            "title": "Start",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start",
+          "end",
+          "runs",
+          "sources"
+        ],
+        "title": "Reliability",
+        "type": "object"
+      },
+      "ReliabilityRate": {
+        "properties": {
+          "denominator": {
+            "title": "Denominator",
+            "type": "integer"
+          },
+          "numerator": {
+            "title": "Numerator",
+            "type": "integer"
+          },
+          "rate": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rate"
+          }
+        },
+        "required": [
+          "numerator",
+          "denominator",
+          "rate"
+        ],
+        "title": "ReliabilityRate",
+        "type": "object"
+      },
+      "ReliabilityRuns": {
+        "properties": {
+          "active": {
+            "description": "Queued or running detail runs, including any partial observations.",
+            "title": "Active",
+            "type": "integer"
+          },
+          "budget": {
+            "title": "Budget",
+            "type": "integer"
+          },
+          "cancelled": {
+            "title": "Cancelled",
+            "type": "integer"
+          },
+          "other_stops": {
+            "title": "Other Stops",
+            "type": "integer"
+          },
+          "rate_limited": {
+            "title": "Rate Limited",
+            "type": "integer"
+          },
+          "timeout": {
+            "title": "Timeout",
+            "type": "integer"
+          },
+          "total": {
+            "title": "Total",
+            "type": "integer"
+          },
+          "unknown": {
+            "title": "Unknown",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "active",
+          "cancelled",
+          "budget",
+          "rate_limited",
+          "timeout",
+          "other_stops",
+          "unknown"
+        ],
+        "title": "ReliabilityRuns",
+        "type": "object"
+      },
       "Run": {
         "properties": {
           "cancel_requested": {
@@ -1973,6 +2084,115 @@
           "csrf"
         ],
         "title": "Session",
+        "type": "object"
+      },
+      "SourceReliability": {
+        "properties": {
+          "attempts": {
+            "title": "Attempts",
+            "type": "integer"
+          },
+          "average_duration_ms": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Average Duration Ms"
+          },
+          "cached": {
+            "title": "Cached",
+            "type": "integer"
+          },
+          "connect_timeout": {
+            "$ref": "#/components/schemas/ReliabilityRate"
+          },
+          "duration_samples": {
+            "title": "Duration Samples",
+            "type": "integer"
+          },
+          "errors": {
+            "title": "Errors",
+            "type": "integer"
+          },
+          "final_success": {
+            "$ref": "#/components/schemas/ReliabilityRate"
+          },
+          "first_success": {
+            "$ref": "#/components/schemas/ReliabilityRate"
+          },
+          "first_timeout": {
+            "$ref": "#/components/schemas/ReliabilityRate"
+          },
+          "first_timeout_unknown_type": {
+            "title": "First Timeout Unknown Type",
+            "type": "integer"
+          },
+          "fresh": {
+            "title": "Fresh",
+            "type": "integer"
+          },
+          "incomplete": {
+            "title": "Incomplete",
+            "type": "integer"
+          },
+          "observations": {
+            "title": "Observations",
+            "type": "integer"
+          },
+          "price": {
+            "title": "Price",
+            "type": "integer"
+          },
+          "read_timeout": {
+            "$ref": "#/components/schemas/ReliabilityRate"
+          },
+          "retry_recovery": {
+            "$ref": "#/components/schemas/ReliabilityRate",
+            "description": "Successful retries divided by retries with a recorded observation. Retries stopped before persistence are excluded and may inflate this rate."
+          },
+          "sold_out": {
+            "title": "Sold Out",
+            "type": "integer"
+          },
+          "source": {
+            "enum": [
+              "Ct",
+              "EzTravel"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "unknown": {
+            "title": "Unknown",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "source",
+          "observations",
+          "fresh",
+          "cached",
+          "unknown",
+          "attempts",
+          "price",
+          "sold_out",
+          "incomplete",
+          "errors",
+          "first_success",
+          "final_success",
+          "first_timeout",
+          "first_timeout_unknown_type",
+          "connect_timeout",
+          "read_timeout",
+          "retry_recovery",
+          "duration_samples",
+          "average_duration_ms"
+        ],
+        "title": "SourceReliability",
         "type": "object"
       },
       "Task": {
@@ -6717,6 +6937,261 @@
           }
         ],
         "summary": "Prices"
+      }
+    },
+    "/api/v1/tasks/{id}/reliability": {
+      "get": {
+        "description": "Detail list observations by run creation time [start, end), up to 31 days.",
+        "operationId": "reliability_api_v1_tasks__id__reliability_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "title": "Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "start",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "title": "Start",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "end",
+            "required": true,
+            "schema": {
+              "format": "date-time",
+              "title": "End",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "departure_date",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Departure Date"
+            }
+          },
+          {
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "Ct",
+                    "EzTravel"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          },
+          {
+            "in": "query",
+            "name": "retry_timeouts",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Retry Timeouts"
+            }
+          },
+          {
+            "in": "query",
+            "name": "version",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Version"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Reliability"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "411": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Length Required"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Reliability"
       }
     },
     "/api/v1/tasks/{id}/runs": {

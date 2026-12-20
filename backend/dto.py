@@ -323,3 +323,52 @@ class ChannelUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     enabled: bool
     values: dict[str, Annotated[SecretStr, Field(max_length=2048)]] | None = None
+
+
+class ReliabilityRate(BaseModel):
+    numerator: int
+    denominator: int
+    rate: float | None
+
+
+class SourceReliability(BaseModel):
+    source: Source
+    observations: int
+    fresh: int
+    cached: int
+    unknown: int
+    attempts: int
+    price: int
+    sold_out: int
+    incomplete: int
+    errors: int
+    first_success: ReliabilityRate
+    final_success: ReliabilityRate
+    first_timeout: ReliabilityRate
+    first_timeout_unknown_type: int
+    connect_timeout: ReliabilityRate
+    read_timeout: ReliabilityRate
+    retry_recovery: ReliabilityRate = Field(description=(
+        "Successful retries divided by retries with a recorded observation. "
+        "Retries stopped before persistence are excluded and may inflate this rate."
+    ))
+    duration_samples: int
+    average_duration_ms: float | None
+
+
+class ReliabilityRuns(BaseModel):
+    total: int
+    active: int = Field(description="Queued or running detail runs, including any partial observations.")
+    cancelled: int
+    budget: int
+    rate_limited: int
+    timeout: int
+    other_stops: int
+    unknown: int
+
+
+class Reliability(BaseModel):
+    start: AwareDatetime
+    end: AwareDatetime
+    runs: ReliabilityRuns
+    sources: list[SourceReliability]
