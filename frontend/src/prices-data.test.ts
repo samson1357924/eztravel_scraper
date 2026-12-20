@@ -273,7 +273,7 @@ it("links direct searches and shows the precise difference with matching flight 
   expect(html).toContain("抵達 2028-02-28 12:00:00")
   expect(renderPrices([{...row,low_minor:null}])).toContain("尚無歷史基準")
   expect(renderPrices([{...row,low_minor:row.price_minor}])).toContain("持平歷史最低")
-  expect(renderPrices([{...row,flight:null}])).toContain("未提供航班資訊")
+  expect(renderPrices([{...row,flight:null}])).toContain("無單段航班摘要")
   for (const invalid of [{...row,complete:false},{...row,observed_at:"2028-02-26T00:00:00Z"}]) {
     const markup = renderPrices([invalid])
     expect(markup).toContain("目前無可比較票價")
