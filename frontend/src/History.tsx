@@ -39,7 +39,7 @@ export function Diagnostic({row}: {row: Price}) {
 }
 
 function Flight({flight}: {flight: Price["flight"]}) {
-  if (!flight) return <small className="block muted">未提供航班資訊</small>
+  if (!flight) return <small className="block muted">無單段航班摘要</small>
   const airline = flight.airline && !flight.flight_number?.startsWith(flight.airline) ? flight.airline : null
   return <small className="block wrap-anywhere">
     {[airline, flight.flight_number || "班號未提供"].filter(Boolean).join(" ")}

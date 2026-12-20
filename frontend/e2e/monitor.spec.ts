@@ -1403,6 +1403,7 @@ test("retained itinerary browsing is read-only and notification changes are reve
   await history.selectOption("connecting");
   await expect(offers).toHaveText([/3,834/]);
   const legs = offers.getByLabel("航段明細");
+  await expect(page.getByText("無單段航班摘要").first()).toBeVisible();
   for (const fact of ["XA201","KUL","150 分鐘","XA202"]) await expect(legs).toContainText(fact);
   await expect(booking).toHaveAttribute("href", /direct=false/);
   await fits();
