@@ -23,8 +23,30 @@ def test_publish_is_opt_in_and_requires_the_build_matrix():
     for job in (build, publish):
         assert "github.ref == 'refs/heads/main'" in job
         assert 'python3 -m scripts.check_release "$GITHUB_SHA" --tag "$TAG"' in job
-    assert "arch: arm64" in build and "arch: amd64" in build
+    assert publish.index("python3 scripts/image_policy.py") < publish.index("docker login")
+    assert 'test -s "$RUNNER_TEMP/reports/openssl-scan.json"' in build
     assert build.index("bash scripts/scan_image.sh") < build.index("docker save")
+
+
+@pytest.mark.parametrize("filename,job", [("ci.yml", "image-check"), ("container.yml", "build")])
+def test_native_build_gates(filename, job):
+    workflow = (ROOT / ".github/workflows" / filename).read_text()
+    build = workflow.split(f"\n  {job}:\n")[1].split("\n\n")[0]
+    assert "runs-on: ${{ matrix.runner }}" in build
+    assert "ARCH: ${{ matrix.arch }}" in build
+    assert "arch: amd64\n            runner: ubuntu-24.04\n" in build
+    assert "arch: arm64\n            runner: ubuntu-24.04-arm\n" in build
+    commands = [
+        "python3 scripts/check_versions.py",
+        "python3 scripts/image_policy.py --indexes",
+        "python3 scripts/openssl_update.py verify",
+        'docker build --pull --platform "linux/$ARCH"',
+        '-t "$MONITOR_IMAGE" .',
+        'python3 scripts/image_policy.py --arch "$ARCH" --image "$MONITOR_IMAGE"',
+        "python3 scripts/smoke_compose.py --no-build",
+    ]
+    positions = [build.index(command) for command in commands]
+    assert positions == sorted(positions)
 
 
 @pytest.mark.parametrize(
@@ -55,11 +77,22 @@ def test_tag_gate(tag, accepted, tmp_path):
     assert result.stdout == expected
 
 
-@pytest.mark.parametrize("failure", ["remote", "checksum", "findings", "none"])
+@pytest.mark.parametrize("failure", ["remote", "checksum", "openssl", "findings", "none"])
 def test_scan_gates(tmp_path, failure):
     # Stub external commands, but execute the actual scanner wrapper and traps.
     stubs = """
-docker() { [[ "$1 $2" == "image save" ]] && touch "$4"; }
+docker() {
+    case "$1 $2" in
+        "image inspect") echo frozen ;;
+        "image save") [[ ${!#} == frozen ]] && touch "$4" ;;
+        "run --pull") [[ $* == *"frozen -I"* ]] && echo test-version ;;
+        *) return 2 ;;
+    esac
+}
+python3() {
+    [[ $1 == */scan_openssl.py && $2 == reports && $3 == test-version ]] || return 3
+    if [[ $FAILURE == openssl ]]; then return 4; fi
+}
 uname() { echo aarch64; }
 curl() { touch "$tmp/trivy.tar.gz"; }
 sha256sum() { [[ $FAILURE != checksum ]]; }
@@ -87,12 +120,14 @@ source "$1" local:test reports
     )
     assert (
         result.returncode
-        == {"remote": 2, "checksum": 1, "findings": 1, "none": 0}[failure]
+        == {"remote": 2, "checksum": 1, "openssl": 4, "findings": 1, "none": 0}[failure]
     )
     assert not list(tmp_path.glob("tmp.*"))
     reports = tmp_path / "reports"
     for name in ("sbom.cdx.json", "scan.json"):
-        assert (reports / name).is_file() == (failure in ("findings", "none"))
+        assert (reports / name).is_file() == (
+            failure in ("findings", "none") or (failure == "openssl" and name == "sbom.cdx.json")
+        )
 
 
 def _image_fixture(tmp_path, arch, failure):

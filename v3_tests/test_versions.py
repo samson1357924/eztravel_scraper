@@ -5,7 +5,7 @@ from shutil import copyfile
 
 import pytest
 
-from scripts.check_versions import CPYTHON_SHA256, OPENSSL_SHA256, ROOT, check
+from scripts.check_versions import CPYTHON_SHA256, OPENSSL, OPENSSL_SHA256, ROOT, check
 
 FILES = (
     ".dockerignore",
@@ -59,8 +59,8 @@ def test_current_build_contract():
         ("Dockerfile", "github.com/openssl", "example.org/openssl"),
         ("Dockerfile", OPENSSL_SHA256, "0" * 64),
         ("Dockerfile", CPYTHON_SHA256, "0" * 64),
-        ("Dockerfile", "openssl-4.1.1.tar.gz", "openssl-4.1.2.tar.gz"),
-        ("Dockerfile", "!= '4.1.1'", "!= '3.6.5'"),
+        ("Dockerfile", f"openssl-{OPENSSL}.tar.gz", "openssl-0.0.0.tar.gz"),
+        ("Dockerfile", f"!= '{OPENSSL}'", "!= '3.6.5'"),
         ("Dockerfile", "www.python.org", "example.org"),
         ("Dockerfile", "Python-3.15.3.tar.xz", "Python-3.15.4.tar.xz"),
         ("Dockerfile", 'test "$PYTHON_VERSION" = 3.15.3', "true"),

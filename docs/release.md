@@ -7,7 +7,7 @@
 - [ ] 核對[變更紀錄](../CHANGELOG.md)與[升級指南](upgrade-from-v1.md)。比較 v1.0.0 和候選提交的 [OpenAPI](openapi.json)，用舊客戶端驗證超出 JavaScript 安全整數的金額字串，以及損壞紀錄可能回傳的 `null`（例如事件 `payload` 和投遞 `channel`）。另測試排程變更時帶舊 `expected_next_run_at` 更新任務，確認回傳 HTTP 409 `schedule_conflict` 且設定未被覆寫。
 - [ ] 用隔離環境中有效期為 30 分鐘的任務測試改名。分別記錄舊客戶端是否拒收 `alert_ttl_minutes`、忽略該欄位後寫回是否變成 1440 分鐘，以及更新後的客戶端能否保留 30 分鐘。每次測試都從原設定開始，以重新讀取的結果為準。
 - [ ] 依上述結果判斷是否破壞對外承諾的 API。若有不相容變更，應升級主版本或先提供相容介面。記錄版本決策及理由後再選標籤。
-- [ ] 所有預定 PR 合併後，用下方驗證器核對最終 `main` 完整 SHA。發行紀錄必須附上該 SHA 的 push CI 連結、run ID、attempt 和全部 11 項結果。依升級指南在接近實際資料量的副本完成 0005 至 0011 遷移和備份還原演練，記錄新舊提交、資料筆數與建立索引所需的停機時間。回滾演練時，核對舊版可能送出的過期、誤寄或重複通知，保持 Worker 停止。若候選提交改變，重新驗收。
+- [ ] 所有預定 PR 合併後，用下方驗證器核對最終 `main` 完整 SHA。發行紀錄必須附上該 SHA 的 push CI 連結、run ID、attempt 和全部 13 項結果。依升級指南在接近實際資料量的副本完成 0005 至 0011 遷移和備份還原演練，記錄新舊提交、資料筆數與建立索引所需的停機時間。回滾演練時，核對舊版可能送出的過期、誤寄或重複通知，保持 Worker 停止。若候選提交改變，重新驗收。
 - [ ] 驗證舊任務仍可讀取，並用新客戶端改名，確認直飛、跨來源、觀察與配對設定不變。以離線替身驗證過期票價不會送出或計入合計。將資料庫與 `reports.json` 一起還原到隔離環境，確認已處理的報表不會重送，重試仍綁定原收件設定。
 - [ ] 核對標籤後，依下方雙架構流程分別驗收 `linux/amd64` 與 `linux/arm64`。兩者均須通過原生建置、指定成品的 Compose smoke 和漏洞掃描，並各自留存 SBOM 與掃描報告。
 - [ ] PR 檢查、本機測試與 `publish=false` 演練分開記錄。宣告映像已發布前，須核對正式發布那次 run 和 attempt 的兩份成品、GHCR 索引與各平台 digest，並以正式索引 digest 分別拉取兩個平台的映像。公開映像須在沒有登入憑證的乾淨環境驗證，私有映像則使用僅具必要讀取權限的帳號。缺少結果時保留待驗收狀態。
@@ -29,14 +29,14 @@
 
 Python 建置與執行階段使用相同的 Trixie 多架構 digest。Dockerfile 固定 [OpenSSL 4.1.1](https://github.com/openssl/openssl/releases/tag/openssl-4.1.1) 與 [CPython 3.15.3](https://www.python.org/ftp/python/3.15.3/) 原始碼的 SHA256。因 OpenSSL 4 變更 ABI，建置時使用與基底直譯器完全相同版本的 CPython 原始碼重編 `_ssl`、`_hashlib`。更新 Debian 基底不會同步更新 `/opt/openssl`。
 
-[OpenSSL 3.6 已於 2026-11-01 結束公開安全支援](https://mirror.openssl-library.org/post/2026-11-01-eol34-36/)，3.6.5 僅供歷史對照。[4.1 系列公開支援至 2027-11-23](https://openssl-library.org/policies/releasestrat/)。發行維護者須追蹤安全公告與支援期限，在到期前完成升級，不得發布已停止支援的自建版本。自動更新與 EOL 檢查由 [#78](https://github.com/samson1357924/eztravel_scraper/issues/78) 追蹤。
+[OpenSSL 3.6 已於 2026-11-01 結束公開安全支援](https://mirror.openssl-library.org/post/2026-11-01-eol34-36/)，3.6.5 僅供歷史對照。[4.1 系列公開支援至 2027-11-23](https://openssl-library.org/policies/releasestrat/)。發行維護者須追蹤安全公告與支援期限，在到期前完成升級，不得發布已停止支援的自建版本。詳見[映像維護與安全更新](image-maintenance.md)。
 
 升級 OpenSSL 或 Python 時同步更新 Dockerfile、[版本檢查](../scripts/check_versions.py)、測試與[離線核對說明](deploy.md#離線核對容器的-openssl)。在兩種原生架構重建並核對載入路徑、憑證驗證與信任根，再執行 Compose smoke 和掃描。
 
 每個架構都要保留以下核對結果，並註明映像 digest。
 
 - 用 `readelf -W -l -d --dyn-syms` 檢查最終映像中的 `libssl.so.4`、`libcrypto.so.4`、`_ssl` 和 `_hashlib`。核對 `GNU_RELRO`、`BIND_NOW`、`__stack_chk_fail`，並確認 `GNU_STACK` 不可執行。編譯旗標或工具鏈變更後需重驗。建置階段從 Trixie 套件庫安裝的工具未逐包鎖版，固定來源摘要不保證重建成品逐位元相同。
-- 將 Python 實載的 OpenSSL 版本及路徑與 `sbom.cdx.json` 和掃描器辨識的元件比對。只有 Debian 套件紀錄或 `scan.json` 沒有報錯，都不足以證明自建函式庫已受檢。若缺少自建版本，另附版本、來源摘要及兩個共享函式庫的 SHA256，逐項比對[上游安全公告](https://openssl-library.org/news/secadv/)，記錄適用性與處置。自動核對由 [#78](https://github.com/samson1357924/eztravel_scraper/issues/78) 追蹤。
+- 將 Python 實載的 OpenSSL 版本及路徑與 `sbom.cdx.json` 和掃描器辨識的元件比對。只有 Debian 套件紀錄或 `scan.json` 沒有報錯，都不足以證明自建函式庫已受檢。若缺少自建版本，另附版本、來源摘要及兩個共享函式庫的 SHA256，逐項比對[上游安全公告](https://openssl-library.org/news/secadv/)，記錄適用性與處置。確認自建版本的 `openssl-scan.json` 已產生並通過。
 
 ## 核對 main 與標籤
 
@@ -47,9 +47,9 @@ python -m scripts.check_release "${sha:?}"
 python -m scripts.check_release "${sha:?}" --tag "${tag:?}"
 ```
 
-腳本查詢這個 SHA 在 main 上最新一次 push 的 CI，並列出包含 run ID 與 attempt 的 GitHub 連結。該次嘗試的所有工作都要成功，包含以下 11 項。
+腳本查詢這個 SHA 在 main 上最新一次 push 的 CI，並列出包含 run ID 與 attempt 的 GitHub 連結。該次嘗試的所有工作都要成功，包含以下 13 項。
 
-- 六項 `test`、一項 `audit` 和一項 `docker-smoke`。
+- 六項 `test`、一項 `audit` 和`image-check (amd64)`、`image-check (arm64)` 及彙整結果的 `docker-smoke`。
 - `monitor-tests (3.12)`、`monitor-tests (3.15)` 以及彙整結果的 `monitor`。
 
 清單不完整、只重跑部分工作或檢查期間 run 有變，請先查明原因。若需重跑，請核對完整的新 attempt。腳本允許選擇較早的 main 提交。`--tag` 會核對本機輕量或附註標籤指向的提交，不檢查簽章或遠端標籤，也不會建立或推送標籤。發行前後另行核對遠端標籤，附註標籤須比對解開後的提交。若同名標籤已指向別處，停止發行，保留原標籤。
@@ -70,6 +70,8 @@ python -m scripts.check_release "${sha:?}" --tag "${tag:?}"
     test "$(git rev-parse HEAD)" = "$sha"
     test -z "$(git status --porcelain --ignored)"
     python scripts/check_versions.py
+    python scripts/image_policy.py --indexes
+    python scripts/openssl_update.py verify
     sha256sum Dockerfile .dockerignore requirements*.lock.txt frontend/package-lock.json
     grep '^FROM ' Dockerfile
     docker version
@@ -77,7 +79,7 @@ python -m scripts.check_release "${sha:?}" --tag "${tag:?}"
     image="eztravel-monitor:$sha"
     docker build --platform linux/amd64 --pull --no-cache -t "$image" .
     docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}} {{json .RepoDigests}}' "$image"
-    docker run --rm --network none "$image" python --version
+    python scripts/image_policy.py --arch amd64 --image "$image"
     MONITOR_IMAGE="$image" python3 scripts/smoke_compose.py --no-build
   )
   git worktree remove "$root/src"
@@ -129,7 +131,7 @@ rm "$manifest"
 | 欄位 | 本次結果 |
 | --- | --- |
 | 版本、日期、標籤、完整 SHA、前一版本、變更與 PR | 待填 |
-| main CI 連結、run ID、attempt、11 項工作結果 | 待填 |
+| main CI 連結、run ID、attempt、13 項工作結果 | 待填 |
 | CLI pytest 各 Python 版本、V3 pytest 各 Python 版本 | 待填 |
 | 各 monitor 環境的 Vitest、Playwright 桌機與手機、OpenAPI 差異、lint、建置 | 待填 |
 | 鎖檔檢查、pip 與 npm 稽核、Compose smoke | 待填 |

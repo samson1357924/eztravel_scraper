@@ -57,6 +57,12 @@ jobs:
           [[ ${#TAG} -le 128 && "$TAG" =~ $pattern ]]
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 -m scripts.check_release "$GITHUB_SHA" --tag "$TAG"
+      - name: Verify version pins, base platforms and signed OpenSSL source
+        run: |
+          set -euo pipefail
+          python3 scripts/check_versions.py
+          python3 scripts/image_policy.py --indexes
+          python3 scripts/openssl_update.py verify
       - name: Build and smoke-test the native image
         run: |
           set -euo pipefail
@@ -65,6 +71,7 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             -t "$MONITOR_IMAGE" .
           test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$MONITOR_IMAGE")" = "linux/$ARCH"
+          python3 scripts/image_policy.py --arch "$ARCH" --image "$MONITOR_IMAGE"
           python3 scripts/smoke_compose.py --no-build
       - name: Generate SBOM and scan the tested image
         id: scan
@@ -73,6 +80,7 @@ jobs:
           bash scripts/scan_image.sh "$MONITOR_IMAGE" "$RUNNER_TEMP/reports"
           test -s "$RUNNER_TEMP/reports/sbom.cdx.json"
           test -s "$RUNNER_TEMP/reports/scan.json"
+          test -s "$RUNNER_TEMP/reports/openssl-scan.json"
       - name: Preserve available reports even when the scan fails
         if: success() || (failure() && steps.scan.outcome == 'failure')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -121,6 +129,8 @@ jobs:
                 .Config.Labels["org.opencontainers.image.revision"] == $sha and
                 .Config.Labels["org.opencontainers.image.source"] == $source'
           done
+      - name: Recheck OpenSSL support before publishing
+        run: python3 scripts/image_policy.py
       - name: Recheck tag and main CI, then publish by digest
         env:
           GH_TOKEN: ${{ github.token }}
