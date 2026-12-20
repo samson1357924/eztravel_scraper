@@ -99,6 +99,11 @@ fi
     issues[0]["body"] = "Legacy issue"
     assert comment in run(9, patch="failure")
     assert "Legacy issue" in issues[0]["body"]
+    for state in ("123", "[{}]", "not JSON"):
+        issues[0]["body"] = f"<!-- image-maintenance {state} -->\nOperator notes"
+        assert comment in run(10, patch="failure")
+        assert "Operator notes" in issues[0]["body"]
+        assert comment not in run(11, patch="failure")
 
 
 @pytest.mark.parametrize("existing", [

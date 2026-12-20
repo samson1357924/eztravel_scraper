@@ -136,7 +136,9 @@ jobs:
               state, end, notes = notes.partition(" -->")
               try:
                   prior = json.loads(state) if delimiter and end else None
-              except ValueError:
+                  if not isinstance(prior, list) or not all(isinstance(item, str) for item in prior):
+                      prior = None
+              except (ValueError, RecursionError):
                   prior = None
               if events.difference(prior or []):
                   api(f"{path}/comments", "-f", f"body={report}")
