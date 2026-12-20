@@ -100,7 +100,7 @@ def _runs(conn, task_id, start, end, retry_timeouts):
             raise ValueError("too many runs")
         try:
             spec = TaskSpec.model_validate_json(raw)
-        except (ValueError, TypeError, OverflowError):
+        except (ValueError, TypeError, OverflowError, RecursionError):
             counts["unknown"] += 1
             continue
         if spec.mode != "detail" or (
@@ -109,7 +109,9 @@ def _runs(conn, task_id, start, end, retry_timeouts):
             continue
         specs[key] = spec
         counts["total"] += 1
-        if status == "cancelled":
+        if status in ("queued", "running"):
+            counts["active"] += 1
+        elif status == "cancelled":
             counts["cancelled"] += 1
         elif error in ("budget", "rate_limited", "timeout"):
             counts[error] += 1

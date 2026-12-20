@@ -961,6 +961,11 @@ export interface components {
         };
         /** ReliabilityRuns */
         ReliabilityRuns: {
+            /**
+             * Active
+             * @description Queued or running detail runs, including any partial observations.
+             */
+            active: number;
             /** Budget */
             budget: number;
             /** Cancelled */

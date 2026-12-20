@@ -358,6 +358,7 @@ class SourceReliability(BaseModel):
 
 class ReliabilityRuns(BaseModel):
     total: int
+    active: int = Field(description="Queued or running detail runs, including any partial observations.")
     cancelled: int
     budget: int
     rate_limited: int

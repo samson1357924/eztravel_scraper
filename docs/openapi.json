@@ -1901,6 +1901,11 @@
       },
       "ReliabilityRuns": {
         "properties": {
+          "active": {
+            "description": "Queued or running detail runs, including any partial observations.",
+            "title": "Active",
+            "type": "integer"
+          },
           "budget": {
             "title": "Budget",
             "type": "integer"
@@ -1932,6 +1937,7 @@
         },
         "required": [
           "total",
+          "active",
           "cancelled",
           "budget",
           "rate_limited",

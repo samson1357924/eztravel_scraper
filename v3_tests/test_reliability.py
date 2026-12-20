@@ -159,6 +159,10 @@ def test_api_authorization_and_limits(client, data, monkeypatch):
     with store.write() as conn:
         conn.execute(runs.insert(), [run(key, "a"), run(key, "b")])
         conn.execute(price_observations.insert(), [row(key, rid, "price", None) for rid in ("a", "b")])
+    with monkeypatch.context() as patch:
+        patch.setattr("backend.reliability.MAX_RUNS", 2)
+        patch.setattr("backend.reliability.MAX_ROWS", 2)
+        assert get(client, key)["sources"][0]["observations"] == 2
     for bound in ("MAX_RUNS", "MAX_ROWS"):
         with monkeypatch.context() as patch:
             patch.setattr(f"backend.reliability.{bound}", 1)
@@ -231,3 +235,24 @@ def test_history_includes_earlier_routes_but_checks_current_version(client):
     error(client.get(path(key), params=WINDOW | dict(version=1)), 409)
     result = get(client, key, source="Ct", departure_date=DAY, version=2)
     assert result["sources"][0]["final_success"] == ratio(1, 2)
+
+
+def test_active_run_and_deeply_nested_snapshot(client):
+    store = client.app.state.monitor
+    key = store.create_task(SPEC, NOW)["id"]
+    with store.write() as conn:
+        conn.execute(runs.insert(), [
+            run(key, "damaged"), dict(run(key, "active", status="queued"), started_at=None, finished_at=None),
+        ])
+        conn.exec_driver_sql(
+            "UPDATE runs SET snapshot=? WHERE id='damaged'", ("[" * 2000 + "]" * 2000,)
+        )
+    report = get(client, key)
+    assert report["runs"]["total"] == report["runs"]["active"] == report["runs"]["unknown"] == 1
+    assert report["sources"][0]["fresh"] == 0
+    with store.write() as conn:
+        conn.execute(runs.update().where(runs.c.id == "active").values(status="running", started_at=utc(NOW)))
+        conn.execute(price_observations.insert(), row(key, "active", "price", dict(cached=False)))
+    report = get(client, key)
+    assert report["runs"]["active"] == 1
+    assert report["sources"][0]["fresh"] == 1
