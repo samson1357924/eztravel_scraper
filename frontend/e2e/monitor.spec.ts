@@ -1152,6 +1152,11 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
   const hit = http.filter({hasText:"快取命中"});
   for (const fact of ["HTTP 錯誤", "耗時 215 ms", "原始時間", "快取到期", "不可比較"])
     await expect(hit).toContainText(fact);
+  for (const [row, seconds] of [[timeout,60], [hit,900]] as const) {
+    const observed = await row.locator("td:first-child time").getAttribute("datetime");
+    const expires = await row.locator(".diagnostic time").getAttribute("datetime");
+    expect(Date.parse(expires!) - Date.parse(observed!)).toBe(seconds * 1000);
+  }
   const original = http.filter({hasNotText:"快取命中"});
   const runId = (row: typeof hit) => row.locator("small[title]").getAttribute("title");
   const originalRun = await runId(original);
@@ -1160,11 +1165,11 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
   expect(hitRun).toBeTruthy();
   expect(hitRun).not.toBe(originalRun);
   expect(await runId(timeout)).toBe(originalRun);
-  expect(await hit.locator("time").getAttribute("datetime")).toBe(await original.locator("time").getAttribute("datetime"));
+  expect(await hit.locator("td:first-child time").getAttribute("datetime")).toBe(await original.locator("td:first-child time").getAttribute("datetime"));
   expect(await hit.locator("small", {hasText:"快取到期"}).textContent()).toBe(await original.locator("small", {hasText:"快取到期"}).textContent());
   const valid = ct.filter({hasText:"HTTP 200"});
   expect(await runId(valid)).toBe(hitRun);
-  expect(await valid.locator("time").getAttribute("datetime")).not.toBe(await hit.locator("time").getAttribute("datetime"));
+  expect(await valid.locator("td:first-child time").getAttribute("datetime")).not.toBe(await hit.locator("td:first-child time").getAttribute("datetime"));
   await expect(valid).toContainText("5,123");
   await expect(valid).not.toContainText(/不可比較|逾時/);
   await expect(ct.filter({hasText:"原因未記錄"})).toHaveCount(1);
