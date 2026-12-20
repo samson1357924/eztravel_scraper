@@ -8,7 +8,6 @@ import History, { Diagnostic, Trend } from "./History"
 import TaskEditor, { TaskAction } from "./TaskEditor"
 import { ApiError, type Price, type Run, type Task } from "./api"
 import { stamp } from "./format"
-import { stamp } from "./format"
 
 vi.mock("@radix-ui/react-dialog", () => ({
   Root: ({ children }: { children: ReactNode }) => <>{children}</>,
