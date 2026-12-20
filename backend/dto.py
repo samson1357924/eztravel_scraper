@@ -106,6 +106,7 @@ class Task(BaseModel):
     id: str
     version: int
     spec: TaskSnapshot
+    flight_filter_lock: Literal["active", "history", "paired"] | None
     next_run_at: AwareDatetime | None
     created_at: AwareDatetime
     updated_at: AwareDatetime

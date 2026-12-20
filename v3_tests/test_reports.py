@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
+from backend.alerts import deliver_due, evaluate_run
 from backend.contracts import TaskSpec
 from backend.reports import send_reports
 from backend.store import Store, migrate
@@ -71,6 +72,55 @@ def record(store, task_id, when, amount, status="succeeded"):
     )
     store.finish(run_id, status, when, completed=1)
     store.evaluation_complete(run_id)
+    return run_id
+
+
+def test_copy_starts_its_own_prices_progress_alerts_and_reports(store):
+    out = create(store)
+    back = create(store, out)
+    record(store, out, NOW, 140010)
+    run_id = record(store, back, NOW, 201099)
+    (first,) = evaluate_run(store, run_id, NOW, ["telegram"])
+    assert first["rule"] == "first"
+    (delivery,) = deliver_due(store, NOW, lambda *args: True)
+    assert delivery["status"] == "sent"
+    channel = Telegram()
+    assert send_reports(store, channel, NOW) == 1
+    reports = store.path.with_name("reports.json")
+    original_reports = reports.read_bytes()
+
+    def source_state():
+        return dict(
+            task=store.get_task(back),
+            runs=store.list_runs(back),
+            prices=store.list_prices(back),
+            events=store.list_events(back),
+            deliveries=store.list_deliveries(first["id"]),
+            progress=store.detail_cursor(back, 1),
+        )
+
+    before = source_state()
+    assert before["progress"] == 1
+    spec = TaskSpec.model_validate(before["task"]["spec"])
+    draft = spec.model_copy(update={"enabled": False, "pair_with": None})
+    copy = store.create_task(draft, NOW)
+    key = copy["id"]
+    assert key != back and copy["flight_filter_lock"] is None
+    assert not store.list_runs(key) and not store.list_prices(key) and not store.list_events(key)
+    assert store.detail_cursor(key, 1) == 0
+    assert reports.read_bytes() == original_reports
+    assert source_state() == before
+
+    # Even the same quote and daily report date must qualify once for this ID.
+    store.update_task(key, spec, 1, NOW)
+    run_id = record(store, key, NOW, 201099)
+    (event,) = evaluate_run(store, run_id, NOW, ["telegram"])
+    assert event["rule"] == "first" and event["task_id"] == key
+    (pending,) = store.list_deliveries(event["id"])
+    assert pending["status"] == "pending"
+    assert send_reports(store, channel, NOW) == 1
+    assert not send_reports(store, channel, NOW)
+    assert source_state() == before
 
 
 def test_daily_after_local_hour_once_across_restart(store):
