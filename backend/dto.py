@@ -348,7 +348,10 @@ class SourceReliability(BaseModel):
     first_timeout_unknown_type: int
     connect_timeout: ReliabilityRate
     read_timeout: ReliabilityRate
-    retry_recovery: ReliabilityRate
+    retry_recovery: ReliabilityRate = Field(description=(
+        "Successful retries divided by retries with a recorded observation. "
+        "Retries stopped before persistence are excluded and may inflate this rate."
+    ))
     duration_samples: int
     average_duration_ms: float | None
 

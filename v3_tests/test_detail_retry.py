@@ -339,3 +339,21 @@ def test_enrichment_leaves_budget_for_next_date_after_retry(trial, monkeypatch, 
     first = next(row for row in rows if row["status"] == "price")
     assert first["diagnostic"]["retry_count"] == 1
     assert ("refundable" in first["offers"][0]) == bool(spare)
+
+
+def test_reliability_counts_only_recorded_retries_when_second_run_hits_429(trial):
+    from backend.reliability import summarize
+
+    worker, post, setup = trial
+    run = setup()
+    first, _ = run(requests.ReadTimeout(), fare())
+    time.sleep(901)  # Let the successful quote expire.
+    second, rows = run(requests.ReadTimeout(), response(status=429))
+    assert not rows and second["error"] == "rate_limited" and post.call_count == 4
+    with worker.store.engine.connect() as conn:
+        report = summarize(conn, first["task_id"], NOW, NOW + timedelta(days=1), DAY, "Ct", True)
+    assert report.runs.total == 2 and report.runs.rate_limited == 1
+    ct, = report.sources
+    assert ct.observations == 1 and ct.attempts == 2
+    assert ct.first_timeout.numerator == ct.first_timeout.denominator == 1
+    assert ct.retry_recovery.numerator == ct.retry_recovery.denominator == 1

@@ -212,3 +212,22 @@ def test_unknown_stops_and_unclassified_failure(client):
     assert ct["duration_samples"] == 0 and ct["average_duration_ms"] is None
     assert ct["first_success"] == ratio(0, 1)
     assert ct["connect_timeout"] == ct["read_timeout"] == ct["first_timeout"] == ratio(0, 0)
+
+
+def test_history_includes_earlier_routes_but_checks_current_version(client):
+    store = client.app.state.monitor
+    key = store.create_task(SPEC, NOW)["id"]
+    changed = SPEC.model_copy(update={"destination": "NRT"})
+    store.update_task(key, changed, 1, NOW)
+    with store.write() as conn:
+        conn.execute(runs.insert(), [
+            run(key, "old"), dict(run(key, "new", spec=changed), task_version=2),
+        ])
+        conn.execute(price_observations.insert(), [
+            row(key, "old", "price", dict(cached=False)),
+            dict(row(key, "new", "error", dict(cached=False, reason="read_timeout"),
+                     complete=False), destination="NRT"),
+        ])
+    error(client.get(path(key), params=WINDOW | dict(version=1)), 409)
+    result = get(client, key, source="Ct", departure_date=DAY, version=2)
+    assert result["sources"][0]["final_success"] == ratio(1, 2)

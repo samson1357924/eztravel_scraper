@@ -2145,7 +2145,8 @@
             "$ref": "#/components/schemas/ReliabilityRate"
           },
           "retry_recovery": {
-            "$ref": "#/components/schemas/ReliabilityRate"
+            "$ref": "#/components/schemas/ReliabilityRate",
+            "description": "Successful retries divided by retries with a recorded observation. Retries stopped before persistence are excluded and may inflate this rate."
           },
           "sold_out": {
             "title": "Sold Out",

@@ -1047,6 +1047,7 @@ export interface components {
             /** Price */
             price: number;
             read_timeout: components["schemas"]["ReliabilityRate"];
+            /** @description Successful retries divided by retries with a recorded observation. Retries stopped before persistence are excluded and may inflate this rate. */
             retry_recovery: components["schemas"]["ReliabilityRate"];
             /** Sold Out */
             sold_out: number;
