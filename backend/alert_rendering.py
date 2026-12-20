@@ -12,16 +12,18 @@ def _units(value):
     return len(value.encode("utf-16-le")) // 2
 
 
+def fits_telegram(text):
+    return len(text) <= 4000 and _units(text) <= 4096
+
+
 def _telegram(view, text):
     prefix = text[: -len(view.url)]
     rendered = prefix + CTA
-    if len(rendered) > 4000 or _units(rendered) > 4096:
+    header = view.route_date + "\n" + view.price + "\n"
+    if not fits_telegram(rendered) or not rendered.startswith(header):
         return None
     entities = []
-    for value in (view.route_date, view.price):
-        pos = rendered.find(value)
-        if pos < 0:
-            return None
+    for value, pos in ((view.route_date, 0), (view.price, len(view.route_date) + 1)):
         entities.append(
             {"type": "bold", "offset": _units(rendered[:pos]), "length": _units(value)}
         )
@@ -128,22 +130,15 @@ def _line(view):
             ],
         },
     }
-    if (
-        len(
-            json.dumps(bubble, ensure_ascii=False, separators=(",", ":")).encode(
-                "utf-8"
-            )
-        )
-        > 30 * 1024
-    ):
+    message = {
+        "type": "flex",
+        "altText": (view.route_date + " " + view.price)[:390] + " 以訂購頁為準",
+        "contents": bubble,
+    }
+    # requests serializes JSON with ASCII escapes and default separators.
+    if len(json.dumps(message).encode("utf-8")) > 30 * 1024:
         return None
-    return RichMessage(
-        line_flex={
-            "type": "flex",
-            "altText": (view.route_date + " " + view.price)[:400],
-            "contents": bubble,
-        }
-    )
+    return RichMessage(line_flex=message)
 
 
 def render_alert(channel, view, text):
