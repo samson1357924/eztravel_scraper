@@ -897,30 +897,45 @@ class _QueryResult(tuple):
 
 try:
     import urllib3.exceptions as _urllib3_exceptions
-    _STREAM_TIMEOUT = (_urllib3_exceptions.ReadTimeoutError,)
-    _TIMEOUT_ERRORS = (requests.Timeout, TimeoutError, _urllib3_exceptions.TimeoutError)
 except ImportError:
-    _STREAM_TIMEOUT = ()
-    _TIMEOUT_ERRORS = (requests.Timeout, TimeoutError)
+    _urllib3_exceptions = None
+
+
+def _timeout_reason(exc):
+    """Identify a timeout phase from typed evidence only, including wrapped errors."""
+    pending = [exc]
+    seen = set()
+    reason = None
+    while pending:
+        cur = pending.pop()
+        if not isinstance(cur, BaseException) or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, requests.ConnectTimeout):
+            return "connect_timeout"
+        if isinstance(cur, requests.ReadTimeout):
+            return "read_timeout"
+        if isinstance(cur, (requests.Timeout, TimeoutError)):
+            reason = "unknown"
+        if _urllib3_exceptions is not None:
+            if isinstance(cur, _urllib3_exceptions.MaxRetryError):
+                pending.append(cur.reason)
+            if isinstance(cur, _urllib3_exceptions.ReadTimeoutError):
+                return "read_timeout"
+            # DNS failures and refused connections also inherit ConnectTimeoutError.
+            if isinstance(cur, _urllib3_exceptions.TimeoutError) and not isinstance(
+                cur, _urllib3_exceptions.NewConnectionError
+            ):
+                if isinstance(cur, _urllib3_exceptions.ConnectTimeoutError):
+                    return "connect_timeout"
+                reason = "unknown"
+        pending.extend(cur.args)
+        pending.extend((cur.__context__, cur.__cause__))
+    return reason
 
 
 def _is_timeout_error(exc):
-    pending = [exc]
-    seen = set()
-    while pending:
-        cur = pending.pop()
-        if cur is None or id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        if isinstance(cur, _TIMEOUT_ERRORS):
-            return True
-        if isinstance(cur, BaseException):
-            pending.append(cur.__cause__)
-            pending.append(cur.__context__)
-            for arg in getattr(cur, "args", ()):
-                if isinstance(arg, BaseException):
-                    pending.append(arg)
-    return False
+    return _timeout_reason(exc) is not None
 
 
 def _fallback_causes(error):
@@ -1557,17 +1572,12 @@ def _disable_redirect_body(response, **kwargs):
 
 def _request_failure(exc):
     """Classify typed failures only. Never infer retryability from free text."""
-    if isinstance(exc, requests.ConnectTimeout):
-        return "connect_timeout"
-    if isinstance(exc, (requests.ReadTimeout, *_STREAM_TIMEOUT)):
-        return "read_timeout"
-    if isinstance(exc, requests.ConnectionError):
-        # Response.iter_content wraps urllib3's streamed read timeout.
-        if any(isinstance(arg, _STREAM_TIMEOUT) for arg in exc.args):
-            return "read_timeout"
+    timeout = _timeout_reason(exc)
+    if timeout is not None:
+        return timeout
     if isinstance(exc, requests.exceptions.ContentDecodingError):
         return "invalid_response"
-    if isinstance(exc, (requests.RequestException, TimeoutError)):
+    if isinstance(exc, requests.RequestException):
         return "network_error"
     return "unknown"
 

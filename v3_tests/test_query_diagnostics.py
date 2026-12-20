@@ -5,12 +5,14 @@ from unittest.mock import Mock
 
 import pytest
 import requests
-from urllib3.exceptions import ReadTimeoutError
+from urllib3.exceptions import (
+    ConnectTimeoutError, MaxRetryError, NewConnectionError, ProtocolError, ReadTimeoutError,
+)
 
 import scraper
 
 
-def query(monkeypatch, reply, timeout=30):
+def query(monkeypatch, reply, timeout=30, direct_only=False):
     clock = Mock(return_value=0)
     monkeypatch.setattr(scraper.time, "monotonic_ns", clock)
 
@@ -27,14 +29,15 @@ def query(monkeypatch, reply, timeout=30):
     monkeypatch.setattr(requests, "post", post)
     return scraper.query_detail(
         date(2031, 1, 15), "Ct", origin="SPK", destination="TPE",
-        to_minor=lambda n: n * 100, get_timeout=preflight,
+        to_minor=lambda n: n * 100, get_timeout=preflight, direct_only=direct_only,
     )
 
 
 @pytest.mark.parametrize("exc,reason", [
     (requests.ConnectTimeout, "connect_timeout"),
     (requests.ReadTimeout, "read_timeout"),
-    (requests.Timeout, "network_error"),
+    (requests.Timeout, "unknown"),
+    (TimeoutError, "unknown"),
     (requests.ConnectionError, "network_error"),
     (RuntimeError, "unknown"),
 ])
@@ -107,3 +110,46 @@ def test_attached_http_error_survives_clamped_timeout(monkeypatch):
     assert result.diagnostic == dict(reason="http_error", http_status=502, duration_ms=52)
     response.json.assert_not_called()
     response.close.assert_called_once()
+
+
+@pytest.mark.parametrize("nested,reason", [
+    (ReadTimeoutError(None, "sensitive", "sensitive"), "read_timeout"),
+    (ConnectTimeoutError("sensitive"), "connect_timeout"),
+    (NewConnectionError(None, "sensitive"), "network_error"),
+    (TimeoutError("sensitive"), "unknown"),
+])
+def test_wrapped_timeout_preserves_phase_and_deadline(monkeypatch, nested, reason):
+    wrapper = requests.ConnectionError(
+        MaxRetryError(None, "sensitive", ProtocolError("sensitive", nested))
+    )
+    result = query(monkeypatch, wrapper)
+    assert result.diagnostic == dict(reason=reason, duration_ms=52)
+    limited = query(monkeypatch, wrapper, timeout=10)
+    assert limited.deadline_timed_out == (reason != "network_error")
+
+
+def test_wrapped_timeout_checks_exception_chain_without_cycles(monkeypatch):
+    error = requests.ConnectionError("sensitive")
+    error.__cause__ = requests.Timeout()
+    error.__cause__.__context__ = requests.ReadTimeout()
+    error.__context__ = error
+    result = query(monkeypatch, error)
+    assert result.diagnostic == dict(reason="read_timeout", duration_ms=52)
+
+
+@pytest.mark.parametrize("code,direct,prices,amount", [
+    (400405, False, [], None),
+    (0, True, [dict(price=3)], None),
+    (0, False, [dict(price=3, currency="USD")], None),
+    (0, False, [dict(price=3, currency="sensitive"), dict(price=5)], 500),
+])
+def test_validation_diagnostics(monkeypatch, capsys, code, direct, prices, amount):
+    response = Mock(status_code=200)
+    response.json.return_value = dict(
+        head=dict(code=code, message="sensitive"), data=dict(routings=[dict(prices=prices)])
+    )
+    result = query(monkeypatch, response, direct_only=direct)
+    assert result == (amount is not None, amount, "invalid_response" if amount is None else None)
+    assert result.causes
+    assert result.diagnostic == dict(reason="invalid_response", http_status=200, duration_ms=52)
+    assert "sensitive" not in str(capsys.readouterr())
