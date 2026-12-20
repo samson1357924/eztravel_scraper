@@ -1348,5 +1348,10 @@ test.describe("reliability local time transitions", () => {
     await panel.getByRole("button", {name:"最近 24 小時"}).click();
     await expect(panel.getByRole("alert")).toHaveCount(0);
     await expect(panel.getByLabel("查價來源")).toHaveValue("Ct");
+    await panel.getByLabel("起始時間").fill("9999-12-30T00:00");
+    await panel.getByLabel("結束時間").fill("9999-12-31T00:00");
+    await panel.getByRole("button", {name:"套用篩選"}).click();
+    await expect(panel.getByRole("button", {name:"後一段"})).toBeDisabled();
+    await expect(panel.getByRole("button", {name:"前一段"})).toBeEnabled();
   });
 });

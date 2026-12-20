@@ -78,10 +78,14 @@ function Filters({ task }: { task: Task }) {
     enabled: !editing, refetchInterval: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
     gcTime: 0, staleTime: 0,
   })
+  function validRange({ start, end }: typeof range) {
+    const span = end - start
+    return span > 0 && span <= 31 * day &&
+      new Date(start).getUTCFullYear() >= 1 && new Date(end).getUTCFullYear() <= 9999 &&
+      new Date(start).getFullYear() >= 1 && new Date(end).getFullYear() <= 9999
+  }
   function apply(next: typeof range) {
-    const span = next.end - next.start
-    if (!(span > 0 && span <= 31 * day) || new Date(next.start).getUTCFullYear() < 1 || new Date(next.end).getUTCFullYear() > 9999 ||
-        new Date(next.start).getFullYear() < 1 || new Date(next.end).getFullYear() > 9999) {
+    if (!validRange(next)) {
       setInvalid(true)
       setEditing(true)
       return false
@@ -100,8 +104,10 @@ function Filters({ task }: { task: Task }) {
   }
   function shift(direction: number) {
     const offset = (range.end - range.start) * direction
-    apply({ start: range.start + offset, end: range.end + offset })
+    return { start: range.start + offset, end: range.end + offset }
   }
+  const previous = shift(-1)
+  const next = shift(1)
 
   return <section aria-label="查價可靠性統計" className="reliability">
     <p>依入隊時間統計 · {zone} · 含起點，不含終點 · 最多 31 天</p>
@@ -109,8 +115,8 @@ function Filters({ task }: { task: Task }) {
     <div className="flex flex-wrap gap-2 my-3">
       <button onClick={() => preset(1)}>最近 24 小時</button>
       <button onClick={() => preset(7)}>最近 7 天</button>
-      <button disabled={editing} onClick={() => shift(-1)}>前一段</button>
-      <button disabled={editing} onClick={() => shift(1)}>後一段</button>
+      <button disabled={editing || !validRange(previous)} onClick={() => apply(previous)}>前一段</button>
+      <button disabled={editing || !validRange(next)} onClick={() => apply(next)}>後一段</button>
     </div>
     <form onChange={() => { setEditing(true); setInvalid(false) }} onSubmit={event => {
       event.preventDefault()
