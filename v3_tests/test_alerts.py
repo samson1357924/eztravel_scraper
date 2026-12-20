@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from backend.alerts import deliver_due, evaluate_run, format_alert
+from backend.alerts import deliver_due, evaluate_run, fare_view, format_alert
 from backend.contracts import TaskSpec
 from backend.maintenance import import_legacy
 from backend.store import Store, migrate
@@ -73,6 +73,12 @@ def test_merges_per_date_rules_and_never_calls_a_drop_a_sale(store):
     assert payload["reasons"] == ["history_low", "relative_drop"]
     assert payload["baseline_minor"] == 600000
     text = format_alert(payload)
+    view = fare_view(payload)
+    lines = text.splitlines()
+    assert lines[0] == view.route_date
+    assert lines[1] == view.price == f"{view.source_mode}　{view.amount}"
+    assert lines[2] == ""
+    assert lines[-1] == view.url
     assert "&direct=false&adults=1&cabintype=any" in text
     for fragment in (
         "TPE → KIX",

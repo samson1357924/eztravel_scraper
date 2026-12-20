@@ -420,7 +420,24 @@ def _money(amount):
     return f"TWD {amount // 100:,}.{amount % 100:02d}"
 
 
-def format_alert(payload, *, direct_only=False):
+@dataclass(frozen=True)
+class FareView:
+    route_date: str
+    source_mode: str
+    amount: str
+    details: tuple[str, ...]
+    disclaimer: str
+    url: str
+
+    @property
+    def price(self):
+        return f"{self.source_mode}　{self.amount}"
+
+    def plain_text(self):
+        return "\n".join((self.route_date, self.price, "", *self.details, "", self.disclaimer, self.url))
+
+
+def fare_view(payload, *, direct_only=False):
     """Only structured fields are rendered. Never interpolate settings or errors."""
     origin, destination = payload["origin"], payload["destination"]
     day = date.fromisoformat(payload["departure_date"])
@@ -429,11 +446,9 @@ def format_alert(payload, *, direct_only=False):
     mode = "日曆參考價" if payload["mode"] == "calendar" else "明細價"
     if direct_only:
         mode = "直飛明細價"
-    lines = [
-        f"{origin} → {destination}　{day.isoformat()} 出發",
-        "、".join(_LABELS[r] for r in reasons),
-        f"{payload['source']} {mode}　{_money(amount)}",
-    ]
+    route_date = f"{origin} → {destination}　{day.isoformat()} 出發"
+    source_mode = f"{payload['source']} {mode}"
+    lines = ["、".join(_LABELS[r] for r in reasons)]
     if payload.get("summary_count"):
         lines.append(
             f"{payload['summary_date']} 本輪有價 {payload['summary_count']} 日中最低"
@@ -459,18 +474,22 @@ def format_alert(payload, *, direct_only=False):
         lines.append(
             f"{label} {_money(baseline)}，{direction} {_money(delta)}（{Decimal(delta * 100) / baseline:.2f}%）"
         )
-    lines.extend(
-        (
-            f"觀測時間 {payload['observed_at']}",
-            "票價未保證可下單，請以訂購頁為準。"
-            if payload["verified"]
-            else "尚未驗證，票價未保證可下單，請以訂購頁為準。",
-            f"https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/"
-            f"?outbounddate={day.strftime('%d%%2F%m%%2F%Y')}"
-            + f"&direct={str(direct_only).lower()}&adults=1&cabintype=any",
-        )
+    lines.append(f"觀測時間 {payload['observed_at']}")
+    disclaimer = (
+        "票價未保證可下單，請以訂購頁為準。"
+        if payload["verified"]
+        else "尚未驗證，票價未保證可下單，請以訂購頁為準。"
     )
-    return "\n".join(lines)
+    url = (
+        f"https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/"
+        f"?outbounddate={day.strftime('%d%%2F%m%%2F%Y')}"
+        + f"&direct={str(direct_only).lower()}&adults=1&cabintype=any"
+    )
+    return FareView(route_date, source_mode, _money(amount), tuple(lines), disclaimer, url)
+
+
+def format_alert(payload, *, direct_only=False):
+    return fare_view(payload, direct_only=direct_only).plain_text()
 
 
 def _condition_lines(item):
@@ -579,10 +598,10 @@ def _telegram_comparison(store, event, current, text):
         "\n".join([summary, *_condition_lines(item)])
         for summary, item in zip(lines, rows)
     ]
-    enriched = "\n".join([body, title, *detailed, link])
+    enriched = "\n".join([body, "", title, "\n\n".join(detailed), "", link])
     if not _fits_telegram(enriched):
         notice = "行李與退改明細過長，請至 WebUI 查看。"
-        enriched = "\n".join([body, title, *lines, notice, link])
+        enriched = "\n".join([body, "", title, "\n\n".join(lines), notice, "", link])
     if not _fits_telegram(enriched):
         return text, []
     return enriched, group["coverage"]
