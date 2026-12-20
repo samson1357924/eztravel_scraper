@@ -73,6 +73,33 @@ def test_insufficient_coverage(tmp_path, post, metadata):
     assert post.call_count == 1
 
 
+@pytest.mark.parametrize("level", ["body", "head", "data"])
+@pytest.mark.parametrize("metadata", [
+    {"hasPreviousPage": True}, {"has_prev": True}, {"isFirstPage": False},
+    {"currentPage": 2}, {"offset": 20, "pageSize": 20}, {"previousPageToken": "private"},
+])
+def test_missing_earlier_pages_only_cache_incomplete_candidates(tmp_path, post, level, metadata):
+    post.return_value = response([direct(), connecting(0)])
+    body = post.return_value.json.return_value
+    (body if level == "body" else body[level]).update(metadata)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+        hit = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert post.call_count == 1 and hit == test_detail.cached(row)
+    for candidate in (row, *row["other_scopes"].values()):
+        assert candidate["price_minor"] and not candidate["complete"]
+
+
+def test_single_page_evidence_preserves_complete_fares(tmp_path, post):
+    post.return_value = response([direct(), connecting(0)])
+    post.return_value.json.return_value["data"].update(
+        hasPreviousPage=False, isFirstPage=True, currentPage=1, offset=0, previousPageToken=None,
+    )
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert row["complete"] and all(other["complete"] for other in row["other_scopes"].values())
+
+
 def test_unclassified_route_prevents_false_low(tmp_path, post):
     post.return_value = response([direct(), {"prices": [{"price": 1000}]}])
     with DetailProvider(tmp_path, allow_live=True) as provider:

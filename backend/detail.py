@@ -502,7 +502,7 @@ class DetailProvider:
         _check_cooldown(_read(self._state))
         key = f"{spec.origin}>{spec.destination}|{day}|{source}"
         if spec.retain_connecting:
-            key += "|scoped-v1|" + spec.fare_scope
+            key += "|scoped-v2|" + spec.fare_scope
         elif spec.direct_only:
             key += "|direct"
         cache = _read(self._cache)

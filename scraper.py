@@ -1723,16 +1723,26 @@ def _scope_coverage(data, count):
         if name in {'total', 'totalcount', 'totalrecords', 'routingcount', 'totalroutings', 'totalroutingcount'}:
             if type(value) is not int or value != count:
                 return False
-        elif name in {'hasmore', 'hasnext', 'hasnextpage', 'more', 'truncated', 'istruncated', 'partial', 'ispartial'}:
+        elif name in {
+            'hasmore', 'hasnext', 'hasnextpage', 'hasprevious', 'haspreviouspage', 'hasprev', 'hasprevpage',
+            'more', 'truncated', 'istruncated', 'partial', 'ispartial',
+        }:
             if value is not False:
                 return False
-        elif name in {'iscomplete', 'complete', 'islastpage'}:
+        elif name in {'iscomplete', 'complete', 'isfirstpage', 'islastpage'}:
             if value is not True:
                 return False
-        elif name in {'page', 'pagenum', 'pagenumber', 'pages', 'pagecount', 'totalpages'}:
+        elif name in {'offset', 'pageoffset'}:
+            if type(value) is not int or value != 0:
+                return False
+        elif name in {'page', 'currentpage', 'pagenum', 'pagenumber', 'pages', 'pagecount', 'totalpages'}:
             if type(value) is not int or value != 1:
                 return False
-        elif name in {'next', 'nextpage', 'nextpagetoken', 'nexttoken', 'cursor', 'nextcursor'}:
+        elif name in {
+            'next', 'nextpage', 'nextpagetoken', 'nexttoken', 'cursor', 'nextcursor',
+            'previous', 'previouspage', 'previouspagetoken', 'previoustoken', 'previouscursor',
+            'prev', 'prevpage', 'prevpagetoken', 'prevtoken', 'prevcursor',
+        }:
             if value is not None and value != '':
                 return False
         elif name in {'pagination', 'paging', 'pageinfo', 'pager'}:

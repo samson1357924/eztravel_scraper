@@ -68,6 +68,31 @@ def test_one_round_three_histories_single_reliability_sample(tmp_path, monkeypat
         assert row.fresh == row.attempts == row.cached == 1
 
 
+def test_last_page_cannot_seed_history_or_notify(tmp_path, monkeypatch, post):
+    migrate(tmp_path / "monitor.sqlite3")
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    monkeypatch.setattr(Channels, "enabled", lambda self: ["telegram"])
+    worker = Worker(tmp_path, channels=Channels(), now=lambda: NOW)
+    store = worker.store
+    key = store.create_task(task_spec(
+        retain_connecting=True, connecting_only=True, sources=("Ct",),
+        target_price_minor=400000, notify_first=True,
+    ), NOW)["id"]
+    post.return_value = listing()
+    post.return_value.json.return_value["data"].update(
+        currentPage=2, pageSize=20, offset=20, hasNextPage=False,
+    )
+    store.enqueue(key, NOW)
+    done = worker.run_one(store.claim(NOW))
+    assert done["requests"] == post.call_count == 1
+    assert not store.list_events(key)
+    for scope in ("all", "direct", "connecting"):
+        row, = store.list_prices(key, scope=scope, audit=True)
+        assert row["price_minor"] and not row["comparison_eligible"]
+        day, = calendar_rows(store, key, DAY, DAY, scope=scope)
+        assert day["low_minor"] is None
+
+
 def test_missing_direct_does_not_erase_complete_connecting_history(tmp_path, monkeypatch, post):
     migrate(tmp_path / "monitor.sqlite3")
     monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
