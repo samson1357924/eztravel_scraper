@@ -12,6 +12,8 @@ from scripts.check_pr_ci import REQUIRED, check
     [
         "success",
         "missing",
+        "image-check (amd64)",
+        "image-check (arm64)",
         "skipped",
         "failed",
         "push",
@@ -55,6 +57,8 @@ def test_pr_verification(case):
     runs = [run]
     if case == "missing":
         jobs.pop()
+    if case.startswith("image-check"):
+        jobs = [job for job in jobs if job["name"] != case]
     if case in ("skipped", "failed"):
         jobs[0]["conclusion"] = case
     if case == "push":
@@ -116,6 +120,12 @@ def test_required_checks_match_workflow():
         matrix = re.search(r"^        python-version: (\[.*\])$", section, re.M)
         assert matrix
         names.update(f"{job} ({v})" for v in literal_eval(matrix[1]))
+    names.remove("image-check")
+    image, aggregate = jobs.split("  image-check:\n", 1)[1].split("  docker-smoke:\n")
+    assert "name: image-check (${{ matrix.arch }})" in image
+    assert "needs: image-check" in aggregate and "if: always()" in aggregate
+    assert 'test "${{ needs.image-check.result }}" = success' in aggregate
+    names.update(f"image-check ({arch})" for arch in re.findall(r"- arch: (\w+)", image))
     assert REQUIRED == names
 
 

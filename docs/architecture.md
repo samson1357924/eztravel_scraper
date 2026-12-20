@@ -38,7 +38,7 @@
 
 從可信任的維護者 checkout 執行 `python3 scripts/check_pr_ci.py 123`，以實際 PR 編號取代 123。需安裝 gh 並有讀取 `github.com/samson1357924/eztravel_scraper` 的 PR 和 Actions 權限。PR 與發行驗證固定查詢此儲存庫，成功時列出該次執行的連結。指令只讀取狀態，不重跑 CI，也不合併。請勿在有憑證的環境執行外部 PR 提供的腳本。
 
-檢查同一 PR、head 與 base 提交對應的最新 pull_request 工作流程，要求該次嘗試的工作皆成功，包括 `test (3.10)` 至 `test (3.15)` 六項、`audit`、`monitor` 與 `docker-smoke`。`monitor` 彙整 `monitor-tests (3.12)` 和 `monitor-tests (3.15)` 的結果，驗證腳本也分別核對這兩項工作。若只重跑部分工作、清單不完整、分支已移動或無法確認 PR 關聯，指令會以非零結束。請先查明原因，避免不必要的 Actions 用量。舊分支可能尚未包含完整工作集合。
+檢查同一 PR、head 與 base 提交對應的最新 pull_request 工作流程，要求該次嘗試的工作皆成功，包括 `test (3.10)` 至 `test (3.15)` 六項、`audit`、`monitor` 與 `docker-smoke`。`monitor` 彙整 `monitor-tests (3.12)` 和 `monitor-tests (3.15)` 的結果，驗證腳本也分別核對這兩項工作。`docker-smoke` 彙整兩台原生主機的 `image-check (amd64)` 與 `image-check (arm64)`，兩項也都必須成功。若只重跑部分工作、清單不完整、分支已移動或無法確認 PR 關聯，指令會以非零結束。請先查明原因，避免不必要的 Actions 用量。舊分支可能尚未包含完整工作集合。
 
 堆疊 PR 須先合併上游，再把下游基底改為 main。只改基底不保證觸發 CI，請把更新後的 main 合入下游分支，檢查差異並推送，確認新的 pull_request 執行關聯到目前的 head 和 base。若已包含該基底但缺少對應執行，可關閉並重開 PR 觸發新檢查。重跑舊工作不會更新其基底。若來自 fork 的執行缺少 PR 關聯，驗證器會拒絕通過。維護者須另外核對來源、整合提交的雙親及完整工作結果，無法驗明時暫緩合併。
 

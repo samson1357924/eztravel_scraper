@@ -15,6 +15,8 @@ REQUIRED = {
     "monitor-tests (3.12)",
     "monitor-tests (3.15)",
     "docker-smoke",
+    "image-check (amd64)",
+    "image-check (arm64)",
 } | {f"test (3.{minor})" for minor in range(10, 16)}
 
 

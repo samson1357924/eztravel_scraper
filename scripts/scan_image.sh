@@ -37,7 +37,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p -- "$reports"
 # Freeze one local image for both reports. Never fall back to a registry pull.
-docker image save --output "$tmp/image.tar" -- "$image"
+image_id=$(docker image inspect --format '{{.Id}}' -- "$image")
+docker image save --output "$tmp/image.tar" -- "$image_id"
 
 version=0.77.0
 archive="trivy_${version}_Linux-${arch}.tar.gz"
@@ -52,12 +53,21 @@ curl --fail --show-error --silent --location --retry 3 --proto '=https' \
 
 scan=("$tmp/trivy" image --input "$tmp/image.tar" --no-progress)
 "${scan[@]}" --format cyclonedx --output "$reports/sbom.cdx.json"
+# Keep both reports when either independent vulnerability check fails.
+trivy_status=0
 "${scan[@]}" --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
     --exit-code 1 --format json --output "$reports/scan.json" || {
-    status=$?
+    trivy_status=$?
     if [[ -s "$reports/scan.json" ]]; then
-        "$tmp/trivy" convert --format table "$reports/scan.json" >&2
+        "$tmp/trivy" convert --format table "$reports/scan.json" >&2 || echo 'Cannot render Trivy report' >&2
     fi
-    exit "$status"
 }
+# The Debian packages tracked by Trivy are distinct from Python's OpenSSL.
+openssl_version=$(docker run --pull never --rm --network none --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --entrypoint python "$image_id" -I -c \
+    'import ssl; print(ssl.OPENSSL_VERSION.split()[1])')
+python3 "$(dirname "${BASH_SOURCE[0]}")/scan_openssl.py" "$reports" "$openssl_version"
+if ((trivy_status)); then
+    exit "$trivy_status"
+fi
 echo "No fixable HIGH or CRITICAL vulnerabilities found for $image"
