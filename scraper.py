@@ -1590,19 +1590,18 @@ def _itinerary_leg(sector):
     return leg
 
 
-def _itinerary_chronological(times):
-    """A later event cannot be 26 hours behind any earlier local clock.
+def _itinerary_chronological(intervals):
+    """Civil clocks may differ by at most 26 hours across any sequence of legs.
 
-    Check the whole journey, since individually plausible date-line crossings
-    can add up to an impossible sequence. Adjacent offsets are checked first.
+    Sum sector differences only: verified waits at the same airport cannot
+    offset impossible reversals. A positive prefix cannot mask a later drop.
     """
-    latest = None
-    for value in times:
-        stamp = datetime.fromisoformat(value)
-        if latest is not None and latest - stamp >= timedelta(hours=26):
+    reversal = timedelta()
+    for departure, arrival in intervals:
+        delta = datetime.fromisoformat(arrival) - datetime.fromisoformat(departure)
+        reversal = min(timedelta(), reversal + delta)
+        if reversal <= timedelta(hours=-26):
             return False
-        if latest is None or stamp > latest:
-            latest = stamp
     return True
 
 
@@ -1661,7 +1660,7 @@ def classify_itinerary(routing, origin, destination, departure_day):
 
     connecting = len(legs) > 1
     if connecting and not _itinerary_chronological(
-        value for leg in legs for value in (leg['departure'], leg['arrival'])
+        (leg['departure'], leg['arrival']) for leg in legs
     ):
         return unknown
     stop_count = sum(leg['stop_count'] for leg in legs)

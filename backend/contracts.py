@@ -183,7 +183,7 @@ class Itinerary(BaseModel):
             ):
                 raise ValueError("inconsistent connection")
         if len(self.legs) > 1 and not _itinerary_chronological(
-            value for leg in self.legs for value in (leg.departure, leg.arrival)
+            (leg.departure, leg.arrival) for leg in self.legs
         ):
             raise ValueError("inconsistent itinerary chronology")
         return self

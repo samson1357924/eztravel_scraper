@@ -83,7 +83,8 @@ def test_sector_elapsed_bounds(departure, arrival, valid):
 
 def test_reject_impossible_elapsed_time_across_multiple_legs():
     first = dict(LEG, departure="2030-01-01T21:00:00", arrival="2030-01-01T01:00:00")
-    second = dict(NEXT, departure="2030-01-01T04:00:00", arrival="2029-12-31T06:00:00")
+    second = dict(NEXT, departure="2030-01-01T16:00:00", arrival="2030-01-01T01:00:00",
+                  transfer_minutes=900)
     item = dict(OFFER, itinerary=dict(kind="connecting", legs=[first, second]))
     with pytest.raises(ValueError):
         FareOffer.model_validate(item)

@@ -129,12 +129,16 @@ def test_sector_elapsed_bounds(start, end, expected):
     assert result["kind"] == expected
 
 
-@pytest.mark.parametrize("last_arrival", ["2029-12-31 06:00", "2029-12-31 19:00"])
-def test_connections_cannot_accumulate_multiple_date_line_allowances(last_arrival):
+@pytest.mark.parametrize("next_start,last_arrival,wait", [
+    ("2030-01-01 03:30", "2029-12-31 06:00", 150),
+    ("2030-01-01 03:30", "2029-12-31 19:00", 150),
+    ("2030-01-01 16:00", "2030-01-01 01:00", 900),
+])
+def test_connections_cannot_accumulate_multiple_date_line_allowances(next_start, last_arrival, wait):
     # Every leg individually falls within the 26-hour difference between civil clocks.
     sectors = [
         leg("BKI", "KUL", "2030-01-01 21:00", "2030-01-01 01:00"),
-        leg("KUL", "TPE", "2030-01-01 03:30", last_arrival, 150),
+        leg("KUL", "TPE", next_start, last_arrival, wait),
     ]
     assert classify(sectors)["kind"] == "unknown"
 
