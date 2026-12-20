@@ -342,8 +342,8 @@ def check_smoke(smoke):
         "                else:\n"
         "                    assert valid and response.status_code == 204, host",
         '    for service in ("web", "worker"):\n'
-        '        compose("exec", "-T", service, "python", "-c", RUNTIME_CHECK)\n'
-        '    compose("exec", "-T", "worker", "python", "-c", TLS_CHECK, timeout=45)',
+        '        run_probe(compose, service, RUNTIME_CHECK)\n'
+        '    run_probe(compose, "worker", TLS_CHECK)',
     )
     require(
         all(f"\n{block}\n" in smoke for block in required),

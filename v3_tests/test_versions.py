@@ -87,8 +87,8 @@ def test_current_build_contract():
         ("scripts/smoke_compose.py", "session.trust_env = False", "pass"),
         ("scripts/smoke_compose.py", "import _hashlib", "raise SystemExit(0)\nimport _hashlib"),
         ("scripts/smoke_compose.py", "{OPENSSL!r}", "'4.1.0'"),
-        ("scripts/smoke_compose.py", 'service, "python", "-c", RUNTIME_CHECK', 'service, "true"'),
-        ("scripts/smoke_compose.py", 'TLS_CHECK, timeout=', '"pass", timeout='),
+        ("scripts/smoke_compose.py", 'run_probe(compose, service, RUNTIME_CHECK)', 'pass'),
+        ("scripts/smoke_compose.py", 'run_probe(compose, "worker", TLS_CHECK)', 'pass'),
         (".dockerignore", "!frontend/.node-version", ""),
         (
             ".dockerignore",
@@ -255,3 +255,22 @@ def test_incompatible_locked_version_fails_check(tmp_path):
     path.write_text(json.dumps(lock))
     with pytest.raises(ValueError):
         check(tmp_path)
+
+
+def test_smoke_probe_requires_completion_with_assertions():
+    import subprocess
+    import sys
+
+    from scripts.smoke_compose import run_probe
+
+    def compose(*args, **kwargs):
+        assert args[:-1] == ("exec", "-T", "worker", "python", "-c")
+        return subprocess.run([sys.executable, *flags, "-c", args[-1]], text=True, check=True, **kwargs)
+
+    flags = []
+    run_probe(compose, "worker", "assert True")
+    with pytest.raises(RuntimeError, match="did not finish"):
+        run_probe(compose, "worker", "raise SystemExit(0)")
+    flags = ["-O"]
+    with pytest.raises(RuntimeError, match="assertions enabled"):
+        run_probe(compose, "worker", "assert False")

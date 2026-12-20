@@ -371,13 +371,23 @@ def web_ports(compose):
     return ports
 
 
+def run_probe(compose, service, code):
+    # Exit status alone cannot distinguish completion from an early exit(0).
+    code += '\nif __debug__:\n    print("probe completed")\n'
+    result = compose(
+        "exec", "-T", service, "python", "-c", code, capture_output=True, timeout=45
+    )
+    if result.stdout.strip() != "probe completed":
+        raise RuntimeError(f"{service} probe did not finish with assertions enabled")
+
+
 def start(compose):
     compose(
         "up", "-d", "--scale", "web=2", "--no-build", "--wait", "--wait-timeout", "90"
     )
     for service in ("web", "worker"):
-        compose("exec", "-T", service, "python", "-c", RUNTIME_CHECK)
-    compose("exec", "-T", "worker", "python", "-c", TLS_CHECK, timeout=45)
+        run_probe(compose, service, RUNTIME_CHECK)
+    run_probe(compose, "worker", TLS_CHECK)
     other = compose(
         "exec",
         "-T",
