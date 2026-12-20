@@ -28,7 +28,7 @@ function SourceCard({ row }: { row: Source }) {
     <dl>
       <div><dt>首次成功率</dt><dd>{percentage(row.first_success)}</dd></div>
       <div><dt>最終成功率</dt><dd>{percentage(row.final_success)}</dd></div>
-      <div><dt>重試恢復率</dt><dd>{percentage(row.retry_recovery)}</dd></div>
+      <div><dt>有觀測紀錄的重試恢復率</dt><dd>{percentage(row.retry_recovery)}</dd></div>
       <div><dt>首次逾時率</dt><dd>{percentage(row.first_timeout)}</dd></div>
       <div><dt>首次逾時類型未知</dt><dd>{row.first_timeout_unknown_type} 筆</dd></div>
       <div><dt>最終連線逾時率</dt><dd>{percentage(row.connect_timeout)}</dd></div>
@@ -51,7 +51,7 @@ function Report({ data }: { data: Reliability }) {
     <div className="source-cards">
       {data.sources.map(row => <SourceCard key={row.source} row={row}/>)}
     </div>
-    <p className="muted">每輪、每出發日、每來源各算一筆。只計已記錄的明細查價，排除快取與無法辨識的觀測。完整票價和合法無票都算成功。恢復率以實際重試為分母。</p>
+    <p className="muted">每輪、每出發日、每來源各算一筆。只計已記錄的明細查價，排除快取與無法辨識的觀測。完整票價和合法無票都算成功。恢復率以有觀測紀錄的重試為分母。已送出但在寫入觀測前中止的重試不計入，可能高估恢復率。</p>
     <p className="muted">逾時率只計可判定樣本。重試代表首次逾時，首次類型與耗時未保存。平均耗時只計有紀錄的最後一次 list 嘗試，不含等待或補查。</p>
   </>
 }
@@ -90,6 +90,7 @@ function Filters({ task }: { task: Task }) {
 
   return <section aria-label="查價可靠性統計" className="reliability">
     <p>依入隊時間統計 · {zone} · 含起點，不含終點 · 最多 31 天</p>
+    <p className="muted">包含此任務歷次設定，可能涵蓋不同航線。</p>
     <div className="flex flex-wrap gap-2 my-3">
       <button onClick={() => apply(recent(1))}>最近 24 小時</button>
       <button onClick={() => apply(recent(7))}>最近 7 天</button>

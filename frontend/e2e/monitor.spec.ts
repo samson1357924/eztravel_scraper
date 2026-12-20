@@ -1244,13 +1244,15 @@ test("detail reliability compares adjacent windows without writes", async ({page
   await expect(panel).toContainText("Asia/Taipei");
   await expect(ct).toContainText("首次成功率0% (0/2)");
   await expect(ct).toContainText("最終成功率50% (1/2)");
-  await expect(ct).toContainText("重試恢復率100% (1/1)");
+  await expect(ct).toContainText("有觀測紀錄的重試恢復率100% (1/1)");
   await expect(ct).toContainText("讀取逾時率50% (1/2)");
   await expect(ct).toContainText("最終平均耗時15410 ms · 2 筆");
   await expect(ct).toContainText("可確認嘗試 3 次");
-  await expect(ez).toContainText("重試恢復率0% (0/1)");
+  await expect(ez).toContainText("有觀測紀錄的重試恢復率0% (0/1)");
   await expect(ez).toContainText("快取命中 1 · 無法辨識 1");
   await expect(panel).toContainText("來源停查 1");
+  await expect(panel).toContainText("已送出但在寫入觀測前中止的重試不計入，可能高估恢復率");
+  await expect(panel).toContainText("包含此任務歷次設定，可能涵蓋不同航線");
   await fits();
   if (process.env.WEB_PREVIEWS) {
     await panel.screenshot({path:process.env.WEB_PREVIEWS + "/ez80-" + info.project.name + ".png"});
