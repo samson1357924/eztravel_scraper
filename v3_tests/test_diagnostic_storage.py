@@ -66,11 +66,21 @@ def test_diagnostics_survive_restore_and_guard_downgrade(tmp_path):
     {"reason": "private"}, {"raw": "private"}, {"http_status": 99},
     {"http_status": 600}, {"cached": 1}, {"duration_ms": False},
     {"duration_ms": -1}, {"duration_ms": 2**31}, {"cache_expires_at": "private"},
+    {"cache_expires_at": "2030-01-01T00:15:00+00:99"},
+    {"cache_expires_at": "2030-01-01T00:15:00-12:60"},
+    {"cache_expires_at": "2030-01-01T00:15:00+24:00"},
     {"cache_expires_at": "2030-01-01T00:15:00"}, {"cache_expires_at": 2000000000},
 ])
 def test_diagnostics_are_strict(invalid):
     with pytest.raises(ValueError):
         DetailDiagnostic.model_validate(FACTS | invalid)
+
+
+@pytest.mark.parametrize("offset", ["Z", "+00:00", "-07:30"])
+def test_expiry_preserves_valid_offset(offset):
+    expiry = f"2030-01-01T00:15:00{offset}"
+    facts = DetailDiagnostic.model_validate(dict(FACTS, cache_expires_at=expiry))
+    assert facts.cache_expires_at.isoformat() == expiry.replace("Z", "+00:00")
 
 
 def test_corrupt_or_masked_diagnostic_never_hides_price_or_carries_forward(tmp_path):

@@ -165,10 +165,10 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 | 欄位 | 意義 |
 | --- | --- |
-| `reason` | `connect_timeout` 連線逾時、`read_timeout` 讀取逾時、`network_error` 其他網路錯誤、`http_error` HTTP 錯誤、`invalid_response` 回應格式或驗證失敗、`unknown` 未知。請一併檢查觀測的狀態與完整性。 |
+| `reason` | `connect_timeout` 連線逾時、`read_timeout` 讀取逾時、`network_error` 其他網路錯誤、`http_error` HTTP 錯誤、`invalid_response` 回應內容解碼、格式或驗證失敗、`unknown` 未知。請一併檢查觀測的狀態與完整性。 |
 | `http_status` | 僅在取得 HTTP 回應狀態時提供。即使為 200，資料也可能未通過驗證。 |
 | `duration_ms` | 原始清單請求以單調時鐘量測的毫秒數。 |
 | `cached` | 為真表示使用快取。觀測時間、狀態與耗時屬於原始查詢，本輪未因此發出 HTTP 請求。 |
 | `cache_expires_at` | 已知的快取到期時間。到期後仍受全域冷卻、停查、額度與排程限制。 |
 
-整輪因期限耗盡或限流提前停止時，未取得觀測的來源可能沒有資料列。請查閱執行紀錄的 `error`。這些欄位只描述明細清單查詢，不包含購票條件補查或通知。
+已收到非 2xx 狀態時，明細監控不讀取回應內容，也不跟隨轉址。401、403、429、503 仍優先停查。整輪因期限耗盡或限流提前停止時，未取得觀測的來源可能沒有資料列。請查閱執行紀錄的 `error`。這些欄位只描述明細清單查詢，不包含購票條件補查或通知。

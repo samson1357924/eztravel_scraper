@@ -10,13 +10,13 @@ from urllib3.exceptions import ReadTimeoutError
 import scraper
 
 
-def query(monkeypatch, reply):
+def query(monkeypatch, reply, timeout=30):
     clock = Mock(return_value=0)
     monkeypatch.setattr(scraper.time, "monotonic_ns", clock)
 
     def preflight():
         clock.return_value = 5_000_000_000
-        return 30
+        return timeout
 
     def post(*args, **kwargs):
         clock.return_value += 52_000_000
@@ -55,7 +55,8 @@ def test_stream_timeout_after_headers(monkeypatch, status, reason):
     response.json.side_effect = read
     result = query(monkeypatch, response)
     assert result == (False, None, reason)
-    assert result.diagnostic == dict(reason=reason, http_status=status, duration_ms=72)
+    expected_ms = 72 if status == 200 else 52
+    assert result.diagnostic == dict(reason=reason, http_status=status, duration_ms=expected_ms)
     response.close.assert_called_once()
 
 
@@ -95,5 +96,14 @@ def test_response_attached_to_exception_still_stops(monkeypatch):
         query(monkeypatch, requests.HTTPError("sensitive", response=response))
     assert caught.value.status_code == 429
     assert "sensitive" not in str(caught.value)
+    response.json.assert_not_called()
+    response.close.assert_called_once()
+
+
+def test_attached_http_error_survives_clamped_timeout(monkeypatch):
+    response = Mock(status_code=502)
+    result = query(monkeypatch, requests.ReadTimeout("sensitive", response=response), timeout=10)
+    assert not result.deadline_timed_out
+    assert result.diagnostic == dict(reason="http_error", http_status=502, duration_ms=52)
     response.json.assert_not_called()
     response.close.assert_called_once()

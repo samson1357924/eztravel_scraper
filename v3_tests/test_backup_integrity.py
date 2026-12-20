@@ -281,7 +281,8 @@ def test_unfiltered_flight_blocks_downgrade_before_any_change(tmp_path):
     assert store.schema_ready()
     assert store.get_task(task["id"])["spec"] == task["spec"]
     assert store.get_run(run["id"])["snapshot"] == run["snapshot"]
-    assert store.list_prices(task["id"], now.date(), now.date())[0]["flight"] == flight
+    row, = store.list_prices(task["id"], now.date(), now.date())
+    assert row["flight"] == flight and row["offers"] is None and row["diagnostic"] is None
 
 
 def test_offers_survive_backup_and_block_lossy_downgrade(tmp_path):
@@ -311,7 +312,8 @@ def test_offers_survive_backup_and_block_lossy_downgrade(tmp_path):
         config.attributes["connection"] = conn
         command.downgrade(config, "0009")
     assert store.schema_ready()
-    assert store.list_prices(key)[0]["offers"] == offers
+    row, = store.list_prices(key)
+    assert row["offers"] == offers and row["diagnostic"] is None
 
 
 def test_enriched_comparisons_survive_backup_and_restore(tmp_path):

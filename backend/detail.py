@@ -98,14 +98,6 @@ def _save_cooldown(path, error):
     _finish_request(path, **fields)
 
 
-def _disable_redirect_body(response, **kwargs):
-    # Requests builds a next request even with allow_redirects=False, consuming
-    # the redirect body. Discard Location before it can do so.
-    if response.is_redirect:
-        response.headers.pop("Location", None)
-    return response
-
-
 def _stop_response(response):
     try:
         now = time.time()
@@ -326,7 +318,7 @@ class DetailProvider:
                 scraper.API_URL.rsplit("/", 1)[0] + "/" + endpoint,
                 json={"head": head, "data": data},
                 headers=headers, timeout=timeout, stream=True, allow_redirects=False,
-                hooks={"response": _disable_redirect_body},
+                hooks={"response": scraper._disable_redirect_body},
             )
             status = response.status_code
             if status in scraper.STOP_STATUSES:

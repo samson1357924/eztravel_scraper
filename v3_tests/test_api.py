@@ -824,14 +824,17 @@ def test_condition_enrichment_strict_opt_in_and_snapshot(client):
     assert client.post(path + "/runs").json()["snapshot"]["enrich_conditions"] is True
 
 
-def test_request_diagnostic_belongs_to_one_observation(client):
+@pytest.mark.parametrize("facts", [
+    None, dict(cached=False, http_status=200, duration_ms=170, reason=None, cache_expires_at=None),
+])
+def test_request_diagnostic_belongs_to_one_observation(client, facts):
     spec = dict(SPEC, rolling_days=None, start_date=DAY, end_date=DAY)
     task = client.post(API + "/tasks", json=spec).json()
     path = API + "/tasks/" + task["id"]
     store = client.app.state.monitor
     rid = store.enqueue(task["id"], NOW)["id"]
     store.claim(NOW)
-    store.record_price(rid, NOW.date(), "Ct", NOW, "price", 11500)
+    store.record_price(rid, NOW.date(), "Ct", NOW, "price", 11500, diagnostic=facts)
     store.record_price(
         rid, NOW.date(), "EzTravel", NOW, "error", complete=False,
         diagnostic=dict(reason="read_timeout", duration_ms=25995, cached=True,
@@ -840,10 +843,13 @@ def test_request_diagnostic_belongs_to_one_observation(client):
     store.finish(rid, "partial", NOW, completed=2)
     for suffix in ("/prices", f"/calendar?start={DAY}&end={DAY}"):
         rows = {r["source"]: r for r in client.get(path + suffix).json()}
-        assert rows["Ct"]["diagnostic"] is None and rows["Ct"]["price_minor"] == 11500
+        assert rows["Ct"]["diagnostic"] == facts and rows["Ct"]["price_minor"] == 11500
         error_row = rows["EzTravel"]
         assert error_row["run_id"] == rid and error_row["status"] == "error"
         details = error_row["diagnostic"]
         assert details["cached"] and details["duration_ms"] == 25995
         assert details["reason"] == "read_timeout" and details.get("http_status") is None
         assert datetime.fromisoformat(details["cache_expires_at"]) == NOW.replace(minute=15)
+    point, = client.get(path + f"/price-trend?departure_date={DAY}").json()
+    assert point["source"] == "Ct" and point["run_id"] == rid
+    assert point["diagnostic"] == facts
