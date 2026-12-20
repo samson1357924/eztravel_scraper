@@ -256,3 +256,16 @@ def test_active_run_and_deeply_nested_snapshot(client):
     report = get(client, key)
     assert report["runs"]["active"] == 1
     assert report["sources"][0]["fresh"] == 1
+
+
+def test_invalid_utf8_in_run_metadata_preserves_other_samples(client):
+    store = client.app.state.monitor
+    key = store.create_task(SPEC, NOW)["id"]
+    with store.write() as conn:
+        conn.execute(runs.insert(), [run(key, name) for name in ("good", "id", "status", "error")])
+        conn.execute(price_observations.insert(), row(key, "good", "price", dict(cached=False)))
+        for column in ("id", "status", "error"):
+            conn.exec_driver_sql(f"UPDATE runs SET {column}=CAST(x'FF' AS TEXT) WHERE id=?", (column,))
+    report = get(client, key)
+    assert report["runs"]["unknown"] == 3 and report["runs"]["total"] == 1
+    assert report["sources"][0]["final_success"] == ratio(1, 1)

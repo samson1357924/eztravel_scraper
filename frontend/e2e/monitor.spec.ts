@@ -677,17 +677,21 @@ test("hides stale health in the report and editor while a refresh is pending", a
   }
 })
 
-async function openManualEditor(page: Page) {
+async function openManualEditor(page: Page, freshLoad = false) {
   await page.clock.install();
   await page.goto("/");
   await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
   await page.getByRole("button", { name: "登入", exact: true }).click();
   await createManualTask(page);
+  // A newly created task can render from mutation data while a GET is in
+  // flight. Start polling tests with an empty query cache so the editor
+  // cannot open until the initial GET has completed.
+  if (freshLoad) await page.reload();
   await page.getByRole("button", { name: "編輯任務", exact: true }).click();
 }
 
 test("task poll failure preserves the draft and blocks saving until recovery", async ({ page }) => {
-  await openManualEditor(page);
+  await openManualEditor(page, true);
   const name = page.getByLabel("任務名稱");
   const save = page.getByRole("button", { name: "儲存變更", exact: true });
   await name.fill("等待恢復");
@@ -823,7 +827,7 @@ test("a delayed delete cannot navigate away from another draft", async ({page}) 
 });
 
 test("toggle confirmation stays blocked during a failed poll", async ({page}) => {
-  await openManualEditor(page);
+  await openManualEditor(page, true);
   await page.getByRole("button", {name: "取消", exact: true}).click();
   await page.getByRole("button", {name: "啟用", exact: true}).click();
   const confirm = page.getByRole("button", {name: "確認啟用"});

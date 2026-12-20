@@ -3,12 +3,13 @@
 from collections import Counter
 from datetime import UTC, timedelta
 
-from sqlalchemy import LargeBinary, select
+from sqlalchemy import select
 
 from . import dto
-from .contracts import DetailDiagnostic, TaskSpec
+from .contracts import DetailDiagnostic
 from .database import utc
 from .schema import price_observations, runs
+from .store import ACTIVE, _INVALID_CONFIG, _RUN_FIELDS, _decode_run
 
 MAX_RUNS = 5000
 MAX_ROWS = 50000
@@ -90,17 +91,22 @@ def _source(source, counts):
 
 def _runs(conn, task_id, start, end, retry_timeouts):
     r = runs.c
-    query = select(r.id, r.status, r.error, r.snapshot.cast(LargeBinary)).where(
+    # Use the same byte-safe projection and validation as the run list.
+    # SQLite may otherwise fail decoding TEXT before we can isolate the row.
+    query = select(*_RUN_FIELDS).where(
         r.task_id == task_id, r.created_at >= utc(start), r.created_at < utc(end)
     ).limit(MAX_RUNS + 1)
     specs = {}
     counts = Counter()
-    for i, (key, status, error, raw) in enumerate(conn.execute(query)):
+    for i, fields in enumerate(conn.execute(query)):
         if i >= MAX_RUNS:
             raise ValueError("too many runs")
         try:
-            spec = TaskSpec.model_validate_json(raw)
-        except (ValueError, TypeError, OverflowError, RecursionError):
+            key, spec, _ = _decode_run(*fields)
+            _, _, _, _, _, raw_status, _, _, raw_error = fields
+            status = raw_status.decode()
+            error = raw_error.decode() if raw_error else None
+        except _INVALID_CONFIG:
             counts["unknown"] += 1
             continue
         if spec.mode != "detail" or (
@@ -109,7 +115,7 @@ def _runs(conn, task_id, start, end, retry_timeouts):
             continue
         specs[key] = spec
         counts["total"] += 1
-        if status in ("queued", "running"):
+        if status in ACTIVE:
             counts["active"] += 1
         elif status == "cancelled":
             counts["cancelled"] += 1
