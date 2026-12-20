@@ -27,9 +27,11 @@
 
 ### 維護映像內的 OpenSSL
 
-Python 建置與執行階段使用相同的 Trixie 多架構 digest。編譯階段另從 Debian 取得工具鏈，從 OpenSSL 官方發行頁下載原始碼並核對 SHA256。更新 Debian 基底不會同步更新 `/opt/openssl`。
+Python 建置與執行階段使用相同的 Trixie 多架構 digest。Dockerfile 固定 [OpenSSL 4.1.1](https://github.com/openssl/openssl/releases/tag/openssl-4.1.1) 與 [CPython 3.15.3](https://www.python.org/ftp/python/3.15.3/) 原始碼的 SHA256。因 OpenSSL 4 變更 ABI，建置時使用與基底直譯器完全相同版本的 CPython 原始碼重編 `_ssl`、`_hashlib`。更新 Debian 基底不會同步更新 `/opt/openssl`。
 
-發行維護者須追蹤 OpenSSL 安全公告與版本支援期限。升級時同步更新 Dockerfile、[版本檢查](../scripts/check_versions.py)與測試中的版本及校驗值，並更新[離線核對說明](deploy.md#離線核對容器的-openssl)。在兩種原生架構重建並核對實際載入路徑、憑證驗證與信任根，再執行 Compose smoke 和掃描。自動更新驗證由 [#78](https://github.com/samson1357924/eztravel_scraper/issues/78) 追蹤。
+[OpenSSL 3.6 已於 2026-11-01 結束公開安全支援](https://mirror.openssl-library.org/post/2026-11-01-eol34-36/)，3.6.5 僅供歷史對照。[4.1 系列公開支援至 2027-11-23](https://openssl-library.org/policies/releasestrat/)。發行維護者須追蹤安全公告與支援期限，在到期前完成升級，不得發布已停止支援的自建版本。自動更新與 EOL 檢查由 [#78](https://github.com/samson1357924/eztravel_scraper/issues/78) 追蹤。
+
+升級 OpenSSL 或 Python 時同步更新 Dockerfile、[版本檢查](../scripts/check_versions.py)、測試與[離線核對說明](deploy.md#離線核對容器的-openssl)。在兩種原生架構重建並核對載入路徑、憑證驗證與信任根，再執行 Compose smoke 和掃描。
 
 ## 核對 main 與標籤
 

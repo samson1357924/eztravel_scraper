@@ -17,8 +17,10 @@ else:  # CI runs python scripts/check_versions.py before installing dependencies
 ROOT = Path(__file__).resolve().parents[1]
 CLI = [f"3.{minor}" for minor in range(10, 16)]
 MONITOR = ["3.12", "3.15"]
-OPENSSL = "3.6.5"
-OPENSSL_SHA256 = "a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98"
+CPYTHON = "3.15.3"
+CPYTHON_SHA256 = "56662f9aa410e0477977b21dcda5f81884e5e0083c915e7259d2f4ccde4fb1a8"
+OPENSSL = "4.1.1"
+OPENSSL_SHA256 = "cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62"
 
 
 def require(condition, message):
@@ -206,22 +208,46 @@ def check(root=ROOT):
     copies = re.findall(r"^\s*COPY\b([^\n]*)", instructions, re.I | re.M)
     require(
         [copy.strip() for copy in copies if re.search(r"--from\b", copy, re.I)] == [
-            "--from=openssl /build/libssl.so.3 /build/libcrypto.so.3 /opt/openssl/lib/",
+            "--from=openssl /build/libssl.so.4 /build/libcrypto.so.4 /opt/openssl/lib/",
             "--from=openssl /build/LICENSE.txt /opt/openssl/",
+            f"--from=openssl /extensions/ /usr/local/lib/python{python}/lib-dynload/",
             "--from=ui /frontend/dist/ frontend/dist/",
         ],
         "COPY --from must use the declared OpenSSL and UI artifacts",
     )
-    archive = f"https://github.com/openssl/openssl/releases/download/openssl-{OPENSSL}/openssl-{OPENSSL}.tar.gz"
+    openssl = f"https://github.com/openssl/openssl/releases/download/openssl-{OPENSSL}/openssl-{OPENSSL}.tar.gz"
+    cpython = f"https://www.python.org/ftp/python/{CPYTHON}/Python-{CPYTHON}.tar.xz"
     require(
         re.findall(r"^\s*ADD\s+(.+)$", instructions, re.I | re.M)
-        == [f"--checksum=sha256:{OPENSSL_SHA256} {archive} openssl.tar.gz"],
-        "OpenSSL source must match the pinned upstream release and checksum",
+        == [
+            f"--checksum=sha256:{OPENSSL_SHA256} {openssl} openssl.tar.gz",
+            f"--checksum=sha256:{CPYTHON_SHA256} {cpython} /tmp/python.tar.xz",
+        ],
+        "OpenSSL and CPython sources must match pinned upstream releases and checksums",
+    )
+    # A major ABI change requires rebuilding both extensions against the new libraries.
+    runs = re.findall(r"^\s*RUN\s+(.+)$", instructions, re.I | re.M)
+    require(
+        CPYTHON.startswith(python + ".")
+        and any(
+            run.startswith(f'set -eu; test "$PYTHON_VERSION" = {CPYTHON}; ')
+            and 'suffix="$(python3-config --extension-suffix)";' in run
+            and "for pair in _ssl:_ssl _hashlib:_hashopenssl; do gcc -shared" in run
+            and "-I/build/include" in run
+            and '"/tmp/Python-$PYTHON_VERSION/Modules/${pair#*:}.c"' in run
+            and "-L/build -Wl,-rpath,/opt/openssl/lib -lssl -lcrypto" in run
+            for run in runs
+        )
+        and not any(re.search(r"lib(?:ssl|crypto)\.so\.3\b", run) for run in runs),
+        "Rebuild _ssl and _hashlib for the pinned CPython and OpenSSL ABI",
     )
     runtime = docker.partition("USER 10001:10001\nRUN python - <<'PY'\n")[2].partition("\nPY\n")[0]
     require(
-        f"if ssl.OPENSSL_VERSION.split()[1] != '{OPENSSL}':" in runtime.splitlines(),
-        "Docker build must verify the pinned OpenSSL version as the runtime user",
+        f"if ssl.OPENSSL_VERSION.split()[1] != '{OPENSSL}':" in runtime.splitlines()
+        and "if _ssl._OPENSSL_API_VERSION != ssl.OPENSSL_VERSION_INFO:" in runtime.splitlines()
+        and 'if loaded != {"/opt/openssl/lib/libssl.so.4", "/opt/openssl/lib/libcrypto.so.4"}:'
+        in runtime.splitlines(),
+        "Docker build must verify the pinned OpenSSL ABI and paths as the runtime user",
     )
     check_context((root / ".dockerignore").read_text())
     require(

@@ -20,22 +20,30 @@ else:
 
 
 RUNTIME_CHECK = f"""
+import _hashlib
 import ctypes.util
 from importlib.util import find_spec
 import os
 from pathlib import Path
 import shutil
 import sqlite3
+
+
+def loaded_tls():
+    return sorted(path for path in ctypes.util.dllist()
+                  if os.path.basename(path).startswith(("libssl.so", "libcrypto.so")))
+
+
+# Test _hashlib before ssl can supply a preloaded libcrypto.
+assert loaded_tls() == ["/opt/openssl/lib/libcrypto.so.4"], loaded_tls()
+import _ssl
 import ssl
 import requests
 
 assert os.geteuid() != 0
 assert ssl.OPENSSL_VERSION.split()[1] == {OPENSSL!r}, ssl.OPENSSL_VERSION
-loaded = ctypes.util.dllist()
-for library in ("libssl.so.3", "libcrypto.so.3"):
-    assert "/opt/openssl/lib/" + library in loaded, library
-with requests.Session() as session:
-    assert session.verify is True
+assert _ssl._OPENSSL_API_VERSION == ssl.OPENSSL_VERSION_INFO
+assert loaded_tls() == ["/opt/openssl/lib/libcrypto.so.4", "/opt/openssl/lib/libssl.so.4"], loaded_tls()
 for bundle in (None, requests.utils.DEFAULT_CA_BUNDLE_PATH):
     context = ssl.create_default_context(cafile=bundle)
     assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
@@ -51,6 +59,52 @@ for path in (data, data / "monitor.sqlite3", data / "web-auth.sqlite3"):
 with sqlite3.connect(data / "monitor.sqlite3") as db:
     assert db.execute("SELECT version_num FROM alembic_version").fetchone()
 """
+
+TLS_CHECK = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import ssl
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Thread
+
+import requests
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(204)
+        self.end_headers()
+
+
+with TemporaryDirectory(dir="/tmp") as tmp, HTTPServer(("127.0.0.1", 0), Handler) as server:
+    cert, key = tmp + "/cert.pem", tmp + "/key.pem"
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+        "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+        "-keyout", key, "-out", cert,
+    ], check=True, timeout=15, stderr=subprocess.PIPE)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with requests.Session() as session:
+            session.trust_env = False
+            assert session.verify is True
+            for host, trust in (("localhost", True), ("127.0.0.1", cert), ("localhost", cert)):
+                valid = host == "localhost" and trust == cert
+                url = f"https://{host}:{server.server_port}/"
+                try:
+                    response = session.get(url, verify=trust, timeout=5, allow_redirects=False)
+                except requests.exceptions.SSLError as exc:
+                    if valid or "CERTIFICATE_VERIFY_FAILED" not in str(exc):
+                        raise
+                else:
+                    assert valid and response.status_code == 204, host
+    finally:
+        server.shutdown()
+"""
+
 
 
 def check_http(ports, password, compose):
@@ -323,6 +377,7 @@ def start(compose):
     )
     for service in ("web", "worker"):
         compose("exec", "-T", service, "python", "-c", RUNTIME_CHECK)
+    compose("exec", "-T", "worker", "python", "-c", TLS_CHECK, timeout=45)
     other = compose(
         "exec",
         "-T",

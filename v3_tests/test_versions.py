@@ -5,7 +5,7 @@ from shutil import copyfile
 
 import pytest
 
-from scripts.check_versions import ROOT, check
+from scripts.check_versions import CPYTHON_SHA256, OPENSSL_SHA256, ROOT, check
 
 FILES = (
     ".dockerignore",
@@ -38,9 +38,23 @@ def test_current_build_contract():
         ("Dockerfile", "AS openssl", "AS other"),
         ("Dockerfile", "COPY --from=openssl", "COPY --from=ui"),
         ("Dockerfile", "github.com/openssl", "example.org/openssl"),
-        ("Dockerfile", "--checksum=sha256:a", "--checksum=sha256:b"),
-        ("Dockerfile", "openssl-3.6.5.tar.gz", "openssl-3.6.6.tar.gz"),
-        ("Dockerfile", "!= '3.6.5'", "!= '3.6.6'"),
+        ("Dockerfile", OPENSSL_SHA256, "0" * 64),
+        ("Dockerfile", CPYTHON_SHA256, "0" * 64),
+        ("Dockerfile", "openssl-4.1.1.tar.gz", "openssl-4.1.2.tar.gz"),
+        ("Dockerfile", "!= '4.1.1'", "!= '3.6.5'"),
+        ("Dockerfile", "www.python.org", "example.org"),
+        ("Dockerfile", "Python-3.15.3.tar.xz", "Python-3.15.4.tar.xz"),
+        ("Dockerfile", 'test "$PYTHON_VERSION" = 3.15.3', "true"),
+        ("Dockerfile", "_hashlib:_hashopenssl", "_hashlib:_ssl"),
+        ("Dockerfile", "--extension-suffix", "--includes"),
+        ("Dockerfile", "-I/build/include", "-I/usr/include"),
+        ("Dockerfile", "/tmp/Python-$PYTHON_VERSION/Modules/", "/tmp/other/"),
+        ("Dockerfile", "-L/build", "-L/usr/lib"),
+        ("Dockerfile", "/extensions/ /usr/local", "/extensions/ /tmp"),
+        ("Dockerfile", "/build/libssl.so.4", "/build/libssl.so.3"),
+        ("Dockerfile", "USER 10001", "RUN ln -s libssl.so.4 libssl.so.3\nUSER 10001"),
+        ("Dockerfile", "_ssl._OPENSSL_API_VERSION", "ssl.OPENSSL_VERSION_INFO"),
+        ("Dockerfile", "/opt/openssl/lib/libcrypto.so.4", "/usr/lib/libcrypto.so.4"),
         ("Dockerfile", "USER 10001:10001", "USER root"),
         ("Dockerfile", "(3, 15)", "(3, 12)"),
         ("Dockerfile", "node -p", "node -v"),
