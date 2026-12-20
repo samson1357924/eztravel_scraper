@@ -129,8 +129,11 @@ jobs:
                 .Config.Labels["org.opencontainers.image.revision"] == $sha and
                 .Config.Labels["org.opencontainers.image.source"] == $source'
           done
-      - name: Recheck OpenSSL support before publishing
-        run: python3 scripts/image_policy.py
+      - name: Recheck OpenSSL support and advisories before publishing
+        run: |
+          set -euo pipefail
+          python3 scripts/image_policy.py
+          python3 scripts/scan_openssl.py --advisories
       - name: Recheck tag and main CI, then publish by digest
         env:
           GH_TOKEN: ${{ github.token }}

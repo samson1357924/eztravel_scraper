@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -20,9 +21,7 @@ def inventory(bom, version):
     ref = f"pkg:generic/openssl@{version}"
     root = bom["metadata"]["component"]["bom-ref"]
     [image] = [d for d in bom["dependencies"] if d["ref"] == root]
-    if any(c["bom-ref"] == ref for c in bom["components"]):
-        raise ValueError("Duplicate OpenSSL reference")
-    bom["components"].append({
+    component = {
         "type": "library", "name": "openssl", "version": version, "purl": ref,
         "bom-ref": ref,
         "properties": [{"name": "eztravel:install-path", "value": "/opt/openssl/lib"}],
@@ -31,7 +30,14 @@ def inventory(bom, version):
             "url": f"https://github.com/openssl/openssl/releases/download/openssl-{version}/openssl-{version}.tar.gz",
             "hashes": [{"alg": "SHA-256", "content": OPENSSL_SHA256}],
         }],
-    })
+    }
+    existing = [c for c in bom["components"] if c["bom-ref"] == ref]
+    links = image["dependsOn"].count(ref)
+    if existing == [component] and links == 1:
+        return  # Retry after an advisory failure with the same SBOM.
+    if existing or links:
+        raise ValueError("Conflicting OpenSSL reference")
+    bom["components"].append(component)
     image["dependsOn"].append(ref)
 
 
@@ -39,7 +45,7 @@ def advisories(page, version):
     """Accept only the upstream series page's explicit half-open ranges."""
     series, patch = version.rsplit(".", 1)
     prefix = re.escape(series)
-    sections = re.split(r'<h2 id="(CVE-\d{4}-\d+)">', page)
+    sections = re.split(r'<h2 id="(CVE-[0-9]{4}-[0-9]+)">', page)
     total = len(sections) // 2
     if (
         not total or page.count(">Affected</span>") != total
@@ -68,6 +74,7 @@ def advisories(page, version):
 
 
 def scan(reports, version):
+    (reports / "openssl-scan.json").unlink(missing_ok=True)
     path = reports / "sbom.cdx.json"
     bom = json.loads(path.read_text())
     inventory(bom, version)
@@ -80,7 +87,10 @@ def check_advisories(version, reports=None):
     with urlopen(url, timeout=30) as response:
         if response.url != url or response.status != 200:
             raise ValueError("Unexpected OpenSSL advisory response")
-        raw = response.read(8 * 1024 * 1024)
+        limit = 8 * 1024 * 1024
+        raw = response.read(limit + 1)
+        if len(raw) > limit:
+            raise ValueError("Oversized OpenSSL advisory response")
     results = advisories(raw.decode(), version)
     report = {
         "version": version, "source": url, "source_sha256": hashlib.sha256(raw).hexdigest(),
@@ -88,7 +98,10 @@ def check_advisories(version, reports=None):
     }
     if reports is not None:
         (reports / "openssl-scan.json").write_text(json.dumps(report, indent=2) + "\n")
-    affected = [name for name, facts in results.items() if facts["affected"]]
+    affected = sorted(name for name, facts in results.items() if facts["affected"])
+    if reports is None and (output := os.getenv("GITHUB_OUTPUT")):
+        with open(output, "a", encoding="utf-8") as stream:
+            print("affected=" + ",".join(affected), file=stream)
     print(f"OpenSSL {version}: checked {len(results)} upstream advisories")
     if affected:
         raise SystemExit(f"OpenSSL update required: {', '.join(affected)}")

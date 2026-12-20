@@ -1,7 +1,10 @@
 from datetime import date, timedelta
+import json
+import sys
 
 import pytest
 
+from scripts import image_policy
 from scripts.check_versions import CPYTHON, OPENSSL
 from scripts.image_policy import check_index, check_runtime, check_upstream, support
 
@@ -44,3 +47,20 @@ def test_base_platforms():
     index["manifests"][1]["platform"]["os"] = "windows"
     with pytest.raises(ValueError):
         check_index(index)
+
+
+def test_runtime_probe_uses_isolated_python(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["image_policy.py", "--arch", "amd64", "--image", "local:test"])
+    monkeypatch.setattr(image_policy, "support", lambda version, today: 100)
+
+    def run(args, timeout):
+        assert args[:-1] == [
+            "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--entrypoint", "python", "local:test", "-I", "-c",
+        ]
+        assert timeout == 45
+        return json.dumps(dict(machine="x86_64", python=CPYTHON, openssl=OPENSSL))
+
+    monkeypatch.setattr(image_policy.subprocess, "check_output", run)
+    image_policy.main()

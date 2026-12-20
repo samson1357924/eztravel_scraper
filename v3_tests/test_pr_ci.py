@@ -12,6 +12,8 @@ from scripts.check_pr_ci import REQUIRED, check
     [
         "success",
         "missing",
+        "image-check (amd64)",
+        "image-check (arm64)",
         "skipped",
         "failed",
         "push",
@@ -55,6 +57,8 @@ def test_pr_verification(case):
     runs = [run]
     if case == "missing":
         jobs.pop()
+    if case.startswith("image-check"):
+        jobs = [job for job in jobs if job["name"] != case]
     if case in ("skipped", "failed"):
         jobs[0]["conclusion"] = case
     if case == "push":

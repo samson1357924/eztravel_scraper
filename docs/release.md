@@ -97,8 +97,8 @@ python -m scripts.check_release "${sha:?}" --tag "${tag:?}"
 
 1. 在原始儲存庫的 Actions 選擇 Container → Run workflow，分支選 `main`。輸入已推送且指向本次 main 提交的 `tag`，格式限 `vX.Y.Z` 或 `vX.Y.Z-rc.N`，各數字不得有多餘前導零。流程核對 checkout SHA、標籤指向和該提交完整的 main CI。若 main 已前進，請重新選定版本，勿移動已發布的標籤。
 2. 先保留預設 `publish=false`。兩台原生 Linux runner 分別建置 amd64、arm64，核對平台並以同一份成品跑 Compose smoke。建置只要求 `contents: read`、`actions: read`。查看每個架構的 `reports-架構-attempt` 和保留三天的 `image-架構-attempt`。映像 tar 僅供測試，沒有 GHCR 發布摘要。
-3. [掃描腳本](../scripts/scan_image.sh) 核對 Trivy 下載檔雜湊，從本機映像產生 CycloneDX 清單 `sbom.cdx.json` 和 `scan.json`。發現已有修正的 HIGH 或 CRITICAL 漏洞時停止發布。這項檢查依賴當時可用的漏洞資料庫，未涵蓋尚無修正、較低嚴重度、機密或設定問題。掃描工具、資料庫下載或報告失敗也須排查，請勿略過。
-4. 確認有權發布後才另開一次 `publish=true`，核對 main 和標籤仍符合。這次會重新建置、測試和掃描。發布工作僅使用同一 run、同一 attempt 的兩份成品，核對平台及來源與 revision 標籤，再次驗證 Git 標籤與 CI。重試時選 **Re-run all jobs**，不可只重跑失敗工作或發布工作。
+3. [掃描腳本](../scripts/scan_image.sh) 核對 Trivy 下載檔雜湊，從本機映像產生 CycloneDX 清單 `sbom.cdx.json` 和 `scan.json`。Trivy 與自建 OpenSSL 的公告檢查分別執行，任一失敗時仍保留已產生的報告。Trivy 發現已有修正的 HIGH 或 CRITICAL 漏洞時停止發布。這項檢查依賴當時可用的漏洞資料庫，未涵蓋尚無修正、較低嚴重度、機密或設定問題。掃描工具、資料庫下載或報告失敗也須排查，請勿略過。
+4. 確認有權發布後才另開一次 `publish=true`，核對 main 和標籤仍符合。這次會重新建置、測試和掃描。發布工作僅使用同一 run、同一 attempt 的兩份成品，核對平台及來源與 revision 標籤。登入 GHCR 前，再次檢查兩個成品共同驗收的 OpenSSL 版本是否已到期、是否受最新上游公告影響，並重核 Git 標籤與 CI。無法核對公告或命中受影響版本時停止發布。重試時選 **Re-run all jobs**，不可只重跑失敗工作或發布工作。
 5. 僅發布工作取得 `packages: write`，以該儲存庫的 `GITHUB_TOKEN` 登入 GHCR。先確認組織政策允許發布，既有套件已授權此儲存庫寫入。另確認套件可見性及實際讀取權，公開原始碼不代表映像可匿名下載。公開前先檢查索引、各架構和套件內容。
 
 發布先推送各架構的 `run-執行編號-嘗試次數-架構` 標籤。流程依每次推送回傳的摘要取得 manifest，核對其內容摘要及映像設定摘要與測試成品相符後，再合併為版本索引，僅在 `sha-完整提交SHA` 不存在時建立該別名。流程不更新 `latest`，遇到既有版本或無法確認版本是否存在時停止。請限制其他寫入者，避免並行推送同名標籤。發布並非原子操作，失敗可能已留下單平台標籤、版本或別名。先核對遠端實況和日誌，勿直接覆寫、刪除或宣告成功。若版本已存在但不符預期，保留調查紀錄並另選新版本。

@@ -185,6 +185,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
+      - name: Reject stale OpenSSL update proposals
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'codex/openssl-')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/openssl_update.py check-base "$BASE_SHA"
       - name: Check tracked files before building
         run: python3 scripts/check_tracked_files.py
       - name: Verify version pins, base platforms and signed OpenSSL source

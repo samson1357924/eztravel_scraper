@@ -97,7 +97,8 @@ def main():
         )
         data = json.loads(subprocess.check_output([
             "docker", "run", "--rm", "--pull=never", "--network=none", "--read-only",
-            args.image, "python", "-c", code,
+            "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+            "--entrypoint", "python", args.image, "-I", "-c", code,
         ], timeout=45))
         check_runtime(data, args.arch, today)
         print(json.dumps(data, sort_keys=True))
