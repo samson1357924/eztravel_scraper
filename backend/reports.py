@@ -14,7 +14,7 @@ from .channels import AlertExpired, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .history import RUN_SEQUENCE
 from .observation_window import deadline
-from .schema import runs
+from .schema import monitor_tasks, runs
 
 
 def _route(spec):
@@ -124,6 +124,16 @@ def _end_slot(state, task_id, spec, end):
     return _slot(state, f"end:{task_id}:{end.astimezone(UTC).isoformat()}", spec)
 
 
+def _window_applies(store, key, end):
+    # A change between runs need not appear in any run snapshot. Never
+    # replay an elapsed window for a scope selected at or after its end.
+    with store.engine.connect() as conn:
+        changed = conn.scalar(
+            select(monitor_tasks.c.scope_changed_at).where(monitor_tasks.c.id == key)
+        )
+    return changed is None or datetime.fromisoformat(changed) < end
+
+
 def _task_reports(store, active, key, now, state):
     task, spec = active[key]
     local = now.astimezone(ZoneInfo(spec.timezone))
@@ -153,10 +163,7 @@ def _task_reports(store, active, key, now, state):
         return
     if end:
         summary_key = _end_slot(state, key, spec, end)
-        # A change between runs need not appear in any run snapshot. Never
-        # replay an elapsed window for a scope selected at or after its end.
-        changed = task["scope_changed_at"]
-        if state.get(summary_key) != "closed" and (changed is None or datetime.fromisoformat(changed) < end):
+        if state.get(summary_key) != "closed" and _window_applies(store, key, end):
             yield summary_key, _summary(spec, rows, end), [task]
     if not daily:
         return
