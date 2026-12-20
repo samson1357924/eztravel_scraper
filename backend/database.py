@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -17,6 +18,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import LargeBinary, Connection, create_engine, event, select
 from sqlalchemy.pool import NullPool
 
+from .contracts import TaskSpec
 from .schema import metadata, monitor_tasks as tasks
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
@@ -115,7 +117,22 @@ class Database:
             yield conn
 
 
+def _paired_outbound(raw):
+    # SQLite json_extract reads the first duplicate key. Match _decode_config
+    # (last key wins), and only validate tasks that could reference a leg.
+    if not isinstance(raw, bytes):
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        if isinstance(data, dict) and data.get("pair_with") is not None:
+            return TaskSpec.model_validate(data).pair_with
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        pass
+    return None
+
+
 def _foreign_keys(connection, _record):
+    connection.create_function("paired_outbound", 1, _paired_outbound)
     connection.create_function("normalized_due", 1, normalized_due, deterministic=True)
     connection.execute("PRAGMA foreign_keys=ON")
     connection.execute("PRAGMA synchronous=FULL")

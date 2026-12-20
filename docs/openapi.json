@@ -1888,6 +1888,22 @@
             "title": "Deleted",
             "type": "boolean"
           },
+          "flight_filter_lock": {
+            "anyOf": [
+              {
+                "enum": [
+                  "active",
+                  "history",
+                  "paired"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Flight Filter Lock"
+          },
           "id": {
             "title": "Id",
             "type": "string"
@@ -1921,6 +1937,7 @@
           "id",
           "version",
           "spec",
+          "flight_filter_lock",
           "next_run_at",
           "created_at",
           "updated_at",
@@ -1939,6 +1956,22 @@
           "deleted": {
             "title": "Deleted",
             "type": "boolean"
+          },
+          "flight_filter_lock": {
+            "anyOf": [
+              {
+                "enum": [
+                  "active",
+                  "history",
+                  "paired"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Flight Filter Lock"
           },
           "id": {
             "title": "Id",
@@ -1995,6 +2028,7 @@
           "id",
           "version",
           "spec",
+          "flight_filter_lock",
           "next_run_at",
           "created_at",
           "updated_at",
