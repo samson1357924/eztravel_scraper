@@ -609,6 +609,12 @@
               }
             ],
             "title": "Reason"
+          },
+          "retry_count": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "title": "Retry Count",
+            "type": "integer"
           }
         },
         "required": [
@@ -2299,6 +2305,11 @@
             ],
             "title": "Relative Drop Pct"
           },
+          "retry_timeouts": {
+            "default": false,
+            "title": "Retry Timeouts",
+            "type": "boolean"
+          },
           "rolling_days": {
             "anyOf": [
               {
@@ -2367,6 +2378,7 @@
           "observe_until",
           "pair_with",
           "direct_only",
+          "retry_timeouts",
           "enrich_conditions",
           "enabled",
           "mode",
@@ -2558,6 +2570,11 @@
               }
             ],
             "title": "Relative Drop Pct"
+          },
+          "retry_timeouts": {
+            "default": false,
+            "title": "Retry Timeouts",
+            "type": "boolean"
           },
           "rolling_days": {
             "anyOf": [

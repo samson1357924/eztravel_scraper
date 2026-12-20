@@ -272,6 +272,7 @@ const editorTask: Task = {
     direct_only: false,
     best_fare: false,
     enrich_conditions: true,
+    retry_timeouts: true,
     observe: false,
     observe_until: null,
     pair_with: null,
@@ -430,6 +431,8 @@ it("copies a paired task into an editable draft without starting its schedule or
   expect(draft.sources).not.toBe(original.sources)
   expect(original).toEqual(before)
   const html = renderEditor({initialSpec:draft})
+  expect(html).toMatch(/<input [^>]*checked[^>]*\/>明細逾時重試/)
+  expect(html).toContain("每輪最多 8 筆請求")
   expect(html).toContain("建立任務")
   expect(html).not.toContain("刪除任務")
   expect(html).toContain('value="2099-04-03"')
@@ -448,6 +451,13 @@ it("reports typed failures and never infers a timeout from duration or echoes un
     <Diagnostic row={makePrice({status:"error", complete:false, price_minor:null, diagnostic})}/>
   )
   expect(display()).toContain("原因未記錄")
+  expect(display({cached:false})).not.toContain("重試")
+  const retried = display({cached:true, reason:"read_timeout", retry_count:1})
+  expect(retried).toContain("讀取逾時")
+  expect(retried).toContain("原查詢重試 1 次")
+  expect(retried).not.toContain("本輪重試")
+  const success = makePrice({diagnostic:{cached:false, retry_count:1}})
+  expect(renderToStaticMarkup(<Diagnostic row={success}/>)).toContain("本輪重試 1 次")
   for (const code of ["unknown", "secret", "constructor"]) {
     const html = display({cached:false, reason:code as "unknown", duration_ms:30000})
     expect(html).toContain("原因未記錄")

@@ -580,6 +580,8 @@ export interface components {
             http_status?: number | null;
             /** Reason */
             reason?: ("connect_timeout" | "read_timeout" | "network_error" | "http_error" | "invalid_response" | "unknown") | null;
+            /** Retry Count */
+            retry_count?: number;
         };
         /** Error */
         Error: {
@@ -1092,6 +1094,11 @@ export interface components {
             rearm_pct: number | null;
             /** Relative Drop Pct */
             relative_drop_pct: number | null;
+            /**
+             * Retry Timeouts
+             * @default false
+             */
+            retry_timeouts: boolean;
             /** Rolling Days */
             rolling_days: number | null;
             /**
@@ -1198,6 +1205,11 @@ export interface components {
             rearm_pct?: number | null;
             /** Relative Drop Pct */
             relative_drop_pct?: number | null;
+            /**
+             * Retry Timeouts
+             * @default false
+             */
+            retry_timeouts: boolean;
             /** Rolling Days */
             rolling_days?: number | null;
             /**

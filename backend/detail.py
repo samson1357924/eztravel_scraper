@@ -22,8 +22,13 @@ from .maintenance import legacy_price_minor
 CACHE_TTL = timedelta(minutes=15)
 TIMEOUT_CACHE_TTL = timedelta(seconds=60)
 MIN_DELAY_SECONDS = 1.0
+RETRY_DELAY_SECONDS = 2.0
 MAX_CONDITION_BYTES = 2_000_000
 _IN_FLIGHT = "detail_in_flight"
+
+
+class _SkipOptionalRequest(Exception):
+    """Leave capacity for the remaining list requests."""
 
 
 class StopQuery(Exception):
@@ -127,7 +132,11 @@ def _cache_policy(row):
         info = DetailDiagnostic.model_validate(facts | {"cache_expires_at": None})
     except ValueError:
         return CACHE_TTL, None
-    if (
+    return (TIMEOUT_CACHE_TTL if _list_timeout(row, info) else CACHE_TTL), info
+
+
+def _list_timeout(row, info):
+    return (
         row.get("status") == "error"
         and row.get("complete") is False
         and "price_minor" in row and row["price_minor"] is None
@@ -136,9 +145,7 @@ def _cache_policy(row):
         and (info.http_status is None or (
             info.reason == "read_timeout" and 200 <= info.http_status < 300
         ))
-    ):
-        return TIMEOUT_CACHE_TTL, info
-    return CACHE_TTL, info
+    )
 
 
 def _diagnostic(row, observed_at, *, cached):
@@ -223,6 +230,8 @@ class DetailProvider:
         self._live = allow_live is True
         self.deadline: float | None = None
         self.cancelled = None
+        self.now = None
+        self.remaining_pairs = 0
         self._fd = None
 
     def __enter__(self):
@@ -239,6 +248,7 @@ class DetailProvider:
             raise StopQuery("provider")
         self._stop = None
         self.extra_requests = 0
+        self._retried = False
         self._referer = None
         return self
 
@@ -261,6 +271,7 @@ class DetailProvider:
         ):
             raise StopQuery("config")
         self._attempted = 0
+        self._prior_attempts = 0
         try:
             self._referer = (
                 "https://flight.eztravel.com.tw/tickets-oneway-"
@@ -269,11 +280,12 @@ class DetailProvider:
             return self._fetch(spec, day, source, now.astimezone(timezone.utc), matching)
         except StopQuery as exc:
             self._stop = exc.reason
+            exc.requests = self._prior_attempts + self._attempted
             raise
         except (Exception, SystemExit):
             # Never return a raw HTTP, filesystem or legacy bootstrap error.
             self._stop = "provider"
-            raise StopQuery(self._stop, self._attempted) from None
+            raise StopQuery(self._stop, self._prior_attempts + self._attempted) from None
 
     def _remaining(self):
         if self.deadline is None:
@@ -284,12 +296,14 @@ class DetailProvider:
         if self.cancelled is not None and self.cancelled():
             raise StopQuery("cancelled")
 
-    def _request_timeout(self):
+    def _request_timeout(self, *, retry=False):
         # Requests applies the same limit separately to connect and read.
         self._check_cancelled()
         remaining = self._remaining()
         if not remaining:
             raise StopQuery("timeout", self._attempted)
+        if retry and remaining <= self._retry_seconds():
+            raise _SkipOptionalRequest()
         # Count attempts only at the POST boundary, independently of the ledger.
         self._attempted = 1
         return min(scraper.API_TIMEOUT, remaining / 2)
@@ -306,11 +320,13 @@ class DetailProvider:
         try:
             _check_cooldown(_read(self._state))
             cache = _read(self._cache)
-            with self._request(cache):
+            with self._request(cache, supplement=True):
                 result = self._post_conditions(endpoint, data)
             if not self._remaining():
                 raise StopQuery("timeout", self._attempted)
             return result
+        except _SkipOptionalRequest:
+            return None
         except StopQuery as exc:
             self._stop = exc.reason
             raise
@@ -374,8 +390,8 @@ class DetailProvider:
         return None
 
     @contextmanager
-    def _request(self, cache):
-        self._begin_request(cache)
+    def _request(self, cache, *, retry=False, supplement=False):
+        self._begin_request(cache, retry=retry, supplement=supplement)
         try:
             yield
         except scraper._RateLimitedError as exc:
@@ -396,7 +412,7 @@ class DetailProvider:
             state_util.atomic_write_json(self._cache, cache, require_dir_sync=True)
         _finish_request(self._state)
 
-    def _begin_request(self, cache):
+    def _begin_request(self, cache, *, retry=False, supplement=False):
         last_response = cache.get("last_response_at", 0)
         if type(last_response) not in (int, float) or not math.isfinite(last_response):
             raise StopQuery("rate_limited")
@@ -416,15 +432,49 @@ class DetailProvider:
             self._check_cancelled()
             if not self._remaining():
                 raise StopQuery("timeout")
-            request_ledger.record_attempt(
-                self._ledger, budget=request_ledger.DAILY_REQUEST_BUDGET
-            )
+            # The worker sets remaining_pairs only for retry-enabled tasks.
+            # Enforce the reduced cap under the ledger lock for every optional
+            # request, including prices and penalties after a successful retry.
+            optional = retry or (supplement and self.remaining_pairs > 0)
+            budget = request_ledger.DAILY_REQUEST_BUDGET
+            if optional:
+                budget = max(0, budget - self.remaining_pairs)
+            if retry and self._remaining() <= self._retry_seconds():
+                raise _SkipOptionalRequest()
+            request_ledger.record_attempt(self._ledger, budget=budget)
         except request_ledger.BudgetExhausted:
             _finish_request(self._state)
+            if optional:
+                raise _SkipOptionalRequest() from None
             raise StopQuery("budget") from None
         except Exception:
             _finish_request(self._state)
             raise
+
+    def _retry_timeout(self):
+        # Recheck the durable guard after any blocking ledger sync. The
+        # reservation belongs to us under the round lock, never remove it here.
+        state = _read(self._state)
+        if state.pop("request_blocked", None) != _IN_FLIGHT:
+            raise StopQuery("provider")
+        _check_cooldown(state)
+        return self._request_timeout(retry=True)
+
+    def _retry_seconds(self):
+        return 2 * scraper.API_TIMEOUT + self.remaining_pairs * MIN_DELAY_SECONDS
+
+    def _retry_fits(self, delay):
+        self._check_cancelled()
+        _check_cooldown(_read(self._state))
+        # Leave room for the other list calls and their minimum spacing.
+        # The normal reservation under lock is still authoritative.
+        return (
+            self._remaining() > delay + self._retry_seconds()
+            and request_ledger.planned_fits_budget(
+                self._ledger, 1 + self.remaining_pairs,
+                budget=request_ledger.DAILY_REQUEST_BUDGET,
+            )
+        )
 
     def _fetch(self, spec, day, source, now, matching):
         _check_cooldown(_read(self._state))
@@ -445,26 +495,65 @@ class DetailProvider:
             return _cache_hit(entries[key], source)
 
         cache = {"entries": entries, "last_response_at": cache.get("last_response_at", 0)}
-        with self._request(cache):
-            # Never refund a successful reservation, even if preparation times out.
+        retry_enabled = spec.retry_timeouts and not self._retried
+        started = time.monotonic() if retry_enabled and self.now is None else None
+
+        def attempt(observed_at, *, retry=False):
+            with self._request(cache, retry=retry):
+                # Never refund a successful reservation, even if preparation times out.
+                if not self._remaining():
+                    raise StopQuery("timeout")
+                result = scraper.query_detail(
+                    day,
+                    source,
+                    origin=spec.origin,
+                    destination=spec.destination,
+                    direct_only=spec.direct_only,
+                    **({"matching": matching} if matching is not None else {}),
+                    to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
+                    get_timeout=self._retry_timeout if retry else self._request_timeout,
+                    deadline=self.deadline,
+                )
+                if result.deadline_timed_out or not self._remaining():
+                    raise StopQuery("timeout")
+                row = _observation(result, observed_at)
+                if retry:
+                    row["diagnostic"]["retry_count"] = 1
+                pending = retry_enabled and not retry and _list_timeout(
+                    row, DetailDiagnostic.model_validate(row["diagnostic"])
+                )
+                if not pending:
+                    entries[key] = dict(row, observed_at=observed_at.isoformat())
             if not self._remaining():
                 raise StopQuery("timeout")
-            result = scraper.query_detail(
-                day,
-                source,
-                origin=spec.origin,
-                destination=spec.destination,
-                direct_only=spec.direct_only,
-                **({"matching": matching} if matching is not None else {}),
-                to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
-                get_timeout=self._request_timeout,
-                deadline=self.deadline,
-            )
-            if result.deadline_timed_out or not self._remaining():
-                row = None
-            else:
-                row = _observation(result, now)
-                entries[key] = dict(row, observed_at=now.isoformat())
-        if row is None or not self._remaining():
-            raise StopQuery("timeout", self._attempted)
+            return row, pending
+
+        row, pending = attempt(now)
+        if not pending:
+            return dict(row, requests=1)
+
+        # The first attempt persisted only the pacing timestamp. Never
+        # release the provider lock or re-enter through a cache lookup.
+        if self._retry_fits(RETRY_DELAY_SECONDS):
+            time.sleep(RETRY_DELAY_SECONDS)
+            if self._retry_fits(0):
+                self._retried = True
+                self._prior_attempts = self._attempted
+                self._attempted = 0
+                retry_at = (self.now().astimezone(timezone.utc) if self.now is not None
+                            else now + timedelta(seconds=time.monotonic() - started))
+                try:
+                    final, _ = attempt(retry_at, retry=True)
+                except _SkipOptionalRequest:
+                    pass
+                else:
+                    return dict(final, requests=2)
+
+        # No spare time or budget. The original timeout is now final.
+        if not self._remaining():
+            raise StopQuery("timeout")
+        entries[key] = dict(row, observed_at=now.isoformat())
+        state_util.atomic_write_json(self._cache, cache, require_dir_sync=True)
+        if not self._remaining():
+            raise StopQuery("timeout")
         return dict(row, requests=1)

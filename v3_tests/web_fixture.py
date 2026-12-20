@@ -95,8 +95,8 @@ def seed_diagnostics(root):
     now = datetime.now(UTC) - timedelta(minutes=21)
     day = now.date() + timedelta(days=30)
     key = store.create_task(TaskSpec(
-        name="來源診斷", origin="TPE", destination="KIX", enabled=False,
-        start_date=day, end_date=day,
+        name="來源診斷", retry_timeouts=True, origin="TPE", destination="KIX", enabled=False,
+        start_date=day, end_date=day, sources=("EzTravel", "Ct"),
     ), now)["id"]
 
     def begin(at):
@@ -107,32 +107,33 @@ def seed_diagnostics(root):
     store.finish(begin(now), "failed", now, error="rate_limited", completed=0, requests=1)
     now += timedelta(minutes=1)
     rid = begin(now)
-    store.record_price(rid, day, "Ct", now, "error", complete=False)
     store.record_price(rid, day, "EzTravel", now, "sold_out")
+    store.record_price(rid, day, "Ct", now, "error", complete=False)
     store.finish(rid, "partial", now, completed=2, requests=2)
 
     now += timedelta(minutes=16)
     rid = begin(now)
+    # EzTravel timed out first. Its only retry returned HTTP 502, reused on the next run.
+    http = dict(reason="http_error", retry_count=1, http_status=502, duration_ms=215,
+                cache_expires_at=(now + timedelta(minutes=15)).isoformat())
+    store.record_price(rid, day, "EzTravel", now, "error", complete=False,
+                       diagnostic=dict(http, cached=False))
     store.record_price(
         rid, day, "Ct", now, "error", complete=False,
         diagnostic=dict(cached=False, reason="read_timeout", duration_ms=30000,
                         cache_expires_at=(now + timedelta(seconds=60)).isoformat()),
     )
-    http = dict(reason="http_error", http_status=502, duration_ms=215,
-                cache_expires_at=(now + timedelta(minutes=15)).isoformat())
-    store.record_price(rid, day, "EzTravel", now, "error", complete=False,
-                       diagnostic=dict(http, cached=False))
-    store.finish(rid, "failed", now, completed=2, requests=2)
+    store.finish(rid, "failed", now, completed=2, requests=3)
 
     later = now + timedelta(minutes=1)
     rid = begin(later)
-    store.record_price(
-        rid, day, "Ct", later, "price", 512300,
-        diagnostic=dict(cached=False, http_status=200, duration_ms=820),
-    )
     store.record_price(rid, day, "EzTravel", now, "error", complete=False,
                        diagnostic=dict(http, cached=True))
-    store.finish(rid, "partial", later, completed=2, requests=1)
+    store.record_price(
+        rid, day, "Ct", later, "price", 512300,
+        diagnostic=dict(cached=False, http_status=200, duration_ms=820, retry_count=1),
+    )
+    store.finish(rid, "partial", later, completed=2, requests=2)
     return key
 
 

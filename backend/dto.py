@@ -99,6 +99,7 @@ class TaskUpdate(BaseModel):
 class TaskSnapshot(TaskSpec):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
     # Responses always expose the effective setting, even for older snapshots.
+    retry_timeouts: bool = Field(default=False, strict=True)
     enrich_conditions: bool = Field(default=False, strict=True)
 
 

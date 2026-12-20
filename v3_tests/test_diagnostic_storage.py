@@ -47,7 +47,7 @@ def test_legacy_price_survives_downgrade_and_upgrade_without_inferred_reason(tmp
 
 def test_diagnostics_survive_restore_and_guard_downgrade(tmp_path):
     store, key, rid = start(tmp_path / "db")
-    facts = dict(FACTS, cached=True, http_status=502, reason="http_error")
+    facts = dict(FACTS, cached=True, retry_count=1, http_status=502, reason="http_error")
     for _ in range(2):
         store.record_price(rid, DAY, "Ct", NOW, "error", complete=False, diagnostic=facts)
     store.record_price(rid, DAY, "EzTravel", NOW, "price", 300, diagnostic=FACTS)
@@ -63,6 +63,7 @@ def test_diagnostics_survive_restore_and_guard_downgrade(tmp_path):
 
 
 @pytest.mark.parametrize("invalid", [
+    {"retry_count": -1}, {"retry_count": 2}, {"retry_count": True}, {"retry_count": "1"},
     {"reason": "private"}, {"raw": "private"}, {"http_status": 99},
     {"http_status": 600}, {"cached": 1}, {"duration_ms": False},
     {"duration_ms": -1}, {"duration_ms": 2**31}, {"cache_expires_at": "private"},

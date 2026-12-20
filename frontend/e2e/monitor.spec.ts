@@ -842,6 +842,8 @@ test("direct-only task retains its filter in the editor and booking link", async
   await click("登入");
   await click("新增任務");
   const enrich = page.getByRole("checkbox", { name: "補查購票條件" });
+  const retry = page.getByRole("checkbox", { name: "明細逾時重試" });
+  await expect(retry).toHaveCount(0);
   await expect(enrich).toHaveCount(0);
   await expect(page.getByLabel("僅限直飛")).toHaveCount(0);
   await page.getByLabel("查詢模式").selectOption("detail");
@@ -849,10 +851,16 @@ test("direct-only task retains its filter in the editor and booking link", async
   await page.getByLabel("天數").fill("1");
   await expect(enrich).not.toBeChecked();
   await expect(page.getByText(/每輪最多 2 筆請求，每日約 48 筆/)).toBeVisible();
+  await expect(retry).not.toBeChecked();
   await enrich.check();
   await expect(page.getByText(/每輪每個出發日最多增加 6 筆請求/)).toBeVisible();
   await expect(page.getByText(/每輪最多 8 筆請求，每日約 192 筆/)).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await retry.check();
+  await page.getByLabel("天數").fill("2");
+  await expect(page.getByText(/每輪最多 17 筆請求，每日約 408 筆/)).toBeVisible();
+  await page.getByLabel("天數").fill("1");
+  await expect(page.getByText(/每輪最多 9 筆請求，每日約 216 筆/)).toBeVisible();
   await page.getByLabel("任務名稱").fill("亞庇直飛測試");
   await page.getByLabel("出發地").fill("TPE");
   await page.getByLabel("目的地").fill("BKI");
@@ -865,6 +873,8 @@ test("direct-only task retains its filter in the editor and booking link", async
   await expect(page.getByLabel("僅限直飛")).toBeEnabled();
   await expect(page.getByLabel("查詢模式")).toBeDisabled();
   await expect(enrich).toBeChecked();
+  await expect(retry).toBeChecked();
+  await retry.uncheck();
   await enrich.uncheck();
   await page.getByLabel("任務名稱").fill("亞庇直飛測試更新");
   await click("儲存變更");
@@ -872,6 +882,7 @@ test("direct-only task retains its filter in the editor and booking link", async
   await page.reload();
   await click("編輯任務");
   await expect(enrich).not.toBeChecked();
+  await expect(retry).not.toBeChecked();
 })
 
 test("preview and apply a one-way link with best fare alerts", async ({page, baseURL}) => {
@@ -1145,12 +1156,14 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
   const ez = rows.filter({hasText:"EzTravel"});
   const timeout = ct.filter({hasText:"讀取逾時"});
   await expect(timeout).toContainText("耗時 30000 ms");
-  await expect(timeout).not.toContainText(/HTTP|快取命中/);
+  await expect(timeout).not.toContainText(/HTTP|快取命中|重試/);
   await expect(ez.filter({hasText:"讀取逾時"})).toHaveCount(0);
   const http = ez.filter({hasText:"HTTP 502"});
   await expect(http).toHaveCount(2);
   const hit = http.filter({hasText:"快取命中"});
-  for (const fact of ["HTTP 錯誤", "耗時 215 ms", "原始時間", "快取到期", "不可比較"])
+  await expect(http.filter({hasNotText:"快取命中"})).toContainText("本輪重試 1 次");
+  await expect(hit).not.toContainText("本輪重試");
+  for (const fact of ["原查詢重試 1 次", "HTTP 錯誤", "耗時 215 ms", "原始時間", "快取到期", "不可比較"])
     await expect(hit).toContainText(fact);
   for (const [row, seconds] of [[timeout,60], [hit,900]] as const) {
     const observed = await row.locator("td:first-child time").getAttribute("datetime");
@@ -1171,6 +1184,7 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
   expect(await runId(valid)).toBe(hitRun);
   expect(await valid.locator("td:first-child time").getAttribute("datetime")).not.toBe(await hit.locator("td:first-child time").getAttribute("datetime"));
   await expect(valid).toContainText("5,123");
+  await expect(valid).toContainText("本輪重試 1 次");
   await expect(valid).not.toContainText(/不可比較|逾時/);
   await expect(ct.filter({hasText:"原因未記錄"})).toHaveCount(1);
   await expect(ez.filter({hasText:"售完"})).not.toContainText(/錯誤|原因未記錄/);
