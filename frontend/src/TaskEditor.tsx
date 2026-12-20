@@ -1,9 +1,9 @@
 import { type FormEvent, useState } from "react"
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query"
+import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { api, ApiError, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { parseFareLink } from "./fare-import"
-import { rules } from "./format"
+import { rules, stamp } from "./format"
 import { localMinute, observationEstimate, expired, schedulePreview } from "./schedule"
 import { Modal, Feedback } from "./ui"
 import { useHealth } from "./useHealth"
@@ -106,6 +106,8 @@ export function DetailEstimate({pairs, interval, health}: {
   </>
 }
 
+const scopeNames = { all:"全部", direct:"直飛", connecting:"轉機" }
+
 const filterReasons = {
   active: "正在排隊或執行，暫時無法調整直飛與跨來源最低價設定。",
   history: "已有執行紀錄或比價基準，請複製為新任務再調整直飛或跨來源最低價設定。",
@@ -133,6 +135,19 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const [retry, setRetry] = useState(spec?.retry_timeouts ?? false)
   const [enrich, setEnrich] = useState(spec?.enrich_conditions ?? false)
   const [directOnly, setDirectOnly] = useState(spec?.direct_only ?? false)
+  const [retain, setRetain] = useState(spec?.retain_connecting ?? false)
+  const [connecting, setConnecting] = useState(spec?.connecting_only ?? false)
+  const scope = connecting ? "connecting" : directOnly ? "direct" : "all"
+  const summary = useQuery({
+    queryKey:["fare-scopes", task?.id, task?.version],
+    enabled:task?.spec.mode === "detail" && lock === "history",
+    queryFn:() => api.fareScopes(task!.id, task!.version),
+    refetchInterval:false, refetchOnWindowFocus:false, refetchOnMount:"always",
+  })
+  const info = lock === "history" && !summary.error ? summary.data : undefined
+  const canSwitch = !lock || (info?.retained_history && !info.pending)
+  const scopeChanged = !!task && (directOnly !== task.spec.direct_only || connecting !== task.spec.connecting_only)
+  const canStop = !scopeChanged && !connecting && !!task?.spec.retain_connecting && !!info && !info.pending
   const [sources, setSources] = useState<TaskSpec["sources"]>(spec?.sources ?? ["Ct", "EzTravel"])
   const [rollingDraft, setRolling] = useState(!spec?.start_date)
   const [days, setDays] = useState(spec?.rolling_days ?? 7)
@@ -142,7 +157,9 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const rolling = !best && rollingDraft
   const end = best ? start : endDraft
   const frozenSeries = !!task?.spec.best_fare
-  const staleFilters = task && lock && (best !== task.spec.best_fare || directOnly !== task.spec.direct_only)
+  const staleFilters = task && lock && (best !== task.spec.best_fare ||
+    (scopeChanged && (!retain || !canSwitch)) ||
+    (retain !== task.spec.retain_connecting && !canSwitch && !canStop))
   const [timezone, setTimezone] = useState(spec?.timezone ?? "Asia/Taipei")
   const [enabled, setEnabled] = useState(spec?.enabled ?? true)
   const [interval, setIntervalMinutes] = useState(spec?.interval_minutes ?? 60)
@@ -153,12 +170,12 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     getNextPageParam:(last, pages) => last.length === 50 ? pages.length * 50 : undefined,
   })
   const outbound = options.data?.pages.flat().filter(({id,spec:o}) =>
-    id !== task?.id && o.best_fare && o.direct_only === directOnly && !o.pair_with &&
+    id !== task?.id && o.best_fare && o.direct_only === directOnly && o.connecting_only === connecting && !o.pair_with &&
     o.origin === to.trim().toUpperCase() && o.destination === from.trim().toUpperCase() &&
     o.timezone === timezone.trim() && o.start_date && o.start_date <= start
   ) ?? []
   const missingPair = best && !!pair && !outbound.some(o => o.id === pair)
-  const changedPairedFilter = missingPair && pair === task?.spec.pair_with && directOnly !== task.spec.direct_only
+  const changedPairedFilter = missingPair && pair === task?.spec.pair_with && scopeChanged
   const { current: health } = useHealth()
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
@@ -172,7 +189,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     mutationFn: (data: TaskSpec) => task
       ? api.updateTask(task.id, data, task.version, task.next_run_at)
       : api.createTask(data),
-    onError: async error => {
+    onError: async (error, submitted) => {
       if (task && error instanceof ApiError && error.status === 409) {
         try {
           const key = ["tasks", task.id]
@@ -183,11 +200,18 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           client.setQueryData(key, latest)
           if (latest.version !== task.version) {
             setMessage("任務設定已變更，請重新整理後再編輯。")
-          } else if (latest.flight_filter_lock &&
-            (directOnly !== task.spec.direct_only || best !== task.spec.best_fare)) {
-            setMessage(filterReasons[latest.flight_filter_lock])
           } else if (latest.next_run_at !== task.next_run_at) {
             setMessage("排程已變更，請確認更新後的預覽，再次儲存。")
+          } else if (latest.flight_filter_lock === "history" && (
+            submitted.retain_connecting !== task.spec.retain_connecting ||
+            submitted.connecting_only !== task.spec.connecting_only ||
+            (submitted.retain_connecting && submitted.direct_only !== task.spec.direct_only)
+          )) {
+            void summary.refetch()
+            setMessage("切換範圍時請保留原航線、日期、來源與時區，先解除不相容的配對並等候通知送完。")
+          } else if (latest.flight_filter_lock &&
+            (submitted.direct_only !== task.spec.direct_only || submitted.best_fare !== task.spec.best_fare)) {
+            setMessage(filterReasons[latest.flight_filter_lock])
           } else {
             setMessage("無法儲存，請確認任務設定與配對條件。")
           }
@@ -211,6 +235,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     setName(origin + " → " + destination + " " + day)
     setCalendar(false)
     setSources(["Ct","EzTravel"])
+    setConnecting(false)
+    setRetain(false)
     setDirectOnly(direct)
     setBest(true)
     setRolling(false)
@@ -222,9 +248,11 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
 
   function restoreFilters() {
     if (!task) return
+    setConnecting(task.spec.connecting_only)
+    setRetain(task.spec.retain_connecting)
     setDirectOnly(task.spec.direct_only)
     setBest(task.spec.best_fare)
-    if (task.spec.direct_only || task.spec.best_fare) setCalendar(false)
+    if (task.spec.direct_only || task.spec.best_fare || task.spec.retain_connecting) setCalendar(false)
     setMessage("")
     save.reset()
   }
@@ -259,6 +287,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       observe:best && observe, observe_until:expiry ?? null, pair_with:best && pair || null,
       name: field("name"), origin, destination, timezone: field("timezone"),
       mode: calendar ? "calendar" : "detail", sources: calendar ? ["EzTravel"] : sources,
+      retain_connecting: !calendar && retain,
+      connecting_only: !calendar && connecting,
       retry_timeouts: !calendar && retry,
       enrich_conditions: !calendar && enrich,
       start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
@@ -297,7 +327,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <label className="col-span-full">任務名稱<input name="name" required maxLength={200} value={name} onChange={e => setName(e.target.value)}/></label>
         <label>出發地<input name="origin" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={frozenSeries} value={from} onChange={e => setFrom(e.target.value)} placeholder="TPE"/></label>
         <label>目的地<input name="destination" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={frozenSeries} value={to} onChange={e => setTo(e.target.value)} placeholder="KIX"/></label>
-        <label>查詢模式<select disabled={best || directOnly || frozenSeries} value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
+        <label>查詢模式<select disabled={best || directOnly || retain || frozenSeries} value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
           <option value="detail">明細票價</option><option value="calendar">日曆參考價</option>
         </select></label>
         <fieldset><legend>票價來源</legend>
@@ -310,13 +340,37 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           {!calendar && <p className="muted">Ct 和 EzTravel 是查價來源代碼。抽樣中 Ct 報價有「由海外供應商提供」標示，仍須逐筆核對。未標示時供應商身分未知。</p>}
         </fieldset>
         {!calendar && <div className="col-span-full">
-          <label><input type="checkbox" checked={directOnly} disabled={!!lock}
+          <label><input type="checkbox" checked={directOnly} disabled={!!lock || retain}
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
-          {task && !staleFilters && <p className="muted">{lock ? filterReasons[lock] : "尚無歷史，可調整直飛與跨來源最低價設定。"}</p>}
-          {best && pair && !lock && (changedPairedFilter
-            ? <p role="alert">直飛條件與原配對不同，請改選相同條件的去程或選擇「不配對」。</p>
-            : <p className="muted">去回程的直飛條件須相同。如需變更，請一併改選去程或選擇「不配對」。</p>)}
-          {directOnly && <p className="muted">若任一航程無法確認是否直飛，該來源當天的報價都不採用。</p>}
+          <label><input type="checkbox" checked={retain}
+            disabled={(!canSwitch && !canStop) || connecting || (!!lock && scopeChanged)}
+            onChange={e => setRetain(e.target.checked)}/>同時保留轉機票價紀錄</label>
+          <p className="muted">開啟後每個來源改查不限直飛清單，分開保存全部、直飛與轉機票價。一般查詢次數不增加，回應與紀錄會變大。不限清單可能缺少直飛方案，證據不足時會標示不完整。</p>
+          {retain && <label>通知範圍<select value={scope} disabled={!canSwitch} onChange={e => {
+            setDirectOnly(e.target.value === "direct")
+            setConnecting(e.target.value === "connecting")
+          }}>
+            <option value="direct">直飛</option><option value="all">全部</option><option value="connecting">轉機</option>
+          </select></label>}
+          {retain && <p className="muted">{directOnly ? "只提醒直飛，轉機降價不通知。" : connecting ? "只提醒轉機。若要停止額外保存，請先改為直飛或全部並儲存。" : "全部航程都參與提醒，包含轉機及經停。"}</p>}
+          {task && lock === "history" && task.spec.mode === "detail" && <>
+            <Feedback pending={summary.isPending} error={summary.error}/>
+            {(info?.pending || summary.error) && <button type="button" disabled={summary.isFetching}
+              onClick={() => void summary.refetch()}>重新檢查範圍</button>}
+            {info?.pending && <p className="warning">仍有待評估或待送通知，暫時無法切換範圍。</p>}
+            {info && (info.retained_history || task.spec.retain_connecting) && <>
+              <p>歷史涵蓋（含快取，依瀏覽器時間）</p>
+              {info.scopes.map(row => <p key={row.scope}>{scopeNames[row.scope]} · {row.first_at ? stamp(row.first_at,true) + " 起" : "尚無紀錄"} · 完整 {row.complete}/{row.total} · 可比有價 {row.comparable} 筆</p>)}
+              <p className="muted">按所選範圍沿用各日期與來源的可比歷史，缺少基準時從下一次有效票價開始。跨來源最低價需同輪涵蓋全部來源。更改範圍請勿同時變更航線、日期、來源或時區。</p>
+              <p className="muted">關閉額外保存只停止新增其他範圍，保留既有紀錄。跨來源最低價設定仍須複製為新任務才能變更。</p>
+              {!info.retained_history && <p className="warning">尚未保存其他範圍。現在關閉後須複製任務才能重新開啟。</p>}
+            </>}
+          </>}
+          {task && !staleFilters && (lock !== "history" || (!info?.retained_history && !task.spec.retain_connecting)) && <p className="muted">{lock ? filterReasons[lock] : "尚無歷史，可調整直飛與跨來源最低價設定。"}</p>}
+          {best && pair && canSwitch && (changedPairedFilter
+            ? <p role="alert">直飛條件與原配對不同，請改選相同通知範圍的去程或選擇「不配對」。</p>
+            : <p className="muted">去回程的通知範圍須相同。如需變更，請一併改選去程或選擇「不配對」。</p>)}
+          {directOnly && !retain && <p className="muted">若任一航程無法確認是否直飛，該來源當天的報價都不採用。</p>}
         </div>}
         {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={retry} onChange={e => setRetry(e.target.checked)}/>明細逾時重試</label>
@@ -376,14 +430,14 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           <p className="col-span-full" role="alert">目前配對已失效，無法發送每日摘要。請改選去程或選擇「不配對」。仍可返回任務頁停用排程。</p>}
         {options.hasNextPage && <button type="button" disabled={options.isFetching} onClick={() => void options.fetchNextPage()}>載入更多去程</button>}
         <Feedback pending={options.isPending} error={options.error}/>
-        <p className="muted col-span-full">在回程選擇反向、同時區、相同直飛條件的去程。兩段均啟用且觀察期結束後，每日 20:00（任務時區）由 Telegram 彙整。</p>
+        <p className="muted col-span-full">在回程選擇反向、同時區、相同通知範圍的去程。兩段均啟用且觀察期結束後，每日 20:00（任務時區）由 Telegram 彙整。</p>
       </fieldset>}
       <details className="conditions" onInvalidCapture={event => { event.currentTarget.open = true }}>
         <summary>通知條件 <span className="muted">{best ? "首次與歷史新低" : spec && !spec.best_fare ? "目前 · " + rules(spec) : "選填"}</span></summary>
         <Rules spec={spec} best={best}/>
       </details>
       {staleFilters ? <>
-        <p role="alert">{filterReasons[lock]}還原後可保留其他修改。</p>
+        <p role="alert">{info?.pending ? "請等候待送通知完成。" : filterReasons[lock]}還原後可保留其他修改。</p>
         <button type="button" disabled={save.isPending} onClick={restoreFilters}>還原直飛與最低價設定</button>
       </>
         : blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}

@@ -270,6 +270,8 @@ const editorTask: Task = {
   flight_filter_lock: null,
   spec: {
     direct_only: false,
+    retain_connecting: false,
+    connecting_only: false,
     best_fare: false,
     enrich_conditions: true,
     retry_timeouts: true,
@@ -507,4 +509,17 @@ it("shows known expiry for cached prices and sold-out results without inventing 
     expect(html).not.toContain("原因未記錄")
     expect(renderToStaticMarkup(<Diagnostic row={{...row, diagnostic:{cached:true}}}/>)).not.toContain("快取到期")
   }
+})
+
+it("defaults to dedicated searches and keeps retained alert scope in a copy", () => {
+  const html = renderEditor({task:editorTask})
+  expect(html).toMatch(/<input type="checkbox"\/>同時保留轉機票價紀錄/)
+  expect(html).not.toContain("通知範圍<select")
+  const legacy = renderEditor({task:{...editorTask,flight_filter_lock:"history"}})
+  expect(legacy).toMatch(/<input [^>]*disabled[^>]*\/>同時保留轉機票價紀錄/)
+  const copy = copyTaskSpec({...editorTask.spec,retain_connecting:true,connecting_only:true})
+  const draft = renderEditor({initialSpec:copy})
+  expect(draft).toMatch(/<option value="connecting" selected="">轉機/)
+  expect(draft).toContain("不增加")
+  expect(draft).toContain("只提醒轉機")
 })

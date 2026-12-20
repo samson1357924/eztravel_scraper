@@ -11,7 +11,7 @@ from sqlalchemy import LargeBinary, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .alert_payload import parse_alert_payload, validate_delivery
-from .contracts import DetailDiagnostic, FlightInfo, TaskSpec, validate_offers
+from .contracts import DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .database import Conflict, Database, NotFound, _get, _page, normalized_due, utc
 from .history import history_query
 from .schema import (
@@ -82,6 +82,18 @@ EVENT_COLUMNS = (
     runs.c.task_version.cast(LargeBinary).label("task_version"),
     runs.c.snapshot.cast(LargeBinary).label("snapshot"),
 )
+
+
+def scope_current(conn, task_id, spec):
+    """An old snapshot cannot deliver after its task switches fare scopes."""
+    raw = conn.scalar(select(tasks.c.spec.cast(LargeBinary)).where(tasks.c.id == task_id))
+    try:
+        return TaskSpec.model_validate_json(raw).fare_scope == spec.fare_scope
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        # Legacy immutable filters can still deliver from their valid snapshot.
+        from .store import retained_history
+
+        return not spec.retain_connecting and not retained_history(conn, task_id)
 
 
 def event_query():
@@ -238,6 +250,7 @@ class Observations(Database):
         flight=None,
         offers=None,
         diagnostic=None,
+        other_scopes=None,
     ):
         if status not in PRICE_STATES or currency != "TWD":
             raise ValueError("invalid price status or currency")
@@ -299,23 +312,48 @@ class Observations(Database):
                 offers=offers,
                 diagnostic=diagnostic,
             )
-            old = (
-                conn.execute(
+            scope = spec.fare_scope
+            values.update(scope=scope, selected=True)
+            records = [values]
+            if spec.retain_connecting:
+                inactive = {"all", "direct", "connecting"} - {scope}
+                if other_scopes is None and status == "error":
+                    other_scopes = {key: dict(status="error", complete=False) for key in inactive}
+                if not isinstance(other_scopes, dict) or other_scopes.keys() != inactive:
+                    raise ValueError("incomplete scope set")
+                primary = dict(
+                    status=status, price_minor=price_minor, complete=complete,
+                    flight=flight, offers=offers,
+                )
+                checked = validate_projections(
+                    other_scopes | {scope: primary}, source, spec, day
+                )
+                for key in other_scopes:
+                    records.append(dict(
+                        values, scope=key, selected=False, diagnostic=None, **checked[key]
+                    ))
+            elif other_scopes is not None:
+                raise ValueError("unexpected scope data")
+            old = {
+                record["scope"]: record for record in conn.execute(
                     select(prices).where(
                         prices.c.run_id == run_id,
                         prices.c.source == source,
                         prices.c.departure_date == day,
                     )
-                )
-                .mappings()
-                .first()
-            )
+                ).mappings()
+            }
             if old:
-                if any(old[k] != v for k, v in values.items()):
+                if len(old) != len(records) or any(
+                    item["scope"] not in old
+                    or any(old[item["scope"]][k] != v for k, v in item.items())
+                    for item in records
+                ):
                     raise Conflict("observation already recorded")
-                return dict(old)
-            row = dict(id=uuid4().hex, **values)
-            conn.execute(prices.insert().values(row))
+                return dict(old[scope])
+            rows = [dict(id=uuid4().hex, **item) for item in records]
+            conn.execute(prices.insert(), rows)
+            row = rows[0]
             if spec.mode == "detail":
                 # Persist progress atomically with the observation, before the
                 # separate run counters. Rolling windows rotate by relative day
@@ -352,6 +390,7 @@ class Observations(Database):
                     prices.c.departure_date == _day(day),
                     prices.c.source == source,
                     prices.c.mode == "detail",
+                    prices.c.selected.is_(True),
                     prices.c.status == "price",
                     prices.c.complete.is_(True),
                 )
@@ -392,6 +431,7 @@ class Observations(Database):
         *,
         source=None,
         allowed_sources=None,
+        scope=None,
         mode=None,
         currency=None,
         run_id=None,
@@ -409,6 +449,9 @@ class Observations(Database):
             .where(p.task_id == task_id)
             .order_by(p.observed_at.desc(), p.id)
         )
+        if scope not in (None, "all", "direct", "connecting"):
+            raise ValueError("invalid fare scope")
+        query = query.where(p.selected.is_(True) if scope is None else p.scope == scope)
         if allowed_sources is not None:
             query = query.where(p.source.in_(allowed_sources))
         if start is not None:
@@ -482,6 +525,12 @@ class Observations(Database):
                 or row["observed_at"] > min(stamp, run["finished_at"])
             ):
                 raise Conflict("run not eligible for notification")
+            spec = TaskSpec.model_validate(run["snapshot"])
+            if (
+                not row["selected"] or row["scope"] != spec.fare_scope
+                or not scope_current(conn, row["task_id"], spec)
+            ):
+                raise Conflict("inactive notification scope")
             dimensions = {
                 k: row[k]
                 for k in (
@@ -503,6 +552,12 @@ class Observations(Database):
                     source=row["source"],
                     summary_date=summary["summary_date"],
                 )
+            # Preserve every legacy key. A task can only switch scopes once
+            # it has retained sibling prices, even after opting out again.
+            from .store import retained_history
+
+            if spec.retain_connecting or retained_history(conn, row["task_id"]):
+                identity = dict(identity, scope=spec.fare_scope)
             key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
             old = (
                 conn.execute(event_query().where(events.c.dedupe_key == key))
@@ -658,7 +713,7 @@ class Observations(Database):
             ):
                 raise Conflict("delivery cannot be recovered")
             try:
-                fresh = spec.alert_fresh(
+                fresh = scope_current(conn, event["task_id"], spec) and spec.alert_fresh(
                     event["payload"], now, created_at=event["created_at"]
                 )
                 if fresh and spec.best_fare:

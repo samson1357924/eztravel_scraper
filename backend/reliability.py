@@ -160,7 +160,7 @@ def summarize(conn, task_id, start, end, departure_date, source, retry_timeouts)
     )
     remaining = MAX_ROWS
     for offset in range(0, len(ids), 500):
-        query = projection.where(p.run_id.in_(ids[offset:offset + 500])).limit(remaining + 1)
+        query = projection.where(p.selected, p.run_id.in_(ids[offset:offset + 500])).limit(remaining + 1)
         for row in conn.execute(query):
             remaining -= 1
             if remaining < 0:

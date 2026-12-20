@@ -32,7 +32,7 @@ def deadline(task, spec, rows):
         # A late schedule must never reopen a completed observation period.
         if datetime.fromisoformat(row["finished_at"]) >= cutoff:
             break
-        raw = (row.get("flight") or {}).get("departure")
+        raw = row.get("itinerary_departure") or (row.get("flight") or {}).get("departure")
         if not isinstance(raw, str):
             continue
         try:
@@ -50,6 +50,8 @@ def allows(store, task_id, snapshot, rows, run_id, now, *, conn=None):
         task = store.get_task(task_id) if conn is None else _get(conn, monitor_tasks, task_id)
         current = TaskSpec.model_validate(task["spec"])
     except (NotFound, ValueError, TypeError):
+        return False
+    if current.fare_scope != snapshot.fare_scope:
         return False
     ends = [deadline(task, spec, rows) for spec in (snapshot, current)]
     end = max((stamp for stamp in ends if stamp is not None), default=None)

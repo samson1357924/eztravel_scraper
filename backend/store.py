@@ -25,7 +25,7 @@ from .database import (
     _UNSET,
 )
 from .observations import Observations
-from .schema import detail_progress, legacy_baselines, notification_events
+from .schema import deliveries, detail_progress, legacy_baselines, notification_events
 from .schema import price_observations as prices
 from .schema import monitor_tasks as tasks, runs, worker_state, pending_evaluations
 
@@ -186,7 +186,7 @@ def _validate_result(conn, run, values):
     # The unique constraint makes a count sufficient to prove coverage.
     rows = conn.execute(
         select(prices.c.status, prices.c.complete, prices.c.observed_at).where(
-            prices.c.run_id == run["id"]
+            prices.c.run_id == run["id"], prices.c.selected
         )
     ).all()
     if not rows or len(rows) != values.get("completed", run["completed"]):
@@ -276,6 +276,66 @@ def flight_filter_lock(conn, task_id):
     return conn.scalar(select(_flight_filter_lock(literal(task_id))))
 
 
+def retained_history(conn, task_id, spec=None):
+    """Check historical opt-in globally for dedupe, or for the edited search."""
+    p = prices.c
+    # Migration never creates siblings. A previous route's retained data
+    # cannot unlock a dedicated search after a separate configuration edit.
+    query = select(1).where(p.task_id == task_id, ~p.selected)
+    if spec is not None:
+        query = query.where(
+            p.mode == spec.mode, p.origin == spec.origin, p.destination == spec.destination,
+            p.source.in_(spec.sources),
+        )
+        if spec.start_date:
+            query = query.where(p.departure_date.between(spec.start_date.isoformat(), spec.end_date.isoformat()))
+    return conn.scalar(select(query.exists()))
+
+
+def pending_scope_change(conn, task_id):
+    """An evaluation or any outstanding channel still owns the old scope."""
+    pending = select(1).select_from(pending_evaluations.join(runs)).where(runs.c.task_id == task_id)
+    waiting = (
+        select(1)
+        .select_from(deliveries.join(notification_events).join(runs))
+        .where(
+            deliveries.c.status.in_(("pending", "retry")),
+            or_(notification_events.c.task_id == task_id, runs.c.task_id == task_id),
+        )
+    )
+    return conn.scalar(select(or_(pending.exists(), waiting.exists())))
+
+
+def _check_filter_change(conn, task_id, previous, spec):
+    flags = ("direct_only", "best_fare", "retain_connecting", "connecting_only")
+    if all(getattr(previous, field) == getattr(spec, field) for field in flags):
+        return
+    reason = flight_filter_lock(conn, task_id)
+    if reason == "history" and previous.best_fare == spec.best_fare:
+        # Do not let a legacy client silently disable a scope or turn old
+        # single-scope history into permission to reinterpret a search.
+        changed = previous.fare_scope != spec.fare_scope
+        stopping_collection = not changed and previous.retain_connecting and not spec.retain_connecting
+        if stopping_collection or (spec.retain_connecting and retained_history(conn, task_id, previous)):
+            identity = ("origin", "destination", "mode", "sources", "timezone",
+                        "start_date", "end_date", "rolling_days")
+            if any(getattr(previous, key) != getattr(spec, key) for key in identity):
+                raise FlightFilterConflict("history")
+            if pending_scope_change(conn, task_id):
+                raise FlightFilterConflict("pending")
+            if changed and conn.scalar(select(1).where(
+                ~tasks.c.deleted, func.paired_outbound(_config_bytes(tasks.c.spec)) == task_id,
+            ).limit(1)):
+                raise FlightFilterConflict("paired")
+            reason = None
+    if reason:
+        raise FlightFilterConflict(reason)
+    # Legacy clients omit these fields, which default to false.
+    if any(getattr(previous, field) and not getattr(spec, field)
+           and field not in spec.model_fields_set for field in flags):
+        raise FlightFilterConflict("omitted")
+
+
 def _validate_pair(conn, spec):
     if spec.pair_with is None:
         return
@@ -295,7 +355,7 @@ def _validate_pair(conn, spec):
         or outbound.origin != spec.destination
         or outbound.destination != spec.origin
         or outbound.start_date > spec.start_date
-        or outbound.direct_only != spec.direct_only
+        or outbound.fare_scope != spec.fare_scope
         or outbound.timezone != spec.timezone
     ):
         raise Conflict("incompatible outbound task")
@@ -443,7 +503,7 @@ class Store(Observations):
             task["flight_filter_lock"] = flight_filter_lock(conn, task_id)
             return task
 
-    def list_tasks(self, limit=50, offset=0, *, include_latest=False):
+    def list_tasks(self, limit=50, offset=0, *, include_latest=False, include_report_scope=False):
         with self.engine.connect() as conn:
             query = (
                 task_query()
@@ -451,6 +511,11 @@ class Store(Observations):
                 .where(~tasks.c.deleted)
                 .order_by(tasks.c.created_at, tasks.c.id)
             )
+            if include_report_scope:
+                query = query.add_columns(
+                    _config_bytes(tasks.c.scope_changed_at).label("raw_scope_changed_at"),
+                    _config_bytes(tasks.c.initial_scope).label("raw_initial_scope"),
+                )
             if include_latest:
                 latest = (
                     select(case((runs.c.status.in_(ACTIVE + FINAL), runs.c.status)))
@@ -482,23 +547,13 @@ class Store(Observations):
             except _INVALID_CONFIG:
                 # A damaged task may still have comparable prices or a queued
                 # snapshot. Do not guess the original filter in that case.
-                if spec.direct_only or spec.best_fare or conn.scalar(
+                if spec.direct_only or spec.best_fare or spec.retain_connecting or conn.scalar(
                     select(_flight_filter_lock(literal(task_id), repair=True))
                 ):
                     raise Conflict("create a new task for this flight filter") from None
                 previous = None
             else:
-                if previous.best_fare != spec.best_fare or previous.direct_only != spec.direct_only:
-                    reason = flight_filter_lock(conn, task_id)
-                    if reason:
-                        raise FlightFilterConflict(reason)
-                    # Legacy clients omit these fields, which default to false.
-                    # Only an explicit false may disable a previously enabled flag.
-                    if (
-                        previous.direct_only and "direct_only" not in spec.model_fields_set
-                        or previous.best_fare and "best_fare" not in spec.model_fields_set
-                    ):
-                        raise FlightFilterConflict("omitted")
+                _check_filter_change(conn, task_id, previous, spec)
                 if previous.best_fare and spec.best_fare and (
                     previous.origin != spec.origin
                     or previous.destination != spec.destination
@@ -530,12 +585,21 @@ class Store(Observations):
                 next_run_at = utc(now)  # A repaired task starts a new schedule.
             else:
                 next_run_at = _updated_schedule(previous, spec, due, now)
+            scope_change = {}
+            if previous is not None and previous.fare_scope != spec.fare_scope:
+                # A legacy report slot has no scope suffix. Keep its original
+                # owner even if this task switches away and back without a run.
+                scope_change = dict(
+                    scope_changed_at=utc(now),
+                    initial_scope=func.coalesce(tasks.c.initial_scope, previous.fare_scope),
+                )
             conn.execute(
                 tasks.update()
                 .where(tasks.c.id == task_id)
                 .values(
                     version=version + 1,
                     updated_at=utc(now),
+                    **scope_change,
                     spec=spec.model_dump(mode="json"),
                     next_run_at=next_run_at,
                 )

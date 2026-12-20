@@ -1,6 +1,7 @@
 """End of observation and daily reports with a local Telegram stand-in."""
 
 from datetime import UTC, date, datetime, timedelta
+import json
 
 import pytest
 
@@ -191,8 +192,6 @@ def test_corrupt_state_stops_reports(store):
 
 
 def test_bad_retry_does_not_block_other_tasks(store):
-    import json
-
     bad = create(store, observe=True, observe_until=NOW)
     create(store, observe=True, observe_until=NOW)
     slots = {
@@ -327,3 +326,63 @@ def test_telegram_report_retry_after_provider_failure(store, monkeypatch, timeou
     assert send_reports(store, channels, NOW + timedelta(minutes=5)) == 1
     assert send_reports(store, channels, NOW + HOUR) == 0
     assert len(attempts) == 2
+
+
+def _edit(store, key, when, **settings):
+    task = store.get_task(key)
+    spec = TaskSpec.model_validate(task["spec"] | settings)
+    return store.update_task(key, spec, task["version"], when)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_retention_keeps_closed_legacy_window_without_runs(store, automatic, monkeypatch):
+    key = create(store, observe=True, observe_until=None if automatic else NOW)
+    task = store.get_task(key)
+    end = datetime.fromisoformat(task["created_at"]) + timedelta(days=3) if automatic else NOW
+    slot = f"end:{key}:{end.isoformat()}"
+    slots = {slot: "closed"}
+    if automatic:
+        slots[f"auto:{key}"] = slot
+    path = store.path.with_name("reports.json")
+    path.write_text(json.dumps({"version": 1, "slots": slots}))
+    _edit(store, key, end + HOUR, retain_connecting=True)
+    telegram = Telegram()
+    monkeypatch.setattr("backend.reports.samples", lambda *_: pytest.fail("rescanned closed window"))
+    assert not send_reports(Store(store.path), telegram, end + HOUR)
+    assert json.loads(path.read_text())["slots"] == slots
+    assert not telegram.messages
+
+
+def test_retention_keeps_legacy_retry_deadline_and_recipient(store):
+    key = create(store, observe=True, observe_until=NOW)
+    slot = f"end:{key}:{NOW.isoformat()}"
+    telegram = Telegram()
+    slots = {slot: {"revision": telegram.revision, "attempt": 1, "retry": (NOW + HOUR).isoformat()}}
+    path = store.path.with_name("reports.json")
+    path.write_text(json.dumps({"version": 1, "slots": slots}))
+    _edit(store, key, NOW, retain_connecting=True)
+    assert not send_reports(Store(store.path), telegram, NOW)
+    telegram.revision = "rotated"
+    assert not send_reports(Store(store.path), telegram, NOW + HOUR)
+    telegram.revision = "binding"
+    assert send_reports(Store(store.path), telegram, NOW + HOUR) == 1
+    assert json.loads(path.read_text())["slots"] == {slot: "closed"}
+
+
+def test_legacy_daily_slot_only_reserves_original_scope(store):
+    direct = create(store)
+    key = create(store, direct)
+    slot = f"daily:{key}:{NOW.date()}"
+    path = store.path.with_name("reports.json")
+    path.write_text(json.dumps({"version": 1, "slots": {slot: "closed"}}))
+    telegram = Telegram()
+    _edit(store, key, NOW, retain_connecting=True)
+    assert not send_reports(Store(store.path), telegram, NOW)
+    other = create(store)
+    _edit(store, other, NOW, direct_only=False)
+    _edit(store, key, NOW, direct_only=False, pair_with=other)
+    assert send_reports(Store(store.path), telegram, NOW) == 1
+    assert "全部" in telegram.messages[0]
+    _edit(store, key, NOW, direct_only=True, pair_with=direct)
+    assert not send_reports(Store(store.path), telegram, NOW + HOUR)
+    assert json.loads(path.read_text())["slots"] == {slot: "closed", slot + ":all": "closed"}

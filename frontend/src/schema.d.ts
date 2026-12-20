@@ -279,6 +279,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tasks/{id}/fare-scopes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fare Scopes */
+        get: operations["fare_scopes_api_v1_tasks__id__fare_scopes_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tasks/{id}/offers": {
         parameters: {
             query?: never;
@@ -684,6 +701,20 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** FareScopes */
+        FareScopes: {
+            /**
+             * Current
+             * @enum {string}
+             */
+            current: "all" | "direct" | "connecting";
+            /** Pending */
+            pending: boolean;
+            /** Retained History */
+            retained_history: boolean;
+            /** Scopes */
+            scopes: components["schemas"]["ScopeSummary"][];
+        };
         /**
          * FlightInfo
          * @description Optional display labels for the selected fare, never search inputs.
@@ -763,6 +794,39 @@ export interface components {
              * @enum {string}
              */
             worker_status: "offline" | "idle" | "busy";
+        };
+        /** Itinerary */
+        Itinerary: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "direct" | "connecting" | "stopover" | "unknown";
+            /** Legs */
+            legs: components["schemas"]["ItineraryLeg"][];
+        };
+        /** ItineraryLeg */
+        ItineraryLeg: {
+            /** Airline */
+            airline?: string | null;
+            /** Arrival */
+            arrival: string;
+            /** Arrival Airport */
+            arrival_airport: string;
+            /** Arrival City */
+            arrival_city: string;
+            /** Departure */
+            departure: string;
+            /** Departure Airport */
+            departure_airport: string;
+            /** Departure City */
+            departure_city: string;
+            /** Flight Number */
+            flight_number?: string | null;
+            /** Stop Count */
+            stop_count: number;
+            /** Transfer Minutes */
+            transfer_minutes?: number | null;
         };
         /** Login */
         Login: {
@@ -904,6 +968,7 @@ export interface components {
             /** Checked Baggage */
             checked_baggage?: boolean | null;
             flight?: components["schemas"]["FlightInfo"] | null;
+            itinerary?: components["schemas"]["Itinerary"] | null;
             /**
              * Observed At
              * Format: date-time
@@ -1020,6 +1085,22 @@ export interface components {
              */
             trigger: "manual" | "scheduled" | "cli";
         };
+        /** ScopeSummary */
+        ScopeSummary: {
+            /** Comparable */
+            comparable: number;
+            /** Complete */
+            complete: number;
+            /** First At */
+            first_at: string | null;
+            /**
+             * Scope
+             * @enum {string}
+             */
+            scope: "all" | "direct" | "connecting";
+            /** Total */
+            total: number;
+        };
         /** Session */
         Session: {
             /** Csrf */
@@ -1127,6 +1208,11 @@ export interface components {
              */
             best_fare: boolean;
             /**
+             * Connecting Only
+             * @default false
+             */
+            connecting_only: boolean;
+            /**
              * Cooldown Minutes
              * @default 0
              */
@@ -1201,6 +1287,11 @@ export interface components {
             /** Relative Drop Pct */
             relative_drop_pct: number | null;
             /**
+             * Retain Connecting
+             * @default false
+             */
+            retain_connecting: boolean;
+            /**
              * Retry Timeouts
              * @default false
              */
@@ -1237,6 +1328,11 @@ export interface components {
              * @default false
              */
             best_fare: boolean;
+            /**
+             * Connecting Only
+             * @default false
+             */
+            connecting_only: boolean;
             /**
              * Cooldown Minutes
              * @default 0
@@ -1311,6 +1407,11 @@ export interface components {
             rearm_pct?: number | null;
             /** Relative Drop Pct */
             relative_drop_pct?: number | null;
+            /**
+             * Retain Connecting
+             * @default false
+             */
+            retain_connecting: boolean;
             /**
              * Retry Timeouts
              * @default false
@@ -3753,6 +3854,7 @@ export interface operations {
                 start: string;
                 end: string;
                 version?: number | null;
+                scope?: ("all" | "direct" | "connecting") | null;
             };
             header?: never;
             path: {
@@ -4031,12 +4133,154 @@ export interface operations {
             };
         };
     };
+    fare_scopes_api_v1_tasks__id__fare_scopes_get: {
+        parameters: {
+            query?: {
+                version?: number | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FareScopes"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Length Required */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     offers_api_v1_tasks__id__offers_get: {
         parameters: {
             query: {
                 run_id: string;
                 departure_date: string;
                 version?: number | null;
+                scope?: ("all" | "direct" | "connecting") | null;
             };
             header?: never;
             path: {
@@ -4180,6 +4424,7 @@ export interface operations {
                 departure_date: string;
                 source?: ("Ct" | "EzTravel") | null;
                 version?: number | null;
+                scope?: ("all" | "direct" | "connecting") | null;
             };
             header?: never;
             path: {
@@ -4327,6 +4572,7 @@ export interface operations {
                 limit?: number;
                 offset?: number;
                 version?: number | null;
+                scope?: ("all" | "direct" | "connecting") | null;
             };
             header?: never;
             path: {

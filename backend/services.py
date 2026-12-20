@@ -16,7 +16,7 @@ from .calendar import Criteria, ExportCache, OfflineCalendar, Result
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
 from .database import _get
-from .history import calendar_rows
+from .history import calendar_rows, scope_counts
 from .offers import comparison
 from .reliability import summarize
 from .schema import (
@@ -24,18 +24,25 @@ from .schema import (
     monitor_tasks as tasks,
     notification_events,
     pending_evaluations,
+    price_observations,
     runs,
 )
-from .store import RUN_ORDER, Conflict, NotFound, Store, recent_results
+from .store import RUN_ORDER, Conflict, NotFound, Store, recent_results, retained_history, pending_scope_change
 
 __all__ = ["ChannelTestCooldown", "Conflict", "MonitorService", "NotFound"]
 
 
-def _same_offer_search(current, original):
+def _history_scope(spec, scope):
+    if scope is not None and spec.mode != "detail":
+        raise ValueError("scopes require detail searches")
+    return scope or spec.fare_scope
+
+
+def _same_offer_search(current, original, scope):
     return (
         current.origin == original.origin
         and current.destination == original.destination
-        and current.direct_only == original.direct_only
+        and (original.retain_connecting or original.fare_scope == scope)
         and current.mode == original.mode
         and set(current.sources) == set(original.sources)
     )
@@ -295,23 +302,56 @@ class MonitorService(Store):
             source_requests=None,
         )
 
-    def calendar(self, task_id, start, end, *, version=None):
-        self.get_task(task_id, version=version)
-        rows = calendar_rows(self, task_id, start, end)
-        if version is not None:
-            self.get_task(task_id, version=version)
+    def fare_scopes(self, task_id, *, version=None):
+        """Read switch guards and per-scope coverage from one consistent snapshot."""
+        with self.engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN")
+            task = _get(conn, tasks, task_id)
+            if version is not None and task["version"] != version:
+                raise Conflict("stale task version")
+            spec = TaskSpec.model_validate(task["spec"])
+            if spec.mode != "detail":
+                raise ValueError("scope data requires detail searches")
+            p = price_observations.c
+            scopes = ("all", "direct", "connecting")
+            query = select(price_observations).where(
+                p.task_id == task_id, runs.c.task_id == task_id, p.mode == "detail",
+                p.origin == spec.origin, p.destination == spec.destination,
+                p.source.in_(spec.sources), p.currency == "TWD", p.scope.in_(scopes),
+            )
+            if spec.start_date:
+                query = query.where(
+                    p.departure_date.between(spec.start_date.isoformat(), spec.end_date.isoformat())
+                )
+            rows = {row["scope"]: dict(row) for row in conn.execute(scope_counts(query)).mappings()}
+            return dict(
+                current=spec.fare_scope,
+                retained_history=retained_history(conn, task_id, spec),
+                pending=pending_scope_change(conn, task_id),
+                scopes=[
+                    rows.get(scope, dict(scope=scope, first_at=None, total=0, complete=0, comparable=0))
+                    for scope in scopes
+                ],
+            )
+
+    def calendar(self, task_id, start, end, *, version=None, scope=None):
+        task = self.get_task(task_id, version=version)
+        scope = _history_scope(TaskSpec.model_validate(task["spec"]), scope)
+        rows = calendar_rows(self, task_id, start, end, scope=scope)
+        self.get_task(task_id, version=task["version"])
         return rows
 
-    def offers(self, task_id, run_id, departure_date, *, version=None):
+    def offers(self, task_id, run_id, departure_date, *, version=None, scope=None):
         task = self.get_task(task_id, version=version)
         current = TaskSpec.model_validate(task["spec"])
         run = self.get_run(run_id)
         if run["task_id"] != task_id:
             raise NotFound("unknown run")
         original = TaskSpec.model_validate(run["snapshot"])
-        if not _same_offer_search(current, original):
+        scope = _history_scope(current, scope)
+        if not _same_offer_search(current, original, scope):
             raise NotFound("different search")
-        result = comparison(self, task_id, run_id, departure_date)
+        result = comparison(self, task_id, run_id, departure_date, scope=scope)
         self.get_task(task_id, version=task["version"])
         return result
 
@@ -338,8 +378,12 @@ class MonitorService(Store):
         version=None,
         observed_since=None,
         trend=False,
+        scope=None,
     ):
-        spec = self.get_task(task_id, version=version)["spec"]
+        task = self.get_task(task_id, version=version)
+        spec = task["spec"]
+        current = TaskSpec.model_validate(spec)
+        scope = _history_scope(current, scope)
         rows = self.list_prices(
             task_id,
             start,
@@ -349,13 +393,13 @@ class MonitorService(Store):
             mode=spec["mode"],
             allowed_sources=spec["sources"],
             source=source,
+            scope=scope,
             audit=True,
             observed_since=observed_since,
             trend=trend,
             limit=limit,
             offset=offset,
         )
-        current = TaskSpec.model_validate(spec)
         run_ids = {row["run_id"] for row in rows}
         compatible = {}
         if current.mode == "detail" and run_ids:
@@ -368,11 +412,10 @@ class MonitorService(Store):
                 for run_id, snapshot in snapshots:
                     try:
                         original = TaskSpec.model_validate_json(snapshot)
-                        compatible[run_id] = _same_offer_search(current, original)
+                        compatible[run_id] = _same_offer_search(current, original, scope)
                     except (ValueError, TypeError, RecursionError):
                         compatible[run_id] = False
         for row in rows:
             row["offer_comparison_available"] = compatible.get(row["run_id"], False)
-        if version is not None:
-            self.get_task(task_id, version=version)
+        self.get_task(task_id, version=task["version"])
         return rows

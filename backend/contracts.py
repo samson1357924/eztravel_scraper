@@ -113,6 +113,82 @@ class Penalty(BaseModel):
     restriction: Literal["不可退票及退稅", "不可改期", "不可退票"] | None = None
 
 
+LocationCode = Annotated[str, Field(pattern=r"^[A-Z]{3,4}$")]
+LocalTime = Annotated[str, Field(pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[+-][0-9]{2}:[0-9]{2})?$")]
+
+
+class ItineraryLeg(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
+
+    departure_city: LocationCode
+    departure_airport: LocationCode
+    arrival_city: LocationCode
+    arrival_airport: LocationCode
+    airline: str | None = Field(default=None, pattern=r"^[A-Z0-9]{2,3}$")
+    flight_number: str | None = Field(default=None, pattern=r"^(?:[A-Z0-9]{2,3})?[0-9]{1,4}[A-Z]?$")
+    departure: LocalTime
+    arrival: LocalTime
+    stop_count: int = Field(ge=0, le=8)
+    transfer_minutes: int | None = Field(default=None, ge=1, le=4320)
+
+    @model_validator(mode="after")
+    def check_leg(self):
+        from scraper import _DIRECT_CITY_AIRPORTS
+
+        for city, airport in (
+            (self.departure_city, self.departure_airport),
+            (self.arrival_city, self.arrival_airport),
+        ):
+            if city in _DIRECT_CITY_AIRPORTS and airport not in _DIRECT_CITY_AIRPORTS[city]:
+                raise ValueError("inconsistent itinerary city and airport")
+        start, end = datetime.fromisoformat(self.departure), datetime.fromisoformat(self.arrival)
+        if (
+            self.departure_airport == self.arrival_airport
+            or start.isoformat() != self.departure or end.isoformat() != self.arrival
+            or (start.tzinfo is None) != (end.tzinfo is None)
+            # Allow a date-line crossing only within the civil offset range.
+            or not timedelta(hours=-26 if start.tzinfo is None else 0) < end - start <= timedelta(hours=96)
+        ):
+            raise ValueError("inconsistent itinerary leg")
+        return self
+
+
+class Itinerary(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
+
+    kind: Literal["direct", "connecting", "stopover", "unknown"]
+    legs: list[ItineraryLeg] = Field(max_length=4)
+
+    @model_validator(mode="after")
+    def check_connections(self):
+        from scraper import _itinerary_chronological
+
+        if not self.legs:
+            if self.kind != "unknown":
+                raise ValueError("missing itinerary legs")
+            return self
+        first = self.legs[0]
+        kind = "connecting" if len(self.legs) > 1 else "stopover" if first.stop_count else "direct"
+        if self.kind != kind or first.transfer_minutes is not None:
+            raise ValueError("inconsistent itinerary classification")
+        for previous, leg in zip(self.legs, self.legs[1:]):
+            arrival = datetime.fromisoformat(previous.arrival)
+            departure = datetime.fromisoformat(leg.departure)
+            if (
+                previous.arrival_airport != leg.departure_airport
+                or previous.arrival_city != leg.departure_city
+                or (arrival.tzinfo is None) != (departure.tzinfo is None)
+                or leg.transfer_minutes is None
+                or departure - arrival != timedelta(minutes=leg.transfer_minutes)
+            ):
+                raise ValueError("inconsistent connection")
+        if len(self.legs) > 1 and not _itinerary_chronological(
+            (leg.departure, leg.arrival) for leg in self.legs
+        ):
+            raise ValueError("inconsistent itinerary chronology")
+        return self
+
+
 class FareOffer(BaseModel):
     """Bounded display facts for one quote. Unknown conditions stay absent."""
 
@@ -121,6 +197,7 @@ class FareOffer(BaseModel):
     price_minor: int = Field(gt=0, lt=2**63)
     source: Literal["Ct", "EzTravel"]
     flight: FlightInfo | None = None
+    itinerary: Itinerary | None = None
     overseas: bool | None = None
     tax_included: bool | None = None
     ticketing_minutes: int | None = Field(default=None, ge=1, le=10080)
@@ -173,6 +250,9 @@ def validate_offers(value, source, amount):
     return result
 
 
+FareScope = Literal["all", "direct", "connecting"]
+
+
 class TaskSpec(BaseModel):
     model_config = ConfigDict(
         frozen=True, extra="forbid", revalidate_instances="always"
@@ -187,6 +267,8 @@ class TaskSpec(BaseModel):
     pair_with: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     direct_only: bool = Field(default=False, strict=True)
     # Keep snapshots without the opt-in readable by older deployments.
+    retain_connecting: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    connecting_only: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     retry_timeouts: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     enrich_conditions: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     enabled: bool = Field(default=True, strict=True)
@@ -231,8 +313,18 @@ class TaskSpec(BaseModel):
     def validate_date(cls, value):
         return None if value is None else iso_date(value)
 
+    @property
+    def fare_scope(self) -> FareScope:
+        if self.connecting_only:
+            return "connecting"
+        return "direct" if self.direct_only else "all"
+
     @model_validator(mode="after")
     def validate_task(self):
+        if self.retain_connecting and self.mode != "detail":
+            raise ValueError("retaining connections requires detail mode")
+        if self.connecting_only and (not self.retain_connecting or self.direct_only):
+            raise ValueError("connecting alerts require a retained, non-direct search")
         if not (
             (
                 self.rolling_days is not None
@@ -362,3 +454,72 @@ class TaskSpec(BaseModel):
         if started_at.utcoffset() is None:
             raise ValueError("started_at must be timezone-aware")
         return max(start, started_at.astimezone(ZoneInfo(self.timezone)).date()), end
+
+
+def validate_scope(scope: FareScope, projection, source, spec: TaskSpec, day: str):
+    """Revalidate a bounded local projection before cache reuse or persistence."""
+    from scraper import _matches_direct_endpoint
+
+    if (
+        scope not in ("all", "direct", "connecting")
+        or not isinstance(projection, dict)
+        or projection.keys() - {"status", "price_minor", "complete", "offers", "flight"}
+        or type(projection.get("complete")) is not bool
+    ):
+        raise ValueError("invalid scope projection")
+    row = dict.fromkeys(("price_minor", "flight", "offers")) | projection
+    price = row["price_minor"]
+    if row.get("status") == "error":
+        if not row["complete"] and price is None and row["flight"] is None and row["offers"] is None:
+            return row
+        raise ValueError("invalid scope error")
+    if row.get("status") != "price" or type(price) is not int:
+        raise ValueError("expected scoped price")
+    row["offers"] = validate_offers(row["offers"], source, price)
+    if row["offers"][0].get("flight") != row["flight"]:
+        raise ValueError("inconsistent scoped flight")
+    for offer in row["offers"]:
+        route = offer.get("itinerary")
+        if not route or not route["legs"] or (scope != "all" and route["kind"] != scope):
+            raise ValueError("missing or inconsistent scope evidence")
+        legs = route["legs"]
+        if legs[0]["departure"][:10] != day:
+            raise ValueError("inconsistent scope date")
+        for prefix, leg, expected in (
+            ("departure", legs[0], spec.origin), ("arrival", legs[-1], spec.destination)
+        ):
+            endpoint = {
+                prefix + "CityCode": leg[prefix + "_city"],
+                prefix + "AirportCode": leg[prefix + "_airport"],
+            }
+            if _matches_direct_endpoint([{}, endpoint], prefix, expected) is not True:
+                raise ValueError("inconsistent scope endpoint")
+        flight = offer.get("flight")
+        if flight and (len(legs) != 1 or any(legs[0].get(k) != v for k, v in flight.items())):
+            raise ValueError("inconsistent scoped flight labels")
+    return row
+
+
+def validate_projections(projections, source, spec: TaskSpec, day: str):
+    """Check that all three rankings could have come from one list response."""
+    if not isinstance(projections, dict) or projections.keys() != {"all", "direct", "connecting"}:
+        raise ValueError("incomplete scope set")
+    rows = {
+        scope: validate_scope(scope, projection, source, spec, day)
+        for scope, projection in projections.items()
+    }
+    if len({row["complete"] for row in rows.values() if row["status"] == "price"}) > 1:
+        raise ValueError("inconsistent scope completeness")
+    combined = rows["all"]["offers"] or []
+    for kind in ("direct", "connecting"):
+        offers = rows[kind]["offers"] or []
+        # Stable supplier order also settles ties. Stopovers only appear in
+        # the combined ranking, and may displace any kind at the cutoff.
+        visible = [o for o in combined if o["itinerary"]["kind"] == kind]
+        if offers[:len(visible)] != visible:
+            raise ValueError("inconsistent scope ranking")
+        if len(offers) > len(visible) and (
+            len(combined) < 3 or offers[len(visible)]["price_minor"] < combined[-1]["price_minor"]
+        ):
+            raise ValueError("missing combined fare")
+    return rows

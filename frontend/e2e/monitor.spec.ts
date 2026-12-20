@@ -1355,3 +1355,73 @@ test.describe("reliability local time transitions", () => {
     await expect(panel.getByRole("button", {name:"前一段"})).toBeEnabled();
   });
 });
+
+test("retained itinerary browsing is read-only and notification changes are reversible", async ({page,baseURL}) => {
+  const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "scopes"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  const path = "/tasks/" + key;
+  const unexpected: string[] = [];
+  const writes: string[] = [];
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  const fits = async () => expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.route("**/*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin === baseURL) {
+      if (request.method() === "GET" || (url.pathname === "/api/v1/login" && request.method() === "POST"))
+        return route.continue();
+      if (request.method() === "PUT" && url.pathname === "/api/v1" + path) {
+        writes.push(request.method());
+        return route.continue();
+      }
+    }
+    unexpected.push(request.method() + " " + url.pathname);
+    return route.abort();
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  await page.getByLabel("查詢模式").selectOption("detail");
+  await page.getByLabel("僅限直飛").check();
+  const retain = page.getByLabel("同時保留轉機票價紀錄");
+  const notify = page.getByRole("combobox", {name:"通知範圍", exact:true});
+  await expect(retain).not.toBeChecked();
+  await retain.check();
+  await expect(notify).toHaveValue("direct");
+  await click("取消");
+
+  await page.goto(path);
+  const history = page.getByLabel("歷史範圍", {exact:true});
+  const offers = page.getByRole("list", {name:"票價方案"}).locator(":scope > li");
+  const booking = page.getByRole("link", {name:"前往訂票"}).first();
+  await expect(history).toHaveValue("direct");
+  await expect(offers).toHaveText([/4,082/]);
+  await expect(booking).toHaveAttribute("href", /direct=true/);
+  await history.selectOption("all");
+  await expect(offers).toHaveText([/3,834/, /4,082/]);
+  await history.selectOption("connecting");
+  await expect(offers).toHaveText([/3,834/]);
+  const legs = offers.getByLabel("航段明細");
+  await expect(page.getByText("無單段航班摘要").first()).toBeVisible();
+  for (const fact of ["XA201","KUL","150 分鐘","XA202"]) await expect(legs).toContainText(fact);
+  await expect(booking).toHaveAttribute("href", /direct=false/);
+  await fits();
+  expect(writes).toEqual([]);
+
+  for (const [before, after] of [["direct","connecting"], ["connecting","direct"]]) {
+    await click("編輯任務");
+    await expect(retain).toBeChecked();
+    await expect(notify).toHaveValue(before);
+    await expect(page.getByLabel("跨來源最低價提醒")).toBeDisabled();
+    await notify.selectOption(after);
+    await fits();
+    await click("儲存變更");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await page.reload();
+    await expect(history).toHaveValue(after);
+    await expect(offers).toHaveText([after === "direct" ? /4,082/ : /3,834/]);
+  }
+  expect(writes).toEqual(["PUT","PUT"]);
+  expect(unexpected).toEqual([]);
+});

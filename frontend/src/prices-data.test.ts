@@ -273,7 +273,7 @@ it("links direct searches and shows the precise difference with matching flight 
   expect(html).toContain("抵達 2028-02-28 12:00:00")
   expect(renderPrices([{...row,low_minor:null}])).toContain("尚無歷史基準")
   expect(renderPrices([{...row,low_minor:row.price_minor}])).toContain("持平歷史最低")
-  expect(renderPrices([{...row,flight:null}])).toContain("未提供航班資訊")
+  expect(renderPrices([{...row,flight:null}])).toContain("無單段航班摘要")
   for (const invalid of [{...row,complete:false},{...row,observed_at:"2028-02-26T00:00:00Z"}]) {
     const markup = renderPrices([invalid])
     expect(markup).toContain("目前無可比較票價")
@@ -324,4 +324,24 @@ it("keeps baggage, time restrictions, service fees and unknowns on their own off
     "改票 USD30/人", "改票服務費 TWD400", "嬰兒 · 時段未知", "不可退票及退稅", "可改票 · 費用未知"]) {
     expect(html).toContain(label)
   }
+})
+
+it("renders each connection with local times, transfers and stops without inventing a flight", () => {
+  const html = renderToStaticMarkup(createElement(OfferCards, {comparison:{
+    task_id:"a",run_id:"b",departure_date:quote.departure_date,direct_only:false,
+    complete:true, sources:["Ct"], covered_sources:["Ct"], offers:[{
+      source:"Ct", observed_at:quote.observed_at, price_minor:450000,
+      itinerary:{kind:"connecting",legs:[
+        {departure_city:"TYO", departure_airport:"NRT", arrival_city:"KUL", arrival_airport:"KUL",
+          departure:"2028-02-29T17:00:00+09:00", arrival:"2028-02-29T23:00:00+08:00",
+          stop_count:1,airline:"XX",flight_number:"XX56"},
+        {departure_city:"KUL", departure_airport:"KUL", arrival_city:"BKI", arrival_airport:"BKI",
+          departure:"2028-03-01T01:30:00+08:00", arrival:"2028-03-01T04:00:00+08:00",
+          stop_count:0,transfer_minutes:150},
+      ]},
+    }],
+  }}))
+  for (const value of ["TYO（NRT）", "XX56", "經停 1 次", "KUL 轉機等待 150 分鐘", "班號未提供",
+    "2028-02-29 17:00:00+09:00", "2028-03-01 01:30:00+08:00"]) expect(html).toContain(value)
+  expect(html.indexOf("XX56")).toBeLessThan(html.indexOf("班號未提供"))
 })

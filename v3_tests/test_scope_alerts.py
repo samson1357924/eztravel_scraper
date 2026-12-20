@@ -1,0 +1,96 @@
+"""Synthetic multi-scope alerts and delivery gates. No provider calls."""
+
+from datetime import timedelta
+
+import pytest
+
+from backend.alerts import deliver_due, evaluate_run
+from backend.database import Conflict
+from backend.schema import monitor_tasks
+from backend.store import Store, migrate
+from v3_tests.test_scope_record import DAY, NOW, nonstop, projection, via
+from v3_tests.test_scoped_round import task_spec
+
+
+def setup(tmp_path, **flags):
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    store = Store(path)
+    spec = task_spec(sources=("Ct",), direct_only=True, retain_connecting=True, **flags)
+    return store, store.create_task(spec, NOW)["id"], spec
+
+
+def collect(store, key, spec, minute, direct, transfer, channels=("telegram",)):
+    now = NOW + timedelta(minutes=minute)
+    rid = store.enqueue(key, now)["id"]
+    assert store.claim(now)["id"] == rid
+    scopes = dict(direct=projection([nonstop()], direct), connecting=projection(via(), transfer))
+    offers = sorted((row["offers"][0] for row in scopes.values()), key=lambda o: o["price_minor"])
+    scopes["all"] = dict(price_minor=min(direct, transfer), status="price", complete=True, offers=offers)
+    store.record_price(rid, DAY, "Ct", now, **scopes.pop(spec.fare_scope), other_scopes=scopes)
+    store.finish(rid, "succeeded", now, completed=1, requests=1)
+    events = evaluate_run(store, rid, now, channels)
+    store.evaluation_complete(rid)
+    return events
+
+
+def switch(store, key, spec, minute, scope):
+    changed = spec.model_copy(update=dict(direct_only=scope == "direct", connecting_only=scope == "connecting"))
+    store.update_task(key, changed, store.get_task(key)["version"], NOW + timedelta(minutes=minute))
+    return changed
+
+
+def messages(store, minute):
+    sent = {}
+    deliver_due(store, NOW + timedelta(minutes=minute), lambda channel, text: sent.setdefault(channel, text) is text)
+    return sent
+
+
+def test_only_selected_scope_and_per_scope_dedupe(tmp_path):
+    store, key, spec = setup(tmp_path, history_low=True, notify_first=True, target_price_minor=500000)
+    first, = collect(store, key, spec, 0, 408200, 300000, ("telegram", "line", "email"))
+    inactive, = store.list_prices(key, scope="connecting")
+    with pytest.raises(Conflict):
+        store.queue_event(inactive["id"], ["target"], ["telegram"], NOW)
+    sent = messages(store, 0)
+    assert len(sent) == 3
+    assert all("直飛明細價" in text and "direct=true" in text and "3,000" not in text for text in sent.values())
+    assert "同輪最低方案" in sent["telegram"]
+    assert not collect(store, key, spec, 1, 408200, 290000)
+    spec = switch(store, key, spec, 2, "connecting")
+
+    second, = collect(store, key, spec, 4, 408200, 280000)
+    assert "first" not in second["payload"]["reasons"]
+    assert second["payload"]["baseline_minor"] == 290000
+    text = messages(store, 4)["telegram"]
+    assert "轉機明細價" in text and "direct=false" in text and "KUL" in text
+    spec = switch(store, key, spec, 5, "direct")
+    direct, = collect(store, key, spec, 6, 280000, 260000)
+    assert direct["payload"]["baseline_minor"] == first["payload"]["price_minor"]
+    assert direct["dedupe_key"] != second["dedupe_key"]
+
+
+def test_summary_scope_and_old_delivery_recheck(tmp_path):
+    store, key, spec = setup(tmp_path, daily_summary=True, notify_first=True)
+    first, = collect(store, key, spec, 0, 408200, 300000)
+    assert messages(store, 0)
+    active = switch(store, key, spec, 1, "all")
+    second, = collect(store, key, active, 2, 408200, 300000)
+    assert first["dedupe_key"] != second["dedupe_key"]
+    # Simulate a stale intent left by an older writer bypassing the edit lock.
+    with store.write() as conn:
+        conn.execute(monitor_tasks.update().values(spec=spec.model_dump(mode="json")))
+    assert not messages(store, 2)
+    assert store.list_deliveries(second["id"])[0]["status"] == "failed"
+
+
+def test_switch_blocks_failed_channel_recovery(tmp_path):
+    store, key, spec = setup(tmp_path, daily_summary=True, notify_first=True)
+    revisions = {"telegram": "v1:" + "0" * 64}
+    collect(store, key, spec, 0, 408200, 300000, channels=revisions)
+    for minute in (0, 1, 6):
+        failed, = deliver_due(store, NOW + timedelta(minutes=minute), lambda *_: False)
+    assert failed["failure_reason"] == "exhausted"
+    switch(store, key, spec, 7, "connecting")
+    with pytest.raises(Conflict):
+        store.recover_delivery(failed["id"], NOW + timedelta(minutes=8), revisions)

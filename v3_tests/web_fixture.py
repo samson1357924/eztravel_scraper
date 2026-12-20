@@ -89,6 +89,48 @@ def seed_offers(root):
     return key
 
 
+def seed_scopes(root):
+    """One completed round with the same connection in two different rankings."""
+    store = Store(root / "monitor.sqlite3")
+    now = datetime.now(UTC) - timedelta(minutes=5)
+    day = now.date() + timedelta(days=30)
+    tomorrow = day + timedelta(days=1)
+    spec = TaskSpec(
+        name="航程範圍", origin="BKI", destination="TPE", start_date=day, end_date=day,
+        enabled=False, direct_only=True, retain_connecting=True, sources=("Ct",),
+    )
+    key = store.create_task(spec, now)["id"]
+    rid = store.enqueue(key, now)["id"]
+    assert store.claim(now)["id"] == rid
+
+    def leg(origin, dest, flight, departure, arrival, **extra):
+        return dict(
+            departure_city=origin, departure_airport=origin, arrival_city=dest, arrival_airport=dest,
+            airline="XA", flight_number=flight, departure=departure, arrival=arrival, stop_count=0, **extra,
+        )
+
+    def fare(amount, kind, *legs):
+        return dict(price_minor=amount, source="Ct", itinerary=dict(kind=kind, legs=list(legs)))
+
+    direct = fare(408200, "direct", leg("BKI", "TPE", "XA101", f"{day}T12:00:00", f"{day}T15:00:00"))
+    connecting = fare(
+        383400, "connecting",
+        leg("BKI", "KUL", "XA201", f"{day}T20:00:00", f"{day}T23:00:00"),
+        leg("KUL", "TPE", "XA202", f"{tomorrow}T01:30:00", f"{tomorrow}T06:00:00", transfer_minutes=150),
+    )
+
+    def projection(first, *rest):
+        return dict(status="price", price_minor=first["price_minor"], complete=True, offers=[first, *rest])
+
+    store.record_price(
+        rid, day, "Ct", now, **projection(direct),
+        other_scopes={"all": projection(connecting, direct), "connecting": projection(connecting)},
+    )
+    store.finish(rid, "succeeded", now, completed=1, requests=1)
+    store.evaluation_complete(rid)
+    return key
+
+
 def seed_diagnostics(root):
     """Keep global stops separate from source failures and shared cache hits."""
     store = Store(root / "monitor.sqlite3")
@@ -141,6 +183,9 @@ def main():
     name = UUID(os.environ["WEB_TEST_ID"])
     port = int(sys.argv[1])
     root = Path(gettempdir()) / f"monitor-e2e-{name}-{port}"
+    if sys.argv[2:] == ["scopes"]:
+        print(seed_scopes(root))
+        return
     if sys.argv[2:] == ["diagnostics"]:
         print(seed_diagnostics(root))
         return

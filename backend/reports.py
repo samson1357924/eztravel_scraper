@@ -18,7 +18,8 @@ from .schema import runs
 
 
 def _route(spec):
-    return f"{spec.origin} → {spec.destination}　{spec.start_date}"
+    scope = {"all": "全部", "direct": "直飛", "connecting": "轉機"}[spec.fare_scope]
+    return f"{spec.origin} → {spec.destination}　{spec.start_date}　{scope}"
 
 
 def _summary(spec, rows, end):
@@ -63,7 +64,7 @@ def _leg(store, task, spec, rows, now):
             .order_by(RUN_SEQUENCE.desc())
             .limit(1)
         )
-    if not rows or rows[-1]["run_id"] != latest:
+    if not rows or not rows[-1]["selected"] or rows[-1]["run_id"] != latest:
         return label + "　缺價（無完整有效報價）", None
     row = rows[-1]
     if (
@@ -103,7 +104,7 @@ def _tasks(store):
     active = {}
     offset = 0
     while True:
-        page = store.list_tasks(limit=100, offset=offset)
+        page = store.list_tasks(limit=100, offset=offset, include_report_scope=True)
         for task in page:
             spec = TaskSpec.model_validate(task["spec"])
             if spec.enabled and spec.best_fare:
@@ -113,14 +114,26 @@ def _tasks(store):
         offset += len(page)
 
 
-def _end_slot(task_id, end):
-    return f"end:{task_id}:{end.astimezone(UTC).isoformat()}"
+def _slot(state, key, task, spec):
+    # Old slots (including retry reservations) belong to the original scope,
+    # independent of whether the task now collects other fares as well.
+    if key in state and task["raw_initial_scope"] in (None, spec.fare_scope.encode()):
+        return key
+    return f"{key}:{spec.fare_scope}"
+
+
+def _end_slot(state, task, spec, end):
+    return _slot(state, f"end:{task['id']}:{end.astimezone(UTC).isoformat()}", task, spec)
 
 
 def _task_reports(store, active, key, now, state):
     task, spec = active[key]
+    initial, changed = task["raw_initial_scope"], task["raw_scope_changed_at"]
+    if initial not in (None, b"direct", b"all", b"connecting") or (initial is None) != (changed is None):
+        raise ValueError("invalid report scope")
+    changed_at = datetime.fromisoformat(changed.decode()) if changed is not None else None
     local = now.astimezone(ZoneInfo(spec.timezone))
-    daily_key = f"daily:{key}:{local.date()}"
+    daily_key = _slot(state, f"daily:{key}:{local.date()}", task, spec)
     daily = (
         spec.pair_with in active
         and local.hour >= 20
@@ -133,9 +146,9 @@ def _task_reports(store, active, key, now, state):
         if not spec.observe:
             return
         slot = (
-            _end_slot(key, spec.observe_until)
+            _end_slot(state, task, spec, spec.observe_until)
             if spec.observe_until is not None
-            else state.get(f"auto:{key}")
+            else state.get(_slot(state, f"auto:{key}", task, spec))
         )
         if isinstance(slot, str) and state.get(slot) == "closed":
             return
@@ -145,8 +158,8 @@ def _task_reports(store, active, key, now, state):
     if end and now < end:
         return
     if end:
-        summary_key = _end_slot(key, end)
-        if state.get(summary_key) != "closed":
+        summary_key = _end_slot(state, task, spec, end)
+        if state.get(summary_key) != "closed" and (changed_at is None or changed_at < end):
             yield summary_key, _summary(spec, rows, end), [task]
     if not daily:
         return
@@ -156,7 +169,7 @@ def _task_reports(store, active, key, now, state):
         or out.origin != spec.destination
         or out.destination != spec.origin
         or out.timezone != spec.timezone
-        or out.direct_only != spec.direct_only
+        or out.fare_scope != spec.fare_scope
         or out.start_date > spec.start_date
         or out.expired(now)
     ):
@@ -239,7 +252,8 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
         if heartbeat:
             heartbeat()
         if key.startswith("end:") and tasks[0]["spec"].get("observe_until") is None:
-            state[f"auto:{tasks[0]['id']}"] = key
+            task = tasks[0]
+            state[_slot(state, f"auto:{task['id']}", task, TaskSpec.model_validate(task["spec"]))] = key
         state[key] = "closed"
         atomic_write_json(path, saved, require_dir_sync=True)
         try:

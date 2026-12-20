@@ -221,6 +221,8 @@ def import_legacy(
             or source not in spec["sources"]
             or spec["mode"] != "detail"
             or spec.get("direct_only", False)
+            or spec.get("retain_connecting", False)
+            or spec.get("connecting_only", False)
             or spec.get("best_fare", False)
         ):
             raise ValueError("task does not match legacy mapping")
@@ -347,7 +349,7 @@ def _expired_observations(cutoff, uncertain):
         "departure_date",
         "currency",
     )
-    keys = (p.task_id, *(p[name] for name in dimensions))
+    keys = (p.task_id, p.scope, *(p[name] for name in dimensions))
     order = RUN_SEQUENCE
     joined = price_observations.join(runs, r.id == p.run_id)
     # Pending runs need the history as of their own start, including any
@@ -375,11 +377,19 @@ def _expired_observations(cutoff, uncertain):
     )
     # SQLite JSON extraction raises on malformed input, even in a subquery.
     payload = case((func.json_valid(e.payload), e.payload))
+    # Each alert belongs to the scope selected at collection, including
+    # legacy events whose payload does not contain a scope.
+    selected = price_observations.alias()
     last_alert = (
         select(payload["observed_at"].as_string())
         .where(
             e.task_id == p.task_id,
             e.rule != "summary",
+            select(1).where(
+                selected.c.run_id == e.run_id,
+                selected.c.selected,
+                selected.c.scope == p.scope,
+            ).correlate(notification_events, price_observations).exists(),
             *(payload[name].as_string() == p[name] for name in dimensions),
         )
         .order_by(literal_column("notification_events.rowid").desc())
@@ -409,7 +419,7 @@ def _expired_observations(cutoff, uncertain):
         .cte()
     )
     v = valid.c
-    series = [v.task_id, *(v[name] for name in dimensions)]
+    series = [v.task_id, v.scope, *(v[name] for name in dimensions)]
     advances = v.previous.is_(None) | (v.observed_at > v.previous)
     # A later sold-out result must not displace the last price used for drops.
     last_price_time = case((advances & v.price_minor.is_not(None), v.observed_at))
@@ -437,13 +447,22 @@ def _expired_observations(cutoff, uncertain):
         ).label("keep"),
     ).cte()
     c = candidates.c
-    return select(c.id).where(
+    disposable = select(c.id).where(
         _utc_stamp(c.observed_at) < cutoff,
         c.latest > 1,
         # Damaged event history uses the linked run's observations as evidence.
         c.run_id.not_in(select(e.run_id)),
         c.id.not_in(select(protected.c.id).where(protected.c.keep)),
-    )
+    ).cte()
+    # Keep all siblings of any retained result to preserve comparisons
+    # and the single selected row used for request diagnostics.
+    grouped = select(
+        p.id,
+        func.min(p.id.in_(select(disposable.c.id))).over(
+            partition_by=(p.run_id, p.source, p.departure_date)
+        ).label("expired"),
+    ).subquery()
+    return select(grouped.c.id).where(grouped.c.expired)
 
 
 def _expired_runs(cutoff, expired=None):

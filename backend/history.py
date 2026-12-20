@@ -19,7 +19,13 @@ def stable_observation():
         (
             (p.status == "price")
             & (p.price_minor > 0)
-            & r.status.in_(("succeeded", "partial"))
+            & (
+                r.status.in_(("succeeded", "partial"))
+                # The chosen scope can be absent even though every request
+                # completed and another scope has an independently valid fare.
+                | (~p.selected & (r.status == "failed") & r.error.is_(None)
+                   & (r.completed == r.planned))
+            )
         )
         | ((p.status == "sold_out") & r.status.in_(("succeeded", "partial", "empty"))),
         ~r.cancel_requested,
@@ -59,12 +65,12 @@ HISTORY_COLUMNS = tuple(
 )
 
 
-def history_query(query, *, observed_since=None, trend=False):
-    """Derive eligibility in collection order before filtering by time or page."""
+def _ranked_history(query, columns):
+    """Determine preceding stable observations before pagination or aggregation."""
     p, r = price_observations.c, runs.c
-    keys = (p.origin, p.destination, p.mode, p.departure_date, p.source, p.currency)
-    rows = (
-        query.with_only_columns(*HISTORY_COLUMNS).order_by(None)
+    keys = (p.origin, p.destination, p.mode, p.scope, p.departure_date, p.source, p.currency)
+    return (
+        query.with_only_columns(*columns).order_by(None)
         .join(runs, r.id == p.run_id)
         .add_columns(
             RUN_SEQUENCE.label("sequence"),
@@ -74,6 +80,23 @@ def history_query(query, *, observed_since=None, trend=False):
         )
         .subquery()
     )
+
+
+def scope_counts(query):
+    p = price_observations.c
+    c = _ranked_history(query, (p.scope, p.observed_at, p.status)).c
+    return select(
+        c.scope, func.min(c.observed_at).label("first_at"),
+        func.count().label("total"),
+        func.count().filter(c.stable).label("complete"),
+        func.count().filter(_eligible(c)).label("comparable"),
+    ).group_by(c.scope)
+
+
+def history_query(query, *, observed_since=None, trend=False):
+    """Derive eligibility in collection order before filtering by time or page."""
+    p = price_observations.c
+    rows = _ranked_history(query, HISTORY_COLUMNS)
     c = rows.c
     history = select(
         *(c[col.name] for col in HISTORY_COLUMNS),
@@ -112,6 +135,7 @@ def _trend_query(rows):
                 b.origin,
                 b.destination,
                 b.mode,
+                b.scope,
                 b.source,
                 b.currency,
                 b.bucket,
@@ -172,7 +196,8 @@ def _mask_uncollected(conn, task_id, rows):
             if sequence[key] >= run.sequence:
                 del remaining[key]
             elif (
-                row["origin"] == spec.origin
+                (spec.retain_connecting or row["scope"] == spec.fare_scope)
+                and row["origin"] == spec.origin
                 and row["destination"] == spec.destination
                 and row["mode"] == spec.mode
                 and row["source"] in spec.sources
@@ -195,7 +220,7 @@ def _mask_uncollected(conn, task_id, rows):
             break
 
 
-def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[dict]:
+def calendar_rows(db: Database, task_id: str, start: date, end: date, *, scope=None) -> list[dict]:
     """Return at most one year of daily rows, separated by source and currency.
 
     The latest collection can consume an older calendar export. Rank by run,
@@ -234,6 +259,11 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
         .join(runs, r.id == p.run_id)
         .where(
             t.id == task_id,
+            p.scope == (scope if scope is not None else case(
+                (t.spec["connecting_only"].as_boolean(), "connecting"),
+                (t.spec["direct_only"].as_boolean(), "direct"),
+                else_="all",
+            )),
             ~t.deleted,
             p.departure_date.between(start.isoformat(), end.isoformat()),
             p.origin == t.spec["origin"].as_string(),

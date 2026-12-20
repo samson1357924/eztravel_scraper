@@ -6,6 +6,8 @@ export type TaskSpec = Models["TaskSnapshot"];
 export type Task = Models["Task"];
 export type TaskListItem = Models["TaskListItem"];
 export type Run = Models["Run"];
+export type FareScopes = Models["FareScopes"];
+export type FareScope = FareScopes["current"];
 export type OfferComparison = Models["OfferComparison"];
 export type Price = Models["Price"];
 export type CalendarStatus = Models["CalendarStatus"];
@@ -183,12 +185,14 @@ export const api = {
     request<Reliability>(query("/tasks/" + key(id) + "/reliability", params)),
   calendarStatus: (id: string, version: number) =>
     request<CalendarStatus>(query("/tasks/" + key(id) + "/calendar-status", { version })),
-  calendar: (id: string, start: string, end: string, version?: number) =>
+  fareScopes: (id: string, version: number) =>
+    request<FareScopes>(query("/tasks/" + key(id) + "/fare-scopes", { version })),
+  calendar: (id: string, start: string, end: string, version?: number, scope?: FareScope) =>
     request<CalendarRow[]>(
-      query("/tasks/" + key(id) + "/calendar", { start, end, version }),
+      query("/tasks/" + key(id) + "/calendar", { start, end, version, scope }),
     ),
-  offers: (id: string, run_id: string, departure_date: string, version: number) =>
-    request<OfferComparison>(query("/tasks/" + key(id) + "/offers", { run_id, departure_date, version })),
+  offers: (id: string, run_id: string, departure_date: string, version: number, scope?: FareScope) =>
+    request<OfferComparison>(query("/tasks/" + key(id) + "/offers", { run_id, departure_date, version, scope })),
   prices: (
     id: string,
     start?: string,
@@ -197,12 +201,13 @@ export const api = {
     offset = 0,
     version?: number,
     observed_since?: string,
+    scope?: FareScope,
   ) =>
     request<Price[]>(
-      query("/tasks/" + key(id) + "/prices", { start, end, source, offset, version, observed_since }),
+      query("/tasks/" + key(id) + "/prices", { start, end, source, offset, version, observed_since, scope }),
     ),
-  priceTrend: (id: string, departure_date: string, source: string, version: number) =>
-    request<Price[]>(query("/tasks/" + key(id) + "/price-trend", { departure_date, source, version })),
+  priceTrend: (id: string, departure_date: string, source: string, version: number, scope?: FareScope) =>
+    request<Price[]>(query("/tasks/" + key(id) + "/price-trend", { departure_date, source, version, scope })),
   events: (task_id?: string, offset = 0) =>
     request<AlertEvent[]>(query("/events", { task_id, offset })),
   recoverDelivery: (id: string) =>

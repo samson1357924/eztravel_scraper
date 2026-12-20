@@ -192,6 +192,8 @@ def task_query():
             if column is tasks.c.next_run_at
             else column
             for column in tasks.c
+            # Internal report metadata is absent on pre-0012 databases.
+            if column.name not in ("scope_changed_at", "initial_scope")
         )
     )
 
