@@ -1251,6 +1251,7 @@ test("detail reliability compares adjacent windows without writes", async ({page
   await expect(ez).toContainText("有觀測紀錄的重試恢復率0% (0/1)");
   await expect(ez).toContainText("快取命中 1 · 無法辨識 1");
   await expect(panel).toContainText("來源停查 1");
+  await expect(panel).toContainText("進行中或排隊 0");
   await expect(panel).toContainText("已送出但在寫入觀測前中止的重試不計入，可能高估恢復率");
   await expect(panel).toContainText("包含此任務歷次設定，可能涵蓋不同航線");
   await fits();
@@ -1274,6 +1275,11 @@ test("detail reliability compares adjacent windows without writes", async ({page
   await expect(ct).toContainText("50%");
 
   await panel.getByLabel("查價來源").selectOption("Ct");
+  await click("最近 24 小時");
+  await expect(panel.getByLabel("查價來源")).toHaveValue("");
+  await expect(ez).toBeVisible();
+  expect(reports.at(-1)!.searchParams.get("source")).toBe("");
+  await panel.getByLabel("查價來源").selectOption("Ct");
   await panel.getByLabel("執行時重試").selectOption("false");
   await expect(ct).toHaveCount(0);
   await click("套用篩選");
@@ -1296,4 +1302,39 @@ test("detail reliability compares adjacent windows without writes", async ({page
   expect(custom.get("retry_timeouts")).toBe("true");
   await fits();
   expect(unexpected).toEqual([]);
+});
+
+test.describe("reliability local time transitions", () => {
+  test.use({ timezoneId: "America/New_York" });
+
+  test("preserves repeated-hour instant and rejects skipped local time", async ({page, baseURL}) => {
+    const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "diagnostics"],
+      {cwd:"..", encoding:"utf8"}).trim();
+    const reports: URL[] = [];
+    await page.route("**/reliability?*", route => {
+      reports.push(new URL(route.request().url()));
+      return route.continue();
+    });
+    await page.clock.setFixedTime(new Date("2024-11-03T06:30:00Z"));
+    await page.goto("/");
+    await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+    await page.getByRole("button", {name:"登入", exact:true}).click();
+    await page.goto("/tasks/" + task);
+    await page.getByRole("button", {name:"查價可靠性", exact:true}).click();
+    const panel = page.getByRole("region", {name:"查價可靠性統計"});
+    await expect(panel.getByLabel("結束時間")).toHaveValue(/^2024-11-03T01:30(?::00)?$/);
+    await panel.getByLabel("查價來源").selectOption("Ct");
+    await panel.getByRole("button", {name:"套用篩選"}).click();
+    await expect.poll(() => reports.at(-1)?.searchParams.get("source")).toBe("Ct");
+    expect(reports.at(-1)!.searchParams.get("end")).toBe("2024-11-03T06:30:00.000Z");
+    await panel.getByLabel("起始時間").fill("2024-03-10T02:30");
+    await panel.getByLabel("結束時間").fill("2024-03-11T02:30");
+    const before = reports.length;
+    await panel.getByRole("button", {name:"套用篩選"}).click();
+    await expect(panel.getByRole("alert")).toContainText("請確認起訖時間有效");
+    expect(reports).toHaveLength(before);
+    await panel.getByRole("button", {name:"最近 24 小時"}).click();
+    await expect(panel.getByRole("alert")).toHaveCount(0);
+    await expect(panel.getByLabel("查價來源")).toHaveValue("Ct");
+  });
 });

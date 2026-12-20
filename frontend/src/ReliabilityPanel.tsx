@@ -45,7 +45,7 @@ function SourceCard({ row }: { row: Source }) {
 function Report({ data }: { data: Reliability }) {
   const r = data.runs
   return <>
-    <p>明細共 {r.total} 輪 · 取消 {r.cancelled} · 額度不足 {r.budget} · 來源停查 {r.rate_limited} · 整輪逾時 {r.timeout} · 其他中止 {r.other_stops}
+    <p>明細共 {r.total} 輪 · 進行中或排隊 {r.active} · 取消 {r.cancelled} · 額度不足 {r.budget} · 來源停查 {r.rate_limited} · 整輪逾時 {r.timeout} · 其他中止 {r.other_stops}
       {r.unknown > 0 && " · 另有 " + r.unknown + " 輪設定不明"}</p>
     <p className="muted">出發日與來源只篩選觀測，不影響整輪統計。</p>
     <div className="source-cards">
@@ -59,10 +59,11 @@ function Report({ data }: { data: Reliability }) {
 function Filters({ task }: { task: Task }) {
   const [range,setRange] = useState(() => recent(1))
   const [fields,setFields] = useState({ departure_date: "", source: "", retry_timeouts: "" })
+  const [appliedFields,setAppliedFields] = useState(fields)
   const [revision,setRevision] = useState(0)
   const [editing,setEditing] = useState(false)
   const [invalid,setInvalid] = useState(false)
-  const params = { ...fields, version: task.version, start: new Date(range.start).toISOString(), end: new Date(range.end).toISOString() }
+  const params = { ...appliedFields, version: task.version, start: new Date(range.start).toISOString(), end: new Date(range.end).toISOString() }
   const result = useQuery({
     queryKey: ["reliability", task.id, params], queryFn: () => api.reliability(task.id, params),
     enabled: !editing, refetchInterval: false, refetchOnWindowFocus: false, refetchOnReconnect: false,
@@ -74,7 +75,7 @@ function Filters({ task }: { task: Task }) {
         new Date(next.start).getFullYear() < 1 || new Date(next.end).getFullYear() > 9999) {
       setInvalid(true)
       setEditing(true)
-      return
+      return false
     }
     if (!editing && range.start === next.start && range.end === next.end) void result.refetch()
     setInvalid(false)
@@ -82,6 +83,11 @@ function Filters({ task }: { task: Task }) {
     setRange(next)
     // Reset both edited inputs even when a preset resolves to the same second.
     setRevision(previous => previous + 1)
+    return true
+  }
+  function preset(days: number) {
+    setFields(appliedFields)
+    apply(recent(days))
   }
   function shift(direction: number) {
     const offset = (range.end - range.start) * direction
@@ -92,8 +98,8 @@ function Filters({ task }: { task: Task }) {
     <p>依入隊時間統計 · {zone} · 含起點，不含終點 · 最多 31 天</p>
     <p className="muted">包含此任務歷次設定，可能涵蓋不同航線。</p>
     <div className="flex flex-wrap gap-2 my-3">
-      <button onClick={() => apply(recent(1))}>最近 24 小時</button>
-      <button onClick={() => apply(recent(7))}>最近 7 天</button>
+      <button onClick={() => preset(1)}>最近 24 小時</button>
+      <button onClick={() => preset(7)}>最近 7 天</button>
       <button disabled={editing} onClick={() => shift(-1)}>前一段</button>
       <button disabled={editing} onClick={() => shift(1)}>後一段</button>
     </div>
@@ -108,7 +114,7 @@ function Filters({ task }: { task: Task }) {
         const ms = Date.parse(text)
         return Number.isFinite(ms) && local(ms) === normalized ? ms : NaN
       }
-      apply({ start: time("start"), end: time("end") })
+      if (apply({ start: time("start"), end: time("end") })) setAppliedFields(fields)
     }}>
       <label>起始時間<input key={revision} name="start" required type="datetime-local" step="1" defaultValue={local(range.start)}/></label>
       <label>結束時間<input key={revision} name="end" required type="datetime-local" step="1" defaultValue={local(range.end)}/></label>
