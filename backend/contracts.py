@@ -31,13 +31,27 @@ class DetailDiagnostic(BaseModel):
     duration_ms: int | None = Field(default=None, ge=0, le=2147483647)
     cache_expires_at: AwareDatetime | None = None
 
+    def for_observation(self, status, complete):
+        """Discard contradictory request facts without hiding a usable quote."""
+        code = self.http_status
+        non_success = code is not None and not 200 <= code < 300
+        if (
+            (status != "error" and non_success)
+            or (status != "error" and self.reason is not None
+                and (complete or self.reason != "invalid_response"))
+            or (code is not None and self.reason is not None
+                and non_success != (self.reason == "http_error"))
+        ):
+            return DetailDiagnostic(cached=self.cached, cache_expires_at=self.cache_expires_at)
+        return self
+
     @field_validator("cache_expires_at", mode="before")
     @classmethod
     def parse_expiry(cls, value):
         if isinstance(value, str):
             if not re.fullmatch(
                 r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-                r"(?:[.][0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})", value,
+                r"(?:[.][0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value,
             ):
                 raise ValueError("invalid cache expiry")
             return datetime.fromisoformat(value.replace("Z", "+00:00"))

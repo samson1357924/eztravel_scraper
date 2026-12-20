@@ -51,9 +51,12 @@ def _eligible(c):
     return c.stable & _advances(c) & (c.status == "price")
 
 
-# Keep offer blobs out of window sorts. Join by observation ID only after
-# ranking, so history and calendar callers still receive the stored offers.
-_HISTORY_COLUMNS = tuple(c for c in price_observations.c if c.name != "offers")
+# Display-only blobs are unnecessary in alerts and window sorts. History,
+# trend and calendar rejoin them by observation ID after ranking.
+_DISPLAY_COLUMNS = (price_observations.c.offers, price_observations.c.diagnostic)
+HISTORY_COLUMNS = tuple(
+    c for c in price_observations.c if c.name not in {col.name for col in _DISPLAY_COLUMNS}
+)
 
 
 def history_query(query, *, observed_since=None, trend=False):
@@ -61,7 +64,7 @@ def history_query(query, *, observed_since=None, trend=False):
     p, r = price_observations.c, runs.c
     keys = (p.origin, p.destination, p.mode, p.departure_date, p.source, p.currency)
     rows = (
-        query.with_only_columns(*_HISTORY_COLUMNS).order_by(None)
+        query.with_only_columns(*HISTORY_COLUMNS).order_by(None)
         .join(runs, r.id == p.run_id)
         .add_columns(
             RUN_SEQUENCE.label("sequence"),
@@ -73,7 +76,7 @@ def history_query(query, *, observed_since=None, trend=False):
     )
     c = rows.c
     history = select(
-        *(c[col.name] for col in _HISTORY_COLUMNS),
+        *(c[col.name] for col in HISTORY_COLUMNS),
         c.run_status,
         _eligible(c).label("comparison_eligible"),
     )
@@ -85,7 +88,7 @@ def history_query(query, *, observed_since=None, trend=False):
     if trend:
         return _trend_query(history.where(_eligible(c)).subquery())
     return (
-        history.add_columns(p.offers)
+        history.add_columns(*_DISPLAY_COLUMNS)
         .join(price_observations, p.id == c.id)
         .order_by(c.observed_at.desc(), c.sequence.desc(), c.id)
     )
@@ -123,7 +126,7 @@ def _trend_query(rows):
     ).subquery()
     result = ranked.c
     return (
-        select(*(result[col.name] for col in rows.c), price_observations.c.offers)
+        select(*(result[col.name] for col in rows.c), *_DISPLAY_COLUMNS)
         .join(price_observations, price_observations.c.id == result.id)
         .where((result.lowest == 1) | (result.highest == 1))
         .order_by(result.observed_at.desc(), result.id)
@@ -220,7 +223,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
     sources = func.json_each(t.spec, "$.sources").table_valued("value")
     rows = (
         select(
-            *_HISTORY_COLUMNS,
+            *HISTORY_COLUMNS,
             RUN_SEQUENCE.label("sequence"),
             stable_observation().label("stable"),
             latest_amount.label("latest_amount"),
@@ -250,14 +253,14 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date) -> list[di
         partition_by=(c.departure_date, c.source, c.currency)
     )
     ranked = select(
-        *(c[col.name] for col in _HISTORY_COLUMNS),
+        *(c[col.name] for col in HISTORY_COLUMNS),
         c.sequence,
         c.position,
         (c.stable & (advancing | repeated)).label("current"),
         lowest.label("low_minor"),
     ).subquery()
     query = (
-        select(*(col for col in ranked.c if col.key != "position"), p.offers)
+        select(*(col for col in ranked.c if col.key != "position"), *_DISPLAY_COLUMNS)
         .join(price_observations, p.id == ranked.c.id)
         .where(ranked.c.position == 1)
         .order_by(ranked.c.departure_date, ranked.c.source, ranked.c.currency)

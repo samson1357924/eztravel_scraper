@@ -229,10 +229,13 @@ def test_ranked_offers_stay_out_of_report_samples_and_alert_baselines(series):
     store.claim(NOW)
     for source, price in (("Ct", 500), ("EzTravel", 400)):
         offers = [dict(source=source, price_minor=price + i) for i in range(3)]
-        store.record_price(rid, DAY, source, NOW, "price", price, offers=offers)
+        store.record_price(
+            rid, DAY, source, NOW, "price", price, offers=offers,
+            diagnostic={"cached": False, "http_status": 200},
+        )
     store.finish(rid, "succeeded", NOW, completed=2)
     (winner,) = samples(store, key, SPEC)
-    assert winner["price_minor"] == 400 and "offers" not in winner
+    assert winner["price_minor"] == 400 and "offers" not in winner and "diagnostic" not in winner
     (event,) = evaluate_run(store, rid, NOW, ["telegram"])
     assert event["payload"]["price_minor"] == 400
     assert all(len(row["offers"]) == 3 for row in store.list_prices(key))

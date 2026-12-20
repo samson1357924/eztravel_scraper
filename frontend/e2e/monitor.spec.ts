@@ -862,7 +862,7 @@ test("direct-only task retains its filter in the editor and booking link", async
   await expect(page.getByRole("link",{name:"前往訂票"})).toHaveAttribute("href",/direct=true/);
   await click("編輯任務");
   await expect(page.getByLabel("僅限直飛")).toBeChecked();
-  await expect(page.getByLabel("僅限直飛")).toBeDisabled();
+  await expect(page.getByLabel("僅限直飛")).toBeEnabled();
   await expect(page.getByLabel("查詢模式")).toBeDisabled();
   await expect(enrich).toBeChecked();
   await enrich.uncheck();
@@ -903,11 +903,135 @@ test("preview and apply a one-way link with best fare alerts", async ({page, bas
   await click("編輯任務");
   await expect(page.getByLabel("出發地")).not.toBeEditable();
   await expect(page.getByLabel("開始日期")).not.toBeEditable();
-  await expect(page.getByLabel("跨來源最低價提醒")).toBeDisabled();
+  await expect(page.getByLabel("跨來源最低價提醒")).toBeEnabled();
   await expect(page.getByLabel("EzTravel")).toBeDisabled();
   await click("儲存變更");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 })
+
+test("unused filters toggle both ways until a competing enqueue", async ({page, baseURL}) => {
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  await page.getByLabel("查詢模式").selectOption("detail");
+  await page.getByLabel("任務名稱").fill("尚未執行");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("KIX");
+  await page.getByLabel("啟用排程").uncheck();
+  await click("建立任務");
+  await expect(page).toHaveURL(/\/tasks\//);
+  const url = "/api/v1" + new URL(page.url()).pathname;
+  const direct = page.getByLabel("僅限直飛");
+  const best = page.getByLabel("跨來源最低價提醒");
+  for (const value of [true, false]) {
+    await click("編輯任務");
+    await expect(direct).toBeChecked({checked:!value});
+    await expect(best).toBeChecked({checked:!value});
+    await direct.setChecked(value);
+    await best.setChecked(value);
+    if (value) await page.getByLabel("開始日期").fill("2099-08-23");
+    await click("儲存變更");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect((await (await page.request.get(url)).json()).spec).toMatchObject({
+      direct_only:value, best_fare:value, enabled:false, start_date:"2099-08-23", end_date:"2099-08-23",
+    });
+  }
+  await click("編輯任務");
+  await page.getByLabel("結束日期").fill("2099-08-25");
+  await page.locator("dialog summary, [role=dialog] summary").filter({hasText:"通知條件"}).click();
+  await page.getByLabel("目標價（元）").fill("3500");
+  await direct.check();
+  await best.check();
+  await page.getByLabel("任務名稱").fill("保留草稿");
+  const {csrf} = await (await page.request.get("/api/v1/session")).json();
+  const headers = {Origin:baseURL!, "X-CSRF-Token":csrf};
+  // Queue against the same task version immediately before the real PUT.
+  let run: string | undefined;
+  await page.route("**" + url, async route => {
+    if (route.request().method() === "PUT" && !run) {
+      const reply = await page.request.post(url + "/runs", {headers, data:{}});
+      expect(reply.ok()).toBe(true);
+      run = (await reply.json()).id;
+    }
+    await route.continue();
+  });
+  await click("儲存變更");
+  await expect(page.getByRole("dialog")).toContainText(/排隊或執行/);
+  await expect(page.getByLabel("任務名稱")).toHaveValue("保留草稿");
+  expect((await (await page.request.get(url)).json()).spec.direct_only).toBe(false);
+  await expect(page.getByRole("button", {name:"儲存變更"})).toBeDisabled();
+  await click("還原直飛與最低價設定");
+  await expect(direct).not.toBeChecked();
+  await expect(best).not.toBeChecked();
+  await expect(page.getByLabel("任務名稱")).toHaveValue("保留草稿");
+  await click("儲存變更");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect((await (await page.request.get(url)).json()).spec).toMatchObject({
+    name:"保留草稿", direct_only:false, best_fare:false, end_date:"2099-08-25", target_price_minor:350000,
+  });
+  expect((await page.request.post("/api/v1/runs/" + run! + "/cancel", {headers,data:{}})).ok()).toBe(true);
+  await page.reload();
+  await click("編輯任務");
+  await expect(direct).toBeDisabled();
+  await expect(best).toBeDisabled();
+  await expect(page.getByRole("dialog")).toContainText("已有執行紀錄或比價基準");
+});
+
+test("copy a paired task without inheriting its schedule or cancelled run", async ({page,baseURL}) => {
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  const {csrf} = await (await page.request.get("/api/v1/session")).json();
+  const headers = {Origin:baseURL!, "X-CSRF-Token":csrf};
+  const tasks = "/api/v1/tasks";
+  const create = async (origin:string, destination:string, pair_with?:string) => {
+    const reply = await page.request.post(tasks, {headers,data:{
+      name:origin, origin, destination, pair_with, direct_only:true, best_fare:true,
+      start_date:"2099-08-23", end_date:"2099-08-23", history_low:true, notify_first:true,
+      enabled:!!pair_with, observe:true, observe_until:"2099-08-12T00:30:00Z", interval_minutes:240,
+    }});
+    expect(reply.ok()).toBe(true);
+    return (await reply.json()).id;
+  };
+  const out = await create("TPE","BKI");
+  const id = await create("BKI","TPE",out);
+  const run = await (await page.request.post(tasks + "/" + id + "/runs", {headers,data:{}})).json();
+  expect((await page.request.post("/api/v1/runs/" + run.id + "/cancel", {headers,data:{}})).ok()).toBe(true);
+  const read = async (path:string) => (await page.request.get(path)).json();
+  const source = await read(tasks + "/" + id);
+  expect(source.flight_filter_lock).toBe("history");
+  const before = await read(tasks);
+  await page.goto("/tasks/" + id);
+  await click("複製為新任務");
+  await expect(page.getByLabel("任務名稱")).toHaveValue("BKI");
+  await expect(page.getByLabel("間隔（分鐘）")).toHaveValue("240");
+  await expect(page.getByLabel("啟用排程")).not.toBeChecked();
+  await expect(page.getByLabel("啟用一次性觀察期")).not.toBeChecked();
+  await expect(page.getByLabel("配對去程任務")).toHaveValue("");
+  await page.getByLabel("啟用一次性觀察期").check();
+  await expect(page.getByLabel("觀察到期時間")).toHaveValue("");
+  await click("取消");
+  expect(await read(tasks)).toEqual(before);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await click("複製為新任務");
+  await page.getByLabel("任務名稱").fill("回程副本");
+  await page.getByLabel("僅限直飛").uncheck();
+  await page.getByLabel("開始日期").fill("2099-08-24");
+  await click("建立任務");
+  await expect(page.locator("article .task-name")).toHaveText("回程副本");
+  const copy = await read("/api/v1" + new URL(page.url()).pathname);
+  expect(copy.id).not.toBe(id);
+  expect(copy).toMatchObject({version:1, next_run_at:null, flight_filter_lock:null, spec:{
+    ...source.spec, name:"回程副本", start_date:"2099-08-24", end_date:"2099-08-24",
+    direct_only:false, enabled:false, observe:false, observe_until:null, pair_with:null,
+  }});
+  expect(await read("/api/v1/runs?task_id=" + copy.id)).toEqual([]);
+  expect(await read(tasks + "/" + id)).toEqual(source);
+});
 
 test("observe fares and pair a return flight for daily reports", async ({page}) => {
   const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
@@ -933,11 +1057,15 @@ test("observe fares and pair a return flight for daily reports", async ({page}) 
   await expect(page.getByLabel("時區", {exact:true})).not.toBeEditable();
   await expect(page.getByText(/事後啟用不會重新起算/)).toBeVisible();
   await expect(page.getByLabel("觀察到期時間")).toHaveValue("2099-08-12T08:30");
+  await page.getByLabel("僅限直飛").uncheck();
+  await expect(page.getByText(/直飛條件與原配對不同/)).toBeVisible();
+  await expect(page.getByRole("button", {name:"儲存變更"})).toBeDisabled();
   await page.getByLabel("配對去程任務").selectOption("");
   await page.getByLabel("觀察到期時間").fill("");
   await click("儲存變更");
   await expect(page.locator("article")).toContainText("自動觀察期");
   await expect(page.locator("article")).not.toContainText("每日配對摘要");
+  await expect(page.locator("article")).not.toContainText("僅直飛");
 })
 
 test("compare three offers across complete, partial and legacy runs", async ({page,baseURL}) => {
@@ -954,6 +1082,10 @@ test("compare three offers across complete, partial and legacy runs", async ({pa
   await page.getByRole("button", {name:"登入",exact:true}).click();
   await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
   await page.goto("/tasks/" + task);
+  await page.getByRole("button", {name:"編輯任務", exact:true}).click();
+  await expect(page.getByLabel("僅限直飛")).toBeDisabled();
+  await expect(page.getByLabel("跨來源最低價提醒")).toBeDisabled();
+  await page.getByRole("button", {name:"取消", exact:true}).click();
 
   const runs = page.getByLabel("比較輪次");
   const offers = page.getByRole("list", {name:"票價方案"}).getByRole("listitem");
@@ -992,6 +1124,12 @@ test("compare three offers across complete, partial and legacy runs", async ({pa
 test("source diagnostics distinguish cached errors, legacy rows and stopped runs", async ({page,baseURL}) => {
   const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "diagnostics"],
     {cwd:"..", encoding:"utf8"}).trim();
+  const external: string[] = [];
+  await page.route("**/*", route => {
+    if (new URL(route.request().url()).origin === baseURL) return route.continue();
+    external.push(route.request().url());
+    return route.abort();
+  });
   await page.goto("/");
   await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
   await page.getByRole("button", {name:"登入",exact:true}).click();
@@ -1019,18 +1157,41 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
     const expires = await row.locator(".diagnostic time").getAttribute("datetime");
     expect(Date.parse(expires!) - Date.parse(observed!)).toBe(seconds * 1000);
   }
+  const original = http.filter({hasNotText:"快取命中"});
+  const runId = (row: typeof hit) => row.locator("small[title]").getAttribute("title");
+  const originalRun = await runId(original);
+  const hitRun = await runId(hit);
+  expect(originalRun).toBeTruthy();
+  expect(hitRun).toBeTruthy();
+  expect(hitRun).not.toBe(originalRun);
+  expect(await runId(timeout)).toBe(originalRun);
+  expect(await hit.locator("td:first-child time").getAttribute("datetime")).toBe(await original.locator("td:first-child time").getAttribute("datetime"));
+  expect(await hit.locator("small", {hasText:"快取到期"}).textContent()).toBe(await original.locator("small", {hasText:"快取到期"}).textContent());
   const valid = ct.filter({hasText:"HTTP 200"});
+  expect(await runId(valid)).toBe(hitRun);
+  expect(await valid.locator("td:first-child time").getAttribute("datetime")).not.toBe(await hit.locator("td:first-child time").getAttribute("datetime"));
   await expect(valid).toContainText("5,123");
   await expect(valid).not.toContainText(/不可比較|逾時/);
   await expect(ct.filter({hasText:"原因未記錄"})).toHaveCount(1);
   await expect(ez.filter({hasText:"售完"})).not.toContainText(/錯誤|原因未記錄/);
+  await expect(page.getByRole("columnheader", {name:"查詢診斷"})).toHaveCount(1);
+  await expect(hit.locator("td.diagnostic")).toBeVisible();
+  if (page.viewportSize()!.width < 500) {
+    await page.setViewportSize({width:320, height:844});
+    const wrapper = page.getByRole("table", {name:"票價歷史"}).locator("..");
+    expect(await wrapper.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await expect(hit.locator("td.diagnostic")).toBeVisible();
+  }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 
   await page.goto("/runs?task=" + task);
   const runs = page.locator("li.run");
   await expect(runs).toHaveCount(4);
+  await expect(runs.filter({hasText:originalRun!.slice(0,8)})).toHaveCount(1);
+  await expect(runs.filter({hasText:hitRun!.slice(0,8)})).toHaveCount(1);
   await expect(runs.filter({hasText:"查詢頻率受限"})).toContainText("本輪停止");
   await expect(runs.filter({hasText:"失敗"}).filter({hasNotText:"本輪停止"})).toContainText("各來源結果請見票價歷史");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(writes).toEqual([]);
+  expect(external).toEqual([]);
 });

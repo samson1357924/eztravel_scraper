@@ -75,3 +75,76 @@ def test_legacy_and_invalid_cached_diagnostics_are_unknown(tmp_path, monkeypatch
     assert datetime.fromisoformat(hit["diagnostic"]["cache_expires_at"]) == NOW + CACHE_TTL
     assert hit["diagnostic"].keys() == {"cached", "cache_expires_at"}
     post.assert_not_called()
+
+
+@pytest.mark.parametrize("status,body,reason", [
+    (302, "timeout", "http_error"),
+    (502, "timeout", "http_error"),
+    (502, "gzip", "http_error"),
+    (200, "gzip", "invalid_response"),
+    (200, "json", "invalid_response"),
+    (200, "timeout", "read_timeout"),
+    (200, "disconnect", "network_error"),
+    (200, "unexpected", "unknown"),
+    *[(status, "timeout", "rate_limited") for status in (401, 403, 429, 503)],
+])
+def test_streamed_list_response(tmp_path, monkeypatch, capsys, status, body, reason):
+    """Keep Requests' real hooks, redirect handling and urllib3 content decoding."""
+    from io import BytesIO
+    import time
+
+    from urllib3 import HTTPResponse
+    from urllib3.exceptions import ProtocolError, ReadTimeoutError
+
+    import request_ledger
+    from backend.detail import StopQuery
+
+    private = "synthetic-sensitive-marker"
+    reply = requests.Response()
+    reply.status_code = status
+    reply.url = f"https://example.invalid/?{private}"
+    reply.headers.update({"Location": reply.url, "Retry-After": "60"})
+    if body == "gzip":
+        reply.headers["Content-Encoding"] = "gzip"
+    reply.raw = HTTPResponse(
+        body=BytesIO(private.encode()), headers=reply.headers, preload_content=False,
+    )
+    stream = Mock(wraps=reply.raw.stream)
+    reply.raw.stream = stream
+    stream.side_effect = {
+        "timeout": ReadTimeoutError(None, reply.url, private),
+        "disconnect": ProtocolError(private),
+        "unexpected": RuntimeError(private),
+    }.get(body)
+    reply.close = Mock(wraps=reply.close)
+    send = Mock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        if status != 200:
+            provider.deadline = time.monotonic() + 20  # clamp per-request timeout
+        if reason == "rate_limited":
+            for source, attempts in (("Ct", 1), ("EzTravel", 0)):
+                with pytest.raises(StopQuery, match="rate_limited") as exc:
+                    provider.fetch(TASK, DAY, source, NOW)
+                assert exc.value.requests == attempts
+            state = json.loads((tmp_path / STATE).read_text())
+            assert state["rate_limit_until"] - state["rate_limit_issued_at"] == 60
+        else:
+            row = provider.fetch(TASK, DAY, "Ct", NOW)
+            assert row["requests"] == 1 and row["status"] == "error"
+            facts = row["diagnostic"]
+            assert facts["http_status"] == status and facts["reason"] == reason
+            assert facts["duration_ms"] >= 0 and not facts["cached"]
+            assert private not in str(row)
+
+    send.assert_called_once()
+    reply.close.assert_called_once()
+    if status != 200:
+        stream.assert_not_called()
+        assert reply.raw.closed
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert private not in str(capsys.readouterr())
+    for path in tmp_path.iterdir():
+        if path.is_file():
+            assert private.encode() not in path.read_bytes()

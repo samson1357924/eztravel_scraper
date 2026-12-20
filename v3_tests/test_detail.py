@@ -578,7 +578,7 @@ def test_deadline_before_post_stops_and_releases_guard(
 
 
 @pytest.mark.parametrize(
-    "status,reason", [(200, "timeout"), (429, "rate_limited"), (403, "rate_limited")]
+    "status,reason", [(200, "timeout"), (502, "timeout"), (429, "rate_limited"), (403, "rate_limited")]
 )
 def test_late_response_keeps_pacing_or_cooldown(
     tmp_path, post, monkeypatch, status, reason

@@ -9,7 +9,7 @@ import stat
 from uuid import uuid4
 
 from pydantic import AwareDatetime, TypeAdapter
-from sqlalchemy import LargeBinary, bindparam, case, func, literal_column, select
+from sqlalchemy import LargeBinary, bindparam, case, func, literal, literal_column, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
@@ -25,10 +25,11 @@ from .database import (
     _UNSET,
 )
 from .observations import Observations
+from .schema import detail_progress, legacy_baselines, notification_events
 from .schema import price_observations as prices
 from .schema import monitor_tasks as tasks, runs, worker_state, pending_evaluations
 
-__all__ = ["Store", "Conflict", "NotFound", "migrate", "utc"]
+__all__ = ["Store", "Conflict", "FlightFilterConflict", "NotFound", "migrate", "utc"]
 
 RUN_ORDER = (runs.c.created_at.desc(), literal_column("runs.rowid").desc())
 TRIGGERS = ("manual", "scheduled", "cli")
@@ -239,6 +240,42 @@ def _editable_task(conn, task_id, version):
     return task
 
 
+class FlightFilterConflict(Conflict):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(f"flight filter locked: {reason}")
+
+
+def _flight_filter_lock(task_id, *, repair=False):
+    """One predicate for API snapshots and the serialized edit guard."""
+    active = select(1).where(runs.c.task_id == task_id, runs.c.status.in_(ACTIVE))
+    # Retention always keeps the most recent runs per task version. Count
+    # cancelled and failed runs too, including rows omitted from UI pages.
+    previous = select(1).where(runs.c.task_id == task_id)
+    if repair:
+        # A quarantined broken snapshot must not prevent repairing the
+        # original configuration with the legacy defaults.
+        previous = previous.where(runs.c.status != "config_error")
+    history = or_(
+        previous.exists(),
+        *(select(1).where(table.c.task_id == task_id).exists() for table in
+          (prices, legacy_baselines, notification_events, detail_progress)),
+    )
+    # A change on the outbound leg must not invalidate a return silently.
+    # A single uncorrelated subquery covers all pages, even for list_tasks.
+    other = tasks.alias()
+    outbound_ids = select(func.paired_outbound(_config_bytes(other.c.spec))).where(~other.c.deleted)
+    return case(
+        (active.exists(), "active"),
+        (history, "history"),
+        (task_id.in_(outbound_ids), "paired"),
+    )
+
+
+def flight_filter_lock(conn, task_id):
+    return conn.scalar(select(_flight_filter_lock(literal(task_id))))
+
+
 def _validate_pair(conn, spec):
     if spec.pair_with is None:
         return
@@ -398,16 +435,19 @@ class Store(Observations):
                     else None,
                 )
             )
-            return _get(conn, tasks, key)
+            return dict(_get(conn, tasks, key), flight_filter_lock=None)
 
     def get_task(self, task_id, *, version=None):
         with self.engine.connect() as conn:
-            return _get(conn, tasks, task_id, _UNSET if version is None else version)
+            task = _get(conn, tasks, task_id, _UNSET if version is None else version)
+            task["flight_filter_lock"] = flight_filter_lock(conn, task_id)
+            return task
 
     def list_tasks(self, limit=50, offset=0, *, include_latest=False):
         with self.engine.connect() as conn:
             query = (
                 task_query()
+                .add_columns(_flight_filter_lock(tasks.c.id).label("flight_filter_lock"))
                 .where(~tasks.c.deleted)
                 .order_by(tasks.c.created_at, tasks.c.id)
             )
@@ -443,26 +483,30 @@ class Store(Observations):
                 # A damaged task may still have comparable prices or a queued
                 # snapshot. Do not guess the original filter in that case.
                 if spec.direct_only or spec.best_fare or conn.scalar(
-                    select(1)
-                    .where(runs.c.task_id == task_id, runs.c.status != "config_error")
-                    .limit(1)
+                    select(_flight_filter_lock(literal(task_id), repair=True))
                 ):
                     raise Conflict("create a new task for this flight filter") from None
                 previous = None
             else:
-                if previous.best_fare != spec.best_fare or (
-                    spec.best_fare
-                    and (
-                        previous.origin != spec.origin
-                        or previous.destination != spec.destination
-                        or previous.start_date != spec.start_date
-                        or previous.sources != spec.sources
-                        or previous.timezone != spec.timezone
-                    )
+                if previous.best_fare != spec.best_fare or previous.direct_only != spec.direct_only:
+                    reason = flight_filter_lock(conn, task_id)
+                    if reason:
+                        raise FlightFilterConflict(reason)
+                    # Legacy clients omit these fields, which default to false.
+                    # Only an explicit false may disable a previously enabled flag.
+                    if (
+                        previous.direct_only and "direct_only" not in spec.model_fields_set
+                        or previous.best_fare and "best_fare" not in spec.model_fields_set
+                    ):
+                        raise FlightFilterConflict("omitted")
+                if previous.best_fare and spec.best_fare and (
+                    previous.origin != spec.origin
+                    or previous.destination != spec.destination
+                    or previous.start_date != spec.start_date
+                    or previous.sources != spec.sources
+                    or previous.timezone != spec.timezone
                 ):
                     raise Conflict("create a new task to change the best fare series")
-                if previous.direct_only != spec.direct_only:
-                    raise Conflict("create a new task to change the flight filter")
             # Losing the outbound leg must never prevent stopping a schedule.
             stopping = (
                 previous is not None
@@ -496,7 +540,7 @@ class Store(Observations):
                     next_run_at=next_run_at,
                 )
             )
-            return _get(conn, tasks, task_id)
+            return dict(_get(conn, tasks, task_id), flight_filter_lock=flight_filter_lock(conn, task_id))
 
     def delete_task(self, task_id, version: int):
         with self.write() as conn:
