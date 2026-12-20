@@ -14,7 +14,7 @@ from .channels import AlertExpired, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .history import RUN_SEQUENCE
 from .observation_window import deadline
-from .schema import monitor_tasks, runs
+from .schema import runs
 
 
 def _route(spec):
@@ -104,7 +104,7 @@ def _tasks(store):
     active = {}
     offset = 0
     while True:
-        page = store.list_tasks(limit=100, offset=offset)
+        page = store.list_tasks(limit=100, offset=offset, include_report_scope=True)
         for task in page:
             spec = TaskSpec.model_validate(task["spec"])
             if spec.enabled and spec.best_fare:
@@ -114,30 +114,26 @@ def _tasks(store):
         offset += len(page)
 
 
-def _slot(state, key, spec):
-    # Preserve old reservations made before scopes existed. Pre-upgrade
-    # tasks cannot change scopes once history exists.
-    return key if key in state and not spec.retain_connecting else f"{key}:{spec.fare_scope}"
+def _slot(state, key, task, spec):
+    # Old slots (including retry reservations) belong to the original scope,
+    # independent of whether the task now collects other fares as well.
+    if key in state and task["raw_initial_scope"] in (None, spec.fare_scope.encode()):
+        return key
+    return f"{key}:{spec.fare_scope}"
 
 
-def _end_slot(state, task_id, spec, end):
-    return _slot(state, f"end:{task_id}:{end.astimezone(UTC).isoformat()}", spec)
-
-
-def _window_applies(store, key, end):
-    # A change between runs need not appear in any run snapshot. Never
-    # replay an elapsed window for a scope selected at or after its end.
-    with store.engine.connect() as conn:
-        changed = conn.scalar(
-            select(monitor_tasks.c.scope_changed_at).where(monitor_tasks.c.id == key)
-        )
-    return changed is None or datetime.fromisoformat(changed) < end
+def _end_slot(state, task, spec, end):
+    return _slot(state, f"end:{task['id']}:{end.astimezone(UTC).isoformat()}", task, spec)
 
 
 def _task_reports(store, active, key, now, state):
     task, spec = active[key]
+    initial, changed = task["raw_initial_scope"], task["raw_scope_changed_at"]
+    if initial not in (None, b"direct", b"all", b"connecting") or (initial is None) != (changed is None):
+        raise ValueError("invalid report scope")
+    changed_at = datetime.fromisoformat(changed.decode()) if changed is not None else None
     local = now.astimezone(ZoneInfo(spec.timezone))
-    daily_key = _slot(state, f"daily:{key}:{local.date()}", spec)
+    daily_key = _slot(state, f"daily:{key}:{local.date()}", task, spec)
     daily = (
         spec.pair_with in active
         and local.hour >= 20
@@ -150,9 +146,9 @@ def _task_reports(store, active, key, now, state):
         if not spec.observe:
             return
         slot = (
-            _end_slot(state, key, spec, spec.observe_until)
+            _end_slot(state, task, spec, spec.observe_until)
             if spec.observe_until is not None
-            else state.get(_slot(state, f"auto:{key}", spec))
+            else state.get(_slot(state, f"auto:{key}", task, spec))
         )
         if isinstance(slot, str) and state.get(slot) == "closed":
             return
@@ -162,8 +158,8 @@ def _task_reports(store, active, key, now, state):
     if end and now < end:
         return
     if end:
-        summary_key = _end_slot(state, key, spec, end)
-        if state.get(summary_key) != "closed" and _window_applies(store, key, end):
+        summary_key = _end_slot(state, task, spec, end)
+        if state.get(summary_key) != "closed" and (changed_at is None or changed_at < end):
             yield summary_key, _summary(spec, rows, end), [task]
     if not daily:
         return
@@ -257,7 +253,7 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
             heartbeat()
         if key.startswith("end:") and tasks[0]["spec"].get("observe_until") is None:
             task = tasks[0]
-            state[_slot(state, f"auto:{task['id']}", TaskSpec.model_validate(task["spec"]))] = key
+            state[_slot(state, f"auto:{task['id']}", task, TaskSpec.model_validate(task["spec"]))] = key
         state[key] = "closed"
         atomic_write_json(path, saved, require_dir_sync=True)
         try:

@@ -503,7 +503,7 @@ class Store(Observations):
             task["flight_filter_lock"] = flight_filter_lock(conn, task_id)
             return task
 
-    def list_tasks(self, limit=50, offset=0, *, include_latest=False):
+    def list_tasks(self, limit=50, offset=0, *, include_latest=False, include_report_scope=False):
         with self.engine.connect() as conn:
             query = (
                 task_query()
@@ -511,6 +511,11 @@ class Store(Observations):
                 .where(~tasks.c.deleted)
                 .order_by(tasks.c.created_at, tasks.c.id)
             )
+            if include_report_scope:
+                query = query.add_columns(
+                    _config_bytes(tasks.c.scope_changed_at).label("raw_scope_changed_at"),
+                    _config_bytes(tasks.c.initial_scope).label("raw_initial_scope"),
+                )
             if include_latest:
                 latest = (
                     select(case((runs.c.status.in_(ACTIVE + FINAL), runs.c.status)))
@@ -580,17 +585,21 @@ class Store(Observations):
                 next_run_at = utc(now)  # A repaired task starts a new schedule.
             else:
                 next_run_at = _updated_schedule(previous, spec, due, now)
+            scope_change = {}
+            if previous is not None and previous.fare_scope != spec.fare_scope:
+                # A legacy report slot has no scope suffix. Keep its original
+                # owner even if this task switches away and back without a run.
+                scope_change = dict(
+                    scope_changed_at=utc(now),
+                    initial_scope=func.coalesce(tasks.c.initial_scope, previous.fare_scope),
+                )
             conn.execute(
                 tasks.update()
                 .where(tasks.c.id == task_id)
                 .values(
                     version=version + 1,
                     updated_at=utc(now),
-                    scope_changed_at=(
-                        utc(now)
-                        if previous is not None and previous.fare_scope != spec.fare_scope
-                        else tasks.c.scope_changed_at
-                    ),
+                    **scope_change,
                     spec=spec.model_dump(mode="json"),
                     next_run_at=next_run_at,
                 )
