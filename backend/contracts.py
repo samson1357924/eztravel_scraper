@@ -23,6 +23,7 @@ class DetailDiagnostic(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
 
     cached: bool
+    retry_count: int = Field(default_factory=int, ge=0, le=1, exclude_if=lambda v: v == 0)
     reason: Literal[
         "connect_timeout", "read_timeout", "network_error", "http_error",
         "invalid_response", "unknown",
@@ -185,6 +186,7 @@ class TaskSpec(BaseModel):
     pair_with: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     direct_only: bool = Field(default=False, strict=True)
     # Keep snapshots without the opt-in readable by older deployments.
+    retry_timeouts: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     enrich_conditions: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     enabled: bool = Field(default=True, strict=True)
     mode: Literal["detail", "calendar"] = "detail"
@@ -279,6 +281,8 @@ class TaskSpec(BaseModel):
                 or self.cooldown_minutes
             ):
                 raise ValueError("best fare requires only first and history low alerts")
+        if self.mode == "calendar" and self.retry_timeouts:
+            raise ValueError("timeout retry requires detail mode")
         if self.mode == "calendar" and self.enrich_conditions:
             raise ValueError("fare conditions require detail mode")
         if self.mode == "calendar" and self.direct_only:

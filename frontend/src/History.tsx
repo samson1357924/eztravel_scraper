@@ -29,6 +29,7 @@ export function Diagnostic({row}: {row: Price}) {
   return <>
     {(needsReason || code) && <span className="block warning">{reason}</span>}
     {info.cached && <span className="block">快取命中 · 原始時間 {preciseTime(row.observed_at) ?? "未知"}</span>}
+    {info.retry_count === 1 && <span className="block">{info.cached ? "原查詢重試 1 次" : "本輪重試 1 次"}</span>}
     <small className="block muted">{[
       http != null && Number.isInteger(http) && http >= 100 && http <= 599 && "HTTP " + http,
       ms != null && Number.isSafeInteger(ms) && ms >= 0 && "耗時 " + ms + " ms",

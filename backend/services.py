@@ -109,7 +109,9 @@ def _task_metrics(conn, now):
             # At most three prices and three penalties calls per departure day,
             # shared across the chosen sources.
             per_day = len(spec.sources) + (6 if spec.enrich_conditions else 0)
-            demand += ((end - start).days + 1) * per_day * (
+            # Timeout retries share a single extra attempt across the entire run.
+            per_run = ((end - start).days + 1) * per_day + int(spec.retry_timeouts)
+            demand += per_run * (
                 (1440 + spec.interval_minutes - 1) // spec.interval_minutes
             )
         # task_version_runs orders each task version by insertion, even if the

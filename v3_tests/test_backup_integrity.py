@@ -203,6 +203,7 @@ def test_direct_tasks_block_downgrade_to_unfiltered_client(tmp_path):
 @pytest.mark.parametrize("active_table, option", [
     (None, None), ("monitor_tasks", "best_fare"), ("runs", "best_fare"),
     ("monitor_tasks", "enrich_conditions"), ("runs", "enrich_conditions"),
+    ("monitor_tasks", "retry_timeouts"), ("runs", "retry_timeouts"),
 ])
 def test_downgrade_strips_defaults_and_protects_options(tmp_path, active_table, option):
     from datetime import UTC, datetime

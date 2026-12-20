@@ -807,21 +807,22 @@ def test_health_isolates_invalid_worker_fields(client, activity):
     assert health["daily_remaining"] == health["daily_limit"]
 
 
-def test_condition_enrichment_strict_opt_in_and_snapshot(client):
+@pytest.mark.parametrize("option", ["enrich_conditions", "retry_timeouts"])
+def test_detail_strict_opt_in_and_snapshot(client, option):
     path = API + "/tasks"
     for options in (
-        {"enrich_conditions": 1},
-        {"enrich_conditions": "true"},
-        {"mode": "calendar", "enrich_conditions": True},
+        {option: 1},
+        {option: "true"},
+        {"mode": "calendar", option: True},
     ):
         error(client.post(path, json={**SPEC, **options}), 422)
     task = client.post(path, json=SPEC).json()
-    assert task["spec"]["enrich_conditions"] is False
+    assert task["spec"][option] is False
     path += "/" + task["id"]
-    spec = dict(SPEC, enrich_conditions=True)
+    spec = {**SPEC, option: True}
     task = client.put(path, json={"version": 1, "spec": spec}).json()
-    assert task["spec"]["enrich_conditions"] is True
-    assert client.post(path + "/runs").json()["snapshot"]["enrich_conditions"] is True
+    assert task["spec"][option] is True
+    assert client.post(path + "/runs").json()["snapshot"][option] is True
 
 
 @pytest.mark.parametrize("facts", [
@@ -837,7 +838,7 @@ def test_request_diagnostic_belongs_to_one_observation(client, facts):
     store.record_price(rid, NOW.date(), "Ct", NOW, "price", 11500, diagnostic=facts)
     store.record_price(
         rid, NOW.date(), "EzTravel", NOW, "error", complete=False,
-        diagnostic=dict(reason="read_timeout", duration_ms=25995, cached=True,
+        diagnostic=dict(reason="read_timeout", duration_ms=25995, cached=True, retry_count=1,
                         cache_expires_at="2031-04-01T00:15:00+00:00"),
     )
     store.finish(rid, "partial", NOW, completed=2)
@@ -847,6 +848,7 @@ def test_request_diagnostic_belongs_to_one_observation(client, facts):
         error_row = rows["EzTravel"]
         assert error_row["run_id"] == rid and error_row["status"] == "error"
         details = error_row["diagnostic"]
+        assert details["retry_count"] == 1
         assert details["cached"] and details["duration_ms"] == 25995
         assert details["reason"] == "read_timeout" and details.get("http_status") is None
         assert datetime.fromisoformat(details["cache_expires_at"]) == NOW.replace(minute=15)

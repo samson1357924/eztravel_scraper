@@ -98,6 +98,7 @@ class Worker:
             ) as provider:
                 if isinstance(provider, DetailProvider):
                     provider.deadline = deadline
+                    provider.now = lambda: self._heartbeat("collecting")
                     provider.cancelled = lambda: (
                         self.stop.is_set() or self.store.get_run(run_id)["cancel_requested"]
                     )
@@ -237,6 +238,8 @@ class Worker:
                     if time.monotonic() >= deadline:
                         error = "timeout"
                         raise TimeoutError()
+                    if spec.retry_timeouts:
+                        provider.remaining_pairs = run["planned"] - completed - 1
                     if spec.enrich_conditions:
                         from .fare_matching import FareMatching
 

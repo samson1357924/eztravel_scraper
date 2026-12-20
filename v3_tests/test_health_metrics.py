@@ -238,3 +238,13 @@ def test_extra_demand_per_departure_day_shared_across_sources(service):
                            "interval_minutes": 100, "enrich_conditions": True})
         service.create_task(spec, NOW)
     assert service.health()["daily_demand"] == 2 * ((1 + 6) + (2 + 6)) * 15
+
+
+@pytest.mark.parametrize("enrich", [False, True])
+def test_retry_demand_is_per_run_not_per_day_or_source(service, enrich):
+    assert "retry_timeouts" not in SPEC.model_dump()
+    spec = SPEC.model_copy(update={"interval_minutes": 100, "retry_timeouts": True,
+                                   "enrich_conditions": enrich})
+    service.create_task(spec, NOW)
+    per_day = 2 + (6 if enrich else 0)
+    assert service.health()["daily_demand"] == (2 * per_day + 1) * 15
