@@ -161,6 +161,8 @@ class Itinerary(BaseModel):
 
     @model_validator(mode="after")
     def check_connections(self):
+        from scraper import _itinerary_chronological
+
         if not self.legs:
             if self.kind != "unknown":
                 raise ValueError("missing itinerary legs")
@@ -180,6 +182,10 @@ class Itinerary(BaseModel):
                 or departure - arrival != timedelta(minutes=leg.transfer_minutes)
             ):
                 raise ValueError("inconsistent connection")
+        if len(self.legs) > 1 and not _itinerary_chronological(
+            value for leg in self.legs for value in (leg.departure, leg.arrival)
+        ):
+            raise ValueError("inconsistent itinerary chronology")
         return self
 
 

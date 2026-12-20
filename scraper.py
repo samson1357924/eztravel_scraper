@@ -1590,6 +1590,22 @@ def _itinerary_leg(sector):
     return leg
 
 
+def _itinerary_chronological(times):
+    """A later event cannot be 26 hours behind any earlier local clock.
+
+    Check the whole journey, since individually plausible date-line crossings
+    can add up to an impossible sequence. Adjacent offsets are checked first.
+    """
+    latest = None
+    for value in times:
+        stamp = datetime.fromisoformat(value)
+        if latest is not None and latest - stamp >= timedelta(hours=26):
+            return False
+        if latest is None or stamp > latest:
+            latest = stamp
+    return True
+
+
 def classify_itinerary(routing, origin, destination, departure_day):
     """Project bounded sector evidence only for opt-in local scope selection.
 
@@ -1644,6 +1660,10 @@ def classify_itinerary(routing, origin, destination, departure_day):
         leg['transfer_minutes'] = wait
 
     connecting = len(legs) > 1
+    if connecting and not _itinerary_chronological(
+        value for leg in legs for value in (leg['departure'], leg['arrival'])
+    ):
+        return unknown
     stop_count = sum(leg['stop_count'] for leg in legs)
     kind = 'connecting' if connecting else 'stopover' if stop_count else 'direct'
     if 'isDirectFlight' in routing and routing['isDirectFlight'] is not (kind == 'direct'):

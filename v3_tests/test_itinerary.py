@@ -127,3 +127,23 @@ def test_sector_elapsed_bounds(start, end, expected):
     flight = leg("NAN", "HNL", start, end)
     result = scraper.classify_itinerary({"sectors": [flight]}, "NAN", "HNL", "2030-01-01")
     assert result["kind"] == expected
+
+
+@pytest.mark.parametrize("last_arrival", ["2029-12-31 06:00", "2029-12-31 19:00"])
+def test_connections_cannot_accumulate_multiple_date_line_allowances(last_arrival):
+    # Every leg individually falls within the 26-hour difference between civil clocks.
+    sectors = [
+        leg("BKI", "KUL", "2030-01-01 21:00", "2030-01-01 01:00"),
+        leg("KUL", "TPE", "2030-01-01 03:30", last_arrival, 150),
+    ]
+    assert classify(sectors)["kind"] == "unknown"
+
+
+def test_consistent_date_line_connection():
+    sectors = [
+        leg("BKI", "NAN", "2030-01-01 21:00", "2030-01-02 08:00"),
+        leg("NAN", "HNL", "2030-01-02 10:30", "2030-01-01 18:00", 150),
+    ]
+    assert scraper.classify_itinerary(
+        {"sectors": sectors}, "BKI", "HNL", "2030-01-01"
+    )["kind"] == "connecting"
