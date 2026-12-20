@@ -4,7 +4,7 @@ import { expect, it, vi } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router-dom"
 import { CalendarCheck, ImportSummary, liveEditorTask, PreviousRun } from "./Dashboard"
-import History, { Trend } from "./History"
+import History, { Diagnostic, Trend } from "./History"
 import TaskEditor, { TaskAction } from "./TaskEditor"
 import { ApiError, type Price, type Run, type Task } from "./api"
 import { stamp } from "./format"
@@ -393,4 +393,37 @@ it("disables TaskAction confirm button when trying to enable an expired task", (
   } finally {
     client.clear()
   }
+})
+
+it("reports typed failures and never infers a timeout from duration or echoes unknown codes", () => {
+  const display = (diagnostic?: Price["diagnostic"]) => renderToStaticMarkup(
+    <Diagnostic row={makePrice({status:"error", complete:false, price_minor:null, diagnostic})}/>
+  )
+  expect(display()).toContain("原因未記錄")
+  for (const code of ["unknown", "secret", "constructor"]) {
+    const html = display({cached:false, reason:code as "unknown", duration_ms:30000})
+    expect(html).toContain("原因未記錄")
+    expect(html).toContain("耗時 30000 ms")
+    expect(html).not.toMatch(/逾時|secret|constructor|unknown/)
+  }
+  expect(display({cached:false, reason:"connect_timeout"})).toContain("連線逾時")
+  expect(display({cached:false, reason:"network_error"})).toContain("網路錯誤")
+  const cached = display({cached:true, reason:"read_timeout", cache_expires_at:"2028-01-01T00:01:13Z"})
+  expect(cached).toContain("原始時間 " + stamp("2028-01-01T00:00:00Z",true))
+  expect(cached).toContain("快取到期 " + stamp("2028-01-01T00:01:13Z",true) + ":13")
+  expect(cached).toContain("冷卻")
+  expect(cached).not.toContain("HTTP")
+  const http = display({cached:false, reason:"http_error", http_status:502, duration_ms:0})
+  expect(http).toContain("HTTP 錯誤")
+  expect(http).toContain("HTTP 502 · 耗時 0 ms")
+  expect(http).not.toContain("逾時")
+})
+
+it("keeps HTTP response facts independent of price validity", () => {
+  const diagnostic = {cached:false, http_status:200} as const
+  const partial = makePrice({complete:false, diagnostic:{...diagnostic, reason:"invalid_response"}})
+  const sold = makePrice({status:"sold_out", price_minor:null, diagnostic})
+  expect(renderToStaticMarkup(<Diagnostic row={partial}/>)).toContain("格式或驗證失敗")
+  expect(renderToStaticMarkup(<Diagnostic row={sold}/>)).toContain("HTTP 200")
+  expect(renderToStaticMarkup(<Diagnostic row={sold}/>)).not.toContain("原因未記錄")
 })

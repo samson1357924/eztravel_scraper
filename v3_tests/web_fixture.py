@@ -89,10 +89,59 @@ def seed_offers(root):
     return key
 
 
+def seed_diagnostics(root):
+    """Keep global stops separate from source failures and shared cache hits."""
+    store = Store(root / "monitor.sqlite3")
+    now = datetime.now(UTC) - timedelta(minutes=21)
+    day = now.date() + timedelta(days=30)
+    key = store.create_task(TaskSpec(
+        name="來源診斷", origin="TPE", destination="KIX", enabled=False,
+        start_date=day, end_date=day,
+    ), now)["id"]
+
+    def begin(at):
+        rid = store.enqueue(key, at)["id"]
+        assert store.claim(at)["id"] == rid
+        return rid
+
+    store.finish(begin(now), "failed", now, error="rate_limited", completed=0, requests=1)
+    now += timedelta(minutes=1)
+    rid = begin(now)
+    store.record_price(rid, day, "Ct", now, "error", complete=False)
+    store.record_price(rid, day, "EzTravel", now, "sold_out")
+    store.finish(rid, "partial", now, completed=2, requests=2)
+
+    now += timedelta(minutes=16)
+    rid = begin(now)
+    store.record_price(
+        rid, day, "Ct", now, "error", complete=False,
+        diagnostic=dict(cached=False, reason="read_timeout", duration_ms=30000),
+    )
+    http = dict(reason="http_error", http_status=502, duration_ms=215,
+                cache_expires_at=(now + timedelta(minutes=15)).isoformat())
+    store.record_price(rid, day, "EzTravel", now, "error", complete=False,
+                       diagnostic=dict(http, cached=False))
+    store.finish(rid, "failed", now, completed=2, requests=2)
+
+    later = now + timedelta(minutes=1)
+    rid = begin(later)
+    store.record_price(
+        rid, day, "Ct", later, "price", 512300,
+        diagnostic=dict(cached=False, http_status=200, duration_ms=820),
+    )
+    store.record_price(rid, day, "EzTravel", now, "error", complete=False,
+                       diagnostic=dict(http, cached=True))
+    store.finish(rid, "partial", later, completed=2, requests=1)
+    return key
+
+
 def main():
     name = UUID(os.environ["WEB_TEST_ID"])
     port = int(sys.argv[1])
     root = Path(gettempdir()) / f"monitor-e2e-{name}-{port}"
+    if sys.argv[2:] == ["diagnostics"]:
+        print(seed_diagnostics(root))
+        return
     if sys.argv[2:] == ["offers"]:
         print(seed_offers(root))
         return
