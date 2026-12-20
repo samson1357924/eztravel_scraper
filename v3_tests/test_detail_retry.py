@@ -237,3 +237,58 @@ def test_cancel_between_retry_reservation_and_post(trial, tmp_path, monkeypatch)
     assert done["requests"] == http.call_count == 1
     assert used(tmp_path) == 2  # No refund for a reservation already persisted.
     assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+
+
+@pytest.mark.parametrize("stage", ["heartbeat", "ledger"])
+def test_retry_loses_time_before_post(trial, tmp_path, monkeypatch, stage):
+    worker, http, setup = trial
+    # Two seconds of delay leave 62 seconds. A slow heartbeat or ledger sync
+    # then consumes the margin for a full retry and the next source's spacing.
+    worker.timeout = 64
+    setup(sources=("Ct", "EzTravel"))
+    key = worker.store.list_tasks()[0]["id"]
+    worker.store.enqueue(key, NOW)
+    http.side_effect = [requests.ReadTimeout(), fare()]
+    target, method = (
+        (worker, "_heartbeat") if stage == "heartbeat"
+        else (request_ledger, "record_attempt")
+    )
+    original = getattr(target, method)
+
+    def slow(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if worker.now() == NOW + timedelta(seconds=2):
+            time.sleep(2)
+        return result
+
+    monkeypatch.setattr(target, method, slow)
+    done = worker.run_one(worker.store.claim(NOW))
+    assert done["status"] == "partial" and done["requests"] == http.call_count == 2
+    assert used(tmp_path) == 2 + int(stage == "ledger")  # Never refund a synced reservation.
+    rows = {row["source"]: row for row in worker.store.list_prices(key, run_id=done["id"])}
+    assert rows["Ct"]["diagnostic"]["reason"] == "read_timeout"
+    assert not rows["Ct"]["diagnostic"].get("retry_count")
+    assert rows["EzTravel"]["price_minor"] == 12300
+
+
+def test_retry_reservation_protects_later_source_under_ledger_lock(trial, tmp_path, monkeypatch):
+    worker, http, setup = trial
+    monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", 3)
+    reserve = request_ledger.record_attempt
+
+    def competing_request(*args, **kwargs):
+        if used(tmp_path) == 1:
+            reserve(*args)  # Another writer took the spare slot after the preflight.
+        return reserve(*args, **kwargs)
+
+    monkeypatch.setattr(request_ledger, "record_attempt", competing_request)
+    setup(sources=("Ct", "EzTravel"))
+    key = worker.store.list_tasks()[0]["id"]
+    worker.store.enqueue(key, NOW)
+    http.side_effect = [requests.ReadTimeout(), fare()]
+    done = worker.run_one(worker.store.claim(NOW))
+    assert done["requests"] == http.call_count == 2 and used(tmp_path) == 3
+    assert done["completed"] == 2 and done["error"] is None
+    rows = {row["source"]: row for row in worker.store.list_prices(key, run_id=done["id"])}
+    assert rows["Ct"]["diagnostic"]["reason"] == "read_timeout"
+    assert rows["EzTravel"]["price_minor"] == 12300
