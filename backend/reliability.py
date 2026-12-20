@@ -3,7 +3,7 @@
 from collections import Counter
 from datetime import UTC, timedelta
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 
 from . import dto
 from .contracts import DetailDiagnostic
@@ -25,7 +25,7 @@ def _rate(numerator, denominator):
 def _record(counts, row, spec):
     counts["observations"] += 1
     if (
-        row.diagnostic is None or row.source not in spec.sources
+        row.diagnostic is None or row.complete is None or row.source not in spec.sources
         or row.status not in ("price", "sold_out", "error")
     ):
         counts["unknown"] += 1
@@ -142,20 +142,26 @@ def summarize(conn, task_id, start, end, departure_date, source, retry_timeouts)
     # Apply filters after the cap so sparse matches cannot hide a large scan.
     ids = list(specs)
     p = price_observations.c
+    # Project matches instead of decoding arbitrary SQLite TEXT. Keep these
+    # checks out of WHERE so malformed and filtered rows still cost scan budget.
+    matches = (p.task_id == task_id) & (p.mode == "detail") & p.source.in_(list(counts))
+    if day is not None:
+        matches &= p.departure_date == day
+    projection = select(
+        p.run_id,
+        case((matches, p.source)).label("source"),
+        case((p.status.in_(("price", "sold_out", "error")), p.status)).label("status"),
+        case((p.complete.in_((False, True)), p.complete)).label("complete"),
+        case((func.typeof(p.diagnostic) == "blob", p.diagnostic)).label("diagnostic"),
+    )
     remaining = MAX_ROWS
     for offset in range(0, len(ids), 500):
-        query = select(
-            p.run_id, p.task_id, p.mode, p.source, p.departure_date,
-            p.status, p.complete, p.diagnostic,
-        ).where(p.run_id.in_(ids[offset:offset + 500])).limit(remaining + 1)
+        query = projection.where(p.run_id.in_(ids[offset:offset + 500])).limit(remaining + 1)
         for row in conn.execute(query):
             remaining -= 1
             if remaining < 0:
                 raise ValueError("too many observations")
-            if (
-                row.task_id == task_id and row.mode == "detail"
-                and row.source in counts and (day is None or row.departure_date == day)
-            ):
+            if row.source is not None:
                 _record(counts[row.source], row, specs[row.run_id])
     return dto.Reliability(
         start=start, end=end, runs=totals,

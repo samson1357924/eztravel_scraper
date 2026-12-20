@@ -269,3 +269,22 @@ def test_invalid_utf8_in_run_metadata_preserves_other_samples(client):
     report = get(client, key)
     assert report["runs"]["unknown"] == 3 and report["runs"]["total"] == 1
     assert report["sources"][0]["final_success"] == ratio(1, 1)
+
+
+def test_invalid_observation_text_keeps_valid_samples_and_scan_limit(client, monkeypatch):
+    store = client.app.state.monitor
+    key = store.create_task(SPEC, NOW)["id"]
+    damaged = ("source", "mode", "status", "complete", "diagnostic", "departure_date")
+    with store.write() as conn:
+        for rid in (*damaged, "good"):
+            conn.execute(runs.insert(), run(key, rid))
+            conn.execute(price_observations.insert(), row(key, rid, "sold_out", dict(cached=False)))
+        for column in damaged:
+            conn.exec_driver_sql(
+                f"UPDATE price_observations SET {column}=CAST(x'FF' AS TEXT) WHERE run_id=?", (column,)
+            )
+    ct, = get(client, key, source="Ct", departure_date=DAY)["sources"]
+    assert ct["unknown"] == 3 and ct["observations"] == 4
+    assert ct["final_success"] == ratio(1, 1)
+    monkeypatch.setattr("backend.reliability.MAX_ROWS", len(damaged))
+    error(client.get(path(key), params=WINDOW | dict(source="Ct", departure_date=DAY)), 422)
