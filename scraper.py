@@ -10,7 +10,7 @@ import string
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
@@ -897,30 +897,45 @@ class _QueryResult(tuple):
 
 try:
     import urllib3.exceptions as _urllib3_exceptions
-    _STREAM_TIMEOUT = (_urllib3_exceptions.ReadTimeoutError,)
-    _TIMEOUT_ERRORS = (requests.Timeout, TimeoutError, _urllib3_exceptions.TimeoutError)
 except ImportError:
-    _STREAM_TIMEOUT = ()
-    _TIMEOUT_ERRORS = (requests.Timeout, TimeoutError)
+    _urllib3_exceptions = None
+
+
+def _timeout_reason(exc):
+    """Identify a timeout phase from typed evidence only, including wrapped errors."""
+    pending = [exc]
+    seen = set()
+    reason = None
+    while pending:
+        cur = pending.pop()
+        if not isinstance(cur, BaseException) or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if isinstance(cur, requests.ConnectTimeout):
+            return "connect_timeout"
+        if isinstance(cur, requests.ReadTimeout):
+            return "read_timeout"
+        if isinstance(cur, (requests.Timeout, TimeoutError)):
+            reason = "unknown"
+        if _urllib3_exceptions is not None:
+            if isinstance(cur, _urllib3_exceptions.MaxRetryError):
+                pending.append(cur.reason)
+            if isinstance(cur, _urllib3_exceptions.ReadTimeoutError):
+                return "read_timeout"
+            # DNS failures and refused connections also inherit ConnectTimeoutError.
+            if isinstance(cur, _urllib3_exceptions.TimeoutError) and not isinstance(
+                cur, _urllib3_exceptions.NewConnectionError
+            ):
+                if isinstance(cur, _urllib3_exceptions.ConnectTimeoutError):
+                    return "connect_timeout"
+                reason = "unknown"
+        pending.extend(cur.args)
+        pending.extend((cur.__context__, cur.__cause__))
+    return reason
 
 
 def _is_timeout_error(exc):
-    pending = [exc]
-    seen = set()
-    while pending:
-        cur = pending.pop()
-        if cur is None or id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        if isinstance(cur, _TIMEOUT_ERRORS):
-            return True
-        if isinstance(cur, BaseException):
-            pending.append(cur.__cause__)
-            pending.append(cur.__context__)
-            for arg in getattr(cur, "args", ()):
-                if isinstance(arg, BaseException):
-                    pending.append(arg)
-    return False
+    return _timeout_reason(exc) is not None
 
 
 def _fallback_causes(error):
@@ -1547,19 +1562,24 @@ def _fare_offer(info, routing, source, price, to_minor):
     return offer
 
 
-def _request_failure(exc, default):
+def _disable_redirect_body(response, **kwargs):
+    # Requests builds a next request even with allow_redirects=False, consuming
+    # the redirect body. Discard Location before it can do so.
+    if response.is_redirect:
+        response.headers.pop("Location", None)
+    return response
+
+
+def _request_failure(exc):
     """Classify typed failures only. Never infer retryability from free text."""
-    if isinstance(exc, requests.ConnectTimeout):
-        return "connect_timeout"
-    if isinstance(exc, (requests.ReadTimeout, *_STREAM_TIMEOUT)):
-        return "read_timeout"
-    if isinstance(exc, requests.ConnectionError):
-        # Response.iter_content wraps urllib3's streamed read timeout.
-        if any(isinstance(arg, _STREAM_TIMEOUT) for arg in exc.args):
-            return "read_timeout"
-    if isinstance(exc, (requests.RequestException, TimeoutError)):
+    timeout = _timeout_reason(exc)
+    if timeout is not None:
+        return timeout
+    if isinstance(exc, requests.exceptions.ContentDecodingError):
+        return "invalid_response"
+    if isinstance(exc, requests.RequestException):
         return "network_error"
-    return default
+    return "unknown"
 
 
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
@@ -1618,9 +1638,6 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
 
     def result(ok, price, error, causes, *, reason="invalid_response", **kwargs):
         if to_minor is not None and (not ok or causes):
-            status = diagnostic.get("http_status")
-            if status is not None and not 200 <= status < 300:
-                reason = "http_error"
             diagnostic["reason"] = reason
             if not ok:
                 error = reason
@@ -1633,22 +1650,25 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     clamped = get_timeout is not None and timeout < API_TIMEOUT
     started = time.monotonic_ns() if to_minor is not None else None
     try:
-        response = requests.post(API_URL, headers=headers, json=payload, timeout=timeout, allow_redirects=False, stream=True)
+        response = requests.post(
+            API_URL, headers=headers, json=payload, timeout=timeout, allow_redirects=False, stream=True,
+            **({"hooks": {"response": _disable_redirect_body}} if to_minor is not None else {}),
+        )
     except Exception as e:
-        measured()
         response = getattr(e, "response", None)
         status = getattr(response, "status_code", None)
-        if type(status) is int and 100 <= status <= 599:
+        if to_minor is not None and type(status) is int and 100 <= status <= 599:
             diagnostic["http_status"] = status
-        # Even a transport error must not bypass a known refusal. Fall
-        # through to the normal stop path without touching the body.
-        if to_minor is None or diagnostic.get("http_status") not in STOP_STATUSES:
+        # An attached non-2xx response follows the same refusal, deadline
+        # and HTTP error checks as a response returned by the transport.
+        if "http_status" not in diagnostic or 200 <= status < 300:
+            measured()
             if clamped and _is_timeout_error(e):
                 _close_quietly(response)
                 return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
             if to_minor is not None:
                 _close_quietly(response)
-                return result(False, None, None, {_CAUSE_OTHER}, reason=_request_failure(e, "unknown"))
+                return result(False, None, None, {_CAUSE_OTHER}, reason=_request_failure(e))
             return _QueryResult(False, None, f"請求失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
 
     try:
@@ -1723,6 +1743,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         _close_quietly(response)
         return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
 
+    if to_minor is not None and not 200 <= diagnostic.get("http_status", 0) < 300:
+        measured()
+        _close_quietly(response)
+        reason = "http_error" if "http_status" in diagnostic else "invalid_response"
+        return result(False, None, None, {_CAUSE_OTHER}, reason=reason)
+
     try:
         if to_minor is not None:
             body = response.json(parse_float=Decimal)
@@ -1750,7 +1776,9 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if clamped and _is_timeout_error(e):
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         if to_minor is not None:
-            return result(False, None, None, {_CAUSE_OTHER}, reason=_request_failure(e, "invalid_response"))
+            if isinstance(e, (InvalidOperation, RecursionError)):
+                return result(False, None, None, {_CAUSE_OTHER})
+            return result(False, None, None, {_CAUSE_OTHER}, reason=_request_failure(e))
         return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
 
     measured()
@@ -1760,8 +1788,6 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         _body_snippet = "***"
     _close_quietly(response)
 
-    if to_minor is not None and not 200 <= diagnostic.get("http_status", 0) < 300:
-        return result(False, None, None, {_CAUSE_OTHER})
     try:
         status_ok = 200 <= _status < 300
     except Exception as e:

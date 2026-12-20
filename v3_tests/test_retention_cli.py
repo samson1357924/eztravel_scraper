@@ -8,7 +8,7 @@ import pytest
 from backend.contracts import TaskSpec
 from backend.history import calendar_rows
 from backend.maintenance import main
-from backend.store import Store, migrate
+from backend.store import FlightFilterConflict, Store, migrate
 
 NOW = datetime(2020, 1, 1, tzinfo=UTC)
 DAY = date(2020, 1, 20)
@@ -124,6 +124,9 @@ def test_preview_and_verified_prune(tmp_path, capsys):
     assert {row["id"] for row in store.list_runs(limit=500)} == set(ids[:3] + ids[6:])
     assert command(*args, "--dry-run")["runs"] == 0
     assert store.health() == prior_health
+    assert store.get_task(key)["flight_filter_lock"] == "history"
+    with pytest.raises(FlightFilterConflict):
+        store.update_task(key, spec.model_copy(update={"direct_only": True}), 1, later)
 
 
 def test_guard_invalid_cutoff_before_backup(tmp_path):

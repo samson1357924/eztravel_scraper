@@ -66,11 +66,21 @@ def test_diagnostics_survive_restore_and_guard_downgrade(tmp_path):
     {"reason": "private"}, {"raw": "private"}, {"http_status": 99},
     {"http_status": 600}, {"cached": 1}, {"duration_ms": False},
     {"duration_ms": -1}, {"duration_ms": 2**31}, {"cache_expires_at": "private"},
+    {"cache_expires_at": "2030-01-01T00:15:00+00:99"},
+    {"cache_expires_at": "2030-01-01T00:15:00-12:60"},
+    {"cache_expires_at": "2030-01-01T00:15:00+24:00"},
     {"cache_expires_at": "2030-01-01T00:15:00"}, {"cache_expires_at": 2000000000},
 ])
 def test_diagnostics_are_strict(invalid):
     with pytest.raises(ValueError):
         DetailDiagnostic.model_validate(FACTS | invalid)
+
+
+@pytest.mark.parametrize("offset", ["Z", "+00:00", "-07:30"])
+def test_expiry_preserves_valid_offset(offset):
+    expiry = f"2030-01-01T00:15:00{offset}"
+    facts = DetailDiagnostic.model_validate(dict(FACTS, cache_expires_at=expiry))
+    assert facts.cache_expires_at.isoformat() == expiry.replace("Z", "+00:00")
 
 
 def test_corrupt_or_masked_diagnostic_never_hides_price_or_carries_forward(tmp_path):
@@ -91,3 +101,30 @@ def test_corrupt_or_masked_diagnostic_never_hides_price_or_carries_forward(tmp_p
             conn.exec_driver_sql("UPDATE price_observations SET diagnostic=?", (raw,))
         row, = store.list_prices(key)
         assert row["price_minor"] == 300 and row["diagnostic"] is None
+
+
+@pytest.mark.parametrize(("status", "complete", "facts"), [
+    ("price", True, dict(reason="http_error", http_status=502)),
+    ("sold_out", True, dict(reason="read_timeout")),
+    ("price", False, dict(reason="http_error", http_status=502)),
+    ("error", False, dict(reason="http_error", http_status=200)),
+])
+def test_inconsistent_cached_diagnostics_preserve_observation(tmp_path, status, complete, facts):
+    from backend.detail import _cache_hit
+    from backend.dto import Price
+
+    store, key, rid = start(tmp_path / "db")
+    amount = 300 if status == "price" else None
+    raw = dict(cached=False, **facts)
+    hit = _cache_hit(dict(
+        status=status, complete=complete, price_minor=amount,
+        observed_at=NOW.isoformat(), diagnostic=raw,
+    ), "Ct")
+    assert hit["diagnostic"] == dict(cached=True, cache_expires_at=FACTS["cache_expires_at"])
+    store.record_price(rid, DAY, "Ct", NOW, status, amount, complete=complete, diagnostic=raw)
+    row, = store.list_prices(key, audit=True)
+    assert row["diagnostic"] == {"cached": False}
+    # The wire model also protects records damaged after persistence.
+    price = Price.model_validate(dict(row, diagnostic=raw))
+    assert price.diagnostic.reason is None and price.diagnostic.http_status is None
+    assert price.price_minor == amount

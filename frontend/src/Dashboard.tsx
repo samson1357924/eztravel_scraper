@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useParams } from "react-router-dom"
-import { ArrowRight, Pencil, Play, Plus } from "lucide-react"
-import { api, ApiError, StaleSessionError, type CalendarStatus, type Run, type Task, type TaskListItem } from "./api"
+import { ArrowRight, Copy, Pencil, Play, Plus } from "lucide-react"
+import { api, ApiError, StaleSessionError, type CalendarStatus, type Run, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { active, addDays, firstDay, intervalLabel, rules, runLabel, stamp, status } from "./format"
 import { expired, scheduleLabel } from "./schedule"
 import { Feedback, Pager } from "./ui"
@@ -76,20 +76,31 @@ export function CalendarCheck({ task }: { task: Task }) {
 
 export function liveEditorTask(editor: Task, task: Task): Task {
   return task.version === editor.version
-    ? { ...editor, next_run_at: task.next_run_at }
+    ? { ...editor, next_run_at: task.next_run_at, flight_filter_lock: task.flight_filter_lock }
     : editor
+}
+
+export function copyTaskSpec(spec: TaskSpec): TaskSpec {
+  return {
+    ...spec, sources: [...spec.sources],
+    enabled: false, observe: false, observe_until: null, pair_with: null,
+  }
 }
 
 function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
   const { id, spec } = task
   const [editor, setEditor] = useState<Task>()
+  const [copy, setCopy] = useState<TaskSpec>()
   const [toggle, setToggle] = useState<Task>()
   const runs = useRuns(id)
   const latest = runs.error ? undefined : runs.data?.[0]
   const client = useQueryClient()
   const enqueue = useMutation({
     mutationFn: () => api.enqueue(id, task.version),
-    onSuccess: () => client.invalidateQueries({queryKey: ["runs"]}),
+    onSuccess: () => Promise.all([
+      client.invalidateQueries({queryKey: ["runs"]}),
+      client.invalidateQueries({queryKey: ["tasks", id], exact:true}),
+    ]),
   })
   const ended = expired(spec)
   const start = firstDay(spec)
@@ -101,11 +112,13 @@ function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
     : snapshot && snapshot.version !== task.version ? "任務設定已變更，請保留修改內容並重新開啟編輯器。" : undefined
   return <>
     {editor && <TaskEditor task={liveEditorTask(editor, task)} blocked={blocked} close={() => setEditor(undefined)}/>}
+    {copy && <TaskEditor initialSpec={copy} blocked={blocked} close={() => setCopy(undefined)}/>}
     {!unavailable && <article>
     <div className="row title">
       <h1>{spec.origin} <ArrowRight aria-hidden/> {spec.destination}</h1>
-      <div className="flex gap-2">
+      <div className="task-actions">
         <button onClick={() => setEditor(task)}><Pencil/>編輯任務</button>
+        <button onClick={() => setCopy(copyTaskSpec(spec))}><Copy/>複製為新任務</button>
         {latest && active(latest) ? <CancelRun run={latest}/> :
           <button className="primary" disabled={ended || enqueue.isPending || runs.isPending || !!runs.error} onClick={() => enqueue.mutate()}>
             <Play/>立即執行

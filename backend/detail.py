@@ -98,14 +98,6 @@ def _save_cooldown(path, error):
     _finish_request(path, **fields)
 
 
-def _disable_redirect_body(response, **kwargs):
-    # Requests builds a next request even with allow_redirects=False, consuming
-    # the redirect body. Discard Location before it can do so.
-    if response.is_redirect:
-        response.headers.pop("Location", None)
-    return response
-
-
 def _stop_response(response):
     try:
         now = time.time()
@@ -124,7 +116,7 @@ def _stop_response(response):
     )
 
 
-def _diagnostic(value, observed_at, *, cached):
+def _diagnostic(value, observed_at, *, cached, status, complete):
     # HTTP facts always describe the original list request. A cache hit
     # cannot supply new timing evidence, nor extend the original expiry.
     fields = {"cached": cached, "cache_expires_at": None}
@@ -134,7 +126,8 @@ def _diagnostic(value, observed_at, *, cached):
         pass
     if isinstance(value, dict):
         try:
-            return DetailDiagnostic.model_validate(value | fields).model_dump(
+            facts = DetailDiagnostic.model_validate(value | fields)
+            return facts.for_observation(status, complete).model_dump(
                 mode="json", exclude_none=True
             )
         except ValueError:
@@ -178,7 +171,9 @@ def _cache_hit(row, source):
         complete=complete,
         verified=False,
         observed_at=observed_at,
-        diagnostic=_diagnostic(row.get("diagnostic"), observed_at, cached=True),
+        diagnostic=_diagnostic(
+            row.get("diagnostic"), observed_at, cached=True, status=status, complete=complete,
+        ),
         requests=0,
         **({"flight": flight} if flight else {}),
         **({"offers": offers} if offers else {}),
@@ -187,13 +182,17 @@ def _cache_hit(row, source):
 
 def _observation(result, now):
     ok, amount, _ = result
+    status = "error" if not ok else "sold_out" if amount is None else "price"
+    complete = ok and not result.causes
     return dict(
-        status="error" if not ok else "sold_out" if amount is None else "price",
+        status=status,
         price_minor=amount,
-        complete=ok and not result.causes,
+        complete=complete,
         verified=False,
         observed_at=now,
-        diagnostic=_diagnostic(getattr(result, "diagnostic", None), now, cached=False),
+        diagnostic=_diagnostic(
+            getattr(result, "diagnostic", None), now, cached=False, status=status, complete=complete,
+        ),
         **({"flight": result.flight} if result.flight else {}),
         **({"offers": result.offers} if result.offers else {}),
     )
@@ -326,7 +325,7 @@ class DetailProvider:
                 scraper.API_URL.rsplit("/", 1)[0] + "/" + endpoint,
                 json={"head": head, "data": data},
                 headers=headers, timeout=timeout, stream=True, allow_redirects=False,
-                hooks={"response": _disable_redirect_body},
+                hooks={"response": scraper._disable_redirect_body},
             )
             status = response.status_code
             if status in scraper.STOP_STATUSES:

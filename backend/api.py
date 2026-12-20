@@ -21,7 +21,7 @@ from starlette.exceptions import HTTPException
 from . import dto
 from .auth import Auth, AuthError, validate_bind
 from .contracts import TaskSpec, iso_date
-from .store import ScheduleConflict
+from .store import FlightFilterConflict, ScheduleConflict
 from .services import ChannelTestCooldown, Conflict, MonitorService, NotFound
 
 PREFIX = "/api/v1"
@@ -274,6 +274,14 @@ def create_app(
             return service.update_task(
                 id, body.spec, body.version, datetime.now(UTC), **options
             )
+        except FlightFilterConflict as exc:
+            message = {
+                "omitted": "請明確提供 direct_only 與 best_fare，關閉已啟用的選項須傳入 false。",
+                "active": "任務正在排隊或執行，暫時無法變更直飛或跨來源最低價設定。",
+                "history": "任務已有執行紀錄或比價基準，請複製為新任務再變更設定。",
+                "paired": "此任務已配對回程，請先解除配對或複製為新任務。",
+            }[exc.reason]
+            return _error(409, f"flight_filter_{exc.reason}", message)
         except ScheduleConflict:
             return _error(
                 409, "schedule_conflict", "排程已變更，請重新確認下次執行時間。"

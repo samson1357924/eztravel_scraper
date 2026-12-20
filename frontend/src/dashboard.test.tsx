@@ -3,10 +3,11 @@ import { QueryClient, QueryClientProvider, type UseMutationOptions } from "@tans
 import { expect, it, vi } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router-dom"
-import { CalendarCheck, ImportSummary, liveEditorTask, PreviousRun } from "./Dashboard"
+import { CalendarCheck, copyTaskSpec, ImportSummary, liveEditorTask, PreviousRun } from "./Dashboard"
 import History, { Diagnostic, Trend } from "./History"
 import TaskEditor, { TaskAction } from "./TaskEditor"
 import { ApiError, type Price, type Run, type Task } from "./api"
+import { stamp } from "./format"
 import { stamp } from "./format"
 
 vi.mock("@radix-ui/react-dialog", () => ({
@@ -260,70 +261,61 @@ it("renders History missing cells, non-warning valid sold_out, observed_since ba
   }
 })
 
-it("syncs live next_run_at into TaskEditor at same version and omits disclaimer on unknown timezone", () => {
-  const editorTask = {
-    id: "task-live",
-    version: 3,
-    next_run_at: null,
-    created_at: "2028-01-01T00:00:00Z",
-    updated_at: "2028-01-01T00:00:00Z",
-    deleted: false,
-    spec: {
-      name: "關西",
-      origin: "TPE",
-      destination: "KIX",
-      enabled: true,
-      mode: "detail",
-      start_date: null,
-      end_date: null,
-      rolling_days: 7,
-      timezone: "Asia/Taipei",
-      interval_minutes: 60,
-      sources: ["Ct"],
-      target_price_minor: null,
-      history_low: false,
-      range_lowest: false,
-      daily_summary: false,
-      min_drop_minor: null,
-      relative_drop_pct: null,
-      rearm_pct: null,
-      cooldown_minutes: 0,
-      alert_ttl_minutes: 1440,
-      notify_first: false,
-    },
-  } as Task
+const editorTask: Task = {
+  id: "task-live",
+  version: 3,
+  next_run_at: null,
+  created_at: "2028-01-01T00:00:00Z",
+  updated_at: "2028-01-01T00:00:00Z",
+  deleted: false,
+  flight_filter_lock: null,
+  spec: {
+    direct_only: false,
+    best_fare: false,
+    enrich_conditions: true,
+    observe: false,
+    observe_until: null,
+    pair_with: null,
+    name: "關西",
+    origin: "TPE",
+    destination: "KIX",
+    enabled: true,
+    mode: "detail",
+    start_date: null,
+    end_date: null,
+    rolling_days: 7,
+    timezone: "Asia/Taipei",
+    interval_minutes: 60,
+    sources: ["Ct"],
+    target_price_minor: null,
+    history_low: false,
+    range_lowest: false,
+    daily_summary: false,
+    min_drop_minor: null,
+    relative_drop_pct: null,
+    rearm_pct: null,
+    cooldown_minutes: 0,
+    alert_ttl_minutes: 1440,
+    notify_first: false,
+  },
+}
 
+it("syncs live next_run_at into TaskEditor at same version and omits disclaimer on unknown timezone", () => {
   const nextDue = "2099-01-01T00:00:00Z"
-  const sameVersionTask = { ...editorTask, next_run_at: nextDue }
+  const sameVersionTask = { ...editorTask, next_run_at: nextDue, flight_filter_lock: "active" as const }
   const synced = liveEditorTask(editorTask, sameVersionTask)
   expect(synced.next_run_at).toBe(nextDue)
-  expect(liveEditorTask(editorTask, { ...sameVersionTask, version: 4 }).next_run_at).toBeNull()
+  expect(synced.flight_filter_lock).toBe("active")
+  expect(liveEditorTask(editorTask, { ...sameVersionTask, version: 4 })).toBe(editorTask)
 
-  const client = new QueryClient()
-  try {
-    const syncedHtml = renderToStaticMarkup(
-      <MemoryRouter>
-        <QueryClientProvider client={client}>
-          <TaskEditor task={synced} close={vi.fn()}/>
-        </QueryClientProvider>
-      </MemoryRouter>,
-    )
-    expect(syncedHtml).toContain(`保留原排程 ${stamp(nextDue, true)}`)
-    expect(syncedHtml).toContain("已排隊或執行中的工作仍用原設定。")
+  const syncedHtml = renderEditor({task:synced})
+  expect(syncedHtml).toContain(`保留原排程 ${stamp(nextDue, true)}`)
+  expect(syncedHtml).toContain("已排隊或執行中的工作仍用原設定。")
 
-    const badTzTask = { ...synced, spec: { ...synced.spec, timezone: "Mars/Olympus" } }
-    const badTzHtml = renderToStaticMarkup(
-      <MemoryRouter>
-        <QueryClientProvider client={client}>
-          <TaskEditor task={badTzTask} close={vi.fn()}/>
-        </QueryClientProvider>
-      </MemoryRouter>,
-    )
-    expect(badTzHtml).toContain("請確認任務時區。")
-    expect(badTzHtml).not.toContain("已排隊或執行中的工作仍用原設定。")
-  } finally {
-    client.clear()
-  }
+  const badTzTask = { ...synced, spec: { ...synced.spec, timezone: "Mars/Olympus" } }
+  const badTzHtml = renderEditor({task:badTzTask})
+  expect(badTzHtml).toContain("請確認任務時區。")
+  expect(badTzHtml).not.toContain("已排隊或執行中的工作仍用原設定。")
 })
 
 it("disables TaskAction confirm button when trying to enable an expired task", () => {
@@ -392,6 +384,63 @@ it("disables TaskAction confirm button when trying to enable an expired task", (
     expect(rollingEnableHtml).toMatch(/<button class="primary">確認啟用<\/button>/)
   } finally {
     client.clear()
+  }
+})
+
+function renderEditor(props: {task?: Task, initialSpec?: Task["spec"]}) {
+  const client = new QueryClient()
+  try {
+    return renderToStaticMarkup(
+      <MemoryRouter>
+        <QueryClientProvider client={client}>
+          <TaskEditor {...props} close={vi.fn()}/>
+        </QueryClientProvider>
+      </MemoryRouter>,
+    )
+  } finally {
+    client.clear()
+  }
+}
+
+function filterCheckboxes(html: string) {
+  return [...html.matchAll(/<input ([^>]+)\/>(?:僅限直飛|跨來源最低價提醒)/g)].map(match => match[1])
+}
+
+it.each([
+  [null, "尚無歷史"],
+  ["active", "正在排隊或執行"],
+  ["history", "已有執行紀錄或比價基準"],
+  ["paired", "已配對回程"],
+] as const)("reflects the server's flight filter lock %s in both controls", (lock, reason) => {
+  const html = renderEditor({task:{...editorTask, flight_filter_lock:lock}})
+  expect(html).toContain(reason)
+  const inputs = filterCheckboxes(html)
+  expect(inputs).toHaveLength(2)
+  for (const input of inputs) expect(input.includes("disabled")).toBe(lock !== null)
+})
+
+it("copies a paired task into an editable draft without starting its schedule or observation", () => {
+  const original = {
+    ...editorTask.spec, direct_only:true, best_fare:true, history_low:true, notify_first:true,
+    rolling_days:null, start_date:"2099-04-03", end_date:"2099-04-03",
+    observe:true, observe_until:"2099-01-01T12:34:56Z", pair_with:"a".repeat(32),
+  }
+  const before = structuredClone(original)
+  const draft = copyTaskSpec(original)
+  expect(draft).toEqual({...original, enabled:false, observe:false, observe_until:null, pair_with:null})
+  expect(draft.sources).not.toBe(original.sources)
+  expect(original).toEqual(before)
+  const html = renderEditor({initialSpec:draft})
+  expect(html).toContain("建立任務")
+  expect(html).not.toContain("刪除任務")
+  expect(html).toContain('value="2099-04-03"')
+  expect(html).not.toContain(original.pair_with)
+  expect(html).not.toContain("2099-01-01")
+  const inputs = filterCheckboxes(html)
+  expect(inputs).toHaveLength(2)
+  for (const input of inputs) {
+    expect(input).toContain("checked")
+    expect(input).not.toContain("disabled")
   }
 })
 

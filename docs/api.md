@@ -112,7 +112,22 @@ python -m pytest v3_tests/test_api.py v3_tests/test_auth.py -q
 
 PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時間或明確的 `null`）。伺服器在寫入交易內比對時間，排程已變更則回傳 HTTP 409 `schedule_conflict`，並保留原設定。請重新取得任務並確認預覽。省略欄位時只核對版本。無效的舊排程時間在清單與單筆讀取中顯示為 `null`。
 
-跨來源最低價任務（`best_fare=true`）建立後不可變更航線、出發日、來源或時區，變更時回傳 HTTP 409。需要不同條件時請另建任務。若去程遭刪除或配對失效，回程仍可用原設定僅將 `enabled` 從 `true` 改為 `false` 以停止排程。重新啟用前須改選相容的去程或將 `pair_with` 設為 `null`。詳見[票價觀察期與配對](alerts.md#票價觀察期)。
+### 變更直飛與最低價提醒
+
+任務清單、單筆查詢及儲存結果的 `flight_filter_lock` 說明能否切換 `direct_only` 和 `best_fare`。這是唯讀欄位，請勿放進 `spec`。更新仍須提交完整設定、版本及適用的排程預覽時間。伺服器會在同一筆寫入交易重新檢查，即使版本相同，編輯期間也可能有工作入隊。
+
+| 值 | 判定與處理 | 切換時的 HTTP 409 代碼 |
+| --- | --- | --- |
+| `null` | 兩項可分開或一起修改，仍須符合明細模式、固定單日及提醒規則等限制 | 省略已啟用的選項時為 `flight_filter_omitted` |
+| `active` | 工作正在排隊或執行。結束後重新讀取任務 | `flight_filter_active` |
+| `history` | 已有執行紀錄、票價、通知、匯入基準或進度。即使取消、失敗或清理過價格，也請複製為新任務 | `flight_filter_history` |
+| `paired` | 此去程已被回程引用。先解除回程配對或複製為新任務 | `flight_filter_paired` |
+
+建立任務或讀取舊設定時，省略的 `direct_only` 和 `best_fare` 預設為 `false`。更新未鎖定的任務時，若省略原本為 `true` 的選項，即使其餘設定通過格式驗證，伺服器仍會拒絕更新。要關閉選項，請明確傳入 `false`。
+
+若未鎖定，可在同一次 `PUT` 關閉 `best_fare` 並修改航線、日期、來源或時區。Web 編輯器則需先儲存關閉設定，再編輯這些欄位。
+
+複製時以原設定預填，重新確認配對及觀察期限，使用 `POST /tasks` 建立獨立任務並明確傳入 `enabled: false`。只要仍採跨來源最低價（`best_fare=true`），就不能直接變更航線、出發日、來源或時區。若去程遭刪除或配對失效，回程仍可用原設定僅將 `enabled` 從 `true` 改為 `false` 以停止排程。重新啟用前須改選相容的去程或將 `pair_with` 設為 `null`。詳見[票價觀察期與配對](alerts.md#票價觀察期)。
 
 若排隊期間所有出發日都已過，Worker 會將該輪標記為 `cancelled` 並記錄 `run_window_expired`，不查價也不觸發故障通知。
 
@@ -165,10 +180,12 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 | 欄位 | 意義 |
 | --- | --- |
-| `reason` | `connect_timeout` 連線逾時、`read_timeout` 讀取逾時、`network_error` 其他網路錯誤、`http_error` HTTP 錯誤、`invalid_response` 回應格式或驗證失敗、`unknown` 未知。請一併檢查觀測的狀態與完整性。 |
+| `reason` | `connect_timeout` 連線逾時、`read_timeout` 讀取逾時、`network_error` 其他網路錯誤、`http_error` HTTP 錯誤、`invalid_response` 回應內容解碼、格式或驗證失敗、`unknown` 未知。請一併檢查觀測的狀態與完整性。 |
 | `http_status` | 僅在取得 HTTP 回應狀態時提供。即使為 200，資料也可能未通過驗證。 |
 | `duration_ms` | 原始清單請求以單調時鐘量測的毫秒數。 |
 | `cached` | 為真表示使用快取。觀測時間、狀態與耗時屬於原始查詢，本輪未因此發出 HTTP 請求。 |
 | `cache_expires_at` | 已知的快取到期時間。到期後仍受全域冷卻、停查、額度與排程限制。 |
 
-整輪因期限耗盡或限流提前停止時，未取得觀測的來源可能沒有資料列。請查閱執行紀錄的 `error`。這些欄位只描述明細清單查詢，不包含購票條件補查或通知。
+只有能判定階段的逾時才標示為 `connect_timeout` 或 `read_timeout`。無法判定階段的逾時歸為 `unknown`。`invalid_response` 也涵蓋服務回傳非零代碼、因幣別排除所有票價或無法驗證直飛條件。若部分幣別不明，仍保留可比較票價並標記為不完整。這些情形都不能單憑分類斷定上游格式已變更。
+
+已收到非 2xx 狀態時，明細監控不讀取回應內容，也不跟隨轉址。401、403、429、503 仍優先停查。整輪因期限耗盡或限流提前停止時，未取得觀測的來源可能沒有資料列。請查閱執行紀錄的 `error`。這些欄位只描述明細清單查詢，不包含購票條件補查或通知。

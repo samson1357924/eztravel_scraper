@@ -124,6 +124,7 @@ button.icon { width: 2.5rem; padding: 0; }
 .task-list strong { font-size: 1rem; font-weight: 600; letter-spacing: .025em; }
 .task-list .muted { font-size: .8125rem; margin-top: .5rem; }
 .title { flex-wrap: wrap; gap: .75rem; }
+.task-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .title h1 { display: flex; align-items: center; gap: 1rem; font-size: clamp(2rem,3.5vw,2.625rem); letter-spacing: .025em; font-weight: 500; }
 .title svg.lucide-arrow-right { height: 1.875rem; width: 1.875rem; stroke-width: 1.25; color: var(--secondary); }
 .task-name { font-weight: 500; margin: .375rem 0 .125rem; font-size: 1.125rem; }
@@ -197,6 +198,9 @@ button.icon { width: 2.5rem; padding: 0; }
   .task-list a { padding-block: .75rem; }
 }
 @media (max-width: 47rem) {
+  .task-actions { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); width: 100%; }
+  .task-actions > :last-child { grid-column: 1/-1; }
+  .task-actions > div button { width: 100%; }
   .masthead .frame { column-gap: .5rem; }
   .masthead nav { order: 1; width: 100%; justify-content: space-around; gap: .5rem; }
   .masthead nav a { min-height: 2.875rem; font-size: .875rem; }
@@ -227,6 +231,7 @@ button.icon { width: 2.5rem; padding: 0; }
   .actions { margin-top: 1rem; padding-top: 1rem; }
 }
 @media (max-width: 23.5rem) {
+  .task-actions { grid-template-columns: minmax(0,1fr); }
   .fields > fieldset,.fields label:has([name=timezone]),.fields label:has(select) { grid-column: 1/-1; }
 }
 
