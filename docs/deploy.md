@@ -24,6 +24,25 @@ Compose 的一次性 `migrate` 服務完成後才會啟動 web 與 worker；不�
 
 以 `docker compose logs --tail=100 web worker` 查看日誌。每個容器使用 Docker local 日誌驅動，單檔 10 MB，最多保留 3 份。重建容器後生效。日誌可能含操作資訊，請限制存取。以 `docker stats --no-stream` 檢查各容器的 CPU、記憶體及磁碟 I/O，另以 `docker system df -v` 檢查映像及資料卷的空間用量。詳見 [Worker 與通知](worker.md)和[登入及權限](auth.md)。離線 Compose 驗證可執行 `python3 scripts/smoke_compose.py`，需要 Docker 和 Compose v2。
 
+### 離線核對容器的 OpenSSL
+
+將 `image` 設為本機已建置或下載的映像名稱或 digest 參照。以下命令不掛載資料卷、不查價，也不發送通知。
+
+```sh
+docker run --rm --pull=never --network none --read-only "${image:?}" python -c '
+import _hashlib, ctypes.util
+def libraries():
+    return sorted(p for p in ctypes.util.dllist() if "/libssl.so" in p or "/libcrypto.so" in p)
+print("_hashlib", libraries())
+import ssl
+print(ssl.OPENSSL_VERSION, libraries())
+'
+```
+
+第一行應僅列出 `/opt/openssl/lib/libcrypto.so.4`。第二行應顯示 OpenSSL 4.1.1，並在原清單中新增 `/opt/openssl/lib/libssl.so.4`。請以 Python 實際載入的函式庫為準，系統的 `openssl version` 可能不同。若不符，請暫停升級並核對映像摘要。已部署時依下方回滾流程還原至仍受支援的相容映像，避免掛載宿主機函式庫或關閉憑證驗證。
+
+[#68](https://github.com/samson1357924/eztravel_scraper/issues/68) 的 AMD64、ARM64 對照中，Bookworm 與原版 Trixie 各有 6 次讀取逾時。Trixie 搭配 OpenSSL 4.1.1 在兩個架構各查詢 4 次，均取得非快取的有效票價。這批樣本來自加入堆疊保護與立即綁定旗標前的建置，無法判定上游逾時機制或保證長期可用。
+
 ### 改用預建映像
 
 僅適用於已有 [GHCR 發行紀錄](release.md) 的版本。請取得相同 Git 提交的 Compose 檔與腳本，保留原 Compose 專案名稱和資料卷。此路徑取代上方自行建置流程，勿執行 `docker compose build`。若套件為私有，請先用有套件讀取權的帳號登入 `docker login ghcr.io`，以提示輸入具 `read:packages` 的存取權杖，不要把權杖寫入專案或歷史紀錄。

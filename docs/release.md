@@ -25,6 +25,19 @@
 3. Python 依賴變更時依各 lock 檔頭指令重產。依 CI 分別執行 `scripts/check_lock.py` 的安裝前靜態檢查、`pip install --require-hashes`、安裝後完整檢查與 `pip check`。稽核工具另用隔離環境。更新支援版本時一併調整 `scripts/check_versions.py`、必要工作清單、測試與文件。
 4. 依[合併前檢查](architecture.md)確認 PR 的 head 與 base。合併後另外驗證 main 上的實際提交。
 
+### 維護映像內的 OpenSSL
+
+Python 建置與執行階段使用相同的 Trixie 多架構 digest。Dockerfile 固定 [OpenSSL 4.1.1](https://github.com/openssl/openssl/releases/tag/openssl-4.1.1) 與 [CPython 3.15.3](https://www.python.org/ftp/python/3.15.3/) 原始碼的 SHA256。因 OpenSSL 4 變更 ABI，建置時使用與基底直譯器完全相同版本的 CPython 原始碼重編 `_ssl`、`_hashlib`。更新 Debian 基底不會同步更新 `/opt/openssl`。
+
+[OpenSSL 3.6 已於 2026-11-01 結束公開安全支援](https://mirror.openssl-library.org/post/2026-11-01-eol34-36/)，3.6.5 僅供歷史對照。[4.1 系列公開支援至 2027-11-23](https://openssl-library.org/policies/releasestrat/)。發行維護者須追蹤安全公告與支援期限，在到期前完成升級，不得發布已停止支援的自建版本。自動更新與 EOL 檢查由 [#78](https://github.com/samson1357924/eztravel_scraper/issues/78) 追蹤。
+
+升級 OpenSSL 或 Python 時同步更新 Dockerfile、[版本檢查](../scripts/check_versions.py)、測試與[離線核對說明](deploy.md#離線核對容器的-openssl)。在兩種原生架構重建並核對載入路徑、憑證驗證與信任根，再執行 Compose smoke 和掃描。
+
+每個架構都要保留以下核對結果，並註明映像 digest。
+
+- 用 `readelf -W -l -d --dyn-syms` 檢查最終映像中的 `libssl.so.4`、`libcrypto.so.4`、`_ssl` 和 `_hashlib`。核對 `GNU_RELRO`、`BIND_NOW`、`__stack_chk_fail`，並確認 `GNU_STACK` 不可執行。編譯旗標或工具鏈變更後需重驗。建置階段從 Trixie 套件庫安裝的工具未逐包鎖版，固定來源摘要不保證重建成品逐位元相同。
+- 將 Python 實載的 OpenSSL 版本及路徑與 `sbom.cdx.json` 和掃描器辨識的元件比對。只有 Debian 套件紀錄或 `scan.json` 沒有報錯，都不足以證明自建函式庫已受檢。若缺少自建版本，另附版本、來源摘要及兩個共享函式庫的 SHA256，逐項比對[上游安全公告](https://openssl-library.org/news/secadv/)，記錄適用性與處置。自動核對由 [#78](https://github.com/samson1357924/eztravel_scraper/issues/78) 追蹤。
+
 ## 核對 main 與標籤
 
 在專案根目錄設定 `sha` 為預定發行的 40 位小寫提交 SHA。須安裝已登入且有 Actions 讀取權限的 gh。尚未建立標籤時可單獨執行第一行。取得本機標籤後，設定 `tag` 為實際名稱（例如 `v3.0.0`），再執行第二行。
