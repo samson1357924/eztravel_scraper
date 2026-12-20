@@ -3,13 +3,14 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tarfile
 from tempfile import TemporaryDirectory
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 if __package__:
     from .check_versions import OPENSSL, OPENSSL_SHA256, ROOT
@@ -23,7 +24,12 @@ RELEASES = "https://api.github.com/repos/openssl/openssl/releases?per_page=100"
 
 
 def fetch(url, limit=2**20):
-    with urlopen(url, timeout=90) as response:
+    request = Request(url)
+    # Use the runner's API quota for discovery only. Never forward credentials
+    # to a redirect, the key server, release assets or GPG subprocesses.
+    if url == RELEASES and (token := os.environ.pop("OPENSSL_RELEASES_TOKEN", "")):
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    with urlopen(request, timeout=90) as response:
         if not response.url.startswith("https://"):
             raise ValueError("insecure download")
         data = response.read(limit + 1)
@@ -36,6 +42,19 @@ def patch(version):
     if not re.fullmatch(r"4\.1\.(0|[1-9][0-9]{0,5})", version):
         raise ValueError("review OpenSSL series manually")
     return int(version.split(".")[-1])
+
+
+def check_base(sha):
+    """Reject a superseded patch PR without executing code from the base."""
+    if not sha or not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise ValueError("expected full base commit SHA")
+    source = subprocess.check_output(
+        ["git", "show", f"{sha}:scripts/check_versions.py"], text=True, cwd=ROOT,
+    )
+    [base] = re.findall(r'^OPENSSL = "([^"]+)"$', source, re.M)
+    if patch(OPENSSL) < patch(base):
+        raise ValueError(f"OpenSSL {OPENSSL} would downgrade base {base}")
+    return OPENSSL
 
 
 def latest():
@@ -139,8 +158,12 @@ def run(mode):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["verify", "check", "apply"])
+    parser.add_argument("mode", choices=["verify", "check", "apply", "check-base"])
+    parser.add_argument("base_sha", nargs="?")
+    args = parser.parse_args()
+    if args.mode != "check-base" and args.base_sha is not None:
+        parser.error("only check-base accepts a commit SHA")
     try:
-        print(run(parser.parse_args().mode))
+        print(check_base(args.base_sha) if args.mode == "check-base" else run(args.mode))
     except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.SubprocessError) as exc:
         sys.exit(f"OpenSSL verification failed: {exc}")

@@ -141,3 +141,46 @@ def test_signed_archive_identity_matches_release(upstream):
     )
     with pytest.raises(KeyError, match="VERSION.dat"):
         update.verify(target)
+
+
+def test_discovery_credentials_are_scoped_to_release_api(monkeypatch):
+    requests = []
+
+    def open_request(request, timeout):
+        requests.append(request)
+        response = io.BytesIO(b"[]")
+        response.url = request.full_url
+        return response
+
+    monkeypatch.setattr(update, "urlopen", open_request)
+    monkeypatch.setenv("OPENSSL_RELEASES_TOKEN", "fixture")
+    update.fetch(update.KEYS)
+    update.fetch(update.RELEASES)
+    update.fetch(update.RELEASES)
+    assert [r.get_header("Authorization") for r in requests] == [None, "Bearer fixture", None]
+    assert "Authorization" not in requests[1].headers  # No credentials on redirect.
+
+
+@pytest.mark.parametrize("base,valid", [
+    (CURRENT, True), ("4.1.0", True), (NEW, False), ("4.2.0", False),
+])
+def test_check_base(tmp_path, monkeypatch, base, valid):
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
+
+    git("init", "-b", "main")
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "scripts/check_versions.py").write_text(
+        f'OPENSSL = "{base}"\nraise RuntimeError("do not execute base code")\n'
+    )
+    git("add", "scripts/check_versions.py")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "base")
+    monkeypatch.setattr(update, "ROOT", tmp_path)
+    sha = git("rev-parse", "HEAD")
+    if valid:
+        assert update.check_base(sha) == CURRENT
+    else:
+        with pytest.raises(ValueError):
+            update.check_base(sha)
+    with pytest.raises(ValueError, match="commit SHA"):
+        update.check_base("HEAD")
