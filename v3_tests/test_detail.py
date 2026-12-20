@@ -24,6 +24,10 @@ TASK = TaskSpec(name="A", origin="SPK", destination="TPE", rolling_days=2)
 STATE = ".scraper_state.json"
 
 
+def cached(row):
+    return dict(row, requests=0, diagnostic=dict(row["diagnostic"], cached=True))
+
+
 def response(routings=None, *, status=200, retry="300"):
     return Mock(
         status_code=status,
@@ -96,6 +100,10 @@ def test_legacy_parser(tmp_path, post, routings, status, price, complete):
             assert row.pop("offers") == [
                 {"source": "Ct", "price_minor": value} for value in amounts
             ]
+        diagnostic = row.pop("diagnostic")
+        assert diagnostic["cached"] is False
+        assert diagnostic["http_status"] == 200
+        assert diagnostic["duration_ms"] >= 0
         assert row == dict(
             status=status,
             price_minor=price,
@@ -147,7 +155,7 @@ def test_cache_scope_expiry_and_pacing(tmp_path, post):
     overlap = TASK.model_copy(update={"name": "B"})
     later = NOW + timedelta(seconds=20)
     with DetailProvider(tmp_path, allow_live=True) as provider:
-        assert provider.fetch(overlap, DAY, "Ct", later) == dict(original, requests=0)
+        assert provider.fetch(overlap, DAY, "Ct", later) == cached(original)
         provider.fetch(overlap, DAY, "EzTravel", later)
         provider.fetch(overlap.model_copy(update={"origin": "NRT"}), DAY, "Ct", later)
         provider.fetch(overlap, DAY, "Ct", NOW + detail.CACHE_TTL)
@@ -570,7 +578,7 @@ def test_deadline_before_post_stops_and_releases_guard(
 
 
 @pytest.mark.parametrize(
-    "status,reason", [(200, "timeout"), (429, "rate_limited"), (403, "rate_limited")]
+    "status,reason", [(200, "timeout"), (502, "timeout"), (429, "rate_limited"), (403, "rate_limited")]
 )
 def test_late_response_keeps_pacing_or_cooldown(
     tmp_path, post, monkeypatch, status, reason
@@ -844,8 +852,8 @@ def test_direct_winning_flight_and_cache_partition(tmp_path, post):
             "airline": "AK", "flight_number": "AK123",
             "departure": "2030-01-01T08:15:00+08:00", "arrival": "2030-01-01T10:30:00",
         }
-        assert provider.fetch(direct, DAY, "Ct", NOW) == dict(fare, requests=0)
-        assert provider.fetch(TASK, DAY, "Ct", NOW) == dict(any_fare, requests=0)
+        assert provider.fetch(direct, DAY, "Ct", NOW) == cached(fare)
+        assert provider.fetch(TASK, DAY, "Ct", NOW) == cached(any_fare)
     assert [call.kwargs["json"]["data"]["isDirectFlight"] for call in post.call_args_list] == [False, True]
 
 
@@ -967,7 +975,7 @@ def test_cache_ignores_unusable_flight_labels_and_continues(tmp_path, post, pric
         entry = next(iter(cache["entries"].values()))
         entry["flight"] = {"flight_number": "XX\n100" if priced else "XX100"}
         path.write_text(json.dumps(cache))
-        assert provider.fetch(TASK, DAY, "Ct", NOW) == dict(original, requests=0)
+        assert provider.fetch(TASK, DAY, "Ct", NOW) == cached(original)
         assert post.call_count == 1
         provider.fetch(TASK, DAY + timedelta(days=1), "Ct", NOW)
         assert post.call_count == 2

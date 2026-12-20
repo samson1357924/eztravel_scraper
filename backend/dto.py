@@ -11,9 +11,10 @@ from pydantic import (
     PlainSerializer,
     SecretStr,
     field_validator,
+    model_validator,
 )
 
-from .contracts import FareOffer, FlightInfo, TaskSpec
+from .contracts import DetailDiagnostic, FareOffer, FlightInfo, TaskSpec
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
@@ -200,6 +201,7 @@ class OfferComparison(BaseModel):
 
 
 class PriceObservation(Observation):
+    diagnostic: DetailDiagnostic | None = None
     flight: FlightInfo | None = None
     id: str
     run_id: str
@@ -215,6 +217,12 @@ class PriceObservation(Observation):
     ]
     complete: bool
     price_minor: MoneyMinor | None
+
+    @model_validator(mode="after")
+    def check_diagnostic(self):
+        if self.diagnostic is not None:
+            self.diagnostic = self.diagnostic.for_observation(self.status, self.complete)
+        return self
 
 
 class Price(PriceObservation):

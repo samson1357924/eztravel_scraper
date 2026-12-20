@@ -18,7 +18,7 @@ from . import best_fare
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import NotFound, normalized_due, utc
-from .history import RUN_SEQUENCE, stable_observation
+from .history import HISTORY_COLUMNS, RUN_SEQUENCE, stable_observation
 from .observations import (
     CHANNELS,
     delivery_query,
@@ -203,7 +203,7 @@ def _history(conn, run, criteria, spec, today):
     )
     query = (
         # Only the observed minimum participates in alert history.
-        select(*(column for column in p if column.name != "offers"))
+        select(*HISTORY_COLUMNS)
         .join(runs, p.run_id == r.id)
         .where(
             p.task_id == task_id,

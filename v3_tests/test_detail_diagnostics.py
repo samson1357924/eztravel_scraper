@@ -1,0 +1,149 @@
+"""Per-source diagnostics through the real worker, synthetic transport only."""
+
+from datetime import datetime, timedelta
+import json
+from unittest.mock import Mock
+
+import pytest
+import requests
+
+from backend.detail import CACHE_TTL, DetailProvider
+from v3_tests.test_detail import DAY, NOW, STATE, TASK, response
+from v3_tests.test_worker_conditions import listings, setup
+from v3_tests.test_fare_matching import offer
+
+
+@pytest.mark.parametrize("second", ["connect_timeout", "http_error", "price"])
+def test_worker_preserves_per_source_facts_and_cached_origin(tmp_path, monkeypatch, capsys, second):
+    worker, http, run = setup(tmp_path, monkeypatch, enabled=False)
+    private = "synthetic-sensitive-marker"
+    http.side_effect = [
+        requests.ReadTimeout(private),
+        {
+            "connect_timeout": requests.ConnectTimeout(private),
+            "http_error": response(status=502),
+            "price": listings([offer(n) for n in (100, 120, 150, 170)])[1],
+        }[second],
+    ]
+
+    def collect(cached):
+        result = run()
+        assert result["requests"] == (0 if cached else 2)
+        assert result["status"] == ("partial" if second == "price" else "failed")
+        rows = worker.store.list_prices(result["task_id"], run_id=result["id"])
+        assert len(rows) == 2
+        diagnostics = {row["source"]: row["diagnostic"] for row in rows}
+        for item in diagnostics.values():
+            assert item["cached"] is cached
+            assert datetime.fromisoformat(item["cache_expires_at"]) == NOW + CACHE_TTL
+            assert item["duration_ms"] >= 0
+        assert diagnostics["Ct"]["reason"] == "read_timeout"
+        assert "http_status" not in diagnostics["Ct"]
+        ez = diagnostics["EzTravel"]
+        if second == "price":
+            assert ez["http_status"] == 200 and "reason" not in ez
+            assert next(row for row in rows if row["source"] == "EzTravel")["price_minor"] == 12000
+        else:
+            assert ez["reason"] == second
+            assert ez.get("http_status") == (502 if second == "http_error" else None)
+        return diagnostics
+
+    first = collect(False)
+    assert collect(True) == {src: dict(item, cached=True) for src, item in first.items()}
+    assert http.call_count == 2
+    assert private not in str(capsys.readouterr())
+    for path in tmp_path.iterdir():
+        if path.is_file():
+            assert private.encode() not in path.read_bytes()
+
+
+@pytest.mark.parametrize("value", [None, {"reason": "unsafe"}, {"duration_ms": -1}])
+def test_legacy_and_invalid_cached_diagnostics_are_unknown(tmp_path, monkeypatch, value):
+    path = tmp_path / (STATE + ".detail")
+    row = dict(observed_at=NOW.isoformat(), status="error", price_minor=None, complete=False)
+    if value is not None:
+        row["diagnostic"] = value
+    path.write_text(json.dumps({"entries": {f"SPK>TPE|{DAY}|Ct": row}}))
+    post = Mock()
+    monkeypatch.setattr(requests, "post", post)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        hit = provider.fetch(TASK, DAY, "Ct", NOW + timedelta(seconds=15))
+    assert hit["status"] == "error" and hit["requests"] == 0
+    assert hit["observed_at"] == NOW
+    assert hit["diagnostic"]["cached"] is True
+    assert datetime.fromisoformat(hit["diagnostic"]["cache_expires_at"]) == NOW + CACHE_TTL
+    assert hit["diagnostic"].keys() == {"cached", "cache_expires_at"}
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize("status,body,reason", [
+    (302, "timeout", "http_error"),
+    (502, "timeout", "http_error"),
+    (502, "gzip", "http_error"),
+    (200, "gzip", "invalid_response"),
+    (200, "json", "invalid_response"),
+    (200, "timeout", "read_timeout"),
+    (200, "disconnect", "network_error"),
+    (200, "unexpected", "unknown"),
+    *[(status, "timeout", "rate_limited") for status in (401, 403, 429, 503)],
+])
+def test_streamed_list_response(tmp_path, monkeypatch, capsys, status, body, reason):
+    """Keep Requests' real hooks, redirect handling and urllib3 content decoding."""
+    from io import BytesIO
+    import time
+
+    from urllib3 import HTTPResponse
+    from urllib3.exceptions import ProtocolError, ReadTimeoutError
+
+    import request_ledger
+    from backend.detail import StopQuery
+
+    private = "synthetic-sensitive-marker"
+    reply = requests.Response()
+    reply.status_code = status
+    reply.url = f"https://example.invalid/?{private}"
+    reply.headers.update({"Location": reply.url, "Retry-After": "60"})
+    if body == "gzip":
+        reply.headers["Content-Encoding"] = "gzip"
+    reply.raw = HTTPResponse(
+        body=BytesIO(private.encode()), headers=reply.headers, preload_content=False,
+    )
+    stream = Mock(wraps=reply.raw.stream)
+    reply.raw.stream = stream
+    stream.side_effect = {
+        "timeout": ReadTimeoutError(None, reply.url, private),
+        "disconnect": ProtocolError(private),
+        "unexpected": RuntimeError(private),
+    }.get(body)
+    reply.close = Mock(wraps=reply.close)
+    send = Mock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        if status != 200:
+            provider.deadline = time.monotonic() + 20  # clamp per-request timeout
+        if reason == "rate_limited":
+            for source, attempts in (("Ct", 1), ("EzTravel", 0)):
+                with pytest.raises(StopQuery, match="rate_limited") as exc:
+                    provider.fetch(TASK, DAY, source, NOW)
+                assert exc.value.requests == attempts
+            state = json.loads((tmp_path / STATE).read_text())
+            assert state["rate_limit_until"] - state["rate_limit_issued_at"] == 60
+        else:
+            row = provider.fetch(TASK, DAY, "Ct", NOW)
+            assert row["requests"] == 1 and row["status"] == "error"
+            facts = row["diagnostic"]
+            assert facts["http_status"] == status and facts["reason"] == reason
+            assert facts["duration_ms"] >= 0 and not facts["cached"]
+            assert private not in str(row)
+
+    send.assert_called_once()
+    reply.close.assert_called_once()
+    if status != 200:
+        stream.assert_not_called()
+        assert reply.raw.closed
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert private not in str(capsys.readouterr())
+    for path in tmp_path.iterdir():
+        if path.is_file():
+            assert private.encode() not in path.read_bytes()

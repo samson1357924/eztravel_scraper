@@ -109,6 +109,16 @@
             "title": "Destination",
             "type": "string"
           },
+          "diagnostic": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DetailDiagnostic"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "flight": {
             "anyOf": [
               {
@@ -533,6 +543,78 @@
           "confirm"
         ],
         "title": "DeliveryRecovery",
+        "type": "object"
+      },
+      "DetailDiagnostic": {
+        "additionalProperties": false,
+        "description": "Allow only bounded, structured facts about the original list request.",
+        "properties": {
+          "cache_expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cache Expires At"
+          },
+          "cached": {
+            "title": "Cached",
+            "type": "boolean"
+          },
+          "duration_ms": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Duration Ms"
+          },
+          "http_status": {
+            "anyOf": [
+              {
+                "maximum": 599.0,
+                "minimum": 100.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Http Status"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "connect_timeout",
+                  "read_timeout",
+                  "network_error",
+                  "http_error",
+                  "invalid_response",
+                  "unknown"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "cached"
+        ],
+        "title": "DetailDiagnostic",
         "type": "object"
       },
       "Error": {
@@ -1382,6 +1464,16 @@
           "destination": {
             "title": "Destination",
             "type": "string"
+          },
+          "diagnostic": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DetailDiagnostic"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "flight": {
             "anyOf": [

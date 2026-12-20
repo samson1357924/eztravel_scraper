@@ -9,7 +9,7 @@ from operator import itemgetter
 from sqlalchemy import LargeBinary, func, select
 
 from .contracts import TaskSpec
-from .history import RUN_SEQUENCE, stable_observation
+from .history import HISTORY_COLUMNS, RUN_SEQUENCE, stable_observation
 from .observation_window import allows, deadline
 from .observations import UnreadableIntent
 from .schema import notification_events, price_observations as prices, runs, monitor_tasks as tasks
@@ -22,7 +22,7 @@ def samples(store, task_id, spec, *, conn=None):
         select(
             # Reports materialize this entire series. Keep per-offer details
             # out of history scans and read them only for a requested comparison.
-            *(column for column in p if column.name != "offers"),
+            *HISTORY_COLUMNS,
             r.snapshot.cast(LargeBinary).label("raw_snapshot"),
             r.finished_at,
             r.status.label("run_status"),

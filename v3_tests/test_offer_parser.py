@@ -32,7 +32,7 @@ def test_three_distinct_offers_in_stable_order_and_cache(tmp_path, monkeypatch):
         row = provider.fetch(TASK, DAY, "Ct", NOW)
         cached = provider.fetch(TASK, DAY, "Ct", NOW)
     assert post.call_count == 1
-    assert cached == dict(row, requests=0)
+    assert cached == dict(row, requests=0, diagnostic=dict(row["diagnostic"], cached=True))
     assert row["complete"] and row["price_minor"] == 99000
     first, second, third = row["offers"]
     assert first == dict(
