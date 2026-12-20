@@ -28,6 +28,7 @@ from .observations import (
     decode_delivery,
     decode_event,
     delivery_due_time,
+    scope_current,
 )
 from .offers import comparison
 from .schema import (
@@ -120,7 +121,7 @@ def _possible_summary_sources(conn, raw, today, sources):
     p = prices.c
     candidates = conn.scalars(
         select(p.source.cast(LargeBinary))
-        .where(p.run_id == run_id, p.complete, p.status == "price")
+        .where(p.run_id == run_id, p.selected, p.complete, p.status == "price")
         .distinct()
     )
     known = {source.encode(): source for source in original.sources}
@@ -156,7 +157,14 @@ def _history(conn, run, criteria, spec, today):
         # must still reject the damaged stored event.
         if raw["run_task_id"] == task_key and raw["stored_task_id"] != task_key:
             raw = dict(raw, stored_task_id=task_key)
-        event, _ = decode_event(raw)
+        event, original = decode_event(raw)
+        if original is None:
+            try:
+                original = TaskSpec.model_validate_json(raw["snapshot"])
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                pass  # Keep the conservative damaged-event suppression.
+        if original is not None and original.fare_scope != spec.fare_scope:
+            continue
         payload = event["payload"]
         if payload is None:
             run_key = raw["stored_run_id"]
@@ -184,7 +192,7 @@ def _history(conn, run, criteria, spec, today):
         if payload["generation"] == state.alert["generation"]:
             state.seen.add(payload["price_minor"])
 
-    if spec.mode == "detail" and not spec.direct_only:
+    if spec.mode == "detail" and spec.fare_scope == "all":
         b = legacy_baselines.c
         baseline = select(legacy_baselines).where(
             b.source_confirmed.is_(True),
@@ -208,6 +216,7 @@ def _history(conn, run, criteria, spec, today):
         .join(runs, p.run_id == r.id)
         .where(
             p.task_id == task_id,
+            p.scope == spec.fare_scope,
             RUN_SEQUENCE < current_order,
             p.origin == spec.origin,
             p.destination == spec.destination,
@@ -354,6 +363,7 @@ def evaluate_run(store, run_id, now, channels):
             row
             for row in rows
             if row["source"] == source
+            and row["scope"] == spec.fare_scope
             and row["complete"]
             and row["status"] in ("price", "sold_out")
             and row["currency"] == "TWD"
@@ -438,7 +448,7 @@ class FareView:
         return "\n".join((self.route_date, self.price, "", *self.details, "", self.disclaimer, self.url))
 
 
-def fare_view(payload, *, direct_only=False):
+def fare_view(payload, *, direct_only=False, connecting_only=False):
     """Only structured fields are rendered. Never interpolate settings or errors."""
     origin, destination = payload["origin"], payload["destination"]
     day = date.fromisoformat(payload["departure_date"])
@@ -447,6 +457,8 @@ def fare_view(payload, *, direct_only=False):
     mode = "日曆參考價" if payload["mode"] == "calendar" else "明細價"
     if direct_only:
         mode = "直飛明細價"
+    elif connecting_only:
+        mode = "轉機明細價"
     route_date = f"{origin} → {destination}　{day.isoformat()} 出發"
     source_mode = f"{payload['source']} {mode}"
     lines = ["、".join(_LABELS[r] for r in reasons)]
@@ -481,6 +493,8 @@ def fare_view(payload, *, direct_only=False):
         if payload["verified"]
         else "尚未驗證，票價未保證可下單，請以訂購頁為準。"
     )
+    if connecting_only:
+        disclaimer += " 訂購頁含直飛，請核對轉機航段。"
     url = (
         f"https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/"
         f"?outbounddate={day.strftime('%d%%2F%m%%2F%Y')}"
@@ -549,6 +563,14 @@ def _offer_line(rank, item):
         except ValueError:
             return "未知"
 
+    route = f"{number} {stamp('departure')} → {stamp('arrival')}"
+    itinerary = item.get("itinerary")
+    if itinerary and itinerary["kind"] == "connecting":
+        legs = itinerary["legs"]
+        route = "轉機 " + " → ".join([legs[0]["departure_airport"], *(leg["arrival_airport"] for leg in legs)])
+        route += " · " + " / ".join(leg.get("flight_number") or "班號未知" for leg in legs)
+    elif itinerary and itinerary["kind"] == "stopover":
+        route += " · 經停"
     tax = {True: "含稅", False: "未稅"}.get(item.get("tax_included"), "稅費未知")
     supplier = "海外供應商" if item.get("overseas") else "供應商未知"
     baggage = {True: "含託運，重量未知", False: "無免費託運"}.get(item.get("checked_baggage"), "託運未知")
@@ -569,7 +591,7 @@ def _offer_line(rank, item):
     observed = datetime.fromisoformat(item["observed_at"]).isoformat(" ", timespec="minutes")
     return (
         f"#{rank} {_money(item['price_minor'])} · {item['source']} · {supplier} · {tax}\n"
-        f"{number} {stamp('departure')} → {stamp('arrival')}\n"
+        f"{route}\n"
         f"{baggage} · {refund} · {change} · {issue}\n查價 {observed}"
     )
 
@@ -673,7 +695,7 @@ def deliver_due(
             if spec is None or created_at is None:
                 raise ValueError("invalid stored event")
             payload = event["payload"]
-            view = fare_view(payload, direct_only=spec.direct_only)
+            view = fare_view(payload, direct_only=spec.direct_only, connecting_only=spec.connecting_only)
             text = view.plain_text()
         except (
             ValueError,
@@ -713,6 +735,9 @@ def deliver_due(
             if not spec.alert_fresh(payload, current, created_at=created_at):
                 return False
             try:
+                with store.engine.connect() as conn:
+                    if not scope_current(conn, payload["task_id"], spec):
+                        return False
                 # A companion can expire between rendering and Telegram I/O.
                 # The caller can retry without optional data before provider I/O.
                 if any(not spec.alert_fresh(item, current) for item in companions):

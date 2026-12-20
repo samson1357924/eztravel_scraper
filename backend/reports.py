@@ -3,7 +3,7 @@
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import LargeBinary, select
 from sqlalchemy.exc import OperationalError
 
 from state_util import _read_dict_strict, atomic_write_json
@@ -18,7 +18,8 @@ from .schema import runs
 
 
 def _route(spec):
-    return f"{spec.origin} → {spec.destination}　{spec.start_date}"
+    scope = {"all": "全部", "direct": "直飛", "connecting": "轉機"}[spec.fare_scope]
+    return f"{spec.origin} → {spec.destination}　{spec.start_date}　{scope}"
 
 
 def _summary(spec, rows, end):
@@ -63,7 +64,7 @@ def _leg(store, task, spec, rows, now):
             .order_by(RUN_SEQUENCE.desc())
             .limit(1)
         )
-    if not rows or rows[-1]["run_id"] != latest:
+    if not rows or not rows[-1]["selected"] or rows[-1]["run_id"] != latest:
         return label + "　缺價（無完整有效報價）", None
     row = rows[-1]
     if (
@@ -113,14 +114,36 @@ def _tasks(store):
         offset += len(page)
 
 
-def _end_slot(task_id, end):
-    return f"end:{task_id}:{end.astimezone(UTC).isoformat()}"
+def _slot(state, key, spec):
+    # Preserve old reservations made before scopes existed. Pre-upgrade
+    # tasks cannot change scopes once history exists.
+    return key if key in state and not spec.retain_connecting else f"{key}:{spec.fare_scope}"
+
+
+def _end_slot(state, task_id, spec, end):
+    return _slot(state, f"end:{task_id}:{end.astimezone(UTC).isoformat()}", spec)
+
+
+def _window_applies(store, key, spec, end):
+    """Do not replay an expired window after switching to a different scope.
+
+    Check even a failed or empty final run: it may have no comparable rows.
+    With no runs at all, retain the existing no-data summary.
+    """
+    with store.engine.connect() as conn:
+        snapshot = conn.scalar(
+            select(runs.c.snapshot.cast(LargeBinary))
+            .where(runs.c.task_id == key, runs.c.finished_at < end.astimezone(UTC).isoformat())
+            .order_by(RUN_SEQUENCE.desc())
+            .limit(1)
+        )
+    return snapshot is None or TaskSpec.model_validate_json(snapshot).fare_scope == spec.fare_scope
 
 
 def _task_reports(store, active, key, now, state):
     task, spec = active[key]
     local = now.astimezone(ZoneInfo(spec.timezone))
-    daily_key = f"daily:{key}:{local.date()}"
+    daily_key = _slot(state, f"daily:{key}:{local.date()}", spec)
     daily = (
         spec.pair_with in active
         and local.hour >= 20
@@ -133,9 +156,9 @@ def _task_reports(store, active, key, now, state):
         if not spec.observe:
             return
         slot = (
-            _end_slot(key, spec.observe_until)
+            _end_slot(state, key, spec, spec.observe_until)
             if spec.observe_until is not None
-            else state.get(f"auto:{key}")
+            else state.get(_slot(state, f"auto:{key}", spec))
         )
         if isinstance(slot, str) and state.get(slot) == "closed":
             return
@@ -145,8 +168,8 @@ def _task_reports(store, active, key, now, state):
     if end and now < end:
         return
     if end:
-        summary_key = _end_slot(key, end)
-        if state.get(summary_key) != "closed":
+        summary_key = _end_slot(state, key, spec, end)
+        if state.get(summary_key) != "closed" and _window_applies(store, key, spec, end):
             yield summary_key, _summary(spec, rows, end), [task]
     if not daily:
         return
@@ -156,7 +179,7 @@ def _task_reports(store, active, key, now, state):
         or out.origin != spec.destination
         or out.destination != spec.origin
         or out.timezone != spec.timezone
-        or out.direct_only != spec.direct_only
+        or out.fare_scope != spec.fare_scope
         or out.start_date > spec.start_date
         or out.expired(now)
     ):
@@ -239,7 +262,8 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
         if heartbeat:
             heartbeat()
         if key.startswith("end:") and tasks[0]["spec"].get("observe_until") is None:
-            state[f"auto:{tasks[0]['id']}"] = key
+            task = tasks[0]
+            state[_slot(state, f"auto:{task['id']}", TaskSpec.model_validate(task["spec"]))] = key
         state[key] = "closed"
         atomic_write_json(path, saved, require_dir_sync=True)
         try:

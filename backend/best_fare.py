@@ -26,6 +26,7 @@ def samples(store, task_id, spec, *, conn=None):
             r.snapshot.cast(LargeBinary).label("raw_snapshot"),
             r.finished_at,
             r.status.label("run_status"),
+            ((r.completed == r.planned) & r.error.is_(None)).label("round_complete"),
         )
         .join(runs, p.run_id == r.id)
         .where(
@@ -34,6 +35,7 @@ def samples(store, task_id, spec, *, conn=None):
             p.origin == spec.origin,
             p.destination == spec.destination,
             p.mode == "detail",
+            p.scope == spec.fare_scope,
             p.departure_date == spec.start_date.isoformat(),
             p.currency == "TWD",
             p.source.in_(spec.sources),
@@ -57,7 +59,9 @@ def samples(store, task_id, spec, *, conn=None):
             head = batch[0]
             if (
                 reused
-                or head["run_status"] != "succeeded"
+                or (head["run_status"] != "succeeded" and (
+                    head["selected"] or not head["round_complete"]
+                ))
                 or len(batch) != len(spec.sources)
             ):
                 continue
@@ -70,6 +74,13 @@ def samples(store, task_id, spec, *, conn=None):
                     "Unreadable fare history for run %s", head["run_id"]
                 )
                 raise
+            # Inactive results can establish a historical comparison, never
+            # an alert. Reject mixed or inconsistent scope metadata.
+            selected = original.fare_scope == spec.fare_scope
+            if any(row["selected"] != selected for row in batch) or (
+                not selected and not original.retain_connecting
+            ):
+                raise ValueError("inconsistent scope history")
             if not all(original.alert_fresh(row, finished) for row in batch):
                 continue
             candidates = [row for row in batch if row["status"] == "price"]
@@ -78,7 +89,7 @@ def samples(store, task_id, spec, *, conn=None):
                 # Reports retain the series in memory. Drop the serialized
                 # snapshot after validation and keep only the window settings.
                 sample = dict(winner)
-                del sample["raw_snapshot"]
+                del sample["raw_snapshot"], sample["round_complete"]
                 yield dict(
                     sample,
                     observe=original.observe,
@@ -99,7 +110,14 @@ def evaluate(store, run, spec, now, channels):
             .select_from(notification_events)
             .outerjoin(runs, runs.c.id == notification_events.c.run_id)
             .outerjoin(tasks, tasks.c.id == runs.c.task_id)
-            .where(func.coalesce(tasks.c.id, notification_events.c.task_id) == run["task_id"])
+            .where(
+                func.coalesce(tasks.c.id, notification_events.c.task_id) == run["task_id"],
+                select(1).where(
+                    prices.c.run_id == notification_events.c.run_id,
+                    prices.c.selected,
+                    prices.c.scope == spec.fare_scope,
+                ).exists(),
+            )
             .limit(1)
         ) is not None
     low = None
@@ -117,6 +135,8 @@ def evaluate(store, run, spec, now, channels):
         else:
             if low is None or row["price_minor"] < low:
                 low = row["price_minor"]
+            if not row["selected"]:
+                has_baseline = True
             if not has_baseline and row["observe"]:
                 if task is None:
                     task = store.get_task(run["task_id"])
@@ -133,6 +153,7 @@ def evaluate(store, run, spec, now, channels):
                 )
     if (
         winner is None
+        or not winner["selected"]
         or not allows(store, run["task_id"], spec, rows, run["id"], now)
         or (has_baseline and low is not None and winner["price_minor"] >= low)
         or not spec.alert_fresh(winner, now)
@@ -164,7 +185,7 @@ def coverage_fresh(store, task_id, run_id, spec, now, *, conn=None):
     rows = list(samples(store, task_id, spec, conn=conn))
     for row in rows:
         if row["run_id"] == run_id:
-            return spec.alert_fresh(
+            return row["selected"] and spec.alert_fresh(
                 dict(row, observed_at=row["oldest_at"]), now
             ) and allows(store, task_id, spec, rows, run_id, now, conn=conn)
     return False

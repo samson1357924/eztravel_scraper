@@ -20,7 +20,14 @@ def _handle(value):
     ) else None
 
 
-def _segment(routing):
+def _segment(routing, itinerary=None):
+    if itinerary is not None:
+        # A token identifies the whole route. Never join itineraries on just
+        # the first leg, and never expand an unidentifiable connection.
+        legs = itinerary["legs"]
+        if not legs or any(not leg.get("flight_number") for leg in legs):
+            return None
+        return tuple(tuple(sorted(leg.items())) for leg in legs)
     flight = scraper._flight_info(routing)
     if not flight or not all(flight.get(k) for k in ("flight_number", "departure", "arrival")):
         return None
@@ -70,7 +77,7 @@ class FareMatching:
         self.disabled = False
         self._matches = {}
 
-    def route(self, query, routing, *, eligible=True):
+    def route(self, query, routing, *, eligible=True, itinerary=None):
         prices = routing["prices"]
         self._quote_count += len(prices)
         if self.disabled or self._quote_count > MAX_DAILY_QUOTES:
@@ -87,7 +94,7 @@ class FareMatching:
         # or unidentifiable flight can make its request ambiguous.
         remarks = [_handle(p.get("remarkId")) for p in prices if isinstance(p, dict)]
         self._source_remarks.update((source, remark) for remark in remarks if remark)
-        segment = _segment(routing)
+        segment = _segment(routing, itinerary)
         first = prices[0]
         token = _handle(first.get("routeSearchToken")) if isinstance(first, dict) else None
         if token:

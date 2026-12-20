@@ -16,7 +16,7 @@ import request_ledger
 import scraper
 import state_util
 
-from .contracts import DetailDiagnostic, FlightInfo, TaskSpec, validate_offers
+from .contracts import DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .maintenance import legacy_price_minor
 
 CACHE_TTL = timedelta(minutes=15)
@@ -202,6 +202,26 @@ def _cache_hit(row, source):
     )
 
 
+def _scoped_cache_hit(row, spec, day, source):
+    hit = _cache_hit(row, source)
+    others = row.get("other_scopes")
+    if others is None and hit["status"] == "error":
+        return hit
+    if not isinstance(others, dict) or set(others) != {"all", "direct", "connecting"} - {spec.fare_scope}:
+        raise StopQuery("provider")
+    selected = {key: row.get(key) for key in ("status", "complete", "price_minor", "flight", "offers")}
+    checked_scopes = validate_projections(
+        {spec.fare_scope: selected, **others}, source, spec, day.isoformat()
+    )
+    hit["other_scopes"] = {}
+    for scope in others:
+        checked = checked_scopes[scope]
+        hit["other_scopes"][scope] = {
+            key: value for key, value in checked.items() if key == "price_minor" or value is not None
+        }
+    return hit
+
+
 def _observation(result, now):
     ok, amount, _ = result
     row = dict(
@@ -213,6 +233,8 @@ def _observation(result, now):
         **({"flight": result.flight} if result.flight else {}),
         **({"offers": result.offers} if result.offers else {}),
     )
+    if getattr(result, "other_scopes", None) is not None:
+        row["other_scopes"] = result.other_scopes
     facts = getattr(result, "diagnostic", None)
     if isinstance(facts, dict):
         row["diagnostic"] = dict(facts, cached=False)
@@ -479,7 +501,9 @@ class DetailProvider:
     def _fetch(self, spec, day, source, now, matching):
         _check_cooldown(_read(self._state))
         key = f"{spec.origin}>{spec.destination}|{day}|{source}"
-        if spec.direct_only:
+        if spec.retain_connecting:
+            key += "|scoped-v1|" + spec.fare_scope
+        elif spec.direct_only:
             key += "|direct"
         cache = _read(self._cache)
         entries = {
@@ -492,6 +516,8 @@ class DetailProvider:
         if not self._remaining():
             raise StopQuery("timeout")
         if key in entries:
+            if spec.retain_connecting:
+                return _scoped_cache_hit(entries[key], spec, day, source)
             return _cache_hit(entries[key], source)
 
         cache = {"entries": entries, "last_response_at": cache.get("last_response_at", 0)}
@@ -508,7 +534,8 @@ class DetailProvider:
                     source,
                     origin=spec.origin,
                     destination=spec.destination,
-                    direct_only=spec.direct_only,
+                    direct_only=spec.direct_only and not spec.retain_connecting,
+                    **({"fare_scope": spec.fare_scope} if spec.retain_connecting else {}),
                     **({"matching": matching} if matching is not None else {}),
                     to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
                     get_timeout=self._retry_timeout if retry else self._request_timeout,

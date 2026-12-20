@@ -52,6 +52,7 @@
 !migrations/versions/0009_flight_info.py
 !migrations/versions/0010_fare_offers.py
 !migrations/versions/0011_detail_diagnostic.py
+!migrations/versions/0012_scoped_fares.py
 !deploy/worker_health.py
 !frontend/.node-version
 !frontend/package.json

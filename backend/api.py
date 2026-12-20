@@ -20,7 +20,7 @@ from starlette.exceptions import HTTPException
 
 from . import dto
 from .auth import Auth, AuthError, validate_bind
-from .contracts import TaskSpec, iso_date
+from .contracts import FareScope, TaskSpec, iso_date
 from .store import FlightFilterConflict, ScheduleConflict
 from .services import ChannelTestCooldown, Conflict, MonitorService, NotFound
 
@@ -276,7 +276,8 @@ def create_app(
             )
         except FlightFilterConflict as exc:
             message = {
-                "omitted": "請明確提供 direct_only 與 best_fare，關閉已啟用的選項須傳入 false。",
+                "omitted": "關閉已啟用的航程、保留轉機或跨來源選項時，須明確傳入 false。",
+                "pending": "仍有待評估或待送通知，請稍後再變更航程範圍。",
                 "active": "任務正在排隊或執行，暫時無法變更直飛或跨來源最低價設定。",
                 "history": "任務已有執行紀錄或比價基準，請複製為新任務再變更設定。",
                 "paired": "此任務已配對回程，請先解除配對或複製為新任務。",
@@ -319,11 +320,16 @@ def create_app(
     def run(id: str, service: Service):
         return service.get_run(id)
 
+    @routes.get("/tasks/{id}/fare-scopes", response_model=dto.FareScopes)
+    def fare_scopes(id: str, service: Service, version: Version = None):
+        return service.fare_scopes(id, version=version)
+
     @routes.get("/tasks/{id}/calendar", response_model=list[dto.CalendarRow])
     def calendar(
-        id: str, start: Day, end: Day, service: Service, version: Version = None
+        id: str, start: Day, end: Day, service: Service, version: Version = None,
+        scope: FareScope | None = None,
     ):
-        return service.calendar(id, start, end, version=version)
+        return service.calendar(id, start, end, version=version, scope=scope)
 
     @routes.get("/tasks/{id}/calendar-status", response_model=dto.CalendarStatus)
     def calendar_status(id: str, service: Service, version: Version = None):
@@ -341,8 +347,9 @@ def create_app(
         run_id: Annotated[str, Query(min_length=1, max_length=64)],
         departure_date: Day,
         version: Version = None,
+        scope: FareScope | None = None,
     ):
-        return service.offers(id, run_id, departure_date, version=version)
+        return service.offers(id, run_id, departure_date, version=version, scope=scope)
 
     @routes.get("/tasks/{id}/reliability", response_model=dto.Reliability)
     def reliability(
@@ -371,6 +378,7 @@ def create_app(
         limit: Limit = 50,
         offset: Offset = 0,
         version: Version = None,
+        scope: FareScope | None = None,
     ):
         return service.prices(
             id,
@@ -380,6 +388,7 @@ def create_app(
             limit,
             offset,
             version=version,
+            scope=scope,
             observed_since=observed_since,
         )
 
@@ -390,6 +399,7 @@ def create_app(
         service: Service,
         source: dto.Source | None = None,
         version: Version = None,
+        scope: FareScope | None = None,
     ):
         return service.prices(
             id,
@@ -399,6 +409,7 @@ def create_app(
             _TREND_LIMIT,
             0,
             version=version,
+            scope=scope,
             trend=True,
         )
 

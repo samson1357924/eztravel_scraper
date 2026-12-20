@@ -51,6 +51,8 @@ def allows(store, task_id, snapshot, rows, run_id, now, *, conn=None):
         current = TaskSpec.model_validate(task["spec"])
     except (NotFound, ValueError, TypeError):
         return False
+    if current.fare_scope != snapshot.fare_scope:
+        return False
     ends = [deadline(task, spec, rows) for spec in (snapshot, current)]
     end = max((stamp for stamp in ends if stamp is not None), default=None)
     if end is None:

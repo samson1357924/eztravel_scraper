@@ -163,7 +163,13 @@ price_observations = Table(
         "(status = 'price' AND typeof(price_minor) = 'integer' AND price_minor > 0) OR "
         "(status <> 'price' AND price_minor IS NULL)"
     ),
-    UniqueConstraint("run_id", "source", "departure_date"),
+    Column("scope", Text, nullable=False, server_default="all"),
+    Column("selected", Boolean, nullable=False, server_default=text("1")),
+    CheckConstraint("scope IN ('all','direct','connecting','unknown')"),
+    CheckConstraint("selected IN (0,1)"),
+    UniqueConstraint("run_id", "source", "departure_date", "scope"),
+    Index("selected_price", "run_id", "source", "departure_date",
+          unique=True, sqlite_where=text("selected = 1")),
     Index("price_history", "task_id", "departure_date", "observed_at"),
     Index("latest_prices", "task_id", "observed_at"),
 )

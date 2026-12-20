@@ -1527,6 +1527,140 @@ def _flight_info(routing):
     return info or None
 
 
+def _itinerary_times_match(obj, prefix, local, *, header=False):
+    """Verify supplementary date claims against the actual local sector time."""
+    day = local.date().isoformat()
+    if prefix + 'Date' in obj:
+        permitted = [day]
+        if header:
+            permitted.append(f'{local.month}月{local.day}日')
+        if obj[prefix + 'Date'] not in permitted:
+            return False
+    for key in (prefix + 'Time', 'goTime' if prefix == 'departure' else 'toTime'):
+        if key not in obj:
+            continue
+        if obj[key] in (local.strftime('%H:%M'), local.strftime('%H:%M:%S')):
+            continue
+        if not isinstance(obj[key], str) or re.search(r'[+-][0-9]{2}:[6-9][0-9]$', obj[key]):
+            return False
+        record = {key: obj[key]}
+        info = _flight_info({'sectors': [record]} if key in ('goTime', 'toTime') else record)
+        if not info or info.get(prefix) != local.isoformat():
+            return False
+    return True
+
+
+def _itinerary_leg(sector):
+    if not isinstance(sector, dict):
+        return None
+    leg = _flight_info({'sectors': [sector]})
+    if not leg or 'departure' not in leg or 'arrival' not in leg:
+        return None
+    for prefix in ('departure', 'arrival'):
+        for kind in ('City', 'Airport'):
+            code = sector.get(prefix + kind + 'Code')
+            if not isinstance(code, str) or not re.fullmatch(r'[A-Z]{3,4}', code):
+                return None
+            leg[prefix + '_' + kind.lower()] = code
+        city = leg[prefix + '_city']
+        if city in _DIRECT_CITY_AIRPORTS and leg[prefix + '_airport'] not in _DIRECT_CITY_AIRPORTS[city]:
+            return None
+        if not _itinerary_times_match(sector, prefix, datetime.fromisoformat(leg[prefix])):
+            return None
+    if leg['departure_airport'] == leg['arrival_airport'] or 'departureDate' not in sector:
+        return None
+    start, end = (datetime.fromisoformat(leg[k]) for k in ('departure', 'arrival'))
+    # Without offsets these clocks describe different places. Never infer flight
+    # duration from them. An explicit offset on only one side is ambiguous.
+    if (start.tzinfo is None) != (end.tzinfo is None):
+        return None
+    # At most 26 hours separate civil clocks. Apply a conservative upper
+    # bound per sector and use actual elapsed time when offsets are known.
+    minimum = timedelta(hours=-26 if start.tzinfo is None else 0)
+    if not minimum < end - start <= timedelta(hours=96):
+        return None
+    stops = sector.get('stopList')
+    if not isinstance(stops, list) or len(stops) > 8 or not all(isinstance(s, dict) for s in stops):
+        return None
+    if 'stopCount' in sector and (type(sector['stopCount']) is not int or sector['stopCount'] != len(stops)):
+        return None
+    if 'isDirectFlight' in sector and sector['isDirectFlight'] is not (not stops):
+        return None
+    leg['stop_count'] = len(stops)
+    return leg
+
+
+def classify_itinerary(routing, origin, destination, departure_day):
+    """Project bounded sector evidence only for opt-in local scope selection.
+
+    Unknown includes ambiguous representations, mixed transfer conventions,
+    airport changes and missing evidence. It must never imply sold out.
+    """
+    unknown = {'kind': 'unknown', 'legs': []}
+    if not isinstance(routing, dict) or 'segments' in routing:
+        return unknown
+    sectors = routing.get('sectors')
+    if not isinstance(sectors, list) or not 1 <= len(sectors) <= 4:
+        return unknown
+    legs = []
+    transfers = []
+    for sector in sectors:
+        leg = _itinerary_leg(sector)
+        if not leg:
+            return unknown
+        transit, wait = sector.get('transitType'), sector.get('transferStayMinutes')
+        if type(transit) is not int or type(wait) is not int:
+            return unknown
+        if not ((transit == 0 and wait == 0) or (transit == 1 and 1 <= wait <= 4320)):
+            return unknown
+        transfers.append(wait)
+        legs.append(leg)
+
+    if legs[0]['departure'][:10] != departure_day:
+        return unknown
+    for prefix, expected, index in (('departure', origin, 0), ('arrival', destination, -1)):
+        if _matches_direct_endpoint([routing, sectors[index]], prefix, expected) is not True:
+            return unknown
+        if not _itinerary_times_match(routing, prefix, datetime.fromisoformat(legs[index][prefix]), header=True):
+            return unknown
+
+    # The sample in #67 confirms a wait at each same-airport connection,
+    # but does not specify which adjacent leg owns the metadata. Require
+    # exactly one zero at an endpoint, then verify every interval independently.
+    if transfers[0] == 0:
+        waits = transfers[1:]
+    elif transfers[-1] == 0:
+        waits = transfers[:-1]
+    else:
+        return unknown
+    for prev, leg, wait in zip(legs, legs[1:], waits):
+        if (not wait or prev['arrival_airport'] != leg['departure_airport']
+                or prev['arrival_city'] != leg['departure_city']):
+            return unknown
+        arrival = datetime.fromisoformat(prev['arrival'])
+        departure = datetime.fromisoformat(leg['departure'])
+        if (departure.tzinfo is None) != (arrival.tzinfo is None) or departure - arrival != timedelta(minutes=wait):
+            return unknown
+        leg['transfer_minutes'] = wait
+
+    connecting = len(legs) > 1
+    stop_count = sum(leg['stop_count'] for leg in legs)
+    kind = 'connecting' if connecting else 'stopover' if stop_count else 'direct'
+    if 'isDirectFlight' in routing and routing['isDirectFlight'] is not (kind == 'direct'):
+        return unknown
+    for key, expected in (('stopCount', stop_count), ('transitType', int(connecting)),
+                          ('transferStayMinutes', sum(waits))):
+        if key in routing and (type(routing[key]) is not int or routing[key] != expected):
+            return unknown
+    if 'stopList' in routing and (
+        not isinstance(routing['stopList'], list) or len(routing['stopList']) != stop_count
+    ):
+        return unknown
+    if kind == 'direct' and _direct_status(routing, origin, destination, departure_day) is not True:
+        return unknown
+    return {'kind': kind, 'legs': legs}
+
+
 def _fare_offer(info, routing, source, price, to_minor):
     """Only include bounded evidence from this price and its own route."""
     offer = dict(price_minor=price, source=source)
@@ -1582,8 +1716,88 @@ def _request_failure(exc):
     return "unknown"
 
 
+def _scope_coverage(data, count):
+    """A known partial result cannot prove any of the minima. Never fetch a second page."""
+    for key, value in data.items():
+        name = key.lower().replace('_', '')
+        if name in {'total', 'totalcount', 'totalrecords', 'routingcount', 'totalroutings', 'totalroutingcount'}:
+            if type(value) is not int or value != count:
+                return False
+        elif name in {'hasmore', 'hasnext', 'hasnextpage', 'more', 'truncated', 'istruncated', 'partial', 'ispartial'}:
+            if value is not False:
+                return False
+        elif name in {'iscomplete', 'complete', 'islastpage'}:
+            if value is not True:
+                return False
+        elif name in {'page', 'pagenum', 'pagenumber', 'pages', 'pagecount', 'totalpages'}:
+            if type(value) is not int or value != 1:
+                return False
+        elif name in {'next', 'nextpage', 'nextpagetoken', 'nexttoken', 'cursor', 'nextcursor'}:
+            if value is not None and value != '':
+                return False
+        elif name in {'pagination', 'paging', 'pageinfo', 'pager'}:
+            return False
+    return True
+
+
+def _scoped_projections(body, query, day, selected, to_minor, matching):
+    """Rank within each scope before truncating. A missing scope is never sold out."""
+    data = body['data']
+    routes = data['routings']
+    source = query['resourceType']
+    ranked = {'all': [], 'direct': [], 'connecting': []}
+    complete = all(_scope_coverage(obj, len(routes)) for obj in (body, body['head'], data))
+    for route in routes:
+        if not isinstance(route, dict) or not isinstance(route.get('prices'), list) or not route['prices']:
+            complete = False
+            continue
+        itinerary = classify_itinerary(route, query['fromCityCode'], query['toCityCode'], day)
+        kind = itinerary['kind']
+        eligible = selected == 'all' or kind == selected
+        if matching is not None and not matching.disabled:
+            # Keep excluded identifiers in the ambiguity check, never in history.
+            segment = matching.route(query, route, eligible=eligible, itinerary=itinerary)
+        if kind == 'unknown':
+            complete = False
+            continue
+        buckets = [ranked['all']]
+        if kind in ranked:
+            buckets.append(ranked[kind])
+        for item in route['prices']:
+            if not isinstance(item, dict) or _price_entry_currency_status(item) != 'domestic':
+                complete = False
+                continue
+            try:
+                amount = parse_price(item.get('price'), to_minor=to_minor)
+            except Exception:
+                amount = None
+            if not amount or amount <= 0:
+                complete = False
+                continue
+            if not any(len(bucket) < 3 or amount <= bucket[-1]['price_minor'] for bucket in buckets):
+                continue
+            offer = _fare_offer(item, route, source, amount, to_minor)
+            offer['itinerary'] = itinerary
+            if eligible and matching is not None and not matching.disabled:
+                matching.capture(segment, offer, item)
+            for bucket in buckets:
+                if offer not in bucket:
+                    bucket.append(dict(offer))
+                    bucket.sort(key=lambda row: row['price_minor'])
+                    del bucket[3:]
+
+    def projection(offers):
+        if not offers:
+            return dict(status='error', price_minor=None, complete=False)
+        top = offers[0]
+        return dict(status='price', price_minor=top['price_minor'], complete=complete, offers=offers,
+                    **({'flight': top['flight']} if 'flight' in top else {}))
+
+    return {scope: projection(offers) for scope, offers in ranked.items()}
+
+
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
-                 to_minor=None, get_timeout=None, deadline=None, direct_only=False, matching=None):
+                 to_minor=None, get_timeout=None, deadline=None, direct_only=False, matching=None, fare_scope=None):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
 
     get_timeout 在送出前取得本次連線與讀取逾時秒數，若拋出例外則不送出請求。
@@ -1596,6 +1810,10 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     _RateLimitedError，請呼叫端停止本輪後續查詢（已取得結果仍保留）。
     先以串流取得 headers，停輪狀態不讀 body 即關閉，非停輪才按需讀取內容。
     """
+    if fare_scope is not None and (
+        direct_only or to_minor is None or fare_scope not in ('all', 'direct', 'connecting')
+    ):
+        raise ValueError("invalid scoped search")
     client_id, transaction_id = generate_ids()
     payload = {
         'head': {
@@ -1819,6 +2037,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     data = body.get('data', _missing)
     if data is _missing:
         return result(False, None, "回應結構異常：缺少 data 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+    if fare_scope is not None and (not isinstance(data, dict) or not isinstance(data.get('routings'), list)):
+        return result(False, None, None, {_CAUSE_STRUCT})
     if data is None:
         # 過去日期 / 無航班時 ezTravel 回 code:0 且 data:null，屬「當日無票」而非錯誤
         return result(True, None, None, frozenset())
@@ -1833,6 +2053,19 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return result(True, None, None, frozenset())
     if not isinstance(routings, list):
         return result(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
+
+    if fare_scope is not None:
+        projections = _scoped_projections(
+            body, payload['data'], date_obj.isoformat(), fare_scope, to_minor, matching
+        )
+        chosen = projections.pop(fare_scope)
+        outcome = result(
+            chosen['status'] == 'price', chosen['price_minor'], None,
+            frozenset() if chosen['complete'] else {_CAUSE_STRUCT},
+            flight=chosen.get('flight'), offers=chosen.get('offers'),
+        )
+        outcome.other_scopes = projections
+        return outcome
 
     min_price = None
     offers = []

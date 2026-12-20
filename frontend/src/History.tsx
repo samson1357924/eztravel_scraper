@@ -1,7 +1,7 @@
 import { type ReactNode, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight } from "lucide-react"
-import { api, ApiError, type CalendarRow, type OfferComparison, type Price, type Task } from "./api"
+import { api, ApiError, type CalendarRow, type FareScope, type OfferComparison, type Price, type Task } from "./api"
 import { money, stamp, status, taskToday } from "./format"
 import { booking, currentComparison, hasObservation, isStale } from "./prices-data"
 import { Feedback, Pager } from "./ui"
@@ -85,6 +85,25 @@ function FareConditions({offer}: {offer: Offer}) {
   </details>
 }
 
+function Itinerary({offer}: {offer: Offer}) {
+  const itinerary = offer.itinerary
+  if (!itinerary) return <Flight flight={offer.flight}/>
+  const labels = {direct:"直飛", connecting:"轉機", stopover:"經停", unknown:"航程未知"}
+  const location = (city:string, airport:string) => city === airport ? airport : city + "（" + airport + "）"
+  return <div className="fare-itinerary">
+    <p>{labels[itinerary.kind]} · 各地當地時間</p>
+    <ol aria-label="航段明細">
+      {itinerary.legs.map((leg,index) => <li key={index}>
+        {leg.transfer_minutes != null && <p className="accent">{leg.departure_airport} 轉機等待 {leg.transfer_minutes} 分鐘</p>}
+        <b>航段 {index+1} · {leg.airline ?? "航空公司未知"} · {leg.flight_number ?? "班號未提供"}</b>
+        <p>起飛 {location(leg.departure_city,leg.departure_airport)} · {leg.departure.replace("T"," ")}</p>
+        <p>抵達 {location(leg.arrival_city,leg.arrival_airport)} · {leg.arrival.replace("T"," ")}</p>
+        {leg.stop_count > 0 && <p>經停 {leg.stop_count} 次</p>}
+      </li>)}
+    </ol>
+  </div>
+}
+
 export function OfferCards({comparison}: {comparison: OfferComparison}) {
   const missing = comparison.sources.filter(source => !comparison.covered_sources.includes(source))
   return <>
@@ -105,7 +124,7 @@ export function OfferCards({comparison}: {comparison: OfferComparison}) {
             <strong>#{index+1} · TWD {money(offer.price_minor)}</strong>
             <p>{offer.source} · {offer.overseas ? "海外供應商" : "供應商未知"}</p>
             <p>{offer.tax_included == null ? "含稅狀態未知" : offer.tax_included ? "含稅" : "未含稅"}</p>
-            <Flight flight={offer.flight}/>
+            <Itinerary offer={offer}/>
             <p className="mt-2">{baggage} · {refund}{offer.refund_tag && " · 退票費 " + offer.refund_tag}</p>
             <p>{change}</p>
             <FareConditions offer={offer}/>
@@ -117,7 +136,7 @@ export function OfferCards({comparison}: {comparison: OfferComparison}) {
   </>
 }
 
-function CompareRuns({task,day,data,revision}: {task:Task, day:string, data:Price[], revision:string}) {
+function CompareRuns({task,day,data,revision,scope}: {scope?:FareScope, task:Task, day:string, data:Price[], revision:string}) {
   const [selected,setSelected] = useState("")
   const runs = new Map<string,Price>()
   for (const row of data) if (!runs.has(row.run_id)) runs.set(row.run_id,row)
@@ -126,7 +145,7 @@ function CompareRuns({task,day,data,revision}: {task:Task, day:string, data:Pric
   const result = useQuery({
     queryKey:["offers",task.id,task.version,run,day,revision],
     enabled: !!run,
-    queryFn:() => api.offers(task.id,run,day,task.version),
+    queryFn:() => api.offers(task.id,run,day,task.version,scope),
   })
   const comparison = result.data
   return <section className="mt-4">
@@ -137,7 +156,7 @@ function CompareRuns({task,day,data,revision}: {task:Task, day:string, data:Pric
       </select>}
     </div>
     {!available.length && <p className="warning">歷史輪次的來源或直飛設定與目前任務不同，請等待新的查價結果。</p>}
-    <p className="muted my-2">本頁所選輪次 · {task.spec.direct_only && "僅直飛 · "}合併任務所有來源，最多三筆歷史報價。票價與條件請至訂票頁核對。</p>
+    <p className="muted my-2">本頁所選輪次 · {scope ? {all:"全部",direct:"僅直飛",connecting:"轉機"}[scope] + " · " : task.spec.direct_only && "僅直飛 · "}合併任務所有來源，最多三筆歷史報價。票價與條件請至訂票頁核對。</p>
     {!!run && <Feedback error={result.error} pending={result.isPending}/>}
     {result.error && <button onClick={() => void result.refetch()}>重新載入方案</button>}
     {!result.error && comparison && <OfferCards comparison={comparison}/>}
@@ -203,11 +222,12 @@ interface Props {
   rows:CalendarRow[]
   source:string
   revision:string
+  scope?:FareScope
   defaultRange?:string
   defaultSince?:string
 }
 
-export default function History({task,day,rows,source,revision,defaultRange="",defaultSince}: Props) {
+export default function History({task,day,rows,source,revision,scope,defaultRange="",defaultSince}: Props) {
   const [offset,setOffset] = useState(0)
   const [range,setRange] = useState(defaultRange)
   const [since,setSince] = useState<string | undefined>(defaultSince)
@@ -217,8 +237,8 @@ export default function History({task,day,rows,source,revision,defaultRange="",d
   const {spec,id} = task
   const history = useQuery({
     queryKey:["prices",id,day,source,offset,revision,aggregate,since],
-    queryFn:() => aggregate ? api.priceTrend(id,day,source,task.version)
-      : api.prices(id,day,day,source,offset,task.version,since),
+    queryFn:() => aggregate ? api.priceTrend(id,day,source,task.version,scope)
+      : api.prices(id,day,day,source,offset,task.version,since,scope),
   })
   const today = taskToday(spec.timezone)
   const sources = source ? [source] : spec.sources
@@ -226,9 +246,10 @@ export default function History({task,day,rows,source,revision,defaultRange="",d
   return <section className="section">
     <div className="row">
       <h2>票價歷史</h2>
-      <a className="flex items-center gap-1" href={booking(spec.origin,spec.destination,day,spec.direct_only)}
+      <a className="flex items-center gap-1" href={booking(spec.origin,spec.destination,day,scope ? scope === "direct" : spec.direct_only)}
         rel="noopener noreferrer" target="_blank">前往訂票<ArrowUpRight/></a>
     </div>
+    {scope === "connecting" && <p className="muted">訂票頁也會列出直飛，請核對轉機航段。</p>}
     <p className="muted mt-2">{day} 出發 · TWD · 任務時區 {spec.timezone} · 畫面時間 {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
     <div className="flex flex-wrap gap-x-6 mt-2">
       {rows.map(row => {
@@ -265,7 +286,7 @@ export default function History({task,day,rows,source,revision,defaultRange="",d
       }}>重新載入票價歷史</button>}
     {data?.length === 0 && <p className="empty">{aggregate ? "尚無可比較票價" : "此範圍尚無票價紀錄"}</p>}
     {!!data?.length && <>
-      {spec.mode === "detail" && <CompareRuns key={[revision,range,offset].join()} task={task} day={day} revision={revision} data={data}/>}
+      {spec.mode === "detail" && <CompareRuns scope={scope} key={[revision,range,offset].join()} task={task} day={day} revision={revision} data={data}/>}
       <Trend rows={data} sources={sources} aggregate={aggregate} candidates={candidates && !aggregate}/>
       <div className="overflow-x-auto">
       <table aria-label="票價歷史" className={spec.mode === "detail" ? "detail-history" : undefined}>

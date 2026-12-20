@@ -1,0 +1,126 @@
+"""Synthetic list responses on the real detail provider and a private ledger."""
+
+import json
+from unittest.mock import Mock
+
+import pytest
+import requests
+
+from backend.contracts import TaskSpec
+from backend.detail import DetailProvider, StopQuery
+from v3_tests import test_detail
+from v3_tests.test_detail import DAY, NOW, response
+from v3_tests.test_itinerary import nonstop, via
+
+post = test_detail.post
+TASK = TaskSpec(
+    name="BKI", origin="BKI", destination="TPE", rolling_days=2,
+    direct_only=True, retain_connecting=True,
+)
+
+
+def direct():
+    return dict(sectors=[nonstop()], prices=[
+        dict(price=4082, refundable=True, remarkId="private"),
+        dict(price=4082, refundable=False), dict(price=5500), dict(price=6000),
+    ])
+
+
+def connecting(index):
+    sectors = via()
+    sectors[1]["flightNo"] = f"YY{index}"
+    return dict(sectors=sectors, prices=[dict(price=3834 + index // 2, routeSearchToken="private")])
+
+
+def test_scoped_rank_and_cache(tmp_path, post):
+    post.return_value = response([*(connecting(i) for i in range(5)), direct()])
+    match = Mock(disabled=False)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW, matching=match)
+        hit = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert post.call_count == 1 and not post.call_args.kwargs["json"]["data"]["isDirectFlight"]
+    assert row["price_minor"] == 408200 and row["complete"]
+    assert [item.get("refundable") for item in row["offers"]] == [True, False, None]
+    others = row["other_scopes"]
+    assert others["all"] == others["connecting"]
+    assert [item["itinerary"]["legs"][1]["flight_number"]
+            for item in others["all"]["offers"]] == ["YY0", "YY1", "YY2"]
+    assert all(call.args[1]["itinerary"]["kind"] == "direct" for call in match.capture.call_args_list)
+    assert match.capture.called and match.route.call_count == 6
+    assert hit == test_detail.cached(row)
+    assert "private" not in provider._cache.read_text() and "private" not in str(row)
+
+
+@pytest.mark.parametrize("route", [None, [], [connecting(1)], [{"prices": [{"price": 1}]}]])
+def test_missing_is_not_sold_out(tmp_path, post, route):
+    post.return_value = response(route)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert row["status"] == "error" and not row["complete"]
+
+
+@pytest.mark.parametrize("metadata", [
+    {"hasMore": True}, {"totalCount": 5}, {"pagination": {}}, {"nextPageToken": "secret"},
+    {"isPartial": True}, {"page": 2}, {"truncated": True}, {"hasNextPage": "true"},
+])
+def test_insufficient_coverage(tmp_path, post, metadata):
+    post.return_value = response([direct(), connecting(0)])
+    post.return_value.json.return_value["data"].update(metadata)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert row["price_minor"] == 408200 and not row["complete"]
+    assert not any(other["complete"] for other in row["other_scopes"].values())
+    assert post.call_count == 1
+
+
+def test_unclassified_route_prevents_false_low(tmp_path, post):
+    post.return_value = response([direct(), {"prices": [{"price": 1000}]}])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert row["price_minor"] == 408200 and not row["complete"]
+
+
+def test_legacy_and_scoped_cache_isolation(tmp_path, post):
+    post.side_effect = [
+        response([dict(sectors=[nonstop()], prices=[{"price": 1000}])]),
+        response([direct(), connecting(1)]), response([direct(), connecting(1)]),
+    ]
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        old = provider.fetch(TASK.model_copy(update={"retain_connecting": False}), DAY, "Ct", NOW)
+        new = provider.fetch(TASK, DAY, "Ct", NOW)
+        changed = TASK.model_copy(update={"direct_only": False, "connecting_only": True})
+        transfer = provider.fetch(changed, DAY, "Ct", NOW)
+    assert [r["price_minor"] for r in (old, new, transfer)] == [100000, 408200, 383400]
+    assert [call.kwargs["json"]["data"]["isDirectFlight"] for call in post.call_args_list] == [True, False, False]
+
+
+@pytest.mark.parametrize("damage", ["missing", "price", "complete"])
+def test_damaged_scoped_cache_fails_closed(tmp_path, post, damage):
+    post.return_value = response([direct(), connecting(1)])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.fetch(TASK, DAY, "Ct", NOW)
+        cache = json.loads(provider._cache.read_text())
+        entry = next(iter(cache["entries"].values()))
+        if damage == "missing":
+            entry["other_scopes"].pop("all")
+        elif damage == "price":
+            # Internally valid per scope but cheaper than the unrestricted minimum.
+            entry["price_minor"] = entry["offers"][0]["price_minor"] = 100
+        else:
+            entry["other_scopes"]["all"]["complete"] = False
+        provider._cache.write_text(json.dumps(cache))
+        with pytest.raises(StopQuery, match="provider"):
+            provider.fetch(TASK, DAY, "Ct", NOW)
+    assert post.call_count == 1
+
+
+def test_scoped_retry_and_stop(tmp_path, post):
+    post.side_effect = [requests.ReadTimeout(), response([direct()]), response(status=429)]
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK.model_copy(update={"retry_timeouts": True}), DAY, "Ct", NOW)
+        assert row["requests"] == 2 and row["diagnostic"]["retry_count"] == 1
+        with pytest.raises(StopQuery, match="rate_limited"):
+            provider.fetch(TASK, DAY, "EzTravel", NOW)
+        with pytest.raises(StopQuery):
+            provider.fetch(TASK, DAY, "Ct", NOW)
+    assert post.call_count == 3

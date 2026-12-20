@@ -325,3 +325,23 @@ it("keeps baggage, time restrictions, service fees and unknowns on their own off
     expect(html).toContain(label)
   }
 })
+
+it("renders each connection with local times, transfers and stops without inventing a flight", () => {
+  const html = renderToStaticMarkup(createElement(OfferCards, {comparison:{
+    task_id:"a",run_id:"b",departure_date:quote.departure_date,direct_only:false,
+    complete:true, sources:["Ct"], covered_sources:["Ct"], offers:[{
+      source:"Ct", observed_at:quote.observed_at, price_minor:450000,
+      itinerary:{kind:"connecting",legs:[
+        {departure_city:"TYO", departure_airport:"NRT", arrival_city:"KUL", arrival_airport:"KUL",
+          departure:"2028-02-29T17:00:00+09:00", arrival:"2028-02-29T23:00:00+08:00",
+          stop_count:1,airline:"XX",flight_number:"XX56"},
+        {departure_city:"KUL", departure_airport:"KUL", arrival_city:"BKI", arrival_airport:"BKI",
+          departure:"2028-03-01T01:30:00+08:00", arrival:"2028-03-01T04:00:00+08:00",
+          stop_count:0,transfer_minutes:150},
+      ]},
+    }],
+  }}))
+  for (const value of ["TYO（NRT）", "XX56", "經停 1 次", "KUL 轉機等待 150 分鐘", "班號未提供",
+    "2028-02-29 17:00:00+09:00", "2028-03-01 01:30:00+08:00"]) expect(html).toContain(value)
+  expect(html.indexOf("XX56")).toBeLessThan(html.indexOf("班號未提供"))
+})

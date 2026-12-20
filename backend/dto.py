@@ -14,7 +14,7 @@ from pydantic import (
     model_validator,
 )
 
-from .contracts import DetailDiagnostic, FareOffer, FlightInfo, TaskSpec
+from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, TaskSpec
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
@@ -99,6 +99,8 @@ class TaskUpdate(BaseModel):
 class TaskSnapshot(TaskSpec):
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
     # Responses always expose the effective setting, even for older snapshots.
+    retain_connecting: bool = Field(default=False, strict=True)
+    connecting_only: bool = Field(default=False, strict=True)
     retry_timeouts: bool = Field(default=False, strict=True)
     enrich_conditions: bool = Field(default=False, strict=True)
 
@@ -188,6 +190,21 @@ class RankedOffer(FareOffer):
     price_minor: MoneyMinor
     change_fee_minor: MoneyMinor | None = None
     observed_at: AwareDatetime
+
+
+class ScopeSummary(BaseModel):
+    scope: FareScope
+    first_at: AwareDatetime | None
+    total: int
+    complete: int
+    comparable: int
+
+
+class FareScopes(BaseModel):
+    current: FareScope
+    retained_history: bool
+    pending: bool
+    scopes: list[ScopeSummary]
 
 
 class OfferComparison(BaseModel):
