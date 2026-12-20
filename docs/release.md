@@ -33,6 +33,11 @@ Python 建置與執行階段使用相同的 Trixie 多架構 digest。Dockerfile
 
 升級 OpenSSL 或 Python 時同步更新 Dockerfile、[版本檢查](../scripts/check_versions.py)、測試與[離線核對說明](deploy.md#離線核對容器的-openssl)。在兩種原生架構重建並核對載入路徑、憑證驗證與信任根，再執行 Compose smoke 和掃描。
 
+每個架構都要保留以下核對結果，並註明映像 digest。
+
+- 用 `readelf -W -l -d --dyn-syms` 檢查最終映像中的 `libssl.so.4`、`libcrypto.so.4`、`_ssl` 和 `_hashlib`。核對 `GNU_RELRO`、`BIND_NOW`、`__stack_chk_fail`，並確認 `GNU_STACK` 不可執行。編譯旗標或工具鏈變更後需重驗。建置階段從 Trixie 套件庫安裝的工具未逐包鎖版，固定來源摘要不保證重建成品逐位元相同。
+- 將 Python 實載的 OpenSSL 版本及路徑與 `sbom.cdx.json` 和掃描器辨識的元件比對。只有 Debian 套件紀錄或 `scan.json` 沒有報錯，都不足以證明自建函式庫已受檢。若缺少自建版本，另附版本、來源摘要及兩個共享函式庫的 SHA256，逐項比對[上游安全公告](https://openssl-library.org/news/secadv/)，記錄適用性與處置。自動核對由 [#78](https://github.com/samson1357924/eztravel_scraper/issues/78) 追蹤。
+
 ## 核對 main 與標籤
 
 在專案根目錄設定 `sha` 為預定發行的 40 位小寫提交 SHA。須安裝已登入且有 Actions 讀取權限的 gh。尚未建立標籤時可單獨執行第一行。取得本機標籤後，設定 `tag` 為實際名稱（例如 `v3.0.0`），再執行第二行。

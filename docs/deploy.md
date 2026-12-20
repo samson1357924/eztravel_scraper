@@ -41,7 +41,7 @@ print(ssl.OPENSSL_VERSION, libraries())
 
 第一行應僅列出 `/opt/openssl/lib/libcrypto.so.4`。第二行應顯示 OpenSSL 4.1.1，並在原清單中新增 `/opt/openssl/lib/libssl.so.4`。請以 Python 實際載入的函式庫為準，系統的 `openssl version` 可能不同。若不符，請暫停升級並核對映像摘要。已部署時依下方回滾流程還原至仍受支援的相容映像，避免掛載宿主機函式庫或關閉憑證驗證。
 
-[#68](https://github.com/samson1357924/eztravel_scraper/issues/68) 的 AMD64、ARM64 對照中，Bookworm 與原版 Trixie 各有 6 次讀取逾時。Trixie 搭配 OpenSSL 4.1.1 在兩個架構各查詢 4 次，均取得非快取的有效票價。這批樣本無法判定上游逾時機制或保證長期可用。
+[#68](https://github.com/samson1357924/eztravel_scraper/issues/68) 的 AMD64、ARM64 對照中，Bookworm 與原版 Trixie 各有 6 次讀取逾時。Trixie 搭配 OpenSSL 4.1.1 在兩個架構各查詢 4 次，均取得非快取的有效票價。這批樣本來自加入堆疊保護與立即綁定旗標前的建置，無法判定上游逾時機制或保證長期可用。
 
 ### 改用預建映像
 

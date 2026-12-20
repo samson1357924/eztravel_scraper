@@ -13,7 +13,7 @@ WORKDIR /build
 ADD --checksum=sha256:cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62 \
     https://github.com/openssl/openssl/releases/download/openssl-4.1.1/openssl-4.1.1.tar.gz openssl.tar.gz
 RUN tar -xzf openssl.tar.gz --strip-components=1 \
-    && ./Configure shared no-tests --prefix=/opt/openssl --openssldir=/usr/lib/ssl --libdir=lib \
+    && ./Configure shared no-tests -fstack-protector-strong -Wl,-z,relro,-z,now --prefix=/opt/openssl --openssldir=/usr/lib/ssl --libdir=lib \
     && make -j2 build_libs
 
 # OpenSSL 4 changes the ABI. Rebuild both extensions from the exact CPython
@@ -27,7 +27,7 @@ RUN set -eu; \
     mkdir /extensions; \
     suffix="$(python3-config --extension-suffix)"; \
     for pair in _ssl:_ssl _hashlib:_hashopenssl; do \
-        gcc -shared -fPIC -DPy_BUILD_CORE_MODULE $(python3-config --cflags) \
+        gcc -shared -fPIC -DPy_BUILD_CORE_MODULE $(python3-config --cflags) -fstack-protector-strong -Wl,-z,relro,-z,now \
             -I/usr/local/include/python3.15/internal -I/build/include \
             "/tmp/Python-$PYTHON_VERSION/Modules/${pair#*:}.c" \
             -L/build -Wl,-rpath,/opt/openssl/lib -lssl -lcrypto \
