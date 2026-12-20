@@ -252,3 +252,12 @@ button.icon { width: 2.5rem; padding: 0; }
 .fare-conditions { margin-block: .5rem; overflow-wrap: anywhere; }
 .fare-conditions summary { padding-block: .625rem; font-weight: 600; }
 .fare-conditions > div { border-top: 1px solid var(--line); padding-block: .5rem; }
+
+.detail-history .diagnostic,.detail-history th:last-child { width: 31%; padding-left: .75rem; text-align: left; }
+@media (max-width: 47rem) {
+  .detail-history :is(thead,tbody) { display: block; }
+  .detail-history tr { display: grid; grid-template-columns: 26% 23% 24% 27%; }
+  .detail-history :is(th,td) { width: auto; min-width: 0; overflow-wrap: anywhere; }
+  .detail-history th:last-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .detail-history .diagnostic { grid-column: 1/-1; width: auto; padding: .5rem 0; }
+}

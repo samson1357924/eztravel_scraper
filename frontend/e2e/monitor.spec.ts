@@ -1120,3 +1120,73 @@ test("compare three offers across complete, partial and legacy runs", async ({pa
   await expect(page.getByText(/來源資料不完整/)).toHaveCount(0);
   expect(external).toEqual([]);
 });
+
+test("source diagnostics distinguish cached errors, legacy rows and stopped runs", async ({page,baseURL}) => {
+  const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "diagnostics"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  const external: string[] = [];
+  await page.route("**/*", route => {
+    if (new URL(route.request().url()).origin === baseURL) return route.continue();
+    external.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入",exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  const writes: string[] = [];
+  page.on("request", request => {
+    if (request.method() !== "GET") writes.push(request.method());
+  });
+  await page.goto("/tasks/" + task);
+  const rows = page.getByRole("table", {name:"票價歷史"}).locator("tbody tr");
+  await expect(rows).toHaveCount(6);
+  const ct = rows.filter({hasText:"Ct"});
+  const ez = rows.filter({hasText:"EzTravel"});
+  const timeout = ct.filter({hasText:"讀取逾時"});
+  await expect(timeout).toContainText("耗時 30000 ms");
+  await expect(timeout).not.toContainText(/HTTP|快取命中/);
+  await expect(ez.filter({hasText:"讀取逾時"})).toHaveCount(0);
+  const http = ez.filter({hasText:"HTTP 502"});
+  await expect(http).toHaveCount(2);
+  const hit = http.filter({hasText:"快取命中"});
+  for (const fact of ["HTTP 錯誤", "耗時 215 ms", "原始時間", "快取到期", "不可比較"])
+    await expect(hit).toContainText(fact);
+  const original = http.filter({hasNotText:"快取命中"});
+  const runId = (row: typeof hit) => row.locator("small[title]").getAttribute("title");
+  const originalRun = await runId(original);
+  const hitRun = await runId(hit);
+  expect(originalRun).toBeTruthy();
+  expect(hitRun).toBeTruthy();
+  expect(hitRun).not.toBe(originalRun);
+  expect(await runId(timeout)).toBe(originalRun);
+  expect(await hit.locator("time").getAttribute("datetime")).toBe(await original.locator("time").getAttribute("datetime"));
+  expect(await hit.locator("small", {hasText:"快取到期"}).textContent()).toBe(await original.locator("small", {hasText:"快取到期"}).textContent());
+  const valid = ct.filter({hasText:"HTTP 200"});
+  expect(await runId(valid)).toBe(hitRun);
+  expect(await valid.locator("time").getAttribute("datetime")).not.toBe(await hit.locator("time").getAttribute("datetime"));
+  await expect(valid).toContainText("5,123");
+  await expect(valid).not.toContainText(/不可比較|逾時/);
+  await expect(ct.filter({hasText:"原因未記錄"})).toHaveCount(1);
+  await expect(ez.filter({hasText:"售完"})).not.toContainText(/錯誤|原因未記錄/);
+  await expect(page.getByRole("columnheader", {name:"查詢診斷"})).toHaveCount(1);
+  await expect(hit.locator("td.diagnostic")).toBeVisible();
+  if (page.viewportSize()!.width < 500) {
+    await page.setViewportSize({width:320, height:844});
+    const wrapper = page.getByRole("table", {name:"票價歷史"}).locator("..");
+    expect(await wrapper.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await expect(hit.locator("td.diagnostic")).toBeVisible();
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+
+  await page.goto("/runs?task=" + task);
+  const runs = page.locator("li.run");
+  await expect(runs).toHaveCount(4);
+  await expect(runs.filter({hasText:originalRun!.slice(0,8)})).toHaveCount(1);
+  await expect(runs.filter({hasText:hitRun!.slice(0,8)})).toHaveCount(1);
+  await expect(runs.filter({hasText:"查詢頻率受限"})).toContainText("本輪停止");
+  await expect(runs.filter({hasText:"失敗"}).filter({hasNotText:"本輪停止"})).toContainText("各來源結果請見票價歷史");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  expect(writes).toEqual([]);
+  expect(external).toEqual([]);
+});

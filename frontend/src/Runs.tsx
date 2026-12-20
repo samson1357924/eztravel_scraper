@@ -21,9 +21,11 @@ export function useRuns(taskId?: string, offset = 0) {
 export function RunStatus({ run }: { run: Run }) {
   const reason = run.error === "provider" && run.snapshot.mode === "detail"
     ? "查價來源或本機帳本無法使用"
-    : run.error && (errors[run.error] ?? run.error)
+    : run.error && (Object.hasOwn(errors,run.error) ? errors[run.error] : "原因未記錄")
   return <span className={run.error || ["interrupted", "partial", "failed", "config_error"].includes(run.status) ? "warning" : "accent"}>
-    {runLabel(run)}{reason && " · " + reason}
+    {runLabel(run)}{reason && (run.snapshot.mode === "detail" ? " · 本輪停止 · " : " · ") + reason}
+    {run.snapshot.mode === "detail" && run.completed > 0 && (run.status === "failed" || run.status === "partial") &&
+      <small className="block">各來源結果請見票價歷史 · {run.id.slice(0,8)}。請選對應出發日及全部來源核對輪次；舊設定或已移出目前範圍的資料可能無法顯示。</small>}
     {run.error === "timeout" && run.completed < run.planned && run.snapshot.mode === "detail" &&
       <small className="block">尚有 {run.planned - run.completed} 筆未完成。同版本下輪依進度輪替。</small>}
   </span>

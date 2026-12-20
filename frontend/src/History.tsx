@@ -6,6 +6,37 @@ import { money, stamp, status, taskToday } from "./format"
 import { booking, currentComparison, hasObservation, isStale } from "./prices-data"
 import { Feedback, Pager } from "./ui"
 
+const reasons: Record<string, string> = {
+  connect_timeout: "連線逾時", read_timeout: "讀取逾時", network_error: "網路錯誤",
+  http_error: "HTTP 錯誤", invalid_response: "格式或驗證失敗",
+}
+
+function preciseTime(value?: string | null) {
+  if (!value || !Number.isFinite(Date.parse(value))) return null
+  return stamp(value, true) + ":" + String(new Date(value).getSeconds()).padStart(2, "0")
+}
+
+export function Diagnostic({row}: {row: Price}) {
+  if (row.mode !== "detail") return <>—</>
+  const info = row.diagnostic
+  const code = info?.reason
+  const needsReason = row.status === "error" || (!row.complete && row.status !== "missing")
+  const reason = code && Object.hasOwn(reasons,code) ? reasons[code] : "原因未記錄"
+  if (!info) return <>{needsReason ? reason : "—"}</>
+  const http = info.http_status
+  const ms = info.duration_ms
+  const expiry = preciseTime(info.cache_expires_at)
+  return <>
+    {(needsReason || code) && <span className="block warning">{reason}</span>}
+    {info.cached && <span className="block">快取命中 · 原始時間 {preciseTime(row.observed_at) ?? "未知"}</span>}
+    <small className="block muted">{[
+      http != null && Number.isInteger(http) && http >= 100 && http <= 599 && "HTTP " + http,
+      ms != null && Number.isSafeInteger(ms) && ms >= 0 && "耗時 " + ms + " ms",
+    ].filter(Boolean).join(" · ")}</small>
+    {(needsReason || info.cached) && expiry && <small className="block muted">快取到期 {expiry}，重新查詢仍受停查、冷卻與額度限制。</small>}
+  </>
+}
+
 function Flight({flight}: {flight: Price["flight"]}) {
   if (!flight) return <small className="block muted">未提供航班資訊</small>
   const airline = flight.airline && !flight.flight_number?.startsWith(flight.airline) ? flight.airline : null
@@ -236,18 +267,20 @@ export default function History({task,day,rows,source,revision,defaultRange="",d
       {spec.mode === "detail" && <CompareRuns key={[revision,range,offset].join()} task={task} day={day} revision={revision} data={data}/>}
       <Trend rows={data} sources={sources} aggregate={aggregate} candidates={candidates && !aggregate}/>
       <div className="overflow-x-auto">
-      <table aria-label="票價歷史">
-        <thead><tr><th>資料時間</th><th>來源與輪次</th><th>完整性與資格</th><th>票價</th></tr></thead>
+      <table aria-label="票價歷史" className={spec.mode === "detail" ? "detail-history" : undefined}>
+        <thead><tr><th>資料時間</th><th>來源與輪次</th><th>完整性與資格</th><th>票價</th>{spec.mode === "detail" && <th>查詢診斷</th>}</tr></thead>
         <tbody>{data.map(row => {
           const validSoldOut = row.status === "sold_out" && row.complete && ["succeeded", "partial", "empty"].includes(row.run_status)
           return <tr key={row.id}>
             <td>{row.status === "missing" ? "—" : <time dateTime={row.observed_at} title={row.observed_at}>{stamp(row.observed_at,true)}</time>}</td>
-            <td>{row.source}<small className="block">{status[row.run_status]}</small></td>
+            <td>{row.source}<small className="block">{status[row.run_status]}</small>
+              {spec.mode === "detail" && <small className="block muted wrap-anywhere" title={row.run_id}>{row.run_id.slice(0,8)}</small>}</td>
             <td className={row.comparison_eligible || validSoldOut ? "" : "warning"}>{row.complete ? "完整" : "不完整"}
               <small className="block">{row.comparison_eligible ? "可比較" : "不可比較"}</small>
               {!row.verified && row.price_minor !== null && <small className="block">未驗證</small>}</td>
             <td>{row.price_minor == null ? status[row.status] : money(row.price_minor)}
               {row.mode === "detail" && row.price_minor != null && <Flight flight={row.flight}/>}</td>
+            {spec.mode === "detail" && <td className="diagnostic"><Diagnostic row={row}/></td>}
           </tr>
         })}</tbody>
       </table>

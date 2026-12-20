@@ -34,15 +34,26 @@ it("handles NaN interval safely without rendering NaN", () => {
 })
 
 it("only shows unfinished detail pairs when a timeout interrupted collection", () => {
-  const run = {snapshot:{mode:"detail"}, status:"partial", error:"timeout", completed:30, planned:124} as Run
+  const run = {id:"abc",snapshot:{mode:"detail"}, status:"partial", error:"timeout", completed:30, planned:124} as Run
   expect(renderToStaticMarkup(<RunStatus run={run}/>)).toContain("94 筆未完成")
   expect(renderToStaticMarkup(<RunStatus run={{...run, completed:124}}/>)).not.toContain("輪替")
   expect(renderToStaticMarkup(<RunStatus run={{...run, snapshot:{...run.snapshot, mode:"calendar"}}}/>)).not.toContain("輪替")
 })
 
 it("distinguishes an exhausted budget from a detail provider or ledger failure", () => {
-  const run = {snapshot:{mode:"detail"}, status:"failed", error:"provider"} as Run
+  const run = {id:"abc",snapshot:{mode:"detail"}, status:"failed", error:"provider"} as Run
   expect(renderToStaticMarkup(<RunStatus run={run}/>)).toContain("查價來源或本機帳本無法使用")
   expect(renderToStaticMarkup(<RunStatus run={{...run, error:"budget"}}/>)).toContain("請求額度受限")
   expect(renderToStaticMarkup(<RunStatus run={{...run, snapshot:{...run.snapshot, mode:"calendar"}}}/>)).not.toContain("帳本")
+})
+
+it("separates run-level stops from source failures without displaying raw errors", () => {
+  const run = {id:"abc", snapshot:{mode:"detail"}, status:"failed", completed:2, planned:2} as Run
+  const html = renderToStaticMarkup(<RunStatus run={run}/>)
+  expect(html).toContain("各來源結果請見票價歷史")
+  expect(html).toContain("舊設定或已移出目前範圍的資料可能無法顯示")
+  expect(html).toContain("全部來源核對輪次")
+  expect(html).not.toContain("本輪停止")
+  expect(renderToStaticMarkup(<RunStatus run={{...run,error:"rate_limited"}}/>)).toContain("本輪停止 · 查詢頻率受限")
+  expect(renderToStaticMarkup(<RunStatus run={{...run,error:"secret" as Run["error"]}}/>)).not.toContain("secret")
 })
