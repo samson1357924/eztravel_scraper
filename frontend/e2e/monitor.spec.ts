@@ -862,7 +862,7 @@ test("direct-only task retains its filter in the editor and booking link", async
   await expect(page.getByRole("link",{name:"前往訂票"})).toHaveAttribute("href",/direct=true/);
   await click("編輯任務");
   await expect(page.getByLabel("僅限直飛")).toBeChecked();
-  await expect(page.getByLabel("僅限直飛")).toBeDisabled();
+  await expect(page.getByLabel("僅限直飛")).toBeEnabled();
   await expect(page.getByLabel("查詢模式")).toBeDisabled();
   await expect(enrich).toBeChecked();
   await enrich.uncheck();
@@ -903,11 +903,122 @@ test("preview and apply a one-way link with best fare alerts", async ({page, bas
   await click("編輯任務");
   await expect(page.getByLabel("出發地")).not.toBeEditable();
   await expect(page.getByLabel("開始日期")).not.toBeEditable();
-  await expect(page.getByLabel("跨來源最低價提醒")).toBeDisabled();
+  await expect(page.getByLabel("跨來源最低價提醒")).toBeEnabled();
   await expect(page.getByLabel("EzTravel")).toBeDisabled();
   await click("儲存變更");
   await expect(page.getByRole("dialog")).toHaveCount(0);
 })
+
+test("unused filters toggle both ways until a competing enqueue", async ({page, baseURL}) => {
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  await page.getByLabel("查詢模式").selectOption("detail");
+  await page.getByLabel("任務名稱").fill("尚未執行");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("KIX");
+  await page.getByLabel("啟用排程").uncheck();
+  await click("建立任務");
+  await expect(page).toHaveURL(/\/tasks\//);
+  const url = "/api/v1" + new URL(page.url()).pathname;
+  const direct = page.getByLabel("僅限直飛");
+  const best = page.getByLabel("跨來源最低價提醒");
+  for (const value of [true, false]) {
+    await click("編輯任務");
+    await expect(direct).toBeChecked({checked:!value});
+    await expect(best).toBeChecked({checked:!value});
+    await direct.setChecked(value);
+    await best.setChecked(value);
+    if (value) await page.getByLabel("開始日期").fill("2099-08-23");
+    await click("儲存變更");
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    expect((await (await page.request.get(url)).json()).spec).toMatchObject({
+      direct_only:value, best_fare:value, enabled:false, start_date:"2099-08-23", end_date:"2099-08-23",
+    });
+  }
+  await click("編輯任務");
+  await direct.check();
+  await page.getByLabel("任務名稱").fill("保留草稿");
+  const {csrf} = await (await page.request.get("/api/v1/session")).json();
+  const headers = {Origin:baseURL!, "X-CSRF-Token":csrf};
+  // Queue against the same task version immediately before the real PUT.
+  let run: string;
+  await page.route("**" + url, async route => {
+    if (route.request().method() === "PUT") {
+      const reply = await page.request.post(url + "/runs", {headers, data:{}});
+      expect(reply.ok()).toBe(true);
+      run = (await reply.json()).id;
+    }
+    await route.continue();
+  });
+  await click("儲存變更");
+  await expect(page.getByRole("dialog")).toContainText(/排隊或執行/);
+  await expect(page.getByLabel("任務名稱")).toHaveValue("保留草稿");
+  expect((await (await page.request.get(url)).json()).spec.direct_only).toBe(false);
+  await click("取消");
+  expect((await page.request.post("/api/v1/runs/" + run! + "/cancel", {headers,data:{}})).ok()).toBe(true);
+  await page.reload();
+  await click("編輯任務");
+  await expect(direct).toBeDisabled();
+  await expect(best).toBeDisabled();
+  await expect(page.getByRole("dialog")).toContainText("已有執行紀錄或比價基準");
+});
+
+test("copy a paired task with history without inheriting schedule or reports", async ({page,baseURL}) => {
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  const {csrf} = await (await page.request.get("/api/v1/session")).json();
+  const headers = {Origin:baseURL!, "X-CSRF-Token":csrf};
+  const tasks = "/api/v1/tasks";
+  const create = async (origin:string, destination:string, pair_with?:string) => {
+    const reply = await page.request.post(tasks, {headers,data:{
+      name:origin, origin, destination, pair_with, direct_only:true, best_fare:true,
+      start_date:"2099-08-23", end_date:"2099-08-23", history_low:true, notify_first:true,
+      enabled:!!pair_with, observe:true, observe_until:"2099-08-12T00:30:00Z", interval_minutes:240,
+    }});
+    expect(reply.ok()).toBe(true);
+    return (await reply.json()).id;
+  };
+  const out = await create("TPE","BKI");
+  const id = await create("BKI","TPE",out);
+  const run = await (await page.request.post(tasks + "/" + id + "/runs", {headers,data:{}})).json();
+  expect((await page.request.post("/api/v1/runs/" + run.id + "/cancel", {headers,data:{}})).ok()).toBe(true);
+  const read = async (path:string) => (await page.request.get(path)).json();
+  const source = await read(tasks + "/" + id);
+  expect(source.flight_filter_lock).toBe("history");
+  const before = await read(tasks);
+  await page.goto("/tasks/" + id);
+  await click("複製為新任務");
+  await expect(page.getByLabel("任務名稱")).toHaveValue("BKI");
+  await expect(page.getByLabel("間隔（分鐘）")).toHaveValue("240");
+  await expect(page.getByLabel("啟用排程")).not.toBeChecked();
+  await expect(page.getByLabel("啟用一次性觀察期")).not.toBeChecked();
+  await expect(page.getByLabel("配對去程任務")).toHaveValue("");
+  await page.getByLabel("啟用一次性觀察期").check();
+  await expect(page.getByLabel("觀察到期時間")).toHaveValue("");
+  await click("取消");
+  expect(await read(tasks)).toEqual(before);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await click("複製為新任務");
+  await page.getByLabel("任務名稱").fill("回程副本");
+  await page.getByLabel("僅限直飛").uncheck();
+  await page.getByLabel("開始日期").fill("2099-08-24");
+  await click("建立任務");
+  await expect(page.locator("article .task-name")).toHaveText("回程副本");
+  const copy = await read("/api/v1" + new URL(page.url()).pathname);
+  expect(copy.id).not.toBe(id);
+  expect(copy).toMatchObject({version:1, next_run_at:null, flight_filter_lock:null, spec:{
+    ...source.spec, name:"回程副本", start_date:"2099-08-24", end_date:"2099-08-24",
+    direct_only:false, enabled:false, observe:false, observe_until:null, pair_with:null,
+  }});
+  expect(await read("/api/v1/runs?task_id=" + copy.id)).toEqual([]);
+  expect(await read(tasks + "/" + id)).toEqual(source);
+});
 
 test("observe fares and pair a return flight for daily reports", async ({page}) => {
   const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
@@ -954,6 +1065,10 @@ test("compare three offers across complete, partial and legacy runs", async ({pa
   await page.getByRole("button", {name:"登入",exact:true}).click();
   await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
   await page.goto("/tasks/" + task);
+  await page.getByRole("button", {name:"編輯任務", exact:true}).click();
+  await expect(page.getByLabel("僅限直飛")).toBeDisabled();
+  await expect(page.getByLabel("跨來源最低價提醒")).toBeDisabled();
+  await page.getByRole("button", {name:"取消", exact:true}).click();
 
   const runs = page.getByLabel("比較輪次");
   const offers = page.getByRole("list", {name:"票價方案"}).getByRole("listitem");

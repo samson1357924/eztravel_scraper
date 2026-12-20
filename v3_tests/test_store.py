@@ -10,7 +10,7 @@ from sqlalchemy.exc import OperationalError
 from backend.contracts import TaskSpec
 from backend.dto import Run, TaskListItem
 from backend.schema import metadata
-from backend.store import Conflict, NotFound, Store, migrate, utc
+from backend.store import Conflict, FlightFilterConflict, NotFound, Store, migrate, utc
 
 NOW = datetime(2026, 10, 8, 12, tzinfo=UTC)
 DAY = NOW.date()
@@ -141,6 +141,7 @@ def test_lock_contention_reads_and_restart(store):
         assert other.claim(LATER) is None
         assert other.health()["heartbeat_at"] == utc(LATER)
         assert other.get_run(run["id"])["status"] == "interrupted"
+        assert other.get_task(key)["flight_filter_lock"] == "history"
         assert other.get_run(run["id"])["completed"] == 1
 
 
@@ -712,12 +713,14 @@ def test_empty_existing_database_is_not_a_new_install(tmp_path):
         migrate(path)
 
 
-def test_direct_only_immutable_and_no_legacy_baseline(store, tmp_path):
+def test_direct_only_locked_after_enqueue_and_no_legacy_baseline(store, tmp_path):
     from backend.maintenance import import_legacy
 
     direct = SPEC.model_copy(update={"direct_only": True})
     key = store.create_task(direct, NOW)["id"]
     unrestricted = store.create_task(SPEC, NOW)["id"]
+    store.enqueue(key, NOW)
+    store.enqueue(unrestricted, NOW)
     with pytest.raises(Conflict):
         store.update_task(key, SPEC.model_copy(update={"enabled": False}), 1, NOW)
     with pytest.raises(Conflict):
@@ -798,6 +801,8 @@ def test_best_fare_freezes_comparison_series(store):
     assert not SPEC.best_fare
     key = store.create_task(BEST_FARE, NOW)["id"]
     other = store.create_task(SPEC, NOW)["id"]
+    store.enqueue(key, NOW)
+    store.enqueue(other, NOW)
     with pytest.raises(Conflict):
         store.update_task(other, BEST_FARE, 1, NOW)
     tomorrow = DAY + timedelta(days=1)
@@ -907,3 +912,122 @@ def test_condition_collision_preserves_independent_updates(store):
     # Preserve both distinct additions and reject the attempted price rewrite.
     store.enrich_offers(rid, DAY, "Ct", [second, duplicate, dict(enriched, price_minor=500)])
     assert store.list_prices(task)[0]["offers"] == [second, duplicate, enriched]
+
+
+@pytest.mark.parametrize("flags", [{"direct_only": True}, {"best_fare": True},
+                                   {"best_fare": True, "direct_only": True}])
+def test_unused_legacy_task_can_toggle_filters_in_place(store, flags):
+    original = BEST_FARE.model_copy(update={"best_fare": False, "enrich_conditions": True})
+    task = store.create_task(original, NOW)
+    key = task["id"]
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET spec=json_remove(spec, '$.direct_only', '$.best_fare')"
+        )
+    assert store.get_task(key)["flight_filter_lock"] is None
+    for version, spec in enumerate((original.model_copy(update=flags), original), 1):
+        saved = store.update_task(key, spec, version, LATER)
+        assert saved["id"] == key and saved["version"] == version + 1
+        assert saved["spec"] == spec.model_dump(mode="json")
+        assert saved["next_run_at"] == task["next_run_at"]
+        assert saved["flight_filter_lock"] is None
+    assert store.list_runs(key) == []
+
+
+@pytest.mark.parametrize("state", ["queued", "running", "failed", "cancelled", "config_error"])
+def test_filter_lock_without_any_prices_even_after_disable(store, state):
+    key = store.create_task(BEST_FARE, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    if state == "cancelled":
+        store.cancel(rid, NOW)
+    elif state != "queued":
+        store.claim(NOW)
+        if state != "running":
+            store.finish(rid, state, NOW, error="config" if state == "config_error" else "provider")
+    reason = "active" if state in ("queued", "running") else "history"
+    paused = BEST_FARE.model_copy(update={"enabled": False})
+    saved = store.update_task(key, paused, 1, NOW)
+    assert saved["flight_filter_lock"] == reason
+    assert store.list_tasks(include_latest=True)[0]["flight_filter_lock"] == reason
+    for flags in ({"direct_only": True}, {"best_fare": False}):
+        with pytest.raises(FlightFilterConflict) as error:
+            store.update_task(key, paused.model_copy(update=flags), 2, NOW)
+        assert error.value.reason == reason
+    assert store.get_task(key) == saved
+
+
+def test_legacy_import_locks_both_filters_without_runs(store, tmp_path):
+    from backend.maintenance import import_legacy
+
+    spec = BEST_FARE.model_copy(update={"best_fare": False})
+    key = store.create_task(spec, NOW)["id"]
+    path = tmp_path / "state.json"
+    path.write_text('{"notified":{"TPE->NRT|2026-10-08":1234}}')
+    import_legacy(store, path, task_id=key, origin="TPE", destination="NRT",
+                  source="Ct", now=NOW, confirm_single_source=True)
+    assert not store.list_runs(key)
+    assert store.get_task(key)["flight_filter_lock"] == "history"
+    for changed in (BEST_FARE, spec.model_copy(update={"direct_only": True})):
+        with pytest.raises(FlightFilterConflict):
+            store.update_task(key, changed, 1, NOW)
+
+
+def test_outbound_filter_locked_until_unpaired(store):
+    key = store.create_task(BEST_FARE, NOW)["id"]
+    back = BEST_FARE.model_copy(update=dict(origin="NRT", destination="TPE", pair_with=key))
+    other = store.create_task(back, NOW)["id"]
+    assert store.get_task(key)["flight_filter_lock"] == "paired"
+    for flags in ({"best_fare": False}, {"direct_only": True}):
+        with pytest.raises(FlightFilterConflict) as error:
+            store.update_task(key, BEST_FARE.model_copy(update=flags), 1, NOW)
+        assert error.value.reason == "paired"
+    store.update_task(other, back.model_copy(update={"pair_with": None}), 1, NOW)
+    assert store.get_task(key)["flight_filter_lock"] is None
+    store.update_task(key, BEST_FARE.model_copy(update={"direct_only": True}), 1, NOW)
+
+
+def test_filter_check_runs_inside_write_transaction(store):
+    from threading import Event
+
+    task = store.create_task(SPEC, NOW)
+    key = task["id"]
+    editor = Store(store.path)
+    waiting = Event()
+    writing = Event()
+
+    @event.listens_for(editor.engine, "before_cursor_execute")
+    def before_write(conn, cursor, sql, params, context, many):
+        if sql == "BEGIN IMMEDIATE":
+            waiting.set()
+
+    # The editor still sees no runs until this competing enqueue commits.
+    @event.listens_for(store.engine, "commit", once=True)
+    def pause_commit(conn):
+        writing.set()
+        assert waiting.wait(timeout=5)
+
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(store.enqueue, key, NOW)
+        # Ensure the writer has acquired the lock before starting the edit.
+        assert writing.wait(timeout=5)
+        with pytest.raises(FlightFilterConflict) as error:
+            editor.update_task(key, SPEC.model_copy(update={"direct_only": True}), 1, NOW)
+        assert error.value.reason == "active"
+        assert not pending.result()["snapshot"]["direct_only"]
+    assert store.get_task(key)["version"] == 1
+
+
+def test_progress_alone_blocks_filter_change_but_not_a_new_task(store):
+    key = store.create_task(SPEC, NOW)["id"]
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO detail_progress(task_id, task_version, next_pair) VALUES (?,1,2)", (key,)
+        )
+    changed = SPEC.model_copy(update={"direct_only": True, "enabled": False})
+    assert store.get_task(key)["flight_filter_lock"] == "history"
+    with pytest.raises(FlightFilterConflict):
+        store.update_task(key, changed, 1, NOW)
+    copy = store.create_task(changed, NOW)
+    assert copy["id"] != key and copy["flight_filter_lock"] is None
+    assert store.detail_cursor(copy["id"], 1) == 0
+    assert store.detail_cursor(key, 1) == 2

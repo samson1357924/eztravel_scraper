@@ -947,6 +947,8 @@ export interface components {
             created_at: string;
             /** Deleted */
             deleted: boolean;
+            /** Flight Filter Lock */
+            flight_filter_lock: ("active" | "history" | "paired") | null;
             /** Id */
             id: string;
             /** Next Run At */
@@ -969,6 +971,8 @@ export interface components {
             created_at: string;
             /** Deleted */
             deleted: boolean;
+            /** Flight Filter Lock */
+            flight_filter_lock: ("active" | "history" | "paired") | null;
             /** Id */
             id: string;
             /** Latest Status */

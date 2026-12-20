@@ -56,7 +56,7 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
 function Rules({ spec, best }: { spec?: TaskSpec, best:boolean }) {
   return <fieldset className="fields">
     <legend className="sr-only">通知條件</legend>
-    {!best && <>
+    <fieldset disabled={best} style={{display:best ? "none" : "contents"}}>
     <label>目標價（元）<input name="target" type="number" min="0.01" max="21474836.47" step="0.01"
       defaultValue={spec?.target_price_minor ? spec.target_price_minor / 100 : ""} placeholder="選填"/></label>
     <label>最低降價（元）<input name="drop" type="number" min="0.01" max="21474836.47" step="0.01"
@@ -64,15 +64,15 @@ function Rules({ spec, best }: { spec?: TaskSpec, best:boolean }) {
     <label>降幅（%）<input name="percent" type="number" min="1" max="100" defaultValue={spec?.relative_drop_pct ?? ""} placeholder="選填"/></label>
     <label>回升後再提醒（%）<input name="rearm" type="number" min="1" max="100" defaultValue={spec?.rearm_pct ?? ""} placeholder="選填"/></label>
     <label>冷卻時間（分鐘）<input required name="cooldown" type="number" min="0" max="525600" defaultValue={spec?.cooldown_minutes ?? 0}/></label>
-    </>}
+    </fieldset>
     <label>通知有效期（分鐘）<input required name="ttl" type="number" min="1" max="10080" defaultValue={spec?.alert_ttl_minutes ?? 1440}/></label>
     <p className="muted col-span-full">從觀測時間起算，超過任務時區的出發日也會停止投遞。修改不影響既有通知。</p>
-    {!best && <div className="checks col-span-full">
+    <fieldset disabled={best} className="checks col-span-full" style={{display:best ? "none" : undefined}}>
       <label><input type="checkbox" name="history" defaultChecked={spec?.history_low}/>歷史新低</label>
       <label><input type="checkbox" name="lowest" defaultChecked={spec?.range_lowest}/>區間最低</label>
       <label><input type="checkbox" name="summary" defaultChecked={spec?.daily_summary}/>每日摘要</label>
       <label><input type="checkbox" name="first" defaultChecked={spec?.notify_first}/>首次符合也通知</label>
-    </div>}
+    </fieldset>
   </fieldset>
 }
 
@@ -106,8 +106,17 @@ export function DetailEstimate({pairs, interval, health}: {
   </>
 }
 
-export default function TaskEditor({ task, close, blocked }: Props & { blocked?: string }) {
-  const spec = task?.spec
+const filterReasons = {
+  active: "正在排隊或執行，暫時無法調整直飛與跨來源最低價設定。",
+  history: "已有執行紀錄或比價基準，請複製為新任務再調整直飛或跨來源最低價設定。",
+  paired: "已配對回程，請先解除配對或複製為新任務。",
+}
+
+export default function TaskEditor({ task, initialSpec, close, blocked }: Props & {
+  initialSpec?: TaskSpec, blocked?: string,
+}) {
+  const spec = task?.spec ?? initialSpec
+  const lock = task?.flight_filter_lock
   const [link, setLink] = useState("")
   const parsed = parseFareLink(link)
   const [name, setName] = useState(spec?.name ?? "")
@@ -124,10 +133,15 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
   const [enrich, setEnrich] = useState(spec?.enrich_conditions ?? false)
   const [directOnly, setDirectOnly] = useState(spec?.direct_only ?? false)
   const [sources, setSources] = useState<TaskSpec["sources"]>(spec?.sources ?? ["Ct", "EzTravel"])
-  const [rolling, setRolling] = useState(!spec?.start_date)
+  const [rollingDraft, setRolling] = useState(!spec?.start_date)
   const [days, setDays] = useState(spec?.rolling_days ?? 7)
   const [start, setStart] = useState(spec?.start_date ?? "")
-  const [end, setEnd] = useState(spec?.end_date ?? "")
+  const [endDraft, setEnd] = useState(spec?.end_date ?? "")
+  // A temporary switch to best fare must not overwrite a range or a rolling draft.
+  const rolling = !best && rollingDraft
+  const end = best ? start : endDraft
+  const frozenSeries = !!task?.spec.best_fare
+  const staleFilters = task && lock && (best !== task.spec.best_fare || directOnly !== task.spec.direct_only)
   const [timezone, setTimezone] = useState(spec?.timezone ?? "Asia/Taipei")
   const [enabled, setEnabled] = useState(spec?.enabled ?? true)
   const [interval, setIntervalMinutes] = useState(spec?.interval_minutes ?? 60)
@@ -164,10 +178,15 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
           // A newer poll (including a failed one) supersedes this recovery.
           if (!before || client.getQueryState(key) !== before) return
           client.setQueryData(key, latest)
-          if (latest.version === task.version) {
+          if (latest.version !== task.version) {
+            setMessage("任務設定已變更，請重新整理後再編輯。")
+          } else if (latest.flight_filter_lock &&
+            (directOnly !== task.spec.direct_only || best !== task.spec.best_fare)) {
+            setMessage(filterReasons[latest.flight_filter_lock])
+          } else if (latest.next_run_at !== task.next_run_at) {
             setMessage("排程已變更，請確認更新後的預覽，再次儲存。")
           } else {
-            setMessage("任務設定已變更，請重新整理後再編輯。")
+            setMessage("無法儲存，請確認任務設定與配對條件。")
           }
         } catch {
           setMessage("無法取得最新排程，請稍後再試。")
@@ -200,7 +219,7 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (blocked || save.isPending || link) return
+    if (blocked || staleFilters || save.isPending || link) return
     const form = new FormData(event.currentTarget)
     const field = (key: string) => String(form.get(key) ?? "").trim()
     const amount = (key: string) => Math.round(Number(field(key)) * 100) || null
@@ -244,7 +263,8 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
     })
   }
 
-  return <Modal title={task ? "編輯任務" : "新增任務"} close={close}>
+  return <Modal title={task ? "編輯任務" : initialSpec ? "複製為新任務" : "新增任務"} close={close}>
+    {initialSpec && <p>排程預設停用，請重新確認觀察期與配對。建立後會獨立累計歷史與提醒，原任務不受影響。</p>}
     {!task && <div className="fields">
       <label className="col-span-full">易遊網單程網址（選填）
         <input autoComplete="off" spellCheck={false} value={link} placeholder="貼上網址，在本機預覽"
@@ -261,45 +281,45 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
     <form onSubmit={submit}>
       <div className="fields">
         <label className="col-span-full">任務名稱<input name="name" required maxLength={200} value={name} onChange={e => setName(e.target.value)}/></label>
-        <label>出發地<input name="origin" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={spec?.best_fare} value={from} onChange={e => setFrom(e.target.value)} placeholder="TPE"/></label>
-        <label>目的地<input name="destination" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={spec?.best_fare} value={to} onChange={e => setTo(e.target.value)} placeholder="KIX"/></label>
-        <label>查詢模式<select disabled={best || spec?.direct_only} value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
+        <label>出發地<input name="origin" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={frozenSeries} value={from} onChange={e => setFrom(e.target.value)} placeholder="TPE"/></label>
+        <label>目的地<input name="destination" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={frozenSeries} value={to} onChange={e => setTo(e.target.value)} placeholder="KIX"/></label>
+        <label>查詢模式<select disabled={best || directOnly || frozenSeries} value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
           <option value="detail">明細票價</option><option value="calendar">日曆參考價</option>
         </select></label>
         <fieldset><legend>票價來源</legend>
           <div className="checks">
             {(["Ct", "EzTravel"] as const).map(source => <label key={source}>
-              <input type="checkbox" disabled={calendar || spec?.best_fare} checked={calendar ? source === "EzTravel" : sources.includes(source)}
+              <input type="checkbox" disabled={calendar || frozenSeries} checked={calendar ? source === "EzTravel" : sources.includes(source)}
                 onChange={e => setSources(e.target.checked ? [...sources, source] : sources.filter(v => v !== source))}/>{source}
             </label>)}
           </div>
           {!calendar && <p className="muted">Ct 和 EzTravel 是查價來源代碼。抽樣中 Ct 報價有「由海外供應商提供」標示，仍須逐筆核對。未標示時供應商身分未知。</p>}
         </fieldset>
         {!calendar && <div className="col-span-full">
-          <label><input type="checkbox" checked={directOnly} disabled={!!task}
+          <label><input type="checkbox" checked={directOnly} disabled={!!lock}
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
-          <p className="muted">建立後若要變更直飛條件，請另建任務以分開比價。{directOnly && "若任一航程無法確認是否直飛，該來源當天的報價都不採用。"}</p>
+          {task && !staleFilters && <p className="muted">{lock ? filterReasons[lock] : "尚無歷史，可調整直飛與跨來源最低價設定。"}</p>}
+          {directOnly && <p className="muted">若任一航程無法確認是否直飛，該來源當天的報價都不採用。</p>}
         </div>}
         {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={enrich} onChange={e => setEnrich(e.target.checked)}/>補查購票條件</label>
           <p className="muted">查詢最低三筆的行李與退改規定。每輪每個出發日最多增加 6 筆請求，共用每日額度。快取命中時可能缺少明細。</p>
         </div>}
         {!calendar && <div className="col-span-full">
-          <label><input type="checkbox" checked={best} disabled={!!task} onChange={e => {
-            setBest(e.target.checked)
-            if (e.target.checked) { setRolling(false); setEnd(start) }
-          }}/>跨來源最低價提醒</label>
-          {best && <p className="muted">限固定單日。所有所選來源查詢完整後，首次有價與其後嚴格創新低才通知。建立後航線、日期、來源與時區固定。</p>}
+          <label><input type="checkbox" checked={best} disabled={!!lock} onChange={e => setBest(e.target.checked)}/>跨來源最低價提醒</label>
+          {best && <p className="muted">限固定單日。所有所選來源查詢完整後，首次有價與其後嚴格創新低才通知。儲存後航線、日期、來源與時區固定。</p>}
+          {best && !spec?.best_fare && <p className="muted">儲存時只保留開始日期，取代分來源提醒條件並清除冷卻時間。</p>}
+          {!best && spec?.best_fare && <p className="muted">儲存後改為分來源提醒，會解除觀察期與去回程配對。{frozenSeries && "如需變更航線、查詢模式、日期、來源或時區，請先儲存再編輯。" }</p>}
         </div>}
-        <label>日期區間<select disabled={best} value={rolling ? "rolling" : "fixed"} onChange={e => setRolling(e.target.value === "rolling")}>
+        <label>日期區間<select disabled={best || frozenSeries} value={rolling ? "rolling" : "fixed"} onChange={e => setRolling(e.target.value === "rolling")}>
           <option value="rolling">從今天起滾動</option><option value="fixed">固定日期</option>
         </select></label>
         {rolling ? <label>天數<input type="number" min={1} max={limit} required defaultValue={days} onChange={e => setDays(Number(e.target.value))}/></label>
           : <>
-            <label>開始日期<input type="date" required readOnly={spec?.best_fare} value={start} onChange={e => { setStart(e.target.value); if (best) setEnd(e.target.value) }}/></label>
-            <label>結束日期<input type="date" required readOnly={best} min={start} value={end} onChange={e => setEnd(e.target.value)}/></label>
+            <label>開始日期<input type="date" required readOnly={frozenSeries} value={start} onChange={e => setStart(e.target.value)}/></label>
+            <label>結束日期<input type="date" required readOnly={best || frozenSeries} min={start} value={end} onChange={e => setEnd(e.target.value)}/></label>
           </>}
-        <label>時區<input required name="timezone" readOnly={spec?.best_fare} value={timezone} onChange={e => setTimezone(e.target.value)}/></label>
+        <label>時區<input required name="timezone" readOnly={frozenSeries} value={timezone} onChange={e => setTimezone(e.target.value)}/></label>
         <label>間隔（分鐘）<input required type="number" min="60" max="525600" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
         {!task && <label><input type="checkbox" name="enabled" checked={enabled} onChange={e => setEnabled(e.target.checked)}/>啟用排程</label>}
         <div className="muted col-span-full">
@@ -338,14 +358,15 @@ export default function TaskEditor({ task, close, blocked }: Props & { blocked?:
         <p className="muted col-span-full">在回程選擇反向、同時區、相同直飛條件的去程。兩段均啟用且觀察期結束後，每日 20:00（任務時區）由 Telegram 彙整。</p>
       </fieldset>}
       <details className="conditions" onInvalidCapture={event => { event.currentTarget.open = true }}>
-        <summary>通知條件 <span className="muted">{spec ? "目前 · " + rules(spec) : best ? "首次與歷史新低" : "選填"}</span></summary>
+        <summary>通知條件 <span className="muted">{best ? "首次與歷史新低" : spec && !spec.best_fare ? "目前 · " + rules(spec) : "選填"}</span></summary>
         <Rules spec={spec} best={best}/>
       </details>
-      {blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
+      {staleFilters ? <p role="alert">{filterReasons[lock]}請重新開啟編輯器。</p>
+        : blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
       <div className="actions">
         {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending || !!blocked} onClick={() => setRemove(true)}>刪除任務</button>}
         <button type="button" onClick={close}>取消</button>
-        <button className="primary" disabled={!!link || save.isPending || !!blocked}>{task ? "儲存變更" : "建立任務"}</button>
+        <button className="primary" disabled={!!link || save.isPending || !!blocked || !!staleFilters}>{task ? "儲存變更" : "建立任務"}</button>
       </div>
     </form>
     {remove && task && <TaskAction task={task} blocked={blocked} remove close={() => setRemove(false)} done={close}/>}

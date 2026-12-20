@@ -112,7 +112,18 @@ python -m pytest v3_tests/test_api.py v3_tests/test_auth.py -q
 
 PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時間或明確的 `null`）。伺服器在寫入交易內比對時間，排程已變更則回傳 HTTP 409 `schedule_conflict`，並保留原設定。請重新取得任務並確認預覽。省略欄位時只核對版本。無效的舊排程時間在清單與單筆讀取中顯示為 `null`。
 
-跨來源最低價任務（`best_fare=true`）建立後不可變更航線、出發日、來源或時區，變更時回傳 HTTP 409。需要不同條件時請另建任務。若去程遭刪除或配對失效，回程仍可用原設定僅將 `enabled` 從 `true` 改為 `false` 以停止排程。重新啟用前須改選相容的去程或將 `pair_with` 設為 `null`。詳見[票價觀察期與配對](alerts.md#票價觀察期)。
+### 變更直飛與最低價提醒
+
+任務清單、單筆查詢及儲存結果的 `flight_filter_lock` 說明能否切換 `direct_only` 和 `best_fare`。這是唯讀欄位，請勿放進 `spec`。更新仍須提交完整設定、版本及適用的排程預覽時間。伺服器會在同一筆寫入交易重新檢查，即使版本相同，編輯期間也可能有工作入隊。
+
+| 值 | 判定與處理 | 切換時的 HTTP 409 代碼 |
+| --- | --- | --- |
+| `null` | 兩項可分開或一起修改，仍須符合明細模式、固定單日及提醒規則等限制 | 無 |
+| `active` | 工作正在排隊或執行。結束後重新讀取任務 | `flight_filter_active` |
+| `history` | 已有執行紀錄、票價、通知、匯入基準或進度。即使取消、失敗或清理過價格，也請複製為新任務 | `flight_filter_history` |
+| `paired` | 此去程已被回程引用。先解除回程配對或複製為新任務 | `flight_filter_paired` |
+
+複製時以原設定預填，重新確認配對及觀察期限，使用 `POST /tasks` 建立獨立任務並明確傳入 `enabled: false`。只要仍採跨來源最低價（`best_fare=true`），就不能直接變更航線、出發日、來源或時區。若去程遭刪除或配對失效，回程仍可用原設定僅將 `enabled` 從 `true` 改為 `false` 以停止排程。重新啟用前須改選相容的去程或將 `pair_with` 設為 `null`。詳見[票價觀察期與配對](alerts.md#票價觀察期)。
 
 若排隊期間所有出發日都已過，Worker 會將該輪標記為 `cancelled` 並記錄 `run_window_expired`，不查價也不觸發故障通知。
 

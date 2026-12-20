@@ -822,3 +822,52 @@ def test_condition_enrichment_strict_opt_in_and_snapshot(client):
     task = client.put(path, json={"version": 1, "spec": spec}).json()
     assert task["spec"]["enrich_conditions"] is True
     assert client.post(path + "/runs").json()["snapshot"]["enrich_conditions"] is True
+
+
+def test_legacy_task_can_switch_filters_until_run_is_queued(client, data):
+    url = API + "/tasks"
+    spec = dict(name="明細", origin="TPE", destination="KIX", start_date=DAY, end_date=DAY,
+                enabled=False, history_low=True, notify_first=True, enrich_conditions=True)
+    task = client.post(url, json=spec).json()
+    assert task["flight_filter_lock"] is None
+    path = url + "/" + task["id"]
+    with closing(sqlite3.connect(data / "monitor.sqlite3")) as db, db:
+        db.execute("UPDATE monitor_tasks SET spec = ?", (json.dumps(spec),))
+    assert client.get(path).json() == task
+    change = dict(spec, direct_only=True, best_fare=True)
+    body = dict(spec=change, version=task["version"])
+    edited = client.put(path, json=body).json()
+    assert edited["flight_filter_lock"] is None
+    assert edited["spec"] == task["spec"] | {"direct_only": True, "best_fare": True}
+    error(client.put(path, json=body), 409)
+
+    # Enqueue after the edit form loaded. The task version is still current.
+    run = client.post(path + "/runs").json()
+    for reason in ("active", "history"):
+        current = client.get(path).json()
+        assert current == edited | {"flight_filter_lock": reason}
+        assert client.get(url).json()[0]["flight_filter_lock"] == reason
+        for key in ("direct_only", "best_fare"):
+            response = client.put(path, json=dict(spec=change | {key: False}, version=edited["version"]))
+            error(response, 409)
+            assert response.json()["error"]["code"] == "flight_filter_" + reason
+        assert client.get(path).json() == current
+        if reason == "active":
+            assert client.post(API + "/runs/" + run["id"] + "/cancel").json()["status"] == "cancelled"
+
+
+def test_outbound_filter_locked_until_return_unpaired(client):
+    url = API + "/tasks"
+    spec = dict(name="去程", origin="TPE", destination="KIX", start_date=DAY, end_date=DAY,
+                enabled=False, history_low=True, notify_first=True, best_fare=True)
+    outbound = client.post(url, json=spec).json()
+    path = url + "/" + outbound["id"]
+    back = dict(spec, name="回程", origin="KIX", destination="TPE", pair_with=outbound["id"])
+    inbound = client.post(url, json=back).json()
+    assert client.get(path).json()["flight_filter_lock"] == "paired"
+    change = dict(spec=dict(spec, direct_only=True), version=1)
+    response = client.put(path, json=change)
+    error(response, 409)
+    assert response.json()["error"]["code"] == "flight_filter_paired"
+    client.put(url + "/" + inbound["id"], json=dict(spec=dict(back, pair_with=None), version=1)).raise_for_status()
+    assert client.put(path, json=change).json()["flight_filter_lock"] is None
