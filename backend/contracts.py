@@ -36,7 +36,8 @@ class DetailDiagnostic(BaseModel):
         code = self.http_status
         non_success = code is not None and not 200 <= code < 300
         if (
-            (status != "error" and non_success)
+            (self.reason == "connect_timeout" and code is not None)
+            or (status != "error" and non_success)
             or (status != "error" and self.reason is not None
                 and (complete or self.reason != "invalid_response"))
             or (code is not None and self.reason is not None

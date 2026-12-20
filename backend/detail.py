@@ -120,8 +120,11 @@ def _stop_response(response):
 def _cache_policy(row):
     # Only original, validated request evidence can shorten the lifetime.
     # Stored expiry is display metadata, never the authority for cache reuse.
+    facts = row.get("diagnostic")
+    if not isinstance(facts, dict):
+        return CACHE_TTL, None
     try:
-        info = DetailDiagnostic.model_validate(row.get("diagnostic"))
+        info = DetailDiagnostic.model_validate(facts | {"cache_expires_at": None})
     except ValueError:
         return CACHE_TTL, None
     if (

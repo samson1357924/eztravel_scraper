@@ -108,6 +108,7 @@ def test_corrupt_or_masked_diagnostic_never_hides_price_or_carries_forward(tmp_p
     ("sold_out", True, dict(reason="read_timeout")),
     ("price", False, dict(reason="http_error", http_status=502)),
     ("error", False, dict(reason="http_error", http_status=200)),
+    ("error", False, dict(reason="connect_timeout", http_status=200)),
 ])
 def test_inconsistent_cached_diagnostics_preserve_observation(tmp_path, status, complete, facts):
     from backend.detail import _cache_hit
