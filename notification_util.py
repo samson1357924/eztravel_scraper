@@ -51,6 +51,7 @@ import re
 import smtplib
 import ssl
 import types
+from dataclasses import dataclass
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.utils import formataddr, getaddresses
@@ -70,6 +71,16 @@ _BLOCKED = object()
 
 # 便宜機票通知的既有 Email 主旨（scraper 相容路徑預設值）
 DEFAULT_SUBJECT = '【便宜機票通知】易遊網爬蟲結果'
+
+
+@dataclass(frozen=True)
+class RichMessage:
+    """Optional prevalidated alternatives to a fare alert's plain text."""
+
+    line_flex: dict | None = None
+    telegram_text: str | None = None
+    telegram_entities: list | None = None
+    email_html: str | None = None
 
 
 class NotificationResult:
@@ -452,7 +463,7 @@ def _call_provider(cfg_provider, result):
         return None
 
 
-def _send_line(cfg, text, result, send_gate=None, http_error_detail=HTTP_ERROR_DETAIL_STATUS):
+def _send_line(cfg, text, result, send_gate=None, http_error_detail=HTTP_ERROR_DETAIL_STATUS, *, rich=None):
     _phase = 'config'
     try:
         # 先快照、再由快照派生送出憑證：遮罩集合必然包含實際送出的值
@@ -479,15 +490,18 @@ def _send_line(cfg, text, result, send_gate=None, http_error_detail=HTTP_ERROR_D
                   event={'channel': 'line', 'outcome': 'disabled', 'reason': 'invalid_token'})
             return DISABLED
         _phase = 'send'
-        line_text = text
-        if len(line_text) > 4500:  # LINE 上限 5000 字，保留餘裕
-            line_text = line_text[:4500] + '\n…(訊息過長已截斷)'
+        message = rich.line_flex if rich else None
+        if message is None:
+            line_text = text
+            if len(line_text) > 4500:  # LINE 上限 5000 字，保留餘裕
+                line_text = line_text[:4500] + '\n…(訊息過長已截斷)'
+            message = {'type': 'text', 'text': line_text}
         if send_gate is not None and not send_gate():
             return _BLOCKED
         resp = _http_post(
             'https://api.line.me/v2/bot/message/push',
             headers={'Authorization': f'Bearer {line_token}', 'Content-Type': 'application/json'},
-            json={'to': line_user_id, 'messages': [{'type': 'text', 'text': line_text}]},
+            json={'to': line_user_id, 'messages': [message]},
         )
         # 實際收到 HTTP 回應即立刻記錄狀態碼（任何 _emit 之前），供呼叫端診斷；
         # 此時尚未讀取回應內文，status 模式亦同。狀態碼必須是 plain int
@@ -526,7 +540,7 @@ def _send_line(cfg, text, result, send_gate=None, http_error_detail=HTTP_ERROR_D
         return FAILED
 
 
-def _send_email(cfg, text, subject, result, send_gate=None):
+def _send_email(cfg, text, subject, result, send_gate=None, *, rich=None):
     """Email 管道：以明確 SMTP 生命週期送出訊息。
 
     TO_EMAIL 支援多收件人（逗號分隔，可含 display name），以
@@ -626,11 +640,14 @@ def _send_email(cfg, text, subject, result, send_gate=None):
             _emit(result, 'warning', f'Email 通知警告：TO_EMAIL 含 {dropped} 位 RECEIVER_ 佔位符收件地址，已略過，僅送往其餘 {len(recipients)} 位收件者。',
                   event={'channel': 'email', 'outcome': 'warning', 'reason': 'placeholder_recipients_skipped'})
         _phase = 'send'
-        msg = MIMEMultipart()
+        html = rich.email_html if rich else None
+        msg = MIMEMultipart('alternative') if html is not None else MIMEMultipart()
         msg['From'] = gmail_user
         msg['To'] = ', '.join(_format_recipient(name, addr) for name, addr in kept)
         msg['Subject'] = subject_text
         msg.attach(MIMEText(text, 'plain', 'utf-8'))
+        if html is not None:
+            msg.attach(MIMEText(html, 'html', 'utf-8'))
 
         context = ssl.create_default_context()
         server = smtplib.SMTP('smtp.gmail.com', 587, timeout=30)
@@ -715,7 +732,7 @@ def _send_email(cfg, text, subject, result, send_gate=None):
         return FAILED
 
 
-def _send_telegram(cfg, text, result, send_gate=None, http_error_detail=HTTP_ERROR_DETAIL_STATUS):
+def _send_telegram(cfg, text, result, send_gate=None, http_error_detail=HTTP_ERROR_DETAIL_STATUS, *, rich=None):
     _phase = 'config'
     try:
         # 先快照、再由快照派生送出憑證：遮罩集合必然包含實際送出的值
@@ -733,18 +750,17 @@ def _send_telegram(cfg, text, result, send_gate=None, http_error_detail=HTTP_ERR
                       event={'channel': 'telegram', 'outcome': 'disabled', 'reason': 'invalid_token'})
                 return DISABLED
             _phase = 'send'
-            tg_text = text
-            if len(tg_text) > 4000:  # Telegram 上限 4096 字，保留餘裕
-                tg_text = tg_text[:4000] + '\n…(訊息過長已截斷)'
+            payload = {'chat_id': telegram_chat_id, 'disable_web_page_preview': True}
+            if rich and rich.telegram_text is not None and rich.telegram_entities is not None:
+                # Truncating after rendering would invalidate UTF-16 entity offsets.
+                payload.update(text=rich.telegram_text, entities=rich.telegram_entities)
+            else:
+                payload['text'] = text if len(text) <= 4000 else text[:4000] + '\n…(訊息過長已截斷)'
             if send_gate is not None and not send_gate():
                 return _BLOCKED
             resp = _http_post(
                 f'https://api.telegram.org/bot{telegram_token}/sendMessage',
-                json={
-                    'chat_id': telegram_chat_id,
-                    'text': tg_text,
-                    'disable_web_page_preview': True,
-                },
+                json=payload,
             )
             # 實際收到 HTTP 回應即立刻記錄狀態碼（任何 _emit／json() 之前）。
             # 狀態碼必須是 plain int，否則固定訊息 TypeError 交由本管道
@@ -820,8 +836,11 @@ def _stopped_early_message(result):
     return '通知設定已失效（config 刪除/不可讀/內容無效），略過剩餘通知管道' + suffix
 
 
-def send_notification(cfg_provider, text, subject=DEFAULT_SUBJECT, message_sink=None, send_gate=None, http_error_detail=HTTP_ERROR_DETAIL_STATUS, event_sink=None):
+def send_notification(cfg_provider, text, subject=DEFAULT_SUBJECT, message_sink=None, send_gate=None, http_error_detail=HTTP_ERROR_DETAIL_STATUS, event_sink=None, *, rich: RichMessage | None = None):
     """依序嘗試 LINE → Email → Telegram 三管道，回傳 NotificationResult。
+
+    rich 可提供已驗證的票價通知格式。未提供的管道沿用 text，Email
+    保留純文字版本。每個管道只送一次，失敗時不另送純文字。
 
     cfg_provider 為可呼叫物件：首查（LINE 前）與每之後的管道前各呼叫一次，
     回傳設定物件或 None；None（含 provider 拋例外）即停止後續管道，
@@ -881,7 +900,7 @@ def send_notification(cfg_provider, text, subject=DEFAULT_SUBJECT, message_sink=
         _emit(result, 'error', '通知設定無法使用（config 無法載入、已刪除或內容無效），本次不發送任何通知',
               event={'channel': 'config', 'outcome': 'unavailable', 'reason': 'provider_unavailable'})
         return result
-    status = _send_line(cfg, text, result, send_gate, http_error_detail=http_error_detail)
+    status = _send_line(cfg, text, result, send_gate, http_error_detail=http_error_detail, rich=rich)
     if status is _BLOCKED:
         result.stopped_early = True
         return result
@@ -893,7 +912,7 @@ def send_notification(cfg_provider, text, subject=DEFAULT_SUBJECT, message_sink=
         _emit(result, 'warning', _stopped_early_message(result),
               event={'channel': 'config', 'outcome': 'stopped', 'reason': 'provider_unavailable'})
         return result
-    status = _send_email(cfg, text, subject, result, send_gate)
+    status = _send_email(cfg, text, subject, result, send_gate, rich=rich)
     if status is _BLOCKED:
         result.stopped_early = True
         return result
@@ -905,7 +924,7 @@ def send_notification(cfg_provider, text, subject=DEFAULT_SUBJECT, message_sink=
         _emit(result, 'warning', _stopped_early_message(result),
               event={'channel': 'config', 'outcome': 'stopped', 'reason': 'provider_unavailable'})
         return result
-    status = _send_telegram(cfg, text, result, send_gate, http_error_detail=http_error_detail)
+    status = _send_telegram(cfg, text, result, send_gate, http_error_detail=http_error_detail, rich=rich)
     if status is _BLOCKED:
         result.stopped_early = True
         return result

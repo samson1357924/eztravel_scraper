@@ -15,6 +15,7 @@ from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
 from . import best_fare
+from .alert_rendering import render_alert
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import NotFound, normalized_due, utc
@@ -663,7 +664,8 @@ def deliver_due(
             if spec is None or created_at is None:
                 raise ValueError("invalid stored event")
             payload = event["payload"]
-            text = format_alert(payload, direct_only=spec.direct_only)
+            view = fare_view(payload, direct_only=spec.direct_only)
+            text = view.plain_text()
         except (
             ValueError,
             TypeError,
@@ -725,17 +727,21 @@ def deliver_due(
                     text, companions = _telegram_comparison(store, event, current, text)
                 except (OSError, sqlite3.OperationalError, OperationalError):
                     text, companions = original_text, []
-            args = (row["channel"], text)
+            channel = row["channel"]
             if isinstance(sender, Channels):
+                def dispatch(body):
+                    return sender.send_bound(
+                        channel, body, revision=row["channel_revision"], fresh=fresh,
+                        rich=render_alert(channel, view, body),
+                    ) is True
+
                 try:
-                    sent = sender.send_bound(*args, revision=row["channel_revision"], fresh=fresh) is True
+                    sent = dispatch(text)
                 except ComparisonExpired:
                     companions = []
-                    sent = sender.send_bound(
-                        row["channel"], original_text, revision=row["channel_revision"], fresh=fresh
-                    ) is True
+                    sent = dispatch(original_text)
             else:
-                sent = sender(*args) is True
+                sent = sender(channel, text) is True
         except ConfigUnavailable:
             current = now
             if clock:

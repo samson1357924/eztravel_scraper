@@ -145,12 +145,14 @@ def test_expired_comparison_falls_back_before_sending(tmp_path, monkeypatch, bes
     monkeypatch.setattr(sender, "_recipient", lambda *_: {"binding": "bound", "values": {}})
     monkeypatch.setattr(channels, "_bound", lambda _: True)
 
-    def provider(_config, text, *, subject, send_gate):
+    def provider(_config, text, *, subject, send_gate, rich=None):
+        rendered.append(rich)
         if send_gate():
             sent.append(text)
             return SimpleNamespace(telegram="sent")
         return SimpleNamespace(telegram="failed")
 
+    rendered = []
     monkeypatch.setattr(channels, "send_notification", provider)
     times = iter([NOW + timedelta(seconds=59), NOW + MINUTE, NOW + MINUTE, NOW + MINUTE])
     result = deliver_due(store, NOW, sender, clock=lambda: next(times))
@@ -159,6 +161,12 @@ def test_expired_comparison_falls_back_before_sending(tmp_path, monkeypatch, bes
     else:
         assert result[0]["status"] == "sent"
         assert len(sent) == 1 and "同輪最低方案" not in sent[0]
+        before, after = rendered
+        assert "同輪最低方案" in before.telegram_text
+        assert "同輪最低方案" not in after.telegram_text
+        for rich in rendered:
+            link, = [e for e in rich.telegram_entities if e["type"] == "text_link"]
+            assert sent[0].endswith(link["url"])
 
 
 def test_enriched_comparison_includes_scoped_conditions(tmp_path):
@@ -250,3 +258,55 @@ def test_telegram_limit_counts_utf16_units_too():
 
     assert _fits_telegram("🛫" * 2048)
     assert not _fits_telegram("🛫" * 2048 + "A")
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_fare_delivery_wire_formats(tmp_path, monkeypatch, fallback):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from backend.channels import Channels
+
+    channels = Channels(tmp_path)
+    channels.update("line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fixture", LINE_USER_ID="abc"))
+    channels.update("telegram", True, dict(TELEGRAM_BOT_TOKEN="123456:fixture_token", TELEGRAM_CHAT_ID="123"))
+    channels.update("email", True, dict(
+        GMAIL_USER="sender@example.org", GMAIL_PASSWORD="fixture", TO_EMAIL="to@example.org",
+    ))
+    store = collect(tmp_path, channels=channels.enabled_revisions())
+    if fallback:
+        monkeypatch.setattr("backend.alerts.render_alert", lambda *_: None)
+    posts = []
+
+    def post(url, *, json, **kwargs):
+        posts.append(json)
+        return SimpleNamespace(status_code=200, json=lambda: {"ok": True})
+
+    smtp = Mock()
+    smtp.send_message.return_value = {}
+    monkeypatch.setattr("notification_util._http_post", post)
+    monkeypatch.setattr("notification_util.smtplib.SMTP", lambda *a, **kw: smtp)
+    results = deliver_due(store, NOW, channels)
+    assert [result["status"] for result in results] == ["sent"] * 3
+    assert len(posts) == 2
+    line, = next(body["messages"] for body in posts if "messages" in body)
+    tg = next(body for body in posts if "chat_id" in body)
+    assert tg["disable_web_page_preview"] and "parse_mode" not in tg
+    assert "#3" in tg["text"]
+    smtp.send_message.assert_called_once()
+    email = smtp.send_message.call_args.args[0]
+    parts = email.get_payload()
+    assert parts[0].get_content_type() == "text/plain"
+    plain = parts[0].get_payload(decode=True).decode()
+    assert "#1" not in plain and "direct=true" in plain
+    if fallback:
+        assert line == {"type": "text", "text": plain}
+        assert "entities" not in tg and "direct=true" in tg["text"]
+        assert len(parts) == 1
+    else:
+        assert line["type"] == "flex" and line["altText"]
+        assert line["contents"]["type"] == "bubble"
+        assert any(e["type"] == "text_link" and "direct=true" in e["url"] for e in tg["entities"])
+        assert email.get_content_type() == "multipart/alternative"
+        assert len(parts) == 2 and parts[1].get_content_type() == "text/html"
+        assert "direct=true" in parts[1].get_payload(decode=True).decode()

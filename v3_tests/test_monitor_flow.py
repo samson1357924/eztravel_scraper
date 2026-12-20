@@ -118,7 +118,7 @@ def test_finished_run_recovers_alert_without_refetch(tmp_path, monkeypatch):
     monkeypatch.setattr(
         Channels,
         "send",
-        lambda self, channel, text, *, revision, fresh: sent.append(channel) is None,
+        lambda self, channel, text, *, revision, fresh, rich=None: sent.append(channel) is None,
     )
     for _ in range(2):
         Worker(tmp_path, now=lambda: now).serve(once=True)

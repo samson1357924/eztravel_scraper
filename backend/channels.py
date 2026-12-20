@@ -297,13 +297,13 @@ class Channels:
             raise RecipientChanged
         return row
 
-    def send_bound(self, channel, text, *, revision, fresh=None):
+    def send_bound(self, channel, text, *, revision, fresh=None, rich=None):
         if not _bound(revision):
             raise RecipientChanged
         self._recipient(channel, revision)
-        return self.send(channel, text, revision=revision, fresh=fresh)
+        return self.send(channel, text, revision=revision, fresh=fresh, rich=rich)
 
-    def send(self, channel, text, *, revision=None, fresh=None):
+    def send(self, channel, text, *, revision=None, fresh=None, rich=None):
         gate_error = None
 
         def gate():
@@ -330,7 +330,7 @@ class Channels:
             row = self._recipient(channel, revision)
             cfg = SimpleNamespace(**row["values"])
             result = send_notification(
-                lambda: cfg, text, subject="機票監控", send_gate=gate
+                lambda: cfg, text, subject="機票監控", send_gate=gate, rich=rich
             )
             if gate_error is not None:
                 raise gate_error

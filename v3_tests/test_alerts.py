@@ -387,7 +387,7 @@ def test_worker_recovers_evaluation_and_retries_after_completion(
     settings.path.write_bytes(data)
     calls = []
 
-    def slow(channel, text, *, revision, fresh):
+    def slow(channel, text, *, revision, fresh, rich=None):
         nonlocal now
         calls.append(revision)
         now += 2 * MINUTE
@@ -524,7 +524,7 @@ def test_no_provider_attempt_without_settings(store, tmp_path, monkeypatch, fail
     good = settings.path.read_bytes()
     calls = []
 
-    def send(provider, text, *, subject, send_gate):
+    def send(provider, text, *, subject, send_gate, rich=None):
         if failure == "gate":
             settings.path.unlink()
         if send_gate():
@@ -818,7 +818,7 @@ def test_manual_recipient_change_rejects_old_delivery_only(
     (event,) = collect(store, key, 0, 460000, channels=settings.enabled_revisions())
     calls = []
 
-    def capture(provider, text, *, subject, send_gate):
+    def capture(provider, text, *, subject, send_gate, rich=None):
         assert send_gate()
         calls.append(vars(provider()))
         return SimpleNamespace(line="failed", telegram="sent")
@@ -917,7 +917,7 @@ def test_expiry_at_final_send_gate(store, tmp_path, monkeypatch):
     collect(store, key, 0, 400000, channels=settings.enabled_revisions())
     now = NOW
 
-    def slow(provider, text, *, subject, send_gate):
+    def slow(provider, text, *, subject, send_gate, rich=None):
         nonlocal now
         now += 5 * MINUTE
         assert not send_gate()
@@ -1127,7 +1127,7 @@ def test_clock_failures_defer_without_charging_attempts_and_preserve_send(
             raise val
         return val
 
-    def gate_test_send(provider, text, *, subject, send_gate):
+    def gate_test_send(provider, text, *, subject, send_gate, rich=None):
         ok = send_gate()
         gate_calls.append(ok)
         if not ok:
@@ -1149,7 +1149,7 @@ def test_clock_failures_defer_without_charging_attempts_and_preserve_send(
     post_ticks = iter([NOW + 2 * MINUTE, NOW + 2 * MINUTE, RuntimeError("post clock")])
     monkeypatch.setattr(
         "backend.channels.send_notification",
-        lambda provider, text, *, subject, send_gate: (
+        lambda provider, text, *, subject, send_gate, rich=None: (
             assert_gate(send_gate),
             http_calls.append(text),
             SimpleNamespace(line="sent"),
@@ -1170,7 +1170,7 @@ def test_clock_failures_defer_without_charging_attempts_and_preserve_send(
     fail_ticks = iter([NOW + HOUR, NOW + HOUR, RuntimeError("post clock")])
     monkeypatch.setattr(
         "backend.channels.send_notification",
-        lambda provider, text, *, subject, send_gate: (
+        lambda provider, text, *, subject, send_gate, rich=None: (
             assert_gate(send_gate),
             SimpleNamespace(line="failed"),
         )[-1],
@@ -1288,7 +1288,7 @@ def test_recovered_delivery_through_real_channels_adapter(
     calls = []
     monkeypatch.setattr(
         "backend.channels.send_notification",
-        lambda provider, text, *, subject, send_gate: (
+        lambda provider, text, *, subject, send_gate, rich=None: (
             assert_gate(send_gate),
             calls.append(text),
             SimpleNamespace(line="sent"),

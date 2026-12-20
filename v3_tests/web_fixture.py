@@ -34,7 +34,7 @@ class TestPrices:
 
 
 class TestChannels(Channels):
-    def send(self, channel, text, *, revision=None, fresh=None):
+    def send(self, channel, text, *, revision=None, fresh=None, rich=None):
         return True
 
 
