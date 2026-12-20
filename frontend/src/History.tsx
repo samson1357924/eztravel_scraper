@@ -33,7 +33,7 @@ export function Diagnostic({row}: {row: Price}) {
       http != null && Number.isInteger(http) && http >= 100 && http <= 599 && "HTTP " + http,
       ms != null && Number.isSafeInteger(ms) && ms >= 0 && "耗時 " + ms + " ms",
     ].filter(Boolean).join(" · ")}</small>
-    {failed && expiry && <small className="block muted">快取到期 {expiry}，屆時仍受停查、冷卻與額度限制。</small>}
+    {(failed || info.cached) && expiry && <small className="block muted">快取到期 {expiry}，屆時仍受停查、冷卻與額度限制。</small>}
   </>
 }
 

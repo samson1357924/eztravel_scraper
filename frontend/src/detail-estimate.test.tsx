@@ -51,6 +51,8 @@ it("separates run-level stops from source failures without displaying raw errors
   const run = {id:"abc", snapshot:{mode:"detail"}, status:"failed", completed:2, planned:2} as Run
   const html = renderToStaticMarkup(<RunStatus run={run}/>)
   expect(html).toContain("各來源結果請見票價歷史")
+  expect(html).toContain("舊設定或已移出目前範圍的資料可能無法顯示")
+  expect(html).toContain("全部來源核對輪次")
   expect(html).not.toContain("本輪停止")
   expect(renderToStaticMarkup(<RunStatus run={{...run,error:"rate_limited"}}/>)).toContain("本輪停止 · 查詢頻率受限")
   expect(renderToStaticMarkup(<RunStatus run={{...run,error:"secret" as Run["error"]}}/>)).not.toContain("secret")

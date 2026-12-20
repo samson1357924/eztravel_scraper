@@ -427,3 +427,15 @@ it("keeps HTTP response facts independent of price validity", () => {
   expect(renderToStaticMarkup(<Diagnostic row={sold}/>)).toContain("HTTP 200")
   expect(renderToStaticMarkup(<Diagnostic row={sold}/>)).not.toContain("原因未記錄")
 })
+
+
+it("shows known expiry for cached prices and sold-out results without inventing one", () => {
+  for (const status of ["price", "sold_out"] as const) {
+    const row = makePrice({status, complete:true, price_minor:status === "price" ? 512300 : null,
+      diagnostic:{cached:true, http_status:200, cache_expires_at:"2028-01-01T00:15:00Z"}})
+    const html = renderToStaticMarkup(<Diagnostic row={row}/>)
+    expect(html).toContain("快取到期 " + stamp("2028-01-01T00:15:00Z",true) + ":00")
+    expect(html).not.toContain("原因未記錄")
+    expect(renderToStaticMarkup(<Diagnostic row={{...row, diagnostic:{cached:true}}}/>)).not.toContain("快取到期")
+  }
+})
