@@ -20,20 +20,20 @@ export function Diagnostic({row}: {row: Price}) {
   if (row.mode !== "detail") return <>—</>
   const info = row.diagnostic
   const code = info?.reason
-  const failed = row.status === "error" || (row.status === "price" && !row.complete)
+  const needsReason = row.status === "error" || (!row.complete && row.status !== "missing")
   const reason = code && Object.hasOwn(reasons,code) ? reasons[code] : "原因未記錄"
-  if (!info) return <>{failed ? reason : "—"}</>
+  if (!info) return <>{needsReason ? reason : "—"}</>
   const http = info.http_status
   const ms = info.duration_ms
   const expiry = preciseTime(info.cache_expires_at)
   return <>
-    {(failed || code) && <span className="block warning">{reason}</span>}
+    {(needsReason || code) && <span className="block warning">{reason}</span>}
     {info.cached && <span className="block">快取命中 · 原始時間 {preciseTime(row.observed_at) ?? "未知"}</span>}
     <small className="block muted">{[
       http != null && Number.isInteger(http) && http >= 100 && http <= 599 && "HTTP " + http,
       ms != null && Number.isSafeInteger(ms) && ms >= 0 && "耗時 " + ms + " ms",
     ].filter(Boolean).join(" · ")}</small>
-    {(failed || info.cached) && expiry && <small className="block muted">快取到期 {expiry}，屆時仍受停查、冷卻與額度限制。</small>}
+    {(needsReason || info.cached) && expiry && <small className="block muted">快取到期 {expiry}，重新查詢仍受停查、冷卻與額度限制。</small>}
   </>
 }
 

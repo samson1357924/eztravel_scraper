@@ -467,6 +467,16 @@ it("reports typed failures and never infers a timeout from duration or echoes un
   expect(http).not.toContain("逾時")
 })
 
+it("marks incomplete detail observations without guessing a failure for missing data", () => {
+  for (const status of ["sold_out", "unknown", "stale", "blank", "not_loaded", "missing"] as const) {
+    for (const diagnostic of [undefined, {cached:true}]) {
+      const row = makePrice({status, complete:false, price_minor:null, diagnostic})
+      const html = renderToStaticMarkup(<Diagnostic row={row}/>)
+      expect(html.includes("原因未記錄")).toBe(status !== "missing")
+    }
+  }
+})
+
 it("keeps HTTP response facts independent of price validity", () => {
   const diagnostic = {cached:false, http_status:200} as const
   const partial = makePrice({complete:false, diagnostic:{...diagnostic, reason:"invalid_response"}})
