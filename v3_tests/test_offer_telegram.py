@@ -145,12 +145,14 @@ def test_expired_comparison_falls_back_before_sending(tmp_path, monkeypatch, bes
     monkeypatch.setattr(sender, "_recipient", lambda *_: {"binding": "bound", "values": {}})
     monkeypatch.setattr(channels, "_bound", lambda _: True)
 
-    def provider(_config, text, *, subject, send_gate):
+    def provider(_config, text, *, subject, send_gate, rich=None):
+        rendered.append(rich)
         if send_gate():
             sent.append(text)
             return SimpleNamespace(telegram="sent")
         return SimpleNamespace(telegram="failed")
 
+    rendered = []
     monkeypatch.setattr(channels, "send_notification", provider)
     times = iter([NOW + timedelta(seconds=59), NOW + MINUTE, NOW + MINUTE, NOW + MINUTE])
     result = deliver_due(store, NOW, sender, clock=lambda: next(times))
@@ -159,6 +161,12 @@ def test_expired_comparison_falls_back_before_sending(tmp_path, monkeypatch, bes
     else:
         assert result[0]["status"] == "sent"
         assert len(sent) == 1 and "同輪最低方案" not in sent[0]
+        before, after = rendered
+        assert "同輪最低方案" in before.telegram_text
+        assert "同輪最低方案" not in after.telegram_text
+        for rich in rendered:
+            link, = [e for e in rich.telegram_entities if e["type"] == "text_link"]
+            assert sent[0].endswith(link["url"])
 
 
 def test_enriched_comparison_includes_scoped_conditions(tmp_path):
@@ -230,9 +238,15 @@ def test_comparison_fits_transport_before_link_is_truncated(monkeypatch, size):
     monkeypatch.setattr(alerts, "_condition_lines", lambda _: ["費" * count])
     original = "票價提醒\nhttps://example.invalid/booking"
     count = 1
-    sample, _ = alerts._telegram_comparison(None, event, NOW, original)
+
+    def prepare():
+        variants, coverage = alerts._telegram_variants(None, event, NOW, original)
+        return alerts._prepare_alert("telegram", None, original, variants, coverage)
+
+    sample, _, _ = prepare()
     count += size - len(sample)
-    text, coverage = alerts._telegram_comparison(None, event, NOW, original)
+    text, rich, coverage = prepare()
+    assert rich is None
     assert coverage == ["Ct"]
     assert len(text) <= 4000 and text.endswith(original.splitlines()[-1])
     assert ("明細過長" in text) == (size > 4000)
@@ -242,11 +256,132 @@ def test_comparison_fits_transport_before_link_is_truncated(monkeypatch, size):
         # If even the compact version overflows, preserve the primary alert.
         summary = "#" * (size - len(text) + 2)
         monkeypatch.setattr(alerts, "_offer_line", lambda *_: summary)
-        assert alerts._telegram_comparison(None, event, NOW, original) == (original, [])
+        assert prepare() == (original, None, ())
 
 
 def test_telegram_limit_counts_utf16_units_too():
-    from backend.alerts import _fits_telegram
+    from backend.alert_rendering import fits_telegram
 
-    assert _fits_telegram("🛫" * 2048)
-    assert not _fits_telegram("🛫" * 2048 + "A")
+    assert fits_telegram("🛫" * 2048)
+    assert not fits_telegram("🛫" * 2048 + "A")
+
+
+@pytest.mark.parametrize("fallback", [None, "unsupported", "error"])
+def test_fare_delivery_wire_formats(tmp_path, monkeypatch, fallback):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from backend.channels import Channels
+
+    channels = Channels(tmp_path)
+    channels.update("line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fixture", LINE_USER_ID="abc"))
+    channels.update("telegram", True, dict(TELEGRAM_BOT_TOKEN="123456:fixture_token", TELEGRAM_CHAT_ID="123"))
+    channels.update("email", True, dict(
+        GMAIL_USER="sender@example.org", GMAIL_PASSWORD="fixture", TO_EMAIL="to@example.org",
+    ))
+    store = collect(tmp_path, channels=channels.enabled_revisions())
+    if fallback:
+        error = ValueError("cannot render") if fallback == "error" else None
+        monkeypatch.setattr("backend.alerts.render_alert", Mock(return_value=None, side_effect=error))
+    posts = []
+
+    def post(url, *, json, **kwargs):
+        posts.append(json)
+        return SimpleNamespace(status_code=200, json=lambda: {"ok": True})
+
+    smtp = Mock()
+    smtp.send_message.return_value = {}
+    monkeypatch.setattr("notification_util._http_post", post)
+    monkeypatch.setattr("notification_util.smtplib.SMTP", lambda *a, **kw: smtp)
+    results = deliver_due(store, NOW, channels)
+    assert [result["status"] for result in results] == ["sent"] * 3
+    assert len(posts) == 2
+    line, = next(body["messages"] for body in posts if "messages" in body)
+    tg = next(body for body in posts if "chat_id" in body)
+    assert tg["disable_web_page_preview"] and "parse_mode" not in tg
+    assert "#3" in tg["text"]
+    smtp.send_message.assert_called_once()
+    email = smtp.send_message.call_args.args[0]
+    parts = email.get_payload()
+    assert parts[0].get_content_type() == "text/plain"
+    plain = parts[0].get_payload(decode=True).decode()
+    assert "#1" not in plain and "direct=true" in plain
+    if fallback:
+        assert line == {"type": "text", "text": plain}
+        assert "entities" not in tg and "direct=true" in tg["text"]
+        assert len(parts) == 1
+    else:
+        assert line["type"] == "flex" and line["altText"]
+        assert line["contents"]["type"] == "bubble"
+        assert any(e["type"] == "text_link" and "direct=true" in e["url"] for e in tg["entities"])
+        assert email.get_content_type() == "multipart/alternative"
+        assert len(parts) == 2 and parts[1].get_content_type() == "text/html"
+        assert "direct=true" in parts[1].get_payload(decode=True).decode()
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_only_link_label_counts_towards_rich_comparison(tmp_path, monkeypatch, fallback):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from backend.channels import Channels
+
+    channels = Channels(tmp_path)
+    channels.update("telegram", True, dict(TELEGRAM_BOT_TOKEN="123456:fixture_token", TELEGRAM_CHAT_ID="123"))
+    store = collect(tmp_path, channels=channels.enabled_revisions())
+    # Three sets of terms cross 4000 characters only with the full booking URL.
+    monkeypatch.setattr("backend.alerts._condition_lines", lambda _: ["費" * 1130])
+    if fallback:
+        monkeypatch.setattr("backend.alerts.render_alert", Mock(side_effect=ValueError))
+    post = Mock(return_value=SimpleNamespace(status_code=200, json=lambda: {"ok": True}))
+    monkeypatch.setattr("notification_util._http_post", post)
+    result, = deliver_due(store, NOW, channels)
+    assert result["status"] == "sent"
+    post.assert_called_once()
+    payload = post.call_args.kwargs["json"]
+    text = payload["text"]
+    assert len(text) <= 4000 and "#3" in text
+    if fallback:
+        assert "entities" not in payload and "明細過長" in text
+        assert text.endswith("&direct=true&adults=1&cabintype=any")
+    else:
+        link, = [entity for entity in payload["entities"] if entity["type"] == "text_link"]
+        assert len(text) - link["length"] + len(link["url"]) > 4000
+        assert "費" * 1130 in text and "明細過長" not in text
+
+
+@pytest.mark.parametrize("reason", ["expired", "recipient_changed"])
+def test_failed_render_still_checks_recipient_and_expiry(tmp_path, monkeypatch, reason):
+    from backend.channels import Channels
+
+    channels = Channels(tmp_path)
+    channels.update("line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fixture", LINE_USER_ID="abc"))
+    store = collect(tmp_path, channels=channels.enabled_revisions())
+    now = NOW
+
+    def broken(*_):
+        nonlocal now
+        if reason == "expired":
+            now += 10 * MINUTE
+        else:
+            channels.update("line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fixture", LINE_USER_ID="xyz"))
+        raise ValueError("cannot render")
+
+    monkeypatch.setattr("backend.alerts.render_alert", broken)
+    monkeypatch.setattr("notification_util._http_post", lambda *a, **kw: pytest.fail("unexpected send"))
+    result, = deliver_due(store, NOW, channels, clock=lambda: now)
+    assert result["failure_reason"] == reason and result["attempts"] == 0
+
+
+def test_provider_error_does_not_resend_as_plain_text(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from backend.channels import Channels
+
+    channels = Channels(tmp_path)
+    channels.update("line", True, dict(LINE_CHANNEL_ACCESS_TOKEN="fixture", LINE_USER_ID="abc"))
+    store = collect(tmp_path, channels=channels.enabled_revisions())
+    post = Mock(side_effect=ValueError("unknown outcome"))
+    monkeypatch.setattr("notification_util._http_post", post)
+    result, = deliver_due(store, NOW, channels)
+    post.assert_called_once()
+    assert post.call_args.kwargs["json"]["messages"][0]["type"] == "flex"
+    assert result["status"] == "retry" and result["attempts"] == 1

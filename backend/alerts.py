@@ -15,6 +15,7 @@ from domain_models import PriceObservation, SearchCriteria
 from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 
 from . import best_fare
+from .alert_rendering import fits_telegram, render_alert
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import NotFound, normalized_due, utc
@@ -420,7 +421,24 @@ def _money(amount):
     return f"TWD {amount // 100:,}.{amount % 100:02d}"
 
 
-def format_alert(payload, *, direct_only=False):
+@dataclass(frozen=True)
+class FareView:
+    route_date: str
+    source_mode: str
+    amount: str
+    details: tuple[str, ...]
+    disclaimer: str
+    url: str
+
+    @property
+    def price(self):
+        return f"{self.source_mode}　{self.amount}"
+
+    def plain_text(self):
+        return "\n".join((self.route_date, self.price, "", *self.details, "", self.disclaimer, self.url))
+
+
+def fare_view(payload, *, direct_only=False):
     """Only structured fields are rendered. Never interpolate settings or errors."""
     origin, destination = payload["origin"], payload["destination"]
     day = date.fromisoformat(payload["departure_date"])
@@ -429,11 +447,9 @@ def format_alert(payload, *, direct_only=False):
     mode = "日曆參考價" if payload["mode"] == "calendar" else "明細價"
     if direct_only:
         mode = "直飛明細價"
-    lines = [
-        f"{origin} → {destination}　{day.isoformat()} 出發",
-        "、".join(_LABELS[r] for r in reasons),
-        f"{payload['source']} {mode}　{_money(amount)}",
-    ]
+    route_date = f"{origin} → {destination}　{day.isoformat()} 出發"
+    source_mode = f"{payload['source']} {mode}"
+    lines = ["、".join(_LABELS[r] for r in reasons)]
     if payload.get("summary_count"):
         lines.append(
             f"{payload['summary_date']} 本輪有價 {payload['summary_count']} 日中最低"
@@ -459,18 +475,22 @@ def format_alert(payload, *, direct_only=False):
         lines.append(
             f"{label} {_money(baseline)}，{direction} {_money(delta)}（{Decimal(delta * 100) / baseline:.2f}%）"
         )
-    lines.extend(
-        (
-            f"觀測時間 {payload['observed_at']}",
-            "票價未保證可下單，請以訂購頁為準。"
-            if payload["verified"]
-            else "尚未驗證，票價未保證可下單，請以訂購頁為準。",
-            f"https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/"
-            f"?outbounddate={day.strftime('%d%%2F%m%%2F%Y')}"
-            + f"&direct={str(direct_only).lower()}&adults=1&cabintype=any",
-        )
+    lines.append(f"觀測時間 {payload['observed_at']}")
+    disclaimer = (
+        "票價未保證可下單，請以訂購頁為準。"
+        if payload["verified"]
+        else "尚未驗證，票價未保證可下單，請以訂購頁為準。"
     )
-    return "\n".join(lines)
+    url = (
+        f"https://flight.eztravel.com.tw/tickets-oneway-{origin.lower()}-{destination.lower()}/"
+        f"?outbounddate={day.strftime('%d%%2F%m%%2F%Y')}"
+        + f"&direct={str(direct_only).lower()}&adults=1&cabintype=any"
+    )
+    return FareView(route_date, source_mode, _money(amount), tuple(lines), disclaimer, url)
+
+
+def format_alert(payload, *, direct_only=False):
+    return fare_view(payload, direct_only=direct_only).plain_text()
 
 
 def _condition_lines(item):
@@ -554,12 +574,7 @@ def _offer_line(rank, item):
     )
 
 
-def _fits_telegram(text):
-    # notification_util truncates at 4000 characters, before Telegram's own limit.
-    return len(text) <= 4000 and len(text.encode("utf-16-le")) <= 4096 * 2
-
-
-def _telegram_comparison(store, event, current, text):
+def _telegram_variants(store, event, current, text):
     """Only enrich the existing delivery. Do not refresh or enqueue fares."""
     payload = event["payload"]
     day = payload["departure_date"]
@@ -568,10 +583,10 @@ def _telegram_comparison(store, event, current, text):
     except (NotFound, ValueError, TypeError, OverflowError, RecursionError):
         # Historical observations may have been pruned. The original alert
         # still carries its own validated payload and expiry.
-        return text, []
+        return (), []
     rows = group["offers"]
     if not rows:
-        return text, []
+        return (), []
     title = "同輪最低方案" if group["complete"] else "同輪方案（資料不完整）"
     lines = [_offer_line(i, item) for i, item in enumerate(rows, 1)]
     body, link = text.rsplit("\n", 1)
@@ -579,13 +594,27 @@ def _telegram_comparison(store, event, current, text):
         "\n".join([summary, *_condition_lines(item)])
         for summary, item in zip(lines, rows)
     ]
-    enriched = "\n".join([body, title, *detailed, link])
-    if not _fits_telegram(enriched):
-        notice = "行李與退改明細過長，請至 WebUI 查看。"
-        enriched = "\n".join([body, title, *lines, notice, link])
-    if not _fits_telegram(enriched):
-        return text, []
-    return enriched, group["coverage"]
+    notice = "行李與退改明細過長，請至 WebUI 查看。"
+    full = "\n".join([body, "", title, "\n\n".join(detailed), "", link])
+    compact = "\n".join([body, "", title, "\n\n".join(lines), notice, "", link])
+    return (full, compact), group["coverage"]
+
+
+def _prepare_alert(channel, view, text, variants=(), coverage=()):
+    """Keep the full URL in the plain fallback, even when only the link label fits."""
+    plain = next((body for body in variants if fits_telegram(body)), text)
+    if view is not None:
+        for body in (*variants, text):
+            try:
+                rich = render_alert(channel, view, body)
+            except (ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError):
+                # Only optional formatting can fall back. Never retry provider I/O here.
+                break
+            if rich is not None:
+                return plain, rich, coverage if body != text else ()
+            if body == plain:
+                break
+    return plain, None, coverage if plain != text else ()
 
 
 class ComparisonExpired(ConfigUnavailable):
@@ -644,7 +673,8 @@ def deliver_due(
             if spec is None or created_at is None:
                 raise ValueError("invalid stored event")
             payload = event["payload"]
-            text = format_alert(payload, direct_only=spec.direct_only)
+            view = fare_view(payload, direct_only=spec.direct_only)
+            text = view.plain_text()
         except (
             ValueError,
             TypeError,
@@ -700,23 +730,30 @@ def deliver_due(
         try:
             if not fresh():
                 raise AlertExpired
-            original_text = text
-            if row["channel"] == "telegram" and spec.mode == "detail":
+            channel = row["channel"]
+            variants, coverage = (), ()
+            if channel == "telegram" and spec.mode == "detail":
                 try:
-                    text, companions = _telegram_comparison(store, event, current, text)
+                    variants, coverage = _telegram_variants(store, event, current, text)
                 except (OSError, sqlite3.OperationalError, OperationalError):
-                    text, companions = original_text, []
-            args = (row["channel"], text)
-            if isinstance(sender, Channels):
-                try:
-                    sent = sender.send_bound(*args, revision=row["channel_revision"], fresh=fresh) is True
-                except ComparisonExpired:
-                    companions = []
-                    sent = sender.send_bound(
-                        row["channel"], original_text, revision=row["channel_revision"], fresh=fresh
+                    pass
+            bound = isinstance(sender, Channels)
+            body, rich, companions = _prepare_alert(
+                channel, view if bound else None, text, variants, coverage
+            )
+            if bound:
+                def dispatch(body, rich):
+                    return sender.send_bound(
+                        channel, body, revision=row["channel_revision"], fresh=fresh, rich=rich
                     ) is True
+
+                try:
+                    sent = dispatch(body, rich)
+                except ComparisonExpired:
+                    body, rich, companions = _prepare_alert(channel, view, text)
+                    sent = dispatch(body, rich)
             else:
-                sent = sender(*args) is True
+                sent = sender(channel, body) is True
         except ConfigUnavailable:
             current = now
             if clock:

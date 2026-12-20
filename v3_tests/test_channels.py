@@ -23,7 +23,7 @@ def test_mask_and_queue_worker_only(tmp_path, monkeypatch):
     settings = Channels(tmp_path)
     sent = []
 
-    def deliver(provider, text, *, subject, send_gate):
+    def deliver(provider, text, *, subject, send_gate, rich=None):
         assert vars(provider()) == LINE and send_gate()
         sent.append(text)
         return SimpleNamespace(line="sent")
@@ -52,7 +52,7 @@ def test_bad_permissions_or_changed_settings_block_delivery(tmp_path, monkeypatc
         settings.update("email", True, LINE)
     settings.update("line", True, LINE)
 
-    def change(provider, text, *, subject, send_gate):
+    def change(provider, text, *, subject, send_gate, rich=None):
         settings.update("line", False)
         assert not send_gate()
         return SimpleNamespace(line="disabled")
@@ -290,7 +290,7 @@ def test_manual_change_blocks_test_and_warning_until_replaced(
     settings.path.write_text(json.dumps(rows))
     sent = []
 
-    def capture(provider, text, *, subject, send_gate):
+    def capture(provider, text, *, subject, send_gate, rich=None):
         assert send_gate()
         sent.append(vars(provider()))
         return SimpleNamespace(line="sent")
@@ -317,7 +317,7 @@ def test_manual_change_at_send_gate_blocks_delivery(tmp_path, monkeypatch):
     settings = Channels(tmp_path)
     settings.update("line", True, LINE)
 
-    def change(provider, text, *, subject, send_gate):
+    def change(provider, text, *, subject, send_gate, rich=None):
         rows = settings._read()
         rows["line"]["values"]["LINE_USER_ID"] = "replacement"
         settings._write(rows)
