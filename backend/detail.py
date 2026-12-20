@@ -27,8 +27,8 @@ MAX_CONDITION_BYTES = 2_000_000
 _IN_FLIGHT = "detail_in_flight"
 
 
-class _SkipRetry(Exception):
-    """A retry no longer fits, but the remaining original requests may proceed."""
+class _SkipOptionalRequest(Exception):
+    """Leave capacity for the remaining list requests."""
 
 
 class StopQuery(Exception):
@@ -303,7 +303,7 @@ class DetailProvider:
         if not remaining:
             raise StopQuery("timeout", self._attempted)
         if retry and remaining <= self._retry_seconds():
-            raise _SkipRetry()
+            raise _SkipOptionalRequest()
         # Count attempts only at the POST boundary, independently of the ledger.
         self._attempted = 1
         return min(scraper.API_TIMEOUT, remaining / 2)
@@ -320,11 +320,13 @@ class DetailProvider:
         try:
             _check_cooldown(_read(self._state))
             cache = _read(self._cache)
-            with self._request(cache):
+            with self._request(cache, supplement=True):
                 result = self._post_conditions(endpoint, data)
             if not self._remaining():
                 raise StopQuery("timeout", self._attempted)
             return result
+        except _SkipOptionalRequest:
+            return None
         except StopQuery as exc:
             self._stop = exc.reason
             raise
@@ -388,8 +390,8 @@ class DetailProvider:
         return None
 
     @contextmanager
-    def _request(self, cache, *, retry=False):
-        self._begin_request(cache, retry=retry)
+    def _request(self, cache, *, retry=False, supplement=False):
+        self._begin_request(cache, retry=retry, supplement=supplement)
         try:
             yield
         except scraper._RateLimitedError as exc:
@@ -410,7 +412,7 @@ class DetailProvider:
             state_util.atomic_write_json(self._cache, cache, require_dir_sync=True)
         _finish_request(self._state)
 
-    def _begin_request(self, cache, *, retry=False):
+    def _begin_request(self, cache, *, retry=False, supplement=False):
         last_response = cache.get("last_response_at", 0)
         if type(last_response) not in (int, float) or not math.isfinite(last_response):
             raise StopQuery("rate_limited")
@@ -430,18 +432,20 @@ class DetailProvider:
             self._check_cancelled()
             if not self._remaining():
                 raise StopQuery("timeout")
+            # The worker sets remaining_pairs only for retry-enabled tasks.
+            # Enforce the reduced cap under the ledger lock for every optional
+            # request, including prices and penalties after a successful retry.
+            optional = retry or (supplement and self.remaining_pairs > 0)
             budget = request_ledger.DAILY_REQUEST_BUDGET
-            if retry:
-                # Enforce the headroom inside the ledger lock as well. Another
-                # writer or a change of local day can invalidate the preflight.
-                budget -= self.remaining_pairs
-                if budget <= 0 or self._remaining() <= self._retry_seconds():
-                    raise _SkipRetry()
+            if optional:
+                budget = max(0, budget - self.remaining_pairs)
+            if retry and self._remaining() <= self._retry_seconds():
+                raise _SkipOptionalRequest()
             request_ledger.record_attempt(self._ledger, budget=budget)
         except request_ledger.BudgetExhausted:
             _finish_request(self._state)
-            if retry:
-                raise _SkipRetry() from None
+            if optional:
+                raise _SkipOptionalRequest() from None
             raise StopQuery("budget") from None
         except Exception:
             _finish_request(self._state)
@@ -540,7 +544,7 @@ class DetailProvider:
                             else now + timedelta(seconds=time.monotonic() - started))
                 try:
                     final, _ = attempt(retry_at, retry=True)
-                except _SkipRetry:
+                except _SkipOptionalRequest:
                     pass
                 else:
                     return dict(final, requests=2)

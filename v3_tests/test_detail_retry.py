@@ -48,10 +48,10 @@ def trial(tmp_path, monkeypatch):
     worker = Worker(tmp_path, now=now, channels=channels)
     store = worker.store
 
-    def setup(*, enabled=True, sources=("Ct",), **kwargs):
+    def setup(*, enabled=True, sources=("Ct",), days=1, **kwargs):
         spec = TaskSpec(
             name="offline", origin="AAA", destination="BBB", sources=sources,
-            start_date=DAY, end_date=DAY, enabled=False,
+            start_date=DAY, end_date=DAY + timedelta(days=days - 1), enabled=False,
             **({"retry_timeouts": True} if enabled else {}), **kwargs,
         )
         key = store.create_task(spec, now())["id"]
@@ -313,3 +313,25 @@ def test_skipped_retry_cache_sync_crosses_deadline(trial, tmp_path, monkeypatch)
     entry, = json.loads(path.read_text())["entries"].values()
     assert entry["diagnostic"]["reason"] == "read_timeout"
     assert not entry["diagnostic"].get("retry_count")
+
+
+@pytest.mark.parametrize("spare", [0, 1])
+def test_enrichment_leaves_budget_for_next_date_after_retry(trial, monkeypatch, spare):
+    worker, http, setup = trial
+    monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", 3 + spare)
+    items = [offer(n) for n in (100, 150, 170, 200)]
+    run = setup(days=2, direct_only=True, enrich_conditions=True)
+    done, _ = run(
+        requests.ReadTimeout(), listings(items)[0],
+        *([prices(items)] if spare else []), response(),
+    )
+    assert [call.args[0].split("/")[-1] for call in http.call_args_list] == (
+        ["list", "list"] + ["prices"] * spare + ["list"]
+    )
+    assert done["status"] == "succeeded" and done["completed"] == done["planned"] == 2
+    assert done["error"] is None and done["requests"] == 3 + spare
+    rows = worker.store.list_prices(done["task_id"], run_id=done["id"])
+    assert {row["status"] for row in rows} == {"price", "sold_out"}
+    first = next(row for row in rows if row["status"] == "price")
+    assert first["diagnostic"]["retry_count"] == 1
+    assert ("refundable" in first["offers"][0]) == bool(spare)
