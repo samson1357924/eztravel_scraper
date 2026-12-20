@@ -13,15 +13,34 @@ import time
 import sys
 
 
-RUNTIME_CHECK = """
+if __package__:
+    from .check_versions import OPENSSL
+else:
+    from check_versions import OPENSSL
+
+
+RUNTIME_CHECK = f"""
+import ctypes.util
 from importlib.util import find_spec
 import os
 from pathlib import Path
 import shutil
 import sqlite3
+import ssl
+import requests
 
 assert os.geteuid() != 0
-for name in ("node", "npm", "npx", "ruff", "pytest"):
+assert ssl.OPENSSL_VERSION.split()[1] == {OPENSSL!r}, ssl.OPENSSL_VERSION
+loaded = ctypes.util.dllist()
+for library in ("libssl.so.3", "libcrypto.so.3"):
+    assert "/opt/openssl/lib/" + library in loaded, library
+with requests.Session() as session:
+    assert session.verify is True
+for bundle in (None, requests.utils.DEFAULT_CA_BUNDLE_PATH):
+    context = ssl.create_default_context(cafile=bundle)
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+    assert context.get_ca_certs()
+for name in ("cc", "gcc", "make", "node", "npm", "npx", "ruff", "pytest"):
     assert not shutil.which(name), name
 for name in ("pytest", "ruff", "httpx2", "pip"):
     assert find_spec(name) is None, name

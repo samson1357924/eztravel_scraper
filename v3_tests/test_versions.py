@@ -1,5 +1,6 @@
 """Offline release checks use only tracked project inputs."""
 
+import re
 from shutil import copyfile
 
 import pytest
@@ -16,6 +17,13 @@ FILES = (
 )
 
 
+def copy_inputs(tmp_path):
+    for name in FILES:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(ROOT / name, path)
+
+
 def test_current_build_contract():
     assert check() == (ROOT / "frontend/.node-version").read_text().strip()
 
@@ -26,6 +34,14 @@ def test_current_build_contract():
         ("Dockerfile", "node:26.", "node:25."),
         ("Dockerfile", "python:3.15", "python:3.12"),
         ("Dockerfile", "@sha256:", "@sha256:f"),
+        ("Dockerfile", "slim-trixie", "slim-bookworm"),
+        ("Dockerfile", "AS openssl", "AS other"),
+        ("Dockerfile", "COPY --from=openssl", "COPY --from=ui"),
+        ("Dockerfile", "github.com/openssl", "example.org/openssl"),
+        ("Dockerfile", "--checksum=sha256:a", "--checksum=sha256:b"),
+        ("Dockerfile", "openssl-3.6.5.tar.gz", "openssl-3.6.6.tar.gz"),
+        ("Dockerfile", "!= '3.6.5'", "!= '3.6.6'"),
+        ("Dockerfile", "USER 10001:10001", "USER root"),
         ("Dockerfile", "(3, 15)", "(3, 12)"),
         ("Dockerfile", "node -p", "node -v"),
         (".dockerignore", "!frontend/.node-version", ""),
@@ -149,15 +165,22 @@ def test_current_build_contract():
     ],
 )
 def test_uncoordinated_updates_fail(tmp_path, filename, before, after):
-    for name in FILES:
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        copyfile(ROOT / name, path)
+    copy_inputs(tmp_path)
     path = tmp_path / filename
     text = path.read_text()
     assert before in text
     path.write_text(text.replace(before, after, 1))
     with pytest.raises(ValueError):
+        check(tmp_path)
+
+
+def test_openssl_builder_must_use_same_python_digest(tmp_path):
+    copy_inputs(tmp_path)
+    docker = tmp_path / "Dockerfile"
+    docker.write_text(re.sub(
+        r"[a-f0-9]{64} AS openssl", "0" * 64 + " AS openssl", docker.read_text()
+    ))
+    with pytest.raises(ValueError, match="tag and digest"):
         check(tmp_path)
 
 
@@ -180,10 +203,7 @@ def test_locked_versions_follow_declared_range():
 def test_incompatible_locked_version_fails_check(tmp_path):
     import json
 
-    for name in FILES:
-        path = tmp_path / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        copyfile(ROOT / name, path)
+    copy_inputs(tmp_path)
     path = tmp_path / "frontend/package-lock.json"
     lock = json.loads(path.read_text())
     lock["packages"]["node_modules/typescript-compiler"]["version"] = "7.0.0"

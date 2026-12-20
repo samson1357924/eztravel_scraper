@@ -25,6 +25,12 @@
 3. Python 依賴變更時依各 lock 檔頭指令重產。依 CI 分別執行 `scripts/check_lock.py` 的安裝前靜態檢查、`pip install --require-hashes`、安裝後完整檢查與 `pip check`。稽核工具另用隔離環境。更新支援版本時一併調整 `scripts/check_versions.py`、必要工作清單、測試與文件。
 4. 依[合併前檢查](architecture.md)確認 PR 的 head 與 base。合併後另外驗證 main 上的實際提交。
 
+### 維護映像內的 OpenSSL
+
+Python 建置與執行階段使用相同的 Trixie 多架構 digest。編譯階段另從 Debian 取得工具鏈，從 OpenSSL 官方發行頁下載原始碼並核對 SHA256。更新 Debian 基底不會同步更新 `/opt/openssl`。
+
+發行維護者須追蹤 OpenSSL 安全公告與版本支援期限。升級時同步更新 Dockerfile、[版本檢查](../scripts/check_versions.py)與測試中的版本及校驗值，並更新[離線核對說明](deploy.md#離線核對容器的-openssl)。在兩種原生架構重建並核對實際載入路徑、憑證驗證與信任根，再執行 Compose smoke 和掃描。自動更新驗證由 [#78](https://github.com/samson1357924/eztravel_scraper/issues/78) 追蹤。
+
 ## 核對 main 與標籤
 
 在專案根目錄設定 `sha` 為預定發行的 40 位小寫提交 SHA。須安裝已登入且有 Actions 讀取權限的 gh。尚未建立標籤時可單獨執行第一行。取得本機標籤後，設定 `tag` 為實際名稱（例如 `v3.0.0`），再執行第二行。

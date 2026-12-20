@@ -17,6 +17,8 @@ else:  # CI runs python scripts/check_versions.py before installing dependencies
 ROOT = Path(__file__).resolve().parents[1]
 CLI = [f"3.{minor}" for minor in range(10, 16)]
 MONITOR = ["3.12", "3.15"]
+OPENSSL = "3.6.5"
+OPENSSL_SHA256 = "a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98"
 
 
 def require(condition, message):
@@ -190,25 +192,36 @@ def check(root=ROOT):
     digest = r"@sha256:[0-9a-f]{64}"
     python = MONITOR[-1]
     require(
-        len(stages) == 2
+        len(stages) == 3
         and re.fullmatch(
             re.escape(f"node:{node}-bookworm-slim") + digest + " AS ui", stages[0]
         )
         and re.fullmatch(
-            re.escape(f"python:{python}-slim-bookworm") + digest, stages[1]
-        ),
+            re.escape(f"python:{python}-slim-trixie") + digest, stages[2]
+        )
+        and stages[1] == stages[2] + " AS openssl",
         "Dockerfile must pin the selected Node and Python images by tag and digest",
     )
-    instructions = re.sub(r"\\\n\s*", " ", docker)
+    instructions = re.sub(r"[ \t]*\\\n\s*", " ", docker)
     copies = re.findall(r"^\s*COPY\b([^\n]*)", instructions, re.I | re.M)
-    sources = [
-        source
-        for copy in copies
-        for source in re.findall(r"--from(?:=|\s+)(\S+)", copy, re.I)
-    ]
     require(
-        all(stage == "ui" for stage in sources),
-        "COPY --from must reference a declared stage",
+        [copy.strip() for copy in copies if re.search(r"--from\b", copy, re.I)] == [
+            "--from=openssl /build/libssl.so.3 /build/libcrypto.so.3 /opt/openssl/lib/",
+            "--from=openssl /build/LICENSE.txt /opt/openssl/",
+            "--from=ui /frontend/dist/ frontend/dist/",
+        ],
+        "COPY --from must use the declared OpenSSL and UI artifacts",
+    )
+    archive = f"https://github.com/openssl/openssl/releases/download/openssl-{OPENSSL}/openssl-{OPENSSL}.tar.gz"
+    require(
+        re.findall(r"^\s*ADD\s+(.+)$", instructions, re.I | re.M)
+        == [f"--checksum=sha256:{OPENSSL_SHA256} {archive} openssl.tar.gz"],
+        "OpenSSL source must match the pinned upstream release and checksum",
+    )
+    runtime = docker.partition("USER 10001:10001\nRUN python - <<'PY'\n")[2].partition("\nPY\n")[0]
+    require(
+        f"if ssl.OPENSSL_VERSION.split()[1] != '{OPENSSL}':" in runtime.splitlines(),
+        "Docker build must verify the pinned OpenSSL version as the runtime user",
     )
     check_context((root / ".dockerignore").read_text())
     require(
