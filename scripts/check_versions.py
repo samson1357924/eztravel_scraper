@@ -189,8 +189,17 @@ def check(root=ROOT):
         "use TypeScript 7 to check the build and keep TypeScript 5 for tooling",
     )
 
-    docker = (root / "Dockerfile").read_text()
-    stages = re.findall(r"^\s*from\s+(.+)$", docker, re.I | re.M)
+    check_docker((root / "Dockerfile").read_text(), node)
+    check_smoke((root / "scripts/smoke_compose.py").read_text())
+    check_context((root / ".dockerignore").read_text())
+    check_workflow((root / ".github/workflows/ci.yml").read_text())
+    return node
+
+
+def check_docker(docker, node):
+    instructions = re.sub(r"[ \t]*\\\n\s*", " ", docker)
+    parts = re.split(r"^\s*from\s+(.+)$", instructions, flags=re.I | re.M)
+    stages = parts[1::2]
     digest = r"@sha256:[0-9a-f]{64}"
     python = MONITOR[-1]
     require(
@@ -204,7 +213,13 @@ def check(root=ROOT):
         and stages[1] == stages[2] + " AS openssl",
         "Dockerfile must pin the selected Node and Python images by tag and digest",
     )
-    instructions = re.sub(r"[ \t]*\\\n\s*", " ", docker)
+    ui, builder, runtime = parts[2::2]
+    check_openssl_builder(builder, python)
+    # The builder accounts for both allowed ADDs. Reject extra ADDs in other stages.
+    require(
+        len(re.findall(r"^\s*ADD\b", instructions, re.I | re.M)) == 2,
+        "Only the pinned OpenSSL and CPython sources may use ADD",
+    )
     copies = re.findall(r"^\s*COPY\b([^\n]*)", instructions, re.I | re.M)
     require(
         [copy.strip() for copy in copies if re.search(r"--from\b", copy, re.I)] == [
@@ -215,50 +230,125 @@ def check(root=ROOT):
         ],
         "COPY --from must use the declared OpenSSL and UI artifacts",
     )
-    openssl = f"https://github.com/openssl/openssl/releases/download/openssl-{OPENSSL}/openssl-{OPENSSL}.tar.gz"
-    cpython = f"https://www.python.org/ftp/python/{CPYTHON}/Python-{CPYTHON}.tar.xz"
     require(
-        re.findall(r"^\s*ADD\s+(.+)$", instructions, re.I | re.M)
-        == [
-            f"--checksum=sha256:{OPENSSL_SHA256} {openssl} openssl.tar.gz",
-            f"--checksum=sha256:{CPYTHON_SHA256} {cpython} /tmp/python.tar.xz",
-        ],
-        "OpenSSL and CPython sources must match pinned upstream releases and checksums",
+        re.findall(r"^\s*((?:ENV|USER)\s+.+)$", runtime, re.I | re.M)
+        == ["ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1", "USER 10001:10001"]
+        and not re.search(r"^\s*RUN\s+.*lib(?:ssl|crypto)\.so\.3\b", instructions, re.I | re.M),
+        "Keep the non-root runtime environment and OpenSSL 4 ABI",
     )
-    # A major ABI change requires rebuilding both extensions against the new libraries.
-    runs = re.findall(r"^\s*RUN\s+(.+)$", instructions, re.I | re.M)
-    require(
-        CPYTHON.startswith(python + ".")
-        and any(
-            run.startswith(f'set -eu; test "$PYTHON_VERSION" = {CPYTHON}; ')
-            and 'suffix="$(python3-config --extension-suffix)";' in run
-            and "for pair in _ssl:_ssl _hashlib:_hashopenssl; do gcc -shared" in run
-            and "-I/build/include" in run
-            and '"/tmp/Python-$PYTHON_VERSION/Modules/${pair#*:}.c"' in run
-            and "-L/build -Wl,-rpath,/opt/openssl/lib -lssl -lcrypto" in run
-            for run in runs
-        )
-        and not any(re.search(r"lib(?:ssl|crypto)\.so\.3\b", run) for run in runs),
-        "Rebuild _ssl and _hashlib for the pinned CPython and OpenSSL ABI",
-    )
-    runtime = docker.partition("USER 10001:10001\nRUN python - <<'PY'\n")[2].partition("\nPY\n")[0]
-    require(
-        f"if ssl.OPENSSL_VERSION.split()[1] != '{OPENSSL}':" in runtime.splitlines()
-        and "if _ssl._OPENSSL_API_VERSION != ssl.OPENSSL_VERSION_INFO:" in runtime.splitlines()
-        and 'if loaded != {"/opt/openssl/lib/libssl.so.4", "/opt/openssl/lib/libcrypto.so.4"}:'
-        in runtime.splitlines(),
-        "Docker build must verify the pinned OpenSSL ABI and paths as the runtime user",
-    )
-    check_context((root / ".dockerignore").read_text())
+    check_openssl_probe(runtime)
     require(
         'RUN test "$(node -p process.versions.node)" = "$(cat .node-version)"'
-        in docker.splitlines()
+        in ui.splitlines()
         and f'RUN python -c "import sys; sys.exit(sys.version_info[:2] != ({python.replace(".", ", ")}))"'
-        in docker.splitlines(),
+        in runtime.splitlines(),
         "Docker build must verify both actual interpreters",
     )
-    check_workflow((root / ".github/workflows/ci.yml").read_text())
-    return node
+
+
+def check_openssl_builder(builder, python):
+    # Pin complete shell commands so added flags, overrides and skipped steps fail.
+    commands = [
+        line.strip()
+        for line in builder.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    openssl = f"https://github.com/openssl/openssl/releases/download/openssl-{OPENSSL}/openssl-{OPENSSL}.tar.gz"
+    cpython = f"https://www.python.org/ftp/python/{CPYTHON}/Python-{CPYTHON}.tar.xz"
+    install = "RUN apt-get update && apt-get install -y --no-install-recommends"
+    cleanup = "&& rm -rf /var/lib/apt/lists/*"
+    hardening = "-fstack-protector-strong -Wl,-z,relro,-z,now"
+    require(
+        CPYTHON.startswith(python + ".")
+        and commands == [
+            f"{install} gcc libc6-dev make perl {cleanup}",
+            "WORKDIR /build",
+            f"ADD --checksum=sha256:{OPENSSL_SHA256} {openssl} openssl.tar.gz",
+            "RUN tar -xzf openssl.tar.gz --strip-components=1 "
+            f"&& ./Configure shared no-tests {hardening} "
+            "--prefix=/opt/openssl --openssldir=/usr/lib/ssl "
+            "--libdir=lib && make -j2 build_libs",
+            f"{install} libbluetooth-dev {cleanup}",
+            f"ADD --checksum=sha256:{CPYTHON_SHA256} {cpython} /tmp/python.tar.xz",
+            f'RUN set -eu; test "$PYTHON_VERSION" = {CPYTHON}; '
+            "python -m tarfile -e /tmp/python.tar.xz /tmp; mkdir /extensions; "
+            'suffix="$(python3-config --extension-suffix)"; '
+            "for pair in _ssl:_ssl _hashlib:_hashopenssl; do "
+            "gcc -shared -fPIC -DPy_BUILD_CORE_MODULE $(python3-config --cflags) "
+            f"{hardening} -I/usr/local/include/python{python}/internal -I/build/include "
+            '"/tmp/Python-$PYTHON_VERSION/Modules/${pair#*:}.c" '
+            "-L/build -Wl,-rpath,/opt/openssl/lib -lssl -lcrypto "
+            '-o "/extensions/${pair%:*}$suffix"; done',
+        ],
+        "Check OpenSSL builder packages, source pins, Configure and CPython extension build",
+    )
+
+
+def check_openssl_probe(runtime):
+    # Check the complete heredoc, including control flow and failures.
+    expected = """
+USER 10001:10001
+RUN python - <<'PY'
+import _hashlib
+import _ssl
+import ctypes.util
+import os
+import ssl
+
+if ssl.OPENSSL_VERSION.split()[1] != '@OPENSSL@':
+    raise SystemExit(f"Unexpected runtime: {ssl.OPENSSL_VERSION}")
+if _ssl._OPENSSL_API_VERSION != ssl.OPENSSL_VERSION_INFO:
+    raise SystemExit("OpenSSL headers and runtime differ")
+if _hashlib.openssl_sha256(b"abc").hexdigest() != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad":
+    raise SystemExit("Unexpected _hashlib SHA-256 result")
+loaded = {
+    path for path in ctypes.util.dllist()
+    if os.path.basename(path).startswith(("libssl.so", "libcrypto.so"))
+}
+if loaded != {"/opt/openssl/lib/libssl.so.4", "/opt/openssl/lib/libcrypto.so.4"}:
+    raise SystemExit(f"Unexpected OpenSSL libraries: {loaded}")
+context = ssl.create_default_context()
+if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname or not context.get_ca_certs():
+    raise SystemExit("TLS verification or trusted roots unavailable")
+PY
+""".replace("@OPENSSL@", OPENSSL)
+    require(
+        expected in runtime,
+        "Docker build must verify the pinned OpenSSL ABI and paths as the runtime user",
+    )
+
+
+def check_smoke(smoke):
+    # Inspect the source without importing or executing repository probes in CI.
+    # Pin the TLS outcomes, load order and calls in start().
+    required = (
+        'RUNTIME_CHECK = f"""\nimport _hashlib',
+        'assert loaded_tls() == ["/opt/openssl/lib/libcrypto.so.4"], loaded_tls()\n'
+        'import _ssl\nimport ssl',
+        "assert ssl.OPENSSL_VERSION.split()[1] == {OPENSSL!r}, ssl.OPENSSL_VERSION",
+        "assert _ssl._OPENSSL_API_VERSION == ssl.OPENSSL_VERSION_INFO",
+        'assert loaded_tls() == ["/opt/openssl/lib/libcrypto.so.4", "/opt/openssl/lib/libssl.so.4"], loaded_tls()',
+        'TLS_CHECK = """\nfrom http.server import BaseHTTPRequestHandler, HTTPServer',
+        "            session.trust_env = False\n"
+        "            assert session.verify is True\n"
+        '            for host, trust in (("localhost", True), ("127.0.0.1", cert), ("localhost", cert)):\n'
+        '                valid = host == "localhost" and trust == cert\n'
+        '                url = f"https://{host}:{server.server_port}/"\n'
+        "                try:\n"
+        "                    response = session.get(url, verify=trust, timeout=5, allow_redirects=False)\n"
+        "                except requests.exceptions.SSLError as exc:\n"
+        '                    if valid or "CERTIFICATE_VERIFY_FAILED" not in str(exc):\n'
+        "                        raise\n"
+        "                else:\n"
+        "                    assert valid and response.status_code == 204, host",
+        '    for service in ("web", "worker"):\n'
+        '        compose("exec", "-T", service, "python", "-c", RUNTIME_CHECK)\n'
+        '    compose("exec", "-T", "worker", "python", "-c", TLS_CHECK, timeout=45)',
+    )
+    require(
+        all(f"\n{block}\n" in smoke for block in required),
+        "Compose smoke must check the runtime and all three offline TLS cases",
+    )
 
 
 if __name__ == "__main__":
