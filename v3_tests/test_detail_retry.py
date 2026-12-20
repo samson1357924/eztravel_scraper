@@ -154,12 +154,16 @@ def test_supplementary_timeouts_do_not_retry(trial, endpoint):
     )
 
 
-def test_retry_rate_limit_preserves_previous_source_and_stops(trial, tmp_path):
+def test_retry_rate_limit_preserves_previous_source_and_stops(trial, tmp_path, capsys):
     worker, _, setup = trial
     done, rows = setup(sources=("Ct", "EzTravel"))(
         fare(), requests.ReadTimeout(), response(status=429)
     )
     assert done["error"] == "rate_limited" and done["requests"] == 3
+    records = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    stopped, = [r for r in records if r["event"] == "detail_retry_stopped"]
+    assert stopped["run_id"] == done["id"] and stopped["retry_count"] == 1
+    assert stopped["error"] == "rate_limited"
     assert done["status"] == "partial" and rows["Ct"]["price_minor"] == 12300
     with DetailProvider(tmp_path, allow_live=True) as provider, pytest.raises(StopQuery, match="rate_limited"):
         provider.fetch(TaskSpec.model_validate(done["snapshot"]), DAY, "Ct", worker.now())
