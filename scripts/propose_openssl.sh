@@ -64,5 +64,12 @@ else
     # Empty expected value means create only, even if another writer races us.
     remote_git push --force-with-lease="$ref:" origin "HEAD:$ref"
 fi
-gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$branch" --title "$title" \
-    --body "Verified upstream signature, release version and SHA256. Review the patch and check both native images before merging. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+expected=${existing:-$(git rev-parse HEAD)}
+draft=$(gh pr create --repo "$GITHUB_REPOSITORY" --draft --base main --head "$branch" --title "$title" \
+    --body "The verified update targets commit $expected. If the head differs, review it manually. Check both native images before merging. $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+actual=$(gh pr view "$draft" --repo "$GITHUB_REPOSITORY" --json headRefOid --jq .headRefOid)
+echo "Draft $draft: expected $expected, observed $actual"
+if [[ "$actual" != "$expected" ]]; then
+    echo "Draft head changed. Inspect the PR manually." >&2
+    exit 1
+fi

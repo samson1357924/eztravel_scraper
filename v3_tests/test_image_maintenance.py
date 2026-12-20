@@ -99,19 +99,32 @@ fi
     issues[0]["body"] = "Legacy issue"
     assert comment in run(9, patch="failure")
     assert "Legacy issue" in issues[0]["body"]
+    for state in ("123", "[{}]", "not JSON"):
+        issues[0]["body"] = f"<!-- image-maintenance {state} -->\nOperator notes"
+        assert comment in run(10, patch="failure")
+        assert "Operator notes" in issues[0]["body"]
+        assert comment not in run(11, patch="failure")
 
 
 @pytest.mark.parametrize("existing", [
     "absent", "identical", "main-advanced", "diverged", "open", "withdrawn", "wrong-digest",
-    "missing-doc", "foreign", "stale-head", "stale-main", "race", "error",
+    "missing-doc", "foreign", "stale-head", "stale-main", "race", "moved-draft", "error",
 ])
 def test_proposal(tmp_path, env, existing):
     gh = tmp_path / "gh"
     gh.write_text("""#!/bin/bash
 if [[ "$1" == api ]]; then
     cat pulls.json
+elif [[ "$2" == view ]]; then
+    [[ "$3" == https://example.invalid/pull/1 ]] || exit 2
+    if [[ "$SCENARIO" == moved-draft ]]; then
+        echo "$BASE"
+    else
+        git ls-remote origin "refs/heads/codex/openssl-$VERSION" | cut -f1
+    fi
 else
     echo "$@" >> proposals
+    echo https://example.invalid/pull/1
 fi
 """)
     gh.chmod(0o755)
@@ -138,6 +151,7 @@ fi
         for path, text in update.prepare(tmp_path, NEW, "a" * 64).items():
             path.write_text(text)
 
+    env.update(SCENARIO=existing, BASE=base)
     pulls = []
     if existing not in ("absent", "race", "error"):
         git("checkout", "-b", "candidate")
@@ -191,7 +205,8 @@ exec "{real_git}" "$@"
     else:
         assert (previous != after) == (existing == "absent")
     proposals = tmp_path / "proposals"
-    if create:
+    if create or existing == "moved-draft":
+        assert after.split()[0] in proposals.read_text()
         assert f"--draft --base main --head {BRANCH}" in proposals.read_text()
     else:
         assert not proposals.exists()
