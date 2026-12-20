@@ -75,8 +75,13 @@ def _rebuild(scoped):
         columns += ", scope"
         # Older snapshots predate direct_only. Never infer from today's task.
         values += """, CASE
-            WHEN NOT json_valid(r.snapshot) OR r.snapshot IS NULL THEN 'unknown'
+            WHEN typeof(r.snapshot) != 'text' OR NOT json_valid(r.snapshot) THEN 'unknown'
             WHEN json_type(r.snapshot) != 'object' OR json_extract(r.snapshot,'$.mode') IS NOT p.mode THEN 'unknown'
+            -- Python and SQLite disagree on which duplicate key wins.
+            WHEN EXISTS (
+                SELECT 1 FROM json_each(r.snapshot)
+                WHERE key IN ('mode','direct_only') GROUP BY key HAVING count(*) > 1
+            ) THEN 'unknown'
             WHEN json_type(r.snapshot,'$.direct_only') = 'true' THEN 'direct'
             WHEN json_type(r.snapshot,'$.direct_only') IS NULL
               OR json_type(r.snapshot,'$.direct_only') = 'false' THEN 'all'

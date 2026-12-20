@@ -51,6 +51,22 @@ def test_migrate_infers_collection_scope_legacy_and_corrupt(tmp_path):
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 
+def test_migration_quarantines_ambiguous_scope_keys(tmp_path):
+    store, _ = setup_store(tmp_path)
+    downgrade(store)
+    with closing(sqlite3.connect(store.path)) as db, db:
+        # SQLite reads the first occurrence while TaskSpec reads the last.
+        db.executemany("UPDATE runs SET snapshot=? WHERE rowid=?", [
+            ('{"mode":"detail","direct_only":false,"direct_only":true}', 1),
+            ('{"mode":"detail","direct_only":true,"direct_only":false}', 2),
+            ('{"mode":"detail","mode":"calendar"}', 3),
+            (b'{"mode":"detail","direct_only":true}', 4),
+        ])
+    migrate(store.path)
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute("SELECT DISTINCT scope FROM price_observations").fetchall() == [("unknown",)]
+
+
 @pytest.mark.parametrize("ddl", [
     "ALTER TABLE price_observations ADD COLUMN custom TEXT",
     "CREATE INDEX custom ON price_observations(task_id)",
