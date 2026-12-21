@@ -1757,38 +1757,106 @@ def _request_failure(exc):
     return "unknown"
 
 
-def _scope_coverage(data, count):
-    """A known partial result cannot prove any of the minima. Never fetch a second page."""
-    for key, value in data.items():
-        name = key.lower().replace('_', '')
-        if name in {'total', 'totalcount', 'totalrecords', 'routingcount', 'totalroutings', 'totalroutingcount'}:
-            if type(value) is not int or value != count:
-                return False
-        elif name in {
-            'hasmore', 'hasnext', 'hasnextpage', 'hasprevious', 'haspreviouspage', 'hasprev', 'hasprevpage',
-            'more', 'truncated', 'istruncated', 'partial', 'ispartial',
-        }:
-            if value is not False:
-                return False
-        elif name in {'iscomplete', 'complete', 'isfirstpage', 'islastpage'}:
-            if value is not True:
-                return False
-        elif name in {'offset', 'pageoffset'}:
-            if type(value) is not int or value != 0:
-                return False
-        elif name in {'page', 'currentpage', 'pagenum', 'pagenumber', 'pages', 'pagecount', 'totalpages'}:
-            if type(value) is not int or value != 1:
-                return False
-        elif name in {
-            'next', 'nextpage', 'nextpagetoken', 'nexttoken', 'cursor', 'nextcursor',
-            'previous', 'previouspage', 'previouspagetoken', 'previoustoken', 'previouscursor',
-            'prev', 'prevpage', 'prevpagetoken', 'prevtoken', 'prevcursor',
-        }:
-            if value is not None and value != '':
-                return False
-        elif name in {'pagination', 'paging', 'pageinfo', 'pager'}:
-            return False
-    return True
+def _scope_coverage(body, count):
+    """Only consistent evidence of omitted routes qualifies for a short retry."""
+    facts = {}
+    for obj in (body, body['head'], body['data']):
+        for key, value in obj.items():
+            name = key.lower().replace('_', '')
+            if name in {'total', 'totalcount', 'totalrecords', 'routingcount', 'totalroutings', 'totalroutingcount'}:
+                if type(value) is not int or value < count:
+                    return 'invalid'
+                field = 'total'
+            elif name in {'offset', 'pageoffset', 'page', 'currentpage', 'pagenum', 'pagenumber',
+                          'pages', 'pagecount', 'totalpages'}:
+                field = 'offset' if name.endswith('offset') else 'pages' if name in {
+                    'pages', 'pagecount', 'totalpages'} else 'page'
+                if type(value) is not int or value < (0 if field == 'offset' else 1):
+                    return 'invalid'
+            elif name in {'hasmore', 'hasnext', 'hasnextpage', 'more', 'islastpage',
+                          'hasprevious', 'haspreviouspage', 'hasprev', 'hasprevpage', 'isfirstpage',
+                          'truncated', 'istruncated', 'partial', 'ispartial', 'iscomplete', 'complete'}:
+                if type(value) is not bool:
+                    return 'invalid'
+                if name in {'iscomplete', 'complete', 'isfirstpage', 'islastpage'}:
+                    value = not value
+                if name in {'hasmore', 'hasnext', 'hasnextpage', 'more', 'islastpage'}:
+                    field = 'next'
+                elif name.startswith('hasprev') or name == 'isfirstpage':
+                    field = 'previous'
+                else:
+                    field = 'partial'
+            elif name in {
+                'next', 'nextpage', 'nextpagetoken', 'nexttoken', 'cursor', 'nextcursor',
+                'previous', 'previouspage', 'previouspagetoken', 'previoustoken', 'previouscursor',
+                'prev', 'prevpage', 'prevpagetoken', 'prevtoken', 'prevcursor',
+            }:
+                if value is not None and (not isinstance(value, str) or value and not value.strip()):
+                    return 'invalid'
+                field = 'previous' if name.startswith('prev') else 'next'
+                value = bool(value)
+            elif name in {'pagination', 'paging', 'pageinfo', 'pager'}:
+                return 'invalid'
+            else:
+                continue
+            if facts.setdefault(field, value) != value:
+                return 'invalid'
+
+    page, pages = facts.get('page'), facts.get('pages')
+    offset = facts.get('offset')
+    omitted = facts['total'] - count if 'total' in facts else None
+    previous, following = facts.get('previous'), facts.get('next')
+    if offset is not None:
+        if previous is not None and previous != (offset > 0):
+            return 'invalid'
+        previous = offset > 0
+        if omitted is not None:
+            if omitted < offset or (following is not None and following != (omitted > offset)):
+                return 'invalid'
+            following = omitted > offset
+
+    # Bound the possible page number without enumerating untrusted totals.
+    # Each other page needs at least one record. A known offset fixes
+    # the number of records before this page, not the size of every page.
+    lower = 2 if previous else 1
+    upper = 1 if previous is False else math.inf
+    if page:
+        lower, upper = max(lower, page), min(upper, page)
+    if offset is not None:
+        upper = min(upper, offset + 1)
+    if pages:
+        upper = min(upper, pages - int(following is True))
+        if following is False:
+            lower = max(lower, pages)
+    if omitted is not None:
+        upper = min(upper, omitted + 1 - int(following is True))
+        if pages:
+            if omitted < pages - 1:
+                return 'invalid'
+            if offset is not None:
+                lower = max(lower, pages - (omitted - offset))
+    if lower > upper:
+        return 'invalid'
+
+    partial = {facts['partial']} if 'partial' in facts else set()
+    if omitted is not None:
+        partial.add(omitted > 0)
+    if pages:
+        partial.add(pages > 1)
+    if lower > 1 or following:
+        partial.add(True)
+    elif following is False:
+        partial.add(False)
+    if len(partial) > 1:
+        return 'invalid'
+    return 'truncated' if True in partial else 'complete'
+
+
+def _recoverable_missing_price(item):
+    if not isinstance(item, dict):
+        return False
+    value = item.get('price')
+    return value is None or (isinstance(value, str) and not value.strip())
 
 
 def _scoped_projections(body, query, day, selected, to_minor, matching):
@@ -1796,6 +1864,7 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
     data = body['data']
     routes = data['routings']
     source = query['resourceType']
+    malformed_selected = False
     ranked = {'all': [], 'direct': [], 'connecting': []}
     coverage = {
         scope: dict(routes=0, offers=0, affected_routes=0, affected_offers=0, issues={})
@@ -1807,7 +1876,8 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
             counts = coverage[scope]['issues']
             counts[key] = counts.get(key, 0) + 1
 
-    if not all(_scope_coverage(obj, len(routes)) for obj in (body, body['head'], data)):
+    pagination = _scope_coverage(body, len(routes))
+    if pagination != 'complete':
         issue(ranked, 'truncated')
     if not routes:
         issue(ranked, 'empty')
@@ -1822,6 +1892,7 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
         scopes = tuple(ranked) if kind == 'unknown' else ('all', kind) if kind in ranked else ('all',)
         prices = route.get('prices') if isinstance(route, dict) else None
         if not isinstance(prices, list):
+            malformed_selected |= selected in scopes
             prices = []
         for scope in scopes:
             coverage[scope]['routes'] += 1
@@ -1850,6 +1921,8 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
                     except Exception:
                         pass
             if not amount or amount <= 0:
+                if selected in scopes and not _recoverable_missing_price(item):
+                    malformed_selected = True
                 issue(scopes, invalid)
                 damaged += 1
                 continue
@@ -1880,7 +1953,8 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
         return dict(status='price', price_minor=top['price_minor'], complete=complete, offers=offers,
                     **({'flight': top['flight']} if 'flight' in top else {}))
 
-    return {scope: projection(scope, offers) for scope, offers in ranked.items()}, coverage
+    recoverable = not malformed_selected and pagination != 'invalid'
+    return {scope: projection(scope, offers) for scope, offers in ranked.items()}, coverage, recoverable
 
 
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
@@ -2148,7 +2222,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return result(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
 
     if fare_scope is not None:
-        projections, coverage = _scoped_projections(
+        projections, coverage, recoverable = _scoped_projections(
             body, payload['data'], date_obj.isoformat(), fare_scope, to_minor, matching
         )
         diagnostic['coverage'] = coverage
@@ -2158,12 +2232,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             frozenset() if chosen['complete'] or chosen['status'] == 'scope_gap' else {_CAUSE_STRUCT},
             flight=chosen.get('flight'), offers=chosen.get('offers'),
         )
+        outcome.partial_candidates = recoverable
         outcome.other_scopes = projections
         return outcome
 
-    truncated = to_minor is not None and not all(
-        _scope_coverage(obj, len(routings)) for obj in (body, body['head'], data)
-    )
+    pagination = _scope_coverage(body, len(routings)) if to_minor is not None else 'complete'
+    truncated = pagination != 'complete'
     min_price = None
     offers = []
     had_routings = False
@@ -2172,6 +2246,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     currency_excluded = 0
     unknown_currency = 0
     parse_failed = 0
+    malformed_prices = False
     for routing in routings:
         if not isinstance(routing, dict):
             malformed_routings += 1
@@ -2215,6 +2290,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             had_routings = True
         for price_info in price_list:
             if not isinstance(price_info, dict):
+                malformed_prices = True
                 parse_failed += 1
                 continue
             currency_status = _price_entry_currency_status(price_info)
@@ -2227,6 +2303,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 raw_price = price_info.get('price')
                 price = parse_price(raw_price, to_minor=to_minor)
             except Exception:
+                malformed_prices = True
                 parse_failed += 1
                 continue
             if price is not None and price > 0:
@@ -2262,6 +2339,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                         unknown_currency += 1
                     currency_excluded += 1
                     continue
+            if not _recoverable_missing_price(price_info):
+                malformed_prices = True
             parse_failed += 1
 
     if min_price is not None:
@@ -2279,7 +2358,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if parse_failed:
             degraded.add(_CAUSE_PARSE)
         flight = offers[0].get('flight') if offers else None
-        return result(True, min_price, None, degraded, flight=flight, offers=offers or None)
+        outcome = result(True, min_price, None, degraded, flight=flight, offers=offers or None)
+        outcome.partial_candidates = bool(
+            offers and (parse_failed or truncated) and not malformed_routings and not currency_excluded
+            and not malformed_prices and pagination != 'invalid'
+        )
+        return outcome
 
     if truncated:
         return result(False, None, "回應清單不完整", {_CAUSE_STRUCT})
