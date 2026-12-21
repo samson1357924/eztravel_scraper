@@ -53,7 +53,11 @@ YYYY-MM-DD、值為非 bool 且 0..MAX_LEDGER_USED 的 int、≤ 16 筆），不
   不接受 bool。額外欄位忽略，updated_at 僅供參考，不以其值決定用量。
 
 預檢與記帳語意：
-- ``planned_fits_budget(path, planned)``：``effective_used + planned <= 800``
+- 正式查價傳入 budget="general"（總額扣除無條件捨去的保留筆數）或
+  budget="notification"（總額）。兩者在帳本鎖內讀取 .policy.json，
+  再扣除 holdback，最低為零。首次設定後帳本記錄 policy_required=true，
+  缺少設定即停止查價。數字相容介面直接使用指定上限，不套用保留比例。
+- ``planned_fits_budget(path, planned)``：``effective_used + planned <= 上限（數字預設 800）``
   才回 True；``planned`` 必須為非 bool 的非負 int，否則 ``ValueError``。
   以數字指定預算的相容介面預檢不持鎖（原子 replace 保證讀者只見完整新舊檔），兩行程可能同時
   通過預檢，屬刻意取捨（見下）。TOCTOU 量化與平台鎖前提：跨行程序列化
@@ -109,6 +113,8 @@ __all__ = [
     'BudgetExhausted',
     'PolicyConflict',
     'read_policy',
+    'read_budget_snapshot',
+    'repair_first_policy_offline',
     'update_policy',
     'general_limit',
     'InvalidLedgerError',
@@ -336,6 +342,42 @@ def _read_policy(path, data):
     return policy
 
 
+def read_budget_snapshot(path):
+    """同一把鎖內取得今日用量及其適用的設定。"""
+    path = _normalize_path(path)
+    if state_util.fcntl is None:
+        raise OSError('無法鎖定帳本以核對用量與設定')
+    with state_util.state_lock(path):
+        data = _read_ledger(path)
+        policy = _read_policy(path, data)
+        return _resolve_ledger_state(data, local_today_str())['used'], policy
+
+
+def repair_first_policy_offline(path, *, daily_limit, warning_percent, reserve_percent,
+                                confirmed_first_write):
+    """僅限停機並確認首次設定中斷後使用。無法自動區分既有設定遺失。"""
+    path = _normalize_path(path)
+    if confirmed_first_write is not True:
+        raise ValueError('須先確認首次設定中斷，詳見 docs/recovery.md')
+    policy = dict(version=1, daily_limit=daily_limit, warning_percent=warning_percent,
+                  reserve_percent=reserve_percent)
+    _validate_policy(policy, persisted=True)
+    if state_util.fcntl is None:
+        raise OSError('缺少檔案鎖，無法修復預算設定')
+    with state_util.state_lock(path):
+        data = _read_ledger(path)
+        if not data or not data.get('policy_required'):
+            raise OSError('缺少已標記的帳本，無法修復預算設定')
+        target = path + '.policy.json'
+        try:
+            os.lstat(target)
+        except FileNotFoundError:
+            state_util.atomic_write_json(target, policy, indent=1, require_dir_sync=True)
+        else:
+            raise FileExistsError('設定檔已存在，請先核對')
+        return _read_policy(path, data)
+
+
 def update_policy(path, *, version, daily_limit, warning_percent, reserve_percent):
     """與記帳共用鎖，版本相符才標記帳本並原子替換設定，保留既有用量。"""
     path = _normalize_path(path)
@@ -351,12 +393,15 @@ def update_policy(path, *, version, daily_limit, warning_percent, reserve_percen
         if version == MAX_POLICY_VERSION:
             raise ValueError('預算設定版本已達上限')
         # 先標記帳本，避免設定遺失時靜默恢復預設額度。
-        if data is None:
+        if data is None or not data.get('policy_required'):
             now = _validate_now_ts(time.time())
-            data = dict(version=LEDGER_SCHEMA_VERSION, date_local=local_today_str(now),
-                        used=0, updated_at=now)
-        if not data.get('policy_required'):
-            data['policy_required'] = True
+            if data is None:
+                data = dict(date_local=local_today_str(now), used=0)
+            # As in record_attempt, omit ignored fields so adding the marker
+            # cannot push a valid legacy ledger over MAX_LEDGER_BYTES.
+            data = dict(version=LEDGER_SCHEMA_VERSION, date_local=data['date_local'],
+                        used=data['used'], history=data.get('history', {}),
+                        updated_at=now, policy_required=True)
             state_util.atomic_write_json(path, data, indent=1, require_dir_sync=os.name == 'posix')
         policy['version'] += 1
         state_util.atomic_write_json(path + '.policy.json', policy, indent=1,
@@ -431,7 +476,7 @@ def record_attempt(path, *, today=None, now_ts=None, budget=None, holdback=0):
     回撥（``UnverifiableClockRollbackError``）直接上拋且不寫入；可驗證回撥
     維持單調最大日期 ``date_local`` 不倒退；used 上限鉗制於 MAX_LEDGER_USED。
 
-    ``budget`` 為 0..MAX_LEDGER_USED 之 int 時為閘門：鎖內 effective used + 1
+    ``budget`` 指定 general、notification 或 0..MAX_LEDGER_USED 之 int 時為閘門：鎖內 effective used + 1
     > budget 即拋 ``BudgetExhausted`` 且不寫入；None 則僅記帳。近期各日用量存於
     ``history``（寫入至多保留 7 筆，見模組 docstring），回撥期間僅遞增
     ``history[today]``。

@@ -129,6 +129,10 @@ def enqueue(data_dir, task_id, run_id, day, version, now):
 
 def claim(data_dir, now):
     """Publish the running state and release the file lock before provider I/O."""
+    try:
+        (Path(data_dir) / ".enrichment-jobs.json").lstat()
+    except FileNotFoundError:
+        return None
     with _queue(data_dir, now) as rows:
         if not any(row["status"] == "running" for row in rows.values()):
             for key, row in rows.items():

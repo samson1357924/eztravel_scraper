@@ -1,6 +1,6 @@
 """Offline recipient and freshness guards around optional delivery-time lookups."""
 
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -101,6 +101,8 @@ def test_per_source_notification_conditions_not_taken_from_cheaper_companion(tmp
     ])
     event, = store.list_events(store.list_tasks()[0]["id"])
     event["payload"].update(source="EzTravel", price_minor=51000)
+    stamp = datetime.fromisoformat(event["payload"]["observed_at"])
+    event["payload"]["observed_at"] = stamp.astimezone(timezone(timedelta(hours=8))).isoformat()
     view = fare_view(event["payload"])
     body = _winner_view(store, event, observed, view).plain_text()
     assert label in body and "託運未知" in body and "無免費託運" not in body

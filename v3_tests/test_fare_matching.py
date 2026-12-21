@@ -201,3 +201,18 @@ def test_wrong_source_same_id_and_amount_is_unmatched(monkeypatch):
     match.enrich(rows, post)
     assert post.call_count == 1
     assert rows["Ct"]["offers"][0]["condition_status"] == "unmatched"
+
+
+def test_shared_remark_is_scoped_to_source_after_compaction(monkeypatch):
+    match = FareMatching()
+    item = offer(100)
+    rows = {src: collect(monkeypatch, match, src, route("AB1", item)) for src in ("Ct", "EzTravel")}
+    match.compact(rows)
+    post = Mock(side_effect=[
+        [dict(expanded(item), resourceType="Ct")], {"refundTag": "不可退票"},
+        [dict(expanded(item), resourceType="EzTravel")], {"baggageTag": "無免費託運行李"},
+    ])
+    match.enrich(rows, post)
+    assert post.call_count == 4
+    assert rows["Ct"]["offers"][0]["condition_status"] == "matched"
+    assert rows["EzTravel"]["offers"][0]["condition_status"] == "partial"

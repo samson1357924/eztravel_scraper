@@ -219,7 +219,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 明細任務使用 `enrichment` 選擇[購票條件補查](detail.md#購票條件補查)，可選 `never`、`notify`、`always` 或 `manual`。新建明細任務省略此欄與 `enrich_conditions` 時預設 `notify`。舊快照缺少策略時沿用布林值，true 為每輪，false 或缺欄為不補查。更新請明確指定策略，僅省略欄位不會關閉原設定。舊開關為 true 時不可同時指定非 always 策略。日曆只允許不補查。`planned` 與 `completed` 按日期和來源計算，`requests` 含重試及補查，結算後仍可能增加。
 
-`GET /tasks/{id}/enrichment` 讀取手動工作或回傳 null。`POST` 需登入和 CSRF，限目前版本的手動模式與完整、仍有效的所選範圍。兩者均需查詢參數 `version`、`run_id` 和 `departure_date`。重複提交同輪同日沿用工作。狀態依序為 queued、running，結束時為 complete、partial、unavailable 或 failed。請求數未知時為 null。版本衝突或不具資格回傳 409。佇列已滿回傳 429 和 `enrichment_queue_full`，請稍候再試。佇列無法使用回傳 503。
+`GET /tasks/{id}/enrichment` 讀取手動工作或回傳 null。`POST` 需登入和 CSRF，限目前版本的手動模式與完整、仍有效的所選範圍。兩者均需查詢參數 `version`、`run_id` 和 `departure_date`。重複提交同版本、同輪、同日且仍保留的工作會回傳原工作，即使票價已過期也不重新補查。狀態依序為 queued、running，結束時為 complete、partial、unavailable 或 failed。請求數未知時為 null。版本衝突或不具資格回傳 409。佇列已滿回傳 429 和 `enrichment_queue_full`，請稍候再試。佇列無法使用回傳 503。
 
 `condition_status` 區分已配對、僅部分資料、未提供、略過、無法配對、失敗及衝突。缺值表示未補查或舊資料未知。`baggage_evidence` 標示明細、標籤、衝突或未提供。`penalties_status` 另記退改明細的取得狀況。
 

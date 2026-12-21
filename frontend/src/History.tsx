@@ -166,7 +166,7 @@ function OfferList({offers,candidate=false}: {offers:Offer[],candidate?:boolean}
         {offer.baggage_code != null && <small className="muted">清單代碼 {offer.baggage_code} 不代表重量或權益</small>}
         <p>{refund}{offer.refund_tag && " · 退票費 " + offer.refund_tag}</p>
         <p>{change}</p>
-        {offer.penalties_status && <small className="muted">退改明細 · {penaltySources[offer.penalties_status]}</small>}
+        {offer.penalties_status && <small className="muted">退改條件 · {penaltySources[offer.penalties_status]}</small>}
         <FareConditions offer={offer}/>
         <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
         <small className="muted">查價 <time dateTime={offer.observed_at} title={offer.observed_at}>{stamp(offer.observed_at,true)}</time></small>
@@ -235,7 +235,7 @@ function ManualConditions({task, run, day, processed}: {task:Task, run:string, d
     {job.status === "unavailable" && "。本輪可能已過期、命中快取或無法配對，不會重新查價。"}</p>
   if (processed || lookup.isPending) return null
   return <div className="mb-2">
-    <p className="muted">僅能補查目前版本、同輪仍有效的方案，最多增加 6 筆請求。不會另發通知。</p>
+    <p className="muted">僅能補查目前版本、同輪仍有效的方案，最多增加 6 筆請求。不會另發通知。建議先選最需要的日期，排隊滿 10 分鐘或配對超過 15 分鐘就無法補查。</p>
     <button disabled={request.isPending || lookup.isFetching} onClick={() => request.mutate()}>手動補查前三筆</button>
     {request.error instanceof ApiError && (request.error.status === 409 || request.error.status === 429)
       ? <p role="alert">{request.error.status === 429 ? "補查佇列已滿，請稍候再試。" : "請確認本輪仍有效、任務版本未變且查價時已選手動補查。"}</p>

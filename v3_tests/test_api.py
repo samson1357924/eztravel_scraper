@@ -1012,8 +1012,12 @@ def test_budget_rejects_coercion_and_corrupt_policy(client, data):
     assert path.read_text() == "{"
 
 
-def test_budget_reserve_and_exhaustion(client, monkeypatch):
-    monkeypatch.setattr("request_ledger.read_used", lambda path: 720)
+def test_budget_reserve_and_exhaustion(client, data):
+    import request_ledger
+
+    path = data / request_ledger.LEDGER_FILENAME
+    request_ledger.record_attempt(path)
+    path.write_text(json.dumps({**json.loads(path.read_text()), "used": 720}))
     health = client.get(API + "/health").json()
     assert "general_budget" in health["pause_reasons"]
     assert health["general_remaining"] == 0
@@ -1053,3 +1057,49 @@ def test_detail_interval_api_boundary(client, minutes, status):
     assert response.status_code == status, response.text
     if status == 200:
         assert response.json()["spec"]["interval_minutes"] == minutes
+
+
+def test_interrupted_first_budget_write_needs_offline_repair(client, data, monkeypatch):
+    import subprocess
+    from pathlib import Path
+    import sys
+    import request_ledger as ledger
+    import state_util
+
+    path = data / ledger.LEDGER_FILENAME
+    ledger.record_attempt(path, today="2000-01-01")
+    ledger.record_attempt(path)
+    settings = dict(daily_limit=3, warning_percent=75, reserve_percent=0)
+    write = state_util.atomic_write_json
+
+    def fail_policy(target, *args, **kwargs):
+        if str(target).endswith(".policy.json"):
+            raise OSError("interrupted before first policy publication")
+        write(target, *args, **kwargs)
+
+    url = API + "/budget"
+    with monkeypatch.context() as patch:
+        patch.setattr(state_util, "atomic_write_json", fail_policy)
+        assert client.put(url, json=dict(version=0, **settings)).status_code == 503
+    marked = path.read_bytes()
+    assert json.loads(marked)["policy_required"]
+    assert client.get(url).status_code == 503
+    assert client.put(url, json=dict(version=0, **settings)).status_code == 503
+    with pytest.raises(OSError):
+        ledger.record_attempt(path, budget="general")
+    with pytest.raises(ValueError):
+        ledger.repair_first_policy_offline(path, confirmed_first_write=False, **settings)
+
+    # A fresh interpreter has no in-memory evidence of the failed attempt.
+    subprocess.run([
+        sys.executable, "-c",
+        "import request_ledger as r, sys, json; "
+        "r.repair_first_policy_offline(sys.argv[1], confirmed_first_write=True, **json.loads(sys.argv[2]))",
+        str(path), json.dumps(settings),
+    ], check=True, cwd=Path(ledger.__file__).parent)
+    assert path.read_bytes() == marked
+    assert ledger.read_used(path, today="2000-01-01") == 1
+    assert client.get(url).json() == dict(version=1, **settings)
+    with pytest.raises(FileExistsError):
+        ledger.repair_first_policy_offline(path, confirmed_first_write=True, **settings)
+    assert ledger.record_attempt(path, budget="general") == 2

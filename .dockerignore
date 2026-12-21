@@ -80,6 +80,7 @@
 !frontend/src/ReliabilityPanel.tsx
 !frontend/src/Runs.tsx
 !frontend/src/TaskEditor.tsx
+!frontend/src/DetailEstimate.tsx
 !frontend/src/fare-import.ts
 !frontend/src/main.tsx
 !frontend/src/ui.tsx

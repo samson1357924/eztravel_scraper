@@ -51,16 +51,12 @@ def _same_offer_search(current, original, scope):
 
 def _request_status(data_dir: Path, now: datetime):
     try:
-        used = request_ledger.read_used(data_dir / request_ledger.LEDGER_FILENAME)
-    except (OSError, request_ledger.UnverifiableClockRollbackError):
-        used = None
-    try:
-        policy = request_ledger.read_policy(data_dir / request_ledger.LEDGER_FILENAME)
+        used, policy = request_ledger.read_budget_snapshot(data_dir / request_ledger.LEDGER_FILENAME)
         limit = policy["daily_limit"]
         general_limit = request_ledger.general_limit(policy)
     except (OSError, ValueError, request_ledger.UnverifiableClockRollbackError):
         policy = {}
-        limit = general_limit = None
+        used = limit = general_limit = None
     reasons = []
     if used is None or limit is None:
         reasons.append("ledger")
@@ -401,6 +397,14 @@ class MonitorService(Store):
                 or original.retain_connecting != current.retain_connecting
             ):
                 raise Conflict("manual requests require the current manual task")
+            # Expiry prevents new work, not a retry of an accepted POST.
+            try:
+                existing = enrichment_jobs.lookup(self.path.parent, task_id, run_id, departure_date, now)
+            except ValueError:
+                raise OSError("invalid manual queue") from None
+            if existing and existing["version"] == version:
+                self.get_task(task_id, version=version)
+                return existing
             ranked = comparison(self, task_id, run_id, departure_date, fresh_at=now)
             if not ranked["complete"] or not ranked["offers"]:
                 raise Conflict("no complete fresh comparison")

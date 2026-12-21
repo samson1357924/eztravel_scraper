@@ -75,6 +75,7 @@ export function WorkerReport({data,now}: {data: Health, now: number}) {
     <strong>全站明細查價</strong>
     <p className="row">查價開關<span>{data.live_enabled == null ? "未知" : data.live_enabled ? "已啟用" : "未啟用"}</span></p>
     <p className="row">今日已用 / 上限<span>{data.daily_used ?? "—"} / {data.daily_limit ?? "—"}</span></p>
+    <p className="row">用量警告門檻<span>{data.daily_warning_percent == null ? "未知" : data.daily_warning_percent + "%"}</span></p>
     {data.daily_used != null && data.daily_limit != null && data.daily_warning_percent != null &&
       data.daily_used * 100 >= data.daily_limit * data.daily_warning_percent &&
       <p className="warning">今日用量已達警告門檻 {data.daily_warning_percent}%</p>}
@@ -113,7 +114,9 @@ function BudgetEditor() {
   // Keep the version paired with the original values while polling continues.
   const [revision,setRevision] = useState(0)
   const [draft,setDraft] = useState<typeof query.data>()
-  const mutation = useMutation({mutationFn:api.updateBudget, onSuccess:async value => {
+  const mutation = useMutation({mutationFn:api.updateBudget, onError:error => {
+    if (error instanceof ApiError && error.status === 409) void query.refetch()
+  }, onSuccess:async value => {
     await client.cancelQueries({queryKey:["budget"]})
     client.setQueryData(["budget"], value)
     setDraft(undefined)
