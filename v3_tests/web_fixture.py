@@ -89,7 +89,7 @@ def seed_offers(root):
     return key
 
 
-def seed_scopes(root, *, mixed=False):
+def seed_scopes(root, *, mixed=False, incomplete=False):
     """Include the same connection in two rankings and optionally switch scope."""
     store = Store(root / "monitor.sqlite3")
     now = datetime.now(UTC) - timedelta(minutes=5)
@@ -121,6 +121,23 @@ def seed_scopes(root, *, mixed=False):
 
     def projection(first, *rest):
         return dict(status="price", price_minor=first["price_minor"], complete=True, offers=[first, *rest])
+
+    if incomplete:
+        direct["itinerary"]["legs"][0]["arrival_airport"] = "TSA"
+        good = dict(routes=1, offers=1, affected_routes=0, affected_offers=0, issues={})
+        bad = dict(routes=1, offers=2, affected_routes=1, affected_offers=1, issues={"currency": 1})
+        evidence = dict(direct=bad, connecting=good, all=dict(bad, routes=2, offers=3))
+        store.record_price(
+            rid, day, "Ct", now, **dict(projection(direct), complete=False),
+            diagnostic=dict(cached=False, http_status=200, reason="invalid_response", coverage=evidence),
+            other_scopes={
+                "all": dict(projection(connecting, direct), complete=False),
+                "connecting": projection(connecting),
+            },
+        )
+        store.finish(rid, "partial", now, completed=1, requests=1)
+        store.evaluation_complete(rid)
+        return key
 
     store.record_price(
         rid, day, "Ct", now, **projection(direct), diagnostic=dict(cached=False),
@@ -204,8 +221,8 @@ def main():
         )
         print(Store(root / "monitor.sqlite3").create_task(spec, now)["id"])
         return
-    if sys.argv[2:] in (["scopes"], ["mixed"]):
-        print(seed_scopes(root, mixed=sys.argv[2] == "mixed"))
+    if sys.argv[2:] in (["scopes"], ["mixed"], ["candidate"]):
+        print(seed_scopes(root, mixed=sys.argv[2] == "mixed", incomplete=sys.argv[2] == "candidate"))
         return
     if sys.argv[2:] == ["diagnostics"]:
         print(seed_diagnostics(root))

@@ -415,6 +415,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             disabled={(!canSwitch && !canStop) || connecting || (!!lock && scopeChanged)}
             onChange={e => setRetain(e.target.checked)}/>同時保留轉機票價紀錄</label>
           <p className="muted">開啟後每個來源改查不限直飛清單，分開保存全部、直飛與轉機票價。一般查詢次數不增加，回應與紀錄會變大。不限清單可能缺少直飛方案，證據不足時會標示不完整。</p>
+          {(retain || directOnly) && [from.toUpperCase(),to.toUpperCase()].includes("TPE") && <p className="muted">台北城市搜尋涵蓋桃園（TPE）與松山（TSA），請核對各航段實際機場。</p>}
           {retain && <label>通知範圍<select value={scope} disabled={!canSwitch} onChange={e => {
             setDirectOnly(e.target.value === "direct")
             setConnecting(e.target.value === "connecting")

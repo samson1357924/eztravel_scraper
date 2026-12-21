@@ -17,7 +17,7 @@ from price_rules import WatchRule, evaluate_rule, is_in_cooldown, should_rearm
 from . import best_fare
 from .alert_rendering import fits_telegram, render_alert
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
-from .contracts import TaskSpec
+from .contracts import TaskSpec, validate_scope
 from .database import NotFound, normalized_due, utc
 from .history import HISTORY_COLUMNS, RUN_SEQUENCE, stable_observation
 from .observations import (
@@ -492,7 +492,36 @@ class FareView:
         return "\n".join((self.route_date, self.price, "", *self.details, "", self.disclaimer, self.url))
 
 
-def fare_view(payload, *, direct_only=False, connecting_only=False, configurable=False, best_fare=False):
+def _actual_airports(store, event, spec):
+    """The alerted source may not be in the three cheapest combined offers."""
+    payload = event["payload"]
+    if not spec.direct_only or "TPE" not in (spec.origin, spec.destination):
+        return None
+    try:
+        day = date.fromisoformat(payload["departure_date"])
+        row, = store.list_prices(
+            payload["task_id"], day, day, run_id=event["run_id"], source=payload["source"],
+            origin=spec.origin, destination=spec.destination, mode="detail", currency="TWD",
+        )
+        if (
+            row["scope"] != "direct" or not row["complete"]
+            or row["observed_at"] != payload["observed_at"]
+            or row["price_minor"] != payload["price_minor"] or not row["offers"]
+        ):
+            return None
+        projection = {k: row[k] for k in ("status", "complete", "price_minor", "flight")}
+        projection["offers"] = row["offers"][:1]
+        winner = validate_scope("direct", projection, row["source"], spec, day.isoformat())["offers"][0]
+        leg = winner["itinerary"]["legs"][0]
+        return leg["departure_airport"], leg["arrival_airport"]
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError, RecursionError,
+            OSError, sqlite3.OperationalError, OperationalError, NotFound):
+        # A pruned or unreadable observation cannot establish an airport.
+        return None
+
+
+def fare_view(payload, *, direct_only=False, connecting_only=False, configurable=False,
+              best_fare=False, airports=None):
     """Only structured fields are rendered. Never interpolate settings or errors."""
     origin, destination = payload["origin"], payload["destination"]
     day = date.fromisoformat(payload["departure_date"])
@@ -504,6 +533,10 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
     elif connecting_only:
         mode = "轉機明細價"
     route_date = f"{origin} → {destination}　{day.isoformat()} 出發"
+    if airports:
+        route_date = f"{airports[0]} → {airports[1]}　{day.isoformat()} 出發"
+    elif direct_only and "TPE" in (origin, destination):
+        route_date = "城市搜尋 " + route_date
     source_mode = f"{payload['source']} {mode}"
     labels = _LABELS | {"relative_drop": "達降價門檻"} if configurable else _LABELS
     lines = ["、".join(labels[r] for r in reasons)]
@@ -541,6 +574,8 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
         if payload["verified"]
         else "尚未驗證，票價未保證可下單，請以訂購頁為準。"
     )
+    if direct_only and "TPE" in (origin, destination):
+        disclaimer += " 台北城市搜尋可能包含桃園與松山，請確認機場。"
     if connecting_only:
         disclaimer += " 訂購頁含直飛，請核對轉機航段。"
     url = (
@@ -617,6 +652,9 @@ def _offer_line(rank, item):
         legs = itinerary["legs"]
         route = "轉機 " + " → ".join([legs[0]["departure_airport"], *(leg["arrival_airport"] for leg in legs)])
         route += " · " + " / ".join(leg.get("flight_number") or "班號未知" for leg in legs)
+    elif itinerary and itinerary["kind"] == "direct":
+        leg = itinerary["legs"][0]
+        route += f" · {leg['departure_airport']} → {leg['arrival_airport']}"
     elif itinerary and itinerary["kind"] == "stopover":
         route += " · 經停"
     tax = {True: "含稅", False: "未稅"}.get(item.get("tax_included"), "稅費未知")
@@ -746,6 +784,7 @@ def deliver_due(
             view = fare_view(
                 payload, direct_only=spec.direct_only, connecting_only=spec.connecting_only,
                 configurable=spec.rules is not None, best_fare=spec.best_fare,
+                airports=_actual_airports(store, event, spec),
             )
             text = view.plain_text()
         except (

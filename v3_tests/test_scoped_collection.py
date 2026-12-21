@@ -189,3 +189,46 @@ def test_scoped_retry_and_stop(tmp_path, post):
         with pytest.raises(StopQuery):
             provider.fetch(TASK, DAY, "Ct", NOW)
     assert post.call_count == 3
+
+
+@pytest.mark.parametrize("broken", ["direct", "connecting", "stopover"])
+def test_scope_coverage_accounts_for_routes_and_prices_separately(tmp_path, post, broken):
+    bad = connecting(2) if broken == "connecting" else direct()
+    if broken == "stopover":
+        bad["sectors"][0]["stopList"] = [{}]
+    bad["prices"] = [dict(price=1, currency="USD"), dict(price="private"), dict(price=7300)]
+    post.return_value = response([direct(), connecting(0), bad])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+        assert provider.fetch(TASK, DAY, "Ct", NOW) == test_detail.cached(row)
+    evidence = row["diagnostic"]["coverage"]
+    assert evidence["all"] == dict(routes=3, offers=8, affected_routes=1, affected_offers=2,
+                                   issues=dict(price=1, currency=1))
+    assert "private" not in str(row)
+    for scope, projection in dict(direct=row, **row["other_scopes"]).items():
+        blocked = scope in ("all", broken)
+        assert projection["complete"] is not blocked
+        assert evidence[scope]["affected_offers"] == (2 if blocked else 0)
+
+
+@pytest.mark.parametrize("bad_prices", [None, False, [], "private"])
+def test_omit_only_proven_unrelated_scope_with_missing_price_list(tmp_path, post, bad_prices):
+    post.return_value = response([direct(), dict(connecting(2), prices=bad_prices)])
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+    assert row["complete"] and "reason" not in row["diagnostic"]
+    assert row["other_scopes"]["connecting"]["status"] == "error"
+    evidence = row["diagnostic"]["coverage"]["connecting"]
+    assert evidence == dict(routes=1, offers=0, affected_routes=1, affected_offers=0, issues={"price": 1})
+
+
+def test_empty_and_unknown_counters(tmp_path, post):
+    post.side_effect = [response([]), response([direct(), dict(prices=[{}, {}])])]
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        empty = provider.fetch(TASK, DAY, "Ct", NOW)
+        partial = provider.fetch(TASK, DAY, "EzTravel", NOW)
+    for counts in empty["diagnostic"]["coverage"].values():
+        assert counts["issues"] == {"empty": 1, "scope_gap": 1}
+    for counts in partial["diagnostic"]["coverage"].values():
+        assert counts["issues"] == {"segments": 1}
+        assert counts["affected_offers"] == 2 and counts["affected_routes"] == 1

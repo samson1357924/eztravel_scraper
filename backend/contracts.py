@@ -19,12 +19,53 @@ def iso_date(value):
     raise ValueError("date must be YYYY-MM-DD")
 
 
+FareScope = Literal["all", "direct", "connecting"]
+CoverageIssue = Literal[
+    "endpoint", "city_airport", "airport_change", "time", "segments",
+    "price", "currency", "truncated", "empty", "scope_gap",
+]
+CoverageCount = Annotated[int, Field(ge=0, le=2147483647)]
+
+
+class ScopeCoverage(BaseModel):
+    """Counts before ranking. A routing may have several bad offers or none."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
+
+    routes: CoverageCount
+    offers: CoverageCount
+    affected_routes: CoverageCount
+    affected_offers: CoverageCount
+    issues: dict[CoverageIssue, Annotated[int, Field(ge=1, le=2147483647)]] = Field(max_length=10)
+
+    @property
+    def blocked(self):
+        return bool(self.issues.keys() - {"empty", "scope_gap"})
+
+    @model_validator(mode="after")
+    def check_counts(self):
+        if (
+            self.affected_routes > self.routes or self.affected_offers > self.offers
+            or (self.offers and not self.routes)
+            or (self.affected_offers and not self.affected_routes)
+            or bool(self.affected_routes) != bool(self.issues.keys() - {"truncated", "empty", "scope_gap"})
+            or any(self.issues.get(key, 1) != 1 for key in ("truncated", "empty", "scope_gap"))
+            or ("empty" in self.issues and self.routes)
+            or ("scope_gap" in self.issues and (self.blocked or self.offers))
+        ):
+            raise ValueError("invalid coverage counts")
+        return self
+
+
 class DetailDiagnostic(BaseModel):
     """Allow only bounded, structured facts about the original list request."""
 
     model_config = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
 
     cached: bool
+    coverage: dict[FareScope, ScopeCoverage] | None = Field(
+        default=None, min_length=3, max_length=3, exclude_if=lambda v: v is None,
+    )
     retry_count: int = Field(default_factory=int, ge=0, le=1, exclude_if=lambda v: v == 0)
     reason: Literal[
         "connect_timeout", "read_timeout", "network_error", "http_error",
@@ -33,6 +74,55 @@ class DetailDiagnostic(BaseModel):
     http_status: int | None = Field(default=None, ge=100, le=599)
     duration_ms: int | None = Field(default=None, ge=0, le=2147483647)
     cache_expires_at: AwareDatetime | None = None
+
+    @field_validator("coverage")
+    @classmethod
+    def validate_coverage(cls, value):
+        if value is None:
+            return None
+        overall = value["all"]
+        unclassified = {"endpoint", "city_airport", "airport_change", "time", "segments"}
+        global_issues = unclassified | {"truncated", "empty"}
+        for key in ("direct", "connecting"):
+            scope = value[key]
+            if (
+                scope.routes > overall.routes or scope.offers > overall.offers
+                or scope.affected_routes > overall.affected_routes
+                or scope.affected_offers > overall.affected_offers
+                or any(scope.issues.get(k) != overall.issues.get(k) for k in global_issues)
+                or any(scope.issues.get(k, 0) > overall.issues.get(k, 0) for k in ("price", "currency"))
+            ):
+                raise ValueError("inconsistent coverage across scopes")
+        if unclassified.isdisjoint(overall.issues):
+            # Only unknown routes overlap the two narrower scopes. Without
+            # them, every remaining count must describe a possible stopover.
+            direct, connecting = value["direct"], value["connecting"]
+            issues = {
+                k: overall.issues.get(k, 0) - direct.issues.get(k, 0) - connecting.issues.get(k, 0)
+                for k in ("price", "currency")
+            }
+            stopovers = ScopeCoverage(
+                issues={k: n for k, n in issues.items() if n},
+                **{
+                    name: getattr(overall, name) - getattr(direct, name) - getattr(connecting, name)
+                    for name in ("routes", "offers", "affected_routes", "affected_offers")
+                },
+            )
+            for scope in (direct, connecting, stopovers):
+                # Each damaged quote has one reason. A route with no
+                # quotes contributes one price issue but no damaged quote.
+                bad_currency = scope.issues.get("currency", 0)
+                empty = scope.issues.get("price", 0) + bad_currency - scope.affected_offers
+                if (
+                    bad_currency > scope.affected_offers
+                    or not 0 <= empty <= scope.affected_routes
+                    or scope.affected_routes - empty > scope.affected_offers
+                    or (scope.affected_routes == empty and scope.affected_offers)
+                    or scope.routes - scope.affected_routes > scope.offers - scope.affected_offers
+                    or (scope.routes == empty and scope.offers)
+                ):
+                    raise ValueError("inconsistent classified totals")
+        return value
 
     def for_observation(self, status, complete):
         """Discard contradictory request facts without hiding a usable quote."""
@@ -141,6 +231,8 @@ class ItineraryLeg(BaseModel):
             (self.departure_city, self.departure_airport),
             (self.arrival_city, self.arrival_airport),
         ):
+            if city == "TPE" and airport not in ("TPE", "TSA"):
+                raise ValueError("inconsistent Taipei airport")
             if city in _DIRECT_CITY_AIRPORTS and airport not in _DIRECT_CITY_AIRPORTS[city]:
                 raise ValueError("inconsistent itinerary city and airport")
         start, end = datetime.fromisoformat(self.departure), datetime.fromisoformat(self.arrival)
@@ -251,8 +343,6 @@ def validate_offers(value, source, amount):
         result.append(row)
     return result
 
-
-FareScope = Literal["all", "direct", "connecting"]
 
 
 class TaskSpec(BaseModel):
@@ -497,7 +587,7 @@ def validate_scope(scope: FareScope, projection, source, spec: TaskSpec, day: st
                 prefix + "CityCode": leg[prefix + "_city"],
                 prefix + "AirportCode": leg[prefix + "_airport"],
             }
-            if _matches_direct_endpoint([{}, endpoint], prefix, expected) is not True:
+            if _matches_direct_endpoint([{}, endpoint], prefix, expected, stored=True) is not True:
                 raise ValueError("inconsistent scope endpoint")
         flight = offer.get("flight")
         if flight and (len(legs) != 1 or any(legs[0].get(k) != v for k, v in flight.items())):
@@ -505,7 +595,19 @@ def validate_scope(scope: FareScope, projection, source, spec: TaskSpec, day: st
     return row
 
 
-def validate_projections(projections, source, spec: TaskSpec, day: str):
+def checked_itineraries(offers, source, spec, day):
+    """Recheck dedicated search legs without requiring evidence from legacy summaries."""
+    structured = [item for item in offers if item.get("itinerary")]
+    if structured:
+        first = structured[0]
+        validate_scope(spec.fare_scope, dict(
+            status="price", complete=True, price_minor=first["price_minor"],
+            flight=first.get("flight"), offers=structured,
+        ), source, spec, day)
+    return structured
+
+
+def validate_projections(projections, source, spec: TaskSpec, day: str, *, coverage=None):
     """Check that all three rankings could have come from one list response."""
     if not isinstance(projections, dict) or projections.keys() != {"all", "direct", "connecting"}:
         raise ValueError("incomplete scope set")
@@ -513,13 +615,31 @@ def validate_projections(projections, source, spec: TaskSpec, day: str):
         scope: validate_scope(scope, projection, source, spec, day)
         for scope, projection in projections.items()
     }
-    if len({row["complete"] for row in rows.values() if row["status"] == "price"}) > 1:
-        raise ValueError("inconsistent scope completeness")
-    if any(row["status"] == "scope_gap" for row in rows.values()) and (
-        not spec.retain_connecting
-        or any(row["status"] != "scope_gap" and not row["complete"] for row in rows.values())
-    ):
-        raise ValueError("inconsistent scope gap")
+    if coverage is not None:
+        if not spec.retain_connecting:
+            raise ValueError("unexpected coverage")
+        # Contradictory evidence must not promote damaged cache entries to
+        # complete prices or gaps. Older snapshots have no per-scope proof.
+        evidence = DetailDiagnostic(cached=False, coverage=coverage).coverage
+        for key, row in rows.items():
+            counts = evidence[key]
+            priced = row["status"] == "price"
+            if (
+                row["complete"] != (priced and not counts.blocked)
+                or (row["status"] == "scope_gap") != ("scope_gap" in counts.issues)
+                or (row["status"] == "error" and not counts.blocked)
+                or len(row["offers"] or []) > counts.offers - counts.affected_offers
+                or (not priced and counts.offers != counts.affected_offers)
+            ):
+                raise ValueError("inconsistent scope evidence")
+    else:
+        if len({row["complete"] for row in rows.values() if row["status"] == "price"}) > 1:
+            raise ValueError("inconsistent scope completeness")
+        if any(row["status"] == "scope_gap" for row in rows.values()) and (
+            not spec.retain_connecting
+            or any(row["status"] != "scope_gap" and not row["complete"] for row in rows.values())
+        ):
+            raise ValueError("inconsistent scope gap")
     combined = rows["all"]["offers"] or []
     for kind in ("direct", "connecting"):
         offers = rows[kind]["offers"] or []

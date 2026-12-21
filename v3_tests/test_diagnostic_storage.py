@@ -130,3 +130,22 @@ def test_inconsistent_cached_diagnostics_preserve_observation(tmp_path, status, 
     price = Price.model_validate(dict(row, diagnostic=raw))
     assert price.diagnostic.reason is None and price.diagnostic.http_status is None
     assert price.price_minor == amount
+
+
+def test_bounded_scope_diagnostic_round_trip():
+    from backend.schema import _DiagnosticData
+
+    codec = _DiagnosticData()
+    counts = dict(routes=100, offers=100, affected_routes=10, affected_offers=10,
+                  issues={"price": 6, "currency": 2, "time": 1, "segments": 1})
+    coverage = dict(direct=counts, connecting=counts, all=dict(
+        routes=198, offers=198, affected_routes=18, affected_offers=18,
+        issues={"price": 12, "currency": 4, "time": 1, "segments": 1},
+    ))
+    facts = FACTS | dict(reason="invalid_response", coverage=coverage)
+    blob = codec.process_bind_param(facts, None)
+    assert len(blob) > 512
+    assert codec.process_result_value(blob, None)["coverage"] == coverage
+    assert codec.process_result_value(blob.ljust(2049), None) is None
+    assert codec.process_result_value(b'{"cached":true}'.ljust(513), None) is None
+    assert codec.process_result_value(blob.replace(b'"currency"', b'"unexpected"'), None) is None

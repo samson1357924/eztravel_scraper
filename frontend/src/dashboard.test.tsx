@@ -590,3 +590,8 @@ it("explains missing notification and observation baselines during learning", ()
   expect(renderEditor({initialSpec:mean})).toContain("若觀察期為零天")
   expect(renderEditor({initialSpec:{...mean,observe:false}})).toContain("須啟用跨來源最低價和觀察期")
 })
+
+it("explains Taipei city coverage before saving a dedicated direct search", () => {
+  const html = renderEditor({initialSpec:{...editorTask.spec,direct_only:true,retain_connecting:false}})
+  expect(html).toContain("台北城市搜尋涵蓋桃園（TPE）與松山（TSA）")
+})

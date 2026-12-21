@@ -218,6 +218,11 @@ class OfferComparison(BaseModel):
     departure_date: date
     direct_only: bool
     sources: list[Source]
+    received_sources: list[Source]
+    source_status: dict[Source, Literal[
+        "complete", "incomplete", "scope_gap", "unavailable", "unknown", "no_details",
+    ]]
+    candidates: list[RankedOffer] = Field(max_length=6)
     covered_sources: list[Source]
     complete: bool
     offers: list[RankedOffer] = Field(max_length=3)

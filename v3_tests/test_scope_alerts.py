@@ -94,3 +94,39 @@ def test_switch_blocks_failed_channel_recovery(tmp_path):
     switch(store, key, spec, 7, "connecting")
     with pytest.raises(Conflict):
         store.recover_delivery(failed["id"], NOW + timedelta(minutes=8), revisions)
+
+
+@pytest.mark.parametrize("reverse", [False, True, None])
+def test_taipei_city_direct_alert_preserves_airports_and_city_link(tmp_path, reverse):
+    from v3_tests.test_itinerary import classify
+
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    store = Store(path)
+    spec = task_spec(sources=("Ct",), direct_only=True, notify_first=True, target_price_minor=500000)
+    itinerary = classify([nonstop()])
+    leg = itinerary["legs"][0]
+    leg["arrival_airport"] = "TSA"
+    if reverse:
+        spec = spec.model_copy(update=dict(origin="TPE", destination="BKI"))
+        leg.update(departure_airport="TSA", departure_city="TPE", arrival_airport="BKI", arrival_city="BKI")
+    key = store.create_task(spec, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    offer = dict(price_minor=408200, source="Ct")
+    if reverse is not None:
+        offer["itinerary"] = itinerary
+    store.record_price(rid, DAY, "Ct", NOW, status="price", complete=True, price_minor=408200, offers=[offer])
+    store.finish(rid, "succeeded", NOW, completed=1, requests=1)
+    assert evaluate_run(store, rid, NOW, ("telegram", "line", "email"))
+    sent = messages(store, 0)
+    assert len(sent) == 3
+    if reverse is None:
+        assert all(text.startswith("城市搜尋 BKI → TPE") and "TSA" not in text for text in sent.values())
+        return
+    actual = "TSA → BKI" if reverse else "BKI → TSA"
+    for text in sent.values():
+        assert text.startswith(actual)
+        assert f"tickets-oneway-{spec.origin.lower()}-{spec.destination.lower()}/" in text
+        assert "direct=true" in text
+    assert sent["telegram"].count(actual) == 2

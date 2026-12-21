@@ -28,17 +28,24 @@ class _DiagnosticData(TypeDecorator):
     impl = LargeBinary
     cache_ok = True
 
+    # A response can carry three bounded scope summaries. Legacy request
+    # facts retain the smaller limit even on reads from untrusted backups.
     def process_bind_param(self, value, dialect):
         if value is not None:
-            return DetailDiagnostic.model_validate(value).model_dump_json(exclude_none=True).encode()
+            facts = DetailDiagnostic.model_validate(value)
+            encoded = facts.model_dump_json(exclude_none=True).encode()
+            if len(encoded) > (2048 if facts.coverage else 512):
+                raise ValueError("diagnostic too large")
+            return encoded
 
     def process_result_value(self, value, dialect):
-        if not isinstance(value, bytes) or len(value) > 512:
+        if not isinstance(value, bytes) or len(value) > 2048:
             return None
         try:
-            return DetailDiagnostic.model_validate_json(value).model_dump(
-                mode="json", exclude_none=True
-            )
+            facts = DetailDiagnostic.model_validate_json(value)
+            if len(value) > 512 and not facts.coverage:
+                return None
+            return facts.model_dump(mode="json", exclude_none=True)
         except (ValueError, TypeError, OverflowError):
             return None
 

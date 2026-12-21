@@ -11,6 +11,35 @@ const reasons: Record<string, string> = {
   http_error: "HTTP 錯誤", invalid_response: "格式或驗證失敗",
 }
 
+const coverageLabels: Record<string,string> = {
+  endpoint:"起訖地不符", city_airport:"城市與機場關係不明", airport_change:"換機場轉機",
+  time:"時間矛盾或缺漏", segments:"航段證據不足或衝突", price:"票價異常", currency:"幣別異常",
+  truncated:"清單可能分頁或截斷", empty:"空清單", scope_gap:"此範圍缺價",
+}
+
+function Coverage({row}: {row: Price}) {
+  const counts = row.diagnostic?.coverage
+  if (!counts) return row.diagnostic?.reason === "invalid_response" || (!row.complete && row.status === "price")
+    ? <small className="block muted">航程驗證細項未知</small> : null
+  const names = {all:"全部",direct:"直飛",connecting:"轉機"}
+  return <details className="coverage">
+    <summary>各範圍驗證明細</summary>
+    {Object.entries(names).map(([key,name]) => {
+      const item = counts[key]
+      if (!item) return <p key={key}>{name} · 未知</p>
+      const issues = Object.entries(item.issues)
+      return <div key={key}>
+        <b>{name} · {issues.length ? item.issues.scope_gap ? "缺價" : "不完整" : "完整"}</b>
+        <p>受影響航程 {item.affected_routes}/{item.routes} · 報價 {item.affected_offers}/{item.offers}</p>
+        {issues.map(([code,count]) => <p key={code} className="warning">
+          {Object.hasOwn(coverageLabels,code) ? coverageLabels[code] : "未知原因"} × {count}
+        </p>)}
+      </div>
+    })}
+    <small>各範圍分開統計。缺價不代表售罄，無法分類的航程可能同時影響多個範圍。</small>
+  </details>
+}
+
 function preciseTime(value?: string | null) {
   if (!value || !Number.isFinite(Date.parse(value))) return null
   return stamp(value, true) + ":" + String(new Date(value).getSeconds()).padStart(2, "0")
@@ -28,6 +57,7 @@ export function Diagnostic({row}: {row: Price}) {
   const expiry = preciseTime(info.cache_expires_at)
   return <>
     {(needsReason || code) && <span className="block warning">{reason}</span>}
+    <Coverage row={row}/>
     {info.cached && <span className="block">快取命中 · 原始時間 {preciseTime(row.observed_at) ?? "未知"}</span>}
     {info.retry_count === 1 && <span className="block">{info.cached ? "原查詢重試 1 次" : "本輪重試 1 次"}</span>}
     <small className="block muted">{[
@@ -104,35 +134,57 @@ function Itinerary({offer}: {offer: Offer}) {
   </div>
 }
 
+function OfferList({offers,candidate=false}: {offers:Offer[],candidate?:boolean}) {
+  const List = candidate ? "ul" : "ol"
+  return <List className="fare-cards" aria-label={candidate ? "候選報價" : "票價方案"}>
+    {offers.map((offer,index) => {
+      const minutes = offer.ticketing_minutes
+      const duration = minutes && minutes % 60 === 0 ? minutes / 60 + " 小時" : minutes + " 分鐘"
+      const baggage = offer.baggage_kg != null ? "託運 " + offer.baggage_kg + " kg"
+        : offer.checked_baggage == null ? "託運未知" : offer.checked_baggage ? "含託運，重量未知" : "不含免費託運"
+      const refund = offer.refundable == null ? "退票條件未知" : offer.refundable ? "可退票" : "不可退票"
+      const change = offer.change_tag === "不可改票" ? offer.change_tag
+        : offer.change_tag ? "改票費 " + offer.change_tag
+        : offer.change_fee_minor != null && offer.change_currency
+        ? "改票費 " + offer.change_currency + " " + money(offer.change_fee_minor) + " 起" : "改票費未知"
+      return <li key={index}>
+        <strong>{candidate ? "候選" : "#" + (index+1)} · TWD {money(offer.price_minor)}</strong>
+        <p>{offer.source} · {offer.overseas ? "海外供應商" : "供應商未知"}</p>
+        <p>{offer.tax_included == null ? "含稅狀態未知" : offer.tax_included ? "含稅" : "未含稅"}</p>
+        <Itinerary offer={offer}/>
+        <p className="mt-2">{baggage} · {refund}{offer.refund_tag && " · 退票費 " + offer.refund_tag}</p>
+        <p>{change}</p>
+        <FareConditions offer={offer}/>
+        <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
+        <small className="muted">查價 <time dateTime={offer.observed_at} title={offer.observed_at}>{stamp(offer.observed_at,true)}</time></small>
+      </li>
+    })}
+  </List>
+}
+
+const sourceLabels = {
+  complete:"完整", incomplete:"報價不完整", scope_gap:"航程缺價", unavailable:"未取得有效回應",
+  no_details:"未保存方案明細", unknown:"狀態未知",
+}
+
 export function OfferCards({comparison}: {comparison: OfferComparison}) {
-  const missing = comparison.sources.filter(source => !comparison.covered_sources.includes(source))
+  const missing = comparison.sources.filter(source => !comparison.received_sources.includes(source))
   return <>
-    {!comparison.complete && <p className="warning">來源資料不完整{missing.length ? "（缺少 " + missing.join("、") + "）" : ""}，無法確認全來源最低價。</p>}
-    {!comparison.offers.length ? <p className="muted">無可用方案明細。舊紀錄、售罄或缺漏的報價無法還原。</p> :
-      <ol className="fare-cards" aria-label="票價方案">
-        {comparison.offers.map((offer,index) => {
-          const minutes = offer.ticketing_minutes
-          const duration = minutes && minutes % 60 === 0 ? minutes / 60 + " 小時" : minutes + " 分鐘"
-          const baggage = offer.baggage_kg != null ? "託運 " + offer.baggage_kg + " kg"
-            : offer.checked_baggage == null ? "託運未知" : offer.checked_baggage ? "含託運，重量未知" : "不含免費託運"
-          const refund = offer.refundable == null ? "退票條件未知" : offer.refundable ? "可退票" : "不可退票"
-          const change = offer.change_tag === "不可改票" ? offer.change_tag
-            : offer.change_tag ? "改票費 " + offer.change_tag
-            : offer.change_fee_minor != null && offer.change_currency
-            ? "改票費 " + offer.change_currency + " " + money(offer.change_fee_minor) + " 起" : "改票費未知"
-          return <li key={index}>
-            <strong>#{index+1} · TWD {money(offer.price_minor)}</strong>
-            <p>{offer.source} · {offer.overseas ? "海外供應商" : "供應商未知"}</p>
-            <p>{offer.tax_included == null ? "含稅狀態未知" : offer.tax_included ? "含稅" : "未含稅"}</p>
-            <Itinerary offer={offer}/>
-            <p className="mt-2">{baggage} · {refund}{offer.refund_tag && " · 退票費 " + offer.refund_tag}</p>
-            <p>{change}</p>
-            <FareConditions offer={offer}/>
-            <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
-            <small className="muted">查價 <time dateTime={offer.observed_at} title={offer.observed_at}>{stamp(offer.observed_at,true)}</time></small>
-          </li>
-        })}
-      </ol>}
+    {!comparison.complete && <>
+      <p className="warning">來源資料不完整{missing.length ? "（缺少 " + missing.join("、") + "）" : ""}，無法確認全來源最低價。</p>
+      <p>收到回應 · {comparison.received_sources.join("、") || "無"} ｜ 完整涵蓋 · {comparison.covered_sources.join("、") || "無"}</p>
+      <p className="muted mb-2">{comparison.sources.map(source =>
+        source + " · " + (sourceLabels[comparison.source_status[source]] ?? "狀態未知")
+      ).join(" ｜ ")}</p>
+    </>}
+    {!!comparison.offers.length && <OfferList offers={comparison.offers}/>}
+    {!!comparison.candidates.length && <>
+      <h4 className="mt-4">候選報價</h4>
+      <p className="warning mb-2">來源驗證未完整通過，僅供查閱。以下報價不列入排名、低價基準或通知。</p>
+      <OfferList offers={comparison.candidates} candidate/>
+    </>}
+    {!comparison.offers.length && !comparison.candidates.length &&
+      <p className="muted">無可用方案明細。舊紀錄、售罄或缺漏的報價無法還原。</p>}
   </>
 }
 
@@ -156,7 +208,7 @@ function CompareRuns({task,day,data,revision,scope}: {scope?:FareScope, task:Tas
       </select>}
     </div>
     {!available.length && <p className="warning">歷史輪次的來源或直飛設定與目前任務不同，請等待新的查價結果。</p>}
-    <p className="muted my-2">本頁所選輪次 · {scope ? {all:"全部",direct:"僅直飛",connecting:"轉機"}[scope] + " · " : task.spec.direct_only && "僅直飛 · "}合併任務所有來源，最多三筆歷史報價。票價與條件請至訂票頁核對。</p>
+    <p className="muted my-2">本頁所選輪次 · {scope ? {all:"全部",direct:"僅直飛",connecting:"轉機"}[scope] + " · " : task.spec.direct_only && "僅直飛 · "}完整來源合併排名，最多三筆。票價與條件請至訂票頁核對。</p>
     {!!run && <Feedback error={result.error} pending={result.isPending}/>}
     {result.error && <button onClick={() => void result.refetch()}>重新載入方案</button>}
     {!result.error && comparison && <OfferCards comparison={comparison}/>}
@@ -249,6 +301,7 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
       <a className="flex items-center gap-1" href={booking(spec.origin,spec.destination,day,scope ? scope === "direct" : spec.direct_only)}
         rel="noopener noreferrer" target="_blank">前往訂票<ArrowUpRight/></a>
     </div>
+    {(spec.retain_connecting || spec.direct_only) && [spec.origin,spec.destination].includes("TPE") && <p className="muted mt-2">台北城市搜尋涵蓋桃園（TPE）與松山（TSA），請核對各航段實際機場。</p>}
     {scope === "connecting" && <p className="muted">訂票頁也會列出直飛，請核對轉機航段。</p>}
     <p className="muted mt-2">{day} 出發 · TWD · 任務時區 {spec.timezone} · 畫面時間 {Intl.DateTimeFormat().resolvedOptions().timeZone}</p>
     <div className="flex flex-wrap gap-x-6 mt-2">

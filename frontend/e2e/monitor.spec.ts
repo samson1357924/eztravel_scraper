@@ -1543,3 +1543,37 @@ test("custom minimum across sources survives editing and copying", async ({page,
   await expect(field("啟用排程")).not.toBeChecked();
   await click("取消");
 });
+
+test("partial fares stay unranked and scope evidence identifies affected routes", async ({page,baseURL}) => {
+  const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "candidate"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  await page.route("**/*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    return url.origin === baseURL && (request.method() === "GET" || url.pathname === "/api/v1/login")
+      ? route.continue() : route.abort();
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入",exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/" + key);
+  const candidates = page.getByRole("list", {name:"候選報價"});
+  const ranking = page.getByRole("list", {name:"票價方案"});
+  await expect(candidates).toContainText("候選 · TWD 4,082");
+  await expect(candidates).toContainText("TPE（TSA）");
+  await expect(candidates).not.toContainText("#1");
+  await expect(ranking).toHaveCount(0);
+  await expect(page.getByText(/收到回應 · Ct/)).toBeVisible();
+  const coverage = page.locator("details.coverage").first();
+  await coverage.locator("summary").focus();
+  await page.keyboard.press("Enter");
+  await expect(coverage).toContainText("直飛 · 不完整");
+  await expect(coverage).toContainText("受影響航程 1/1 · 報價 1/2");
+  await expect(coverage).toContainText("幣別異常 × 1");
+  await expect(coverage).toContainText("轉機 · 完整");
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.getByLabel("歷史範圍", {exact:true}).selectOption("connecting");
+  await expect(ranking).toContainText("#1 · TWD 3,834");
+  await expect(candidates).toHaveCount(0);
+});
