@@ -333,7 +333,15 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
                 ok = channels.send_bound("telegram", text, revision=revision, fresh=fresh)
             except RecipientChanged:
                 continue
-            except (AlertExpired, ConfigUnavailable):
+            except AlertExpired:
+                if attempt and key.startswith("end:"):
+                    # The freshness gate stopped this retry before Telegram
+                    # received a request. Keep the original attempt and binding.
+                    state[key] = slot
+                    atomic_write_json(path, saved, require_dir_sync=True)
+                    continue
+                ok = False
+            except ConfigUnavailable:
                 ok = False
             if ok is True:
                 sent += 1

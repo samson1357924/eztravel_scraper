@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -101,6 +102,47 @@ def test_suspended_retry_requires_original_scope_deadline_and_recipient(observed
     assert not send_reports(Store(store.path), telegram, NOW + 14 * MINUTE)
     assert path.read_bytes() == saved and len(telegram.messages) == 1
     switch(store, key, "connecting", minute=15)
+
+
+@pytest.mark.parametrize("minute", [9, 39])
+def test_reschedule_before_telegram_post_preserves_retry(observed, monkeypatch, minute):
+    store, key, _ = observed
+    channels = store.channels
+    values = {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"}
+    channels.update("telegram", True, values)
+    sent = []
+    success = False
+
+    def post(url, *, json):
+        sent.append(json["text"])
+        return SimpleNamespace(status_code=200, json=lambda: {"ok": success})
+
+    monkeypatch.setattr("notification_util._http_post", post)
+    assert not send_reports(store, channels, END)
+    if minute == 39:
+        assert not send_reports(store, channels, NOW + 9 * MINUTE)
+    path = store.path.with_name("reports.json")
+    saved = json.loads(path.read_text())
+    attempts = 2 if minute == 39 else 1
+    assert len(sent) == attempts
+    due = NOW + minute * MINUTE
+    success = True
+    send_bound = channels.send_bound
+
+    def reschedule(*args, **kwargs):
+        _edit(Store(store.path), key, due, observe_until=END + 60 * MINUTE)
+        return send_bound(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(channels, "send_bound", reschedule)
+        assert not send_reports(store, channels, due)
+    assert len(sent) == attempts
+    assert json.loads(path.read_text()) == saved
+    _edit(store, key, due + MINUTE, observe_until=END)
+    blocked(store, key, minute + 1)
+    assert send_reports(Store(store.path), channels, due + 2 * MINUTE) == 1
+    assert len(sent) == attempts + 1 and sent[-1] == sent[0]
+    assert not send_reports(Store(store.path), channels, due + 3 * MINUTE)
 
 
 def test_disabled_over_deadline_then_restored(observed):
