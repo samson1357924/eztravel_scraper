@@ -183,6 +183,44 @@ price_observations = Table(
     Index("latest_prices", "task_id", "observed_at"),
 )
 
+fare_catalogs = Table(
+    "fare_catalogs",
+    metadata,
+    Column(
+        "observation_id", Text,
+        ForeignKey("price_observations.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("offer_count", Integer, nullable=False),
+    Column("truncated", Boolean, nullable=False),
+    Column("detail_bytes", Integer, nullable=False),
+    Column("pruned", Boolean, nullable=False, server_default=text("0")),
+    CheckConstraint("typeof(offer_count) = 'integer' AND offer_count BETWEEN 0 AND 500"),
+    CheckConstraint("truncated IN (0,1)"),
+    CheckConstraint("typeof(detail_bytes) = 'integer' AND detail_bytes BETWEEN 0 AND 4194304"),
+    CheckConstraint("pruned IN (0,1)"),
+)
+
+fare_catalog_entries = Table(
+    "fare_catalog_entries",
+    metadata,
+    Column(
+        "observation_id", Text,
+        ForeignKey("fare_catalogs.observation_id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("ordinal", Integer, primary_key=True),
+    Column("price_minor", Integer, nullable=False),
+    Column("kind", Text, nullable=False),
+    Column("payload", LargeBinary, nullable=False),
+    CheckConstraint("typeof(ordinal) = 'integer' AND ordinal BETWEEN 0 AND 499"),
+    CheckConstraint("typeof(price_minor) = 'integer' AND price_minor > 0"),
+    CheckConstraint("kind IN ('direct','connecting','stopover','unknown')"),
+    CheckConstraint("typeof(payload) = 'blob' AND length(payload) BETWEEN 1 AND 8192"),
+    Index("catalog_price", "observation_id", "price_minor", "ordinal"),
+    Index("catalog_kind_price", "observation_id", "kind", "price_minor", "ordinal"),
+)
+
 worker_state = Table(
     "worker_state",
     metadata,

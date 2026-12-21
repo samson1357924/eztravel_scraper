@@ -69,6 +69,7 @@ class Worker:
         if not self.store.schema_ready():
             raise SchemaNotReady(_SCHEMA_ERROR)
         self.live_enabled = os.environ.get("EZTRAVEL_ALLOW_LIVE") == "1"
+        self.collect_catalog = os.environ.get("EZTRAVEL_FARE_CATALOG") == "1"
         threshold = os.environ.get("EZTRAVEL_PARTIAL_WARNING_THRESHOLD", "0")
         if not (
             threshold.isascii() and threshold.isdecimal() and 0 <= int(threshold) <= 100
@@ -105,6 +106,7 @@ class Worker:
                 allow_live=self.live_enabled,
             ) as provider:
                 if isinstance(provider, DetailProvider):
+                    provider.collect_catalog = self.collect_catalog
                     provider.deadline = deadline
                     provider.scheduled_at = scheduled_at
                     provider.now = lambda: self._heartbeat("collecting")
@@ -266,13 +268,16 @@ class Worker:
                             pending[day] = (FareMatching(), {})
                         matching, rows = pending[day]
                         value = provider.fetch(spec, day, source, self.now(), matching=matching)
-                        rows[source] = value
                     else:
                         value = provider.fetch(spec, day, source, self.now())
                     requests += value.pop("requests")
                     self.store.record_price(
                         run_id, day, source, value.pop("observed_at"), **value
                     )
+                    # Only ranked summaries participate in condition matching.
+                    value.pop("catalog", None)
+                    if collect_matches:
+                        rows[source] = value
                     completed += 1
                     if value["status"] == "price":
                         prices += 1

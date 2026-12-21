@@ -8,7 +8,7 @@ from backend.database import Database, migrate
 
 
 @pytest.mark.parametrize(
-    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013"]
+    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013", "0014"]
 )
 def test_restore_then_upgrade(tmp_path, revision):
     source, copy = tmp_path / "source", tmp_path / "copy"
@@ -37,6 +37,10 @@ def test_restore_then_upgrade(tmp_path, revision):
         "CREATE TABLE unrelated(id)",
         "UPDATE alembic_version SET version_num='future'",
         "DROP TABLE pending_evaluations",
+        "DROP INDEX catalog_kind_price",
+        "DROP TABLE fare_catalog_entries",
+        "INSERT INTO fare_catalogs VALUES ('missing',0,0,0,0)",
+        "INSERT INTO fare_catalog_entries VALUES ('missing',0,1,'unknown',x'7b7d')",
         "ALTER TABLE deliveries RENAME TO old;"
         "CREATE TABLE deliveries AS SELECT * FROM old; DROP TABLE old",
         "CREATE UNIQUE INDEX accidental ON notification_events(task_id)",

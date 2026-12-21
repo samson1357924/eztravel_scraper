@@ -11,12 +11,15 @@ from sqlalchemy import LargeBinary, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .alert_payload import parse_alert_payload, validate_delivery
+from .catalog import catalog_rows, validate_observation_catalog
 from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .database import Conflict, Database, NotFound, _get, _page, normalized_due, utc
 from .history import history_query
 from .schema import (
     deliveries,
     detail_progress,
+    fare_catalog_entries,
+    fare_catalogs,
     notification_events as events,
     price_observations as prices,
     runs,
@@ -228,6 +231,21 @@ class UnreadableIntent(Conflict):
     """A damaged prior notification still reserves its deduplication key."""
 
 
+def _same_catalog(conn, observation_id, catalog):
+    header = conn.execute(select(fare_catalogs).where(
+        fare_catalogs.c.observation_id == observation_id
+    )).mappings().first()
+    if catalog is None:
+        return header is None
+    expected, entries = catalog_rows(observation_id, catalog)
+    if header != expected:
+        return False
+    stored = conn.execute(select(fare_catalog_entries).where(
+        fare_catalog_entries.c.observation_id == observation_id
+    ).order_by(fare_catalog_entries.c.ordinal)).mappings()
+    return list(stored) == entries
+
+
 class Observations(Database):
     def detail_cursor(self, task_id, version):
         with self.engine.connect() as conn:
@@ -255,6 +273,7 @@ class Observations(Database):
         offers=None,
         diagnostic=None,
         other_scopes=None,
+        catalog=None,
     ):
         if status not in PRICE_STATES or currency != "TWD":
             raise ValueError("invalid price status or currency")
@@ -354,6 +373,11 @@ class Observations(Database):
                     ))
             elif other_scopes is not None:
                 raise ValueError("unexpected scope data")
+            if catalog is not None:
+                catalog = validate_observation_catalog(
+                    catalog, source, spec, day,
+                    {item["scope"]: item for item in records}, coverage=coverage,
+                )
             old = {
                 record["scope"]: record for record in conn.execute(
                     select(prices).where(
@@ -368,12 +392,18 @@ class Observations(Database):
                     item["scope"] not in old
                     or any(old[item["scope"]][k] != v for k, v in item.items())
                     for item in records
-                ):
+                ) or not _same_catalog(conn, old[scope]["id"], catalog):
                     raise Conflict("observation already recorded")
                 return dict(old[scope])
             rows = [dict(id=uuid4().hex, **item) for item in records]
             conn.execute(prices.insert(), rows)
             row = rows[0]
+            if catalog is not None:
+                # All projections share one list. Only the selected row owns it.
+                header, entries = catalog_rows(row["id"], catalog)
+                conn.execute(fare_catalogs.insert(), header)
+                if entries:
+                    conn.execute(fare_catalog_entries.insert(), entries)
             if spec.mode == "detail":
                 # Persist progress atomically with the observation, before the
                 # separate run counters. Rolling windows rotate by relative day
