@@ -240,6 +240,37 @@ def test_damaged_multiday_replay_counts_expired_original_slots(store, tmp_path, 
     assert len(store.list_events(key)) == (2 if all_written else 1)
 
 
+def test_expired_at_completion_does_not_block_later_target(store, tmp_path):
+    from datetime import timedelta
+    from unittest.mock import Mock
+
+    from backend.worker import Worker
+    from v3_tests.test_alert_history_isolation import damage_payload
+
+    minute = timedelta(minutes=1)
+    key = task(store, days=2, sources=["EzTravel"], rules={}, target_price_minor=650000,
+               alert_ttl_minutes=10)
+    first = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    store.record_price(first, DAY, "EzTravel", NOW, "price", 640000)
+    store.record_price(first, DAY + timedelta(days=1), "EzTravel", NOW + 10 * minute, "price", 650000)
+    store.finish(first, "succeeded", NOW + 10 * minute, completed=2)
+    event, = evaluate_run(store, first, NOW + 10 * minute, ["line"])
+    damage_payload(store, event, "utf8")
+    assert store.unfinished_evaluations(task_id=key) == [first]
+    enqueue_only(store, key, 11 / 60, 660000, 600000)
+    _, second = store.unfinished_evaluations()
+    worker = Worker(tmp_path, now=lambda: NOW + 12 * minute, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [second]
+    worker.evaluate(second)
+    assert not store.unfinished_evaluations(task_id=key)
+    events = store.list_events(key)
+    assert len(events) == 2
+    assert next(e for e in events if e["id"] != event["id"])["payload"]["price_minor"] == 600000
+
+
 @pytest.mark.parametrize(("settings", "reason"), [
     ({"daily_summary": True}, "summary"),
     ({"target_price_minor": 650000}, "target"),
@@ -263,12 +294,15 @@ def test_damaged_only_possible_event_completes_multiday_run(store, tmp_path, set
     assert len(store.list_events(key)) == 1
 
 
-@pytest.mark.parametrize("repair", [True, False])
-def test_damaged_partial_replay_waits_for_repair_or_expiry(store, tmp_path, repair):
+@pytest.mark.parametrize("repair, bad_time", [
+    (True, None), (False, None), (True, "broken"), (True, NOW.replace(tzinfo=None).isoformat()),
+    (True, (NOW + HOUR).isoformat()),
+])
+def test_damaged_partial_replay_waits_for_repair_or_expiry(store, tmp_path, repair, bad_time):
     from unittest.mock import Mock
 
     from backend.observations import UnreadableIntent
-    from backend.schema import notification_events
+    from backend.schema import notification_events, price_observations as prices
     from backend.worker import Worker
     from v3_tests.test_alert_history_isolation import damage_payload
 
@@ -278,6 +312,10 @@ def test_damaged_partial_replay_waits_for_repair_or_expiry(store, tmp_path, repa
     first = next(row for row in store.list_prices(key, run_id=rid) if row["price_minor"] == 650000)
     event = store.queue_event(first["id"], {"first"}, ["line"], NOW)
     damage_payload(store, event, "utf8")
+    written = prices.c.id == first["id"]
+    if bad_time:
+        with store.write() as conn:
+            conn.execute(prices.update().where(written).values(observed_at=bad_time))
     with pytest.raises(UnreadableIntent):
         evaluate_run(store, rid, NOW, ["line"])
     now = NOW
@@ -288,6 +326,7 @@ def test_damaged_partial_replay_waits_for_repair_or_expiry(store, tmp_path, repa
     assert len(store.list_events(key)) == 1
     if repair:
         with store.write() as conn:
+            conn.execute(prices.update().where(written).values(observed_at=first["observed_at"]))
             conn.execute(notification_events.update().where(
                 notification_events.c.id == event["id"]
             ).values(payload=event["payload"]))

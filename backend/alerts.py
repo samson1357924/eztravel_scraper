@@ -137,19 +137,28 @@ def _possible_summary_sources(conn, raw, today, sources):
 
 def _all_prices_reserved(conn, run, spec, rows):
     """Bound same-run intents without trusting a damaged event payload."""
-    # Count the entire original set. An expired quote may own the unreadable
-    # event, leaving the only still-fresh quote without a notification.
+    # Include quotes fresh at completion even if they have since expired:
+    # one may own the unreadable event while a fresh quote is still missing.
+    finished = datetime.fromisoformat(run["finished_at"])
     other_daily_rules = any((
         spec.notify_first, spec.history_low, spec.min_drop_minor, spec.relative_drop_pct,
     ))
     per_day = other_daily_rules or spec.target_price_minor is not None
     target_only = per_day and not (other_daily_rules or spec.range_lowest or spec.daily_summary)
     # Range minimum and summary both attach to the same lowest day per source.
-    slots = {
-        (row["source"], row["departure_date"] if per_day else None)
-        for row in rows if row["status"] == "price"
-        and (not target_only or row["price_minor"] <= spec.target_price_minor)
-    }
+    slots = set()
+    for row in rows:
+        if row["status"] != "price" or (target_only and row["price_minor"] > spec.target_price_minor):
+            continue
+        # An unreadable time cannot prove the damaged event belonged elsewhere.
+        try:
+            _, observed, _ = spec.alert_times(row, None)
+        except (TypeError, ValueError):
+            return False
+        if observed > finished:
+            return False
+        if spec.alert_fresh(row, finished):
+            slots.add((row["source"], row["departure_date"] if per_day else None))
     # As in _history, the linked run owns the event even if its redundant
     # task key is damaged. The current run was already loaded by its ID.
     count = conn.scalar(select(func.count()).select_from(events).where(events.c.run_id == run["id"]))
@@ -426,9 +435,11 @@ def evaluate_run(store, run_id, now, channels):
         and row["complete"]
         and row["status"] in ("price", "sold_out")
         and row["currency"] == "TWD"
-        and row["observed_at"] <= cutoff
     ]
-    rows = [row for row in candidates if spec.alert_fresh(row, now)]
+    rows = [
+        row for row in candidates
+        if row["observed_at"] <= cutoff and spec.alert_fresh(row, now)
+    ]
     if not any(row["status"] == "price" for row in rows):
         return []
     with store.engine.connect() as conn:
