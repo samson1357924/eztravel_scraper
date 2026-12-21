@@ -907,6 +907,8 @@ export interface components {
             offset: number;
             /** Run Id */
             run_id: string;
+            /** Snapshot */
+            snapshot: string;
             /** Sources */
             sources: components["schemas"]["CatalogSource"][];
             /** Task Id */
@@ -5063,6 +5065,7 @@ export interface operations {
                 kind?: ("direct" | "connecting" | "stopover" | "unknown") | null;
                 limit?: number;
                 offset?: number;
+                snapshot?: string | null;
             };
             header?: never;
             path: {

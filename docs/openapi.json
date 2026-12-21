@@ -1430,6 +1430,10 @@
             "title": "Run Id",
             "type": "string"
           },
+          "snapshot": {
+            "title": "Snapshot",
+            "type": "string"
+          },
           "sources": {
             "items": {
               "$ref": "#/components/schemas/CatalogSource"
@@ -1455,7 +1459,8 @@
           "total",
           "limit",
           "offset",
-          "offers"
+          "offers",
+          "snapshot"
         ],
         "title": "FareCatalogPage",
         "type": "object"
@@ -8449,6 +8454,23 @@
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "snapshot",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Snapshot"
             }
           }
         ],
