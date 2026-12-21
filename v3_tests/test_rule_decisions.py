@@ -154,6 +154,27 @@ def test_summary_uses_local_finish_time_independent_of_instant_rules():
     assert not summary_due(spec(), NOW)
 
 
+def test_summary_stays_due_when_clocks_repeat_the_hour():
+    task = spec(
+        daily_summary=True, timezone="America/New_York", rules=RuleOptions(summary_time="01:30")
+    )
+    first = datetime(2026, 11, 1, 5, 30, tzinfo=UTC)
+    assert not summary_due(task, first - timedelta(seconds=1))
+    assert summary_due(task, first)
+    assert summary_due(task, first + timedelta(minutes=30))  # 01:00 EST after 01:30 EDT
+    task.rules = RuleOptions(summary_time="02:00")
+    assert not summary_due(task, first + timedelta(minutes=30))
+
+
+def test_summary_becomes_due_when_clocks_skip_the_scheduled_time():
+    task = spec(
+        daily_summary=True, timezone="America/New_York", rules=RuleOptions(summary_time="02:30")
+    )
+    jump = datetime(2026, 3, 8, 7, tzinfo=UTC)
+    assert not summary_due(task, jump - timedelta(seconds=1))  # 01:59:59 EST
+    assert summary_due(task, jump)  # 03:00 EDT
+
+
 def test_observation_exception_preserves_legacy_and_adds_custom_cap():
     legacy = spec(rules=None, best_fare=True, observe=True)
     assert not observation_exception(legacy, [1000] * 7, 800)

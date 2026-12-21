@@ -5,7 +5,7 @@ own series. Daily summaries are scheduled separately from immediate decisions.
 """
 
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal
 from zoneinfo import ZoneInfo
@@ -143,10 +143,16 @@ def summary_due(spec: "TaskSpec", finished_at: datetime) -> bool:
     """Caller separately guards against duplicate summaries for this local day."""
     if finished_at.utcoffset() is None:
         raise ValueError("expected aware finish timestamp")
-    return spec.daily_summary and (
-        spec.rules is None
-        or finished_at.astimezone(ZoneInfo(spec.timezone)).strftime("%H:%M") >= spec.rules.summary_time
-    )
+    if not spec.daily_summary or spec.rules is None:
+        return spec.daily_summary
+    local = finished_at.astimezone(ZoneInfo(spec.timezone))
+    scheduled = time.fromisoformat(spec.rules.summary_time)
+    if local.fold:
+        # The first occurrence already opened the window before the rollback.
+        first = datetime.combine(local.date(), scheduled, local.tzinfo)
+        return finished_at.astimezone(UTC) >= first.astimezone(UTC)
+    # A skipped spring-forward time is due as soon as the clock jumps past it.
+    return local.time() >= scheduled
 
 
 def observation_exception(spec: "TaskSpec", previous: list[int], amount: int) -> bool:
