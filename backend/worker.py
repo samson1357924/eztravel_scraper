@@ -107,7 +107,8 @@ class Worker:
                 if isinstance(provider, DetailProvider):
                     provider.deadline = deadline
                     provider.scheduled_at = scheduled_at
-                    provider.now = lambda: self._heartbeat("collecting")
+                    provider.now = self.now
+                    provider.retry_now = lambda: self._heartbeat("collecting")
                     provider.cancelled = lambda: (
                         self.stop.is_set() or self.store.get_run(run_id)["cancel_requested"]
                     )
