@@ -26,7 +26,7 @@ pip install --require-hashes -r requirements-dev.lock.txt
 `pip-audit` 不裝入上述主環境。CI 使用 Python 3.12 的同一個 audit job，分別以 `pip-audit --strict -r` 掃描 CLI 與 V3 執行期、開發、V3 測試及稽核工具共五份 lock；結果僅涵蓋該平台適用的 dependency markers。測試不需 `config.py`（`tests/conftest.py` 提供共用假 config）；`test_ignore_rules.py` 只需 PATH 中有 git executable（不需 git checkout／.git，tarball/解壓副本亦可：在系統臨時目錄建一次性 repo 驗證）。網路守門是 defense-in-depth 而非 sandbox：pytest session 期間，`tests/conftest.py` 於 import 時即安裝守門（涵蓋 collection／import 期），於 pytest session 主行程涵蓋 socket 連線（`connect`／`connect_ex`／`sendto`／`sendmsg`）與 DNS 解析（`getaddrinfo`／`gethostbyname`／`gethostbyname_ex`／`gethostbyaddr`／`getnameinfo`），阻斷非 loopback／非 AF_UNIX 的連線與非 loopback 的解析，loopback 與 AF_UNIX 放行（loopback 名稱僅精確白名單；`getaddrinfo`／`gethostbyname`(_ex) 委派後驗證回傳 IP 為 loopback，`gethostbyaddr`／`getnameinfo` 為輸入端檢查）；proxy 環境變數清除僅在 pytest session 內（大小寫不拘，session 結束還原）；經補載 conftest 的直接執行路徑同樣自 import 起清除至 process 結束（與守門範圍一致；無 sessionfinish 還原）。經補載 conftest 的直接執行（`python tests/test_*.py` 的 run_all 路徑），主行程自 import 起受守門至 process 結束（此路徑無 sessionfinish 還原）。不涵蓋：conftest import 之前的窗口、安裝前已保存的舊函式參照、`subprocess` 子行程、ctypes／原生呼叫：
 
 ```bash
-python -m pytest tests              # 組合執行全部測試，共 2167 個（test_scraper 425 + test_request_ledger 117 + test_run_schedule 241 + test_state_util 52 + test_ignore_rules 7 + test_telegram_flow 6 + test_conftest_network_guard 18 + test_check_lock 57 + test_ci_compileall 4 + test_domain_models 254 + test_settings_loader 646 + test_notification_util 96 + test_sanitize_util 8 + test_price_rules 203 + test_cli_settings 30 + test_doc_test_counts 3）
+python -m pytest tests              # 組合執行全部測試，共 2173 個（test_scraper 426 + test_request_ledger 117 + test_budget_policy 5 + test_run_schedule 241 + test_state_util 52 + test_ignore_rules 7 + test_telegram_flow 6 + test_conftest_network_guard 18 + test_check_lock 57 + test_ci_compileall 4 + test_domain_models 254 + test_settings_loader 646 + test_notification_util 96 + test_sanitize_util 8 + test_price_rules 203 + test_cli_settings 30 + test_doc_test_counts 3）
 python tests/test_state_util.py     # 狀態檔工具測試（52 個）
 python tests/test_ignore_rules.py   # .gitignore 規則測試（7 個）
 python tests/test_telegram_flow.py  # Telegram 查詢流程測試（6 個）
@@ -41,6 +41,7 @@ python -m pytest tests/test_price_rules.py   # 需以 pytest 執行（203 個；
 python tests/test_notification_util.py # 共用通知 adapter 測試（96 個）
 python tests/test_sanitize_util.py    # 脫敏模組測試（8 個）
 python tests/test_request_ledger.py   # 直接執行（該檔 __main__ 轉交 pytest；117 個）
+python -m pytest tests/test_budget_policy.py # 共用請求額度與通知保留設定（5 個）
 ```
 ## 📁 檔案結構
 
@@ -74,8 +75,9 @@ python tests/test_request_ledger.py   # 直接執行（該檔 __main__ 轉交 py
 ├── scripts/check_lock.py # lock 驗證器（安裝前 static 僅 roots/format/via；安裝後 full 模式：runtime 完整閉包以 test job 全矩陣（3.10–3.15）+ audit job（3.12，安裝 runtime 後、建立 audit venv 前以系統 python 執行）為準，dev/audit full 為安裝後檢查）
 ├── scripts/compile_all.sh # compileall 共用腳本（CI 與 tests/test_ci_compileall.py 共用同一出處；git ls-files -z 落暫存檔 + 引號陣列傳參，空白／換行／unicode／glob 檔名安全，空清單 fail-closed）
 ├── tests/conftest.py     # pytest 共用假 config（組合測試用，含網路守門與逐測快照）
-├── tests/test_scraper.py # 主爬蟲單元測試（425 個）
+├── tests/test_scraper.py # 主爬蟲單元測試（426 個）
 ├── tests/test_request_ledger.py # 每日請求預算帳本測試（117 個）
+├── tests/test_budget_policy.py # 共用請求額度與通知保留設定測試（5 個）
 ├── tests/test_run_schedule.py # 排程器單元測試（241 個）
 ├── tests/test_state_util.py # 狀態檔工具單元測試（52 個）
 ├── tests/test_ignore_rules.py # .gitignore 規則測試（7 個）
