@@ -281,6 +281,15 @@ def _flight_filter_lock(task_id, *, repair=False):
     )
 
 
+def _custom_source_lock(task_id):
+    # A legacy edit cannot erase how an earlier round was evaluated.
+    raw = runs.c.snapshot
+    valid = case((func.json_valid(raw), raw))
+    return select(1).where(
+        runs.c.task_id == task_id, func.json_type(valid, "$.rules") == "object",
+    ).exists()
+
+
 def flight_filter_lock(conn, task_id):
     return conn.scalar(select(_flight_filter_lock(literal(task_id))))
 
@@ -316,6 +325,18 @@ def pending_scope_change(conn, task_id):
 
 
 def _check_filter_change(store, conn, task_id, previous, spec, now):
+    if previous.rules is not None and spec.rules is None and "rules" not in spec.model_fields_set:
+        raise FlightFilterConflict("omitted")
+    # Selecting a single supplier changes the series even if best_fare is
+    # unchanged. Preserve the old source-edit policy on legacy tasks.
+    if set(previous.sources) != set(spec.sources) and (
+        previous.rules is not None or spec.rules is not None or conn.scalar(
+            select(_custom_source_lock(literal(task_id)))
+        )
+    ):
+        reason = flight_filter_lock(conn, task_id)
+        if reason:
+            raise FlightFilterConflict(reason)
     flags = ("direct_only", "best_fare", "retain_connecting", "connecting_only")
     if all(getattr(previous, field) == getattr(spec, field) for field in flags):
         return
@@ -509,12 +530,13 @@ class Store(Observations):
                     else None,
                 )
             )
-            return dict(_get(conn, tasks, key), flight_filter_lock=None)
+            return dict(_get(conn, tasks, key), flight_filter_lock=None, custom_source_lock=False)
 
     def get_task(self, task_id, *, version=None):
         with self.engine.connect() as conn:
             task = _get(conn, tasks, task_id, _UNSET if version is None else version)
             task["flight_filter_lock"] = flight_filter_lock(conn, task_id)
+            task["custom_source_lock"] = conn.scalar(select(_custom_source_lock(literal(task_id))))
             return task
 
     def list_tasks(self, limit=50, offset=0, *, include_latest=False, include_report_scope=False):
@@ -522,6 +544,7 @@ class Store(Observations):
             query = (
                 task_query()
                 .add_columns(_flight_filter_lock(tasks.c.id).label("flight_filter_lock"))
+                .add_columns(_custom_source_lock(tasks.c.id).label("custom_source_lock"))
                 .where(~tasks.c.deleted)
                 .order_by(tasks.c.created_at, tasks.c.id)
             )
@@ -618,7 +641,11 @@ class Store(Observations):
                     next_run_at=next_run_at,
                 )
             )
-            return dict(_get(conn, tasks, task_id), flight_filter_lock=flight_filter_lock(conn, task_id))
+            return dict(
+                _get(conn, tasks, task_id),
+                flight_filter_lock=flight_filter_lock(conn, task_id),
+                custom_source_lock=conn.scalar(select(_custom_source_lock(literal(task_id)))),
+            )
 
     def delete_task(self, task_id, version: int):
         with self.write() as conn:

@@ -7,7 +7,7 @@ import { CalendarCheck, copyTaskSpec, ImportSummary, liveEditorTask, PreviousRun
 import History, { Diagnostic, Trend } from "./History"
 import TaskEditor, { TaskAction } from "./TaskEditor"
 import { ApiError, type Price, type Run, type Task } from "./api"
-import { stamp } from "./format"
+import { stamp, rules } from "./format"
 
 vi.mock("@radix-ui/react-dialog", () => ({
   Root: ({ children }: { children: ReactNode }) => <>{children}</>,
@@ -261,6 +261,7 @@ it("renders History missing cells, non-warning valid sold_out, observed_since ba
 })
 
 const editorTask: Task = {
+  custom_source_lock: false,
   id: "task-live",
   version: 3,
   next_run_at: null,
@@ -522,4 +523,70 @@ it("defaults to dedicated searches and keeps retained alert scope in a copy", ()
   expect(draft).toMatch(/<option value="connecting" selected="">轉機/)
   expect(draft).toContain("不增加")
   expect(draft).toContain("只提醒轉機")
+})
+
+const customOptions = {
+  mode:"and", baseline:"notified", low_drop_minor:10000, summary_time:"19:30",
+  dedupe:true, observation_min_samples:8, observation_drop_pct:20,
+} as const
+
+it("summarizes custom triggers without advertising mandatory first fare alerts", () => {
+  const spec = {...editorTask.spec, rules:customOptions, best_fare:true, history_low:true,
+    relative_drop_pct:10, daily_summary:true, rolling_days:null, start_date:"2099-01-01", end_date:"2099-01-01"}
+  const summary = rules(spec)
+  expect(summary).toContain("跨來源最低價")
+  expect(summary).toContain("歷史新低至少降 TWD 100 且 降幅 10%")
+  expect(summary).toContain("上次通知價")
+  expect(summary).toContain("每日摘要 19:30")
+  expect(summary).not.toContain("首次")
+  const draft = copyTaskSpec(spec)
+  expect(draft.rules).toEqual(customOptions)
+  const html = renderEditor({initialSpec:draft})
+  expect(html).toContain('value="19:30"')
+  expect(html).toMatch(/name="lowDrop"[^>]*value="100"/)
+  expect(html).not.toContain("首次與歷史新低")
+})
+
+it("locks source choices for existing custom rule history but frees a copied draft", () => {
+  const task: Task = {...editorTask, flight_filter_lock:"history",
+    spec:{...editorTask.spec, history_low:true, rules:{...customOptions, summary_time:"00:00"}}}
+  const locked = renderEditor({task})
+  expect(locked).toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
+  const copy = renderEditor({initialSpec:copyTaskSpec(task.spec)})
+  expect(copy).not.toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
+})
+
+it("warns when a notified-price comparison cannot create the first immediate event", () => {
+  const spec = {...editorTask.spec, rules:{...customOptions,low_drop_minor:null},
+    target_price_minor:650000, min_drop_minor:10000, daily_summary:true}
+  const copy = renderEditor({initialSpec:copyTaskSpec(spec)})
+  expect(copy).toContain("新任務沒有上次通知價")
+  expect(copy).toContain("每日摘要也無法提供基準")
+  expect(copy).toContain("任一符合（OR）搭配首次有價")
+  const edit = renderEditor({task:{...editorTask,spec}})
+  expect(edit).toContain("若此比價序列尚無即時通知")
+  expect(edit).not.toMatch(/<button [^>]*disabled[^>]*>儲存變更/)
+  const or = {...spec, rules:{...spec.rules, mode:"or" as const}}
+  expect(renderEditor({initialSpec:or})).not.toContain("新任務沒有上次通知價")
+  expect(renderEditor({initialSpec:{...or,target_price_minor:null}})).toContain("新任務沒有上次通知價")
+  expect(renderEditor({initialSpec:{...spec,min_drop_minor:null}})).not.toContain("新任務沒有上次通知價")
+})
+
+it("keeps the historical source lock after custom rules are disabled", () => {
+  const task = {...editorTask,flight_filter_lock:"history" as const}
+  const html = renderEditor({task:liveEditorTask(task, {...task,custom_source_lock:true})})
+  expect(html).toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
+  expect(renderEditor({task})).not.toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
+})
+
+it("explains missing notification and observation baselines during learning", () => {
+  const spec = {...editorTask.spec, best_fare:true, observe:true, notify_first:true,
+    rolling_days:null, start_date:"2099-01-01", end_date:"2099-01-01",
+    min_drop_minor:10000, history_low:false, target_price_minor:null,
+    rules:{...customOptions, mode:"or" as const, low_drop_minor:null, summary_time:"00:00"}}
+  expect(renderEditor({initialSpec:spec})).toContain("首次有價已在觀察期內靜音")
+  expect(renderEditor({initialSpec:{...spec,observe:false}})).not.toContain("首次有價已在觀察期內靜音")
+  const mean = {...spec,rules:{...spec.rules,baseline:"observation_mean" as const}}
+  expect(renderEditor({initialSpec:mean})).toContain("若觀察期為零天")
+  expect(renderEditor({initialSpec:{...mean,observe:false}})).toContain("須啟用跨來源最低價和觀察期")
 })

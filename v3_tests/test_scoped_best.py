@@ -39,7 +39,7 @@ def switch(store, key, target, minute=1):
     return changed
 
 
-def record(store, key, minute, connecting, direct=408200, *, start=NOW):
+def record(store, key, minute, connecting, direct=408200, *, start=NOW, pending=False):
     now = start + timedelta(minutes=minute)
     rid = store.enqueue(key, now)["id"]
     snapshot = TaskSpec.model_validate(store.claim(now)["snapshot"])
@@ -55,7 +55,8 @@ def record(store, key, minute, connecting, direct=408200, *, start=NOW):
     selected = rows.pop(snapshot.fare_scope)
     store.record_price(rid, DAY, "Ct", now, **selected, other_scopes=rows)
     store.finish(rid, "succeeded" if selected["complete"] else "failed", now, completed=1)
-    store.evaluation_complete(rid)
+    if not pending:
+        store.evaluation_complete(rid)
     return rid, now
 
 

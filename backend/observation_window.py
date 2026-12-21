@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from .contracts import TaskSpec
 from .database import NotFound, _get
+from .rules import observation_exception
 from .schema import monitor_tasks
 
 
@@ -53,6 +54,14 @@ def allows(store, task_id, snapshot, rows, run_id, now, *, conn=None):
         return False
     if current.fare_scope != snapshot.fare_scope:
         return False
+    # A later schedule must not shift the deadline of a replayed quote.
+    if snapshot.rules or current.rules:
+        for i, sample in enumerate(rows):
+            if sample["run_id"] == run_id:
+                rows = rows[:i + 1]
+                break
+        else:
+            return False
     ends = [deadline(task, spec, rows) for spec in (snapshot, current)]
     end = max((stamp for stamp in ends if stamp is not None), default=None)
     if end is None:
@@ -64,11 +73,10 @@ def allows(store, task_id, snapshot, rows, run_id, now, *, conn=None):
             if datetime.fromisoformat(row["oldest_at"]) >= end:
                 return now >= end
             # Never flush a backlog of in-window alerts when the report is due.
-            if now >= end or len(previous) < 8 or price >= min(previous):
-                return False
-            previous.sort()
-            mid = len(previous) // 2
-            twice_median = previous[mid] + previous[(len(previous) - 1) // 2]
-            return 5 * price <= 2 * twice_median
+            return now < end and all(
+                observation_exception(spec, previous, price)
+                for spec, stop in zip((snapshot, current), ends)
+                if stop is not None and datetime.fromisoformat(row["oldest_at"]) < stop
+            )
         previous.append(price)
     return False

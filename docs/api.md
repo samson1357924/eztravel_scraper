@@ -113,6 +113,33 @@ python -m pytest v3_tests/test_api.py v3_tests/test_auth.py -q
 
 PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時間或明確的 `null`）。伺服器在寫入交易內比對時間，排程已變更則回傳 HTTP 409 `schedule_conflict`，並保留原設定。請重新取得任務並確認預覽。省略欄位時只核對版本。無效的舊排程時間在清單與單筆讀取中顯示為 `null`。
 
+### 自訂票價通知
+
+`POST /tasks` 可傳入以下 JSON。此例建立停用排程的固定單日直飛任務，跨來源最低價創新低且至少便宜 100 元才通知。
+
+```json
+{
+  "name": "直飛新低",
+  "origin": "SPK",
+  "destination": "TPE",
+  "mode": "detail",
+  "start_date": "2027-03-31",
+  "end_date": "2027-03-31",
+  "enabled": false,
+  "sources": ["Ct", "EzTravel"],
+  "direct_only": true,
+  "best_fare": true,
+  "history_low": true,
+  "rules": {"low_drop_minor": 10000}
+}
+```
+
+假設首次 Ct 報 6,500 元、EzTravel 報 6,600 元，首輪只建立 6,500 元基準。下一輪最低價 6,499 元只降 1 元，不提醒。再下一輪最低價 6,399 元剛好下降 100 元，符合通知條件。
+
+`rules: {}` 即選用[自訂規則](alerts.md#自訂規則)。金額皆為台幣分，百分比用整數 1–100。任務頂層保留原有條件欄位，`rules` 另設定組合、基準、去重及其他門檻。不相容的設定回傳 HTTP 422。
+
+建立時省略 `rules` 或傳 `null` 沿用原有規則。更新已採用自訂規則的任務時，須完整傳回 `rules`，省略時，若內容符合傳統規則會回傳 HTTP 409 `flight_filter_omitted`。若不符合傳統規則的欄位限制，請求會先在輸入驗證階段收到 HTTP 422。改回原有規則請明確傳入 `rules: null` 並滿足原有驗證。變更前、變更後或任一既有輪次快照有自訂規則時，`sources` 的成員變動也受下方歷史鎖限制。回應含 `custom_source_lock=true` 表示已存在自訂規則快照，即使切回舊規則也無法改變來源組合。只調整通知門檻不會回放舊票價。已入隊輪次和待送通知保留原有快照，投遞時仍核對現在的航程範圍與觀察期限制。
+
 ### 變更直飛與最低價提醒
 
 以下為一般任務規則。已有[多範圍歷史](#明細航程範圍)者切換通知範圍時另檢查保留紀錄及待送狀態，待處理時回傳 `flight_filter_pending`。跨來源最低價仍受以下限制。

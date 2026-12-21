@@ -2146,6 +2146,84 @@
         "title": "ReliabilityRuns",
         "type": "object"
       },
+      "RuleOptions": {
+        "additionalProperties": false,
+        "properties": {
+          "baseline": {
+            "default": "previous",
+            "enum": [
+              "previous",
+              "notified",
+              "low",
+              "observation_mean"
+            ],
+            "title": "Baseline",
+            "type": "string"
+          },
+          "dedupe": {
+            "default": true,
+            "title": "Dedupe",
+            "type": "boolean"
+          },
+          "low_drop_minor": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Low Drop Minor"
+          },
+          "mode": {
+            "default": "or",
+            "enum": [
+              "or",
+              "and"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "observation_drop_pct": {
+            "default": 20,
+            "maximum": 100.0,
+            "minimum": 1.0,
+            "title": "Observation Drop Pct",
+            "type": "integer"
+          },
+          "observation_min_samples": {
+            "default": 8,
+            "maximum": 2147483647.0,
+            "minimum": 2.0,
+            "title": "Observation Min Samples",
+            "type": "integer"
+          },
+          "observation_target_minor": {
+            "anyOf": [
+              {
+                "maximum": 2147483647.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observation Target Minor"
+          },
+          "summary_time": {
+            "default": "00:00",
+            "pattern": "^(?:[01][0-9]|2[0-3]):[0-5][0-9]$",
+            "title": "Summary Time",
+            "type": "string"
+          }
+        },
+        "title": "RuleOptions",
+        "type": "object"
+      },
       "Run": {
         "properties": {
           "cancel_requested": {
@@ -2452,6 +2530,10 @@
             "title": "Created At",
             "type": "string"
           },
+          "custom_source_lock": {
+            "title": "Custom Source Lock",
+            "type": "boolean"
+          },
           "deleted": {
             "title": "Deleted",
             "type": "boolean"
@@ -2520,6 +2602,10 @@
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "custom_source_lock": {
+            "title": "Custom Source Lock",
+            "type": "boolean"
           },
           "deleted": {
             "title": "Deleted",
@@ -2804,6 +2890,16 @@
             ],
             "title": "Rolling Days"
           },
+          "rules": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleOptions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "sources": {
             "default": [
               "Ct",
@@ -3081,6 +3177,16 @@
               }
             ],
             "title": "Rolling Days"
+          },
+          "rules": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleOptions"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "sources": {
             "default": [

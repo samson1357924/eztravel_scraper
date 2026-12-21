@@ -1063,6 +1063,45 @@ export interface components {
             /** Unknown */
             unknown: number;
         };
+        /** RuleOptions */
+        RuleOptions: {
+            /**
+             * Baseline
+             * @default previous
+             * @enum {string}
+             */
+            baseline: "previous" | "notified" | "low" | "observation_mean";
+            /**
+             * Dedupe
+             * @default true
+             */
+            dedupe: boolean;
+            /** Low Drop Minor */
+            low_drop_minor?: number | null;
+            /**
+             * Mode
+             * @default or
+             * @enum {string}
+             */
+            mode: "or" | "and";
+            /**
+             * Observation Drop Pct
+             * @default 20
+             */
+            observation_drop_pct: number;
+            /**
+             * Observation Min Samples
+             * @default 8
+             */
+            observation_min_samples: number;
+            /** Observation Target Minor */
+            observation_target_minor?: number | null;
+            /**
+             * Summary Time
+             * @default 00:00
+             */
+            summary_time: string;
+        };
         /** Run */
         Run: {
             /** Cancel Requested */
@@ -1171,6 +1210,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Custom Source Lock */
+            custom_source_lock?: boolean;
             /** Deleted */
             deleted: boolean;
             /** Flight Filter Lock */
@@ -1195,6 +1236,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Custom Source Lock */
+            custom_source_lock?: boolean;
             /** Deleted */
             deleted: boolean;
             /** Flight Filter Lock */
@@ -1317,6 +1360,7 @@ export interface components {
             retry_timeouts: boolean;
             /** Rolling Days */
             rolling_days: number | null;
+            rules?: components["schemas"]["RuleOptions"] | null;
             /**
              * Sources
              * @default [
@@ -1438,6 +1482,7 @@ export interface components {
             retry_timeouts: boolean;
             /** Rolling Days */
             rolling_days?: number | null;
+            rules?: components["schemas"]["RuleOptions"] | null;
             /**
              * Sources
              * @default [
