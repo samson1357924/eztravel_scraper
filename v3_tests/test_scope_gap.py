@@ -1,5 +1,6 @@
 """Synthetic list responses exercise run settlement, history and warning gates."""
 
+from datetime import timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -11,6 +12,7 @@ from backend.store import migrate
 from backend.worker import Worker
 from v3_tests import test_detail
 from v3_tests.test_detail import DAY, NOW, response
+from v3_tests.test_itinerary import leg
 from v3_tests.test_scoped_round import listing, task_spec
 from v3_tests.test_worker_run import Channels
 
@@ -65,6 +67,27 @@ def test_other_source_can_alert_individually_but_not_cross_source(worker, post, 
     if best:
         with pytest.raises(Conflict, match="cross-source"):
             store.queue_event(price["id"], ["first"], ["telegram"], NOW)
+
+
+def test_gap_only_affects_its_day_but_prevents_range_lowest(worker, post):
+    tomorrow = DAY + timedelta(days=1)
+    spec = task_spec(retain_connecting=True, direct_only=True, range_lowest=True,
+                     notify_first=True, target_price_minor=500000).model_copy(update={"end_date": tomorrow})
+    flight = leg("BKI", "TPE", "2030-01-02 12:00", "2030-01-02 15:00")
+    post.side_effect = [
+        listing(), listing(), response([]), response([dict(sectors=[flight], prices=[{"price": 6000}])]),
+    ]
+    key, done = run(worker, spec)
+    assert done["status"] == "scope_gap"
+    assert comparison(worker.store, key, done["id"], DAY)["complete"]
+    assert not comparison(worker.store, key, done["id"], tomorrow)["complete"]
+    events = worker.store.list_events(key)
+    assert len(events) == 2
+    assert {event["payload"]["departure_date"] for event in events} == {DAY.isoformat()}
+    assert {event["payload"]["source"]: set(event["payload"]["reasons"]) for event in events} == {
+        "Ct": {"first", "target"},
+        "EzTravel": {"first", "target", "range_lowest"},
+    }
 
 
 @pytest.mark.parametrize("failure", [False, True])
