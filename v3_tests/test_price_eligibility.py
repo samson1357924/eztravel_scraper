@@ -439,3 +439,28 @@ def test_alerts_calendar_and_prices_parity(tmp_path):
         assert ev6[0]["payload"]["price_minor"] == 170
         assert cal6["price_minor"] == 170 and cal6["complete"] is True and cal6["low_minor"] == 170
         assert p6["comparison_eligible"] is True
+
+
+@pytest.mark.parametrize("bad_date", [b"2035-01-01x", b"2035-01-01\xff", b"2035-02-30"])
+def test_malformed_date_is_not_a_calendar_day_or_scope_result(history, bad_date):
+    client, path, record, _, store = history
+    broken = record(NOW, 100)
+    valid = record(NOW + timedelta(hours=1), 120)
+    end = date(2035, 3, 1)
+    task = client.get(path).json()
+    updated = client.put(path, json=dict(
+        version=task["version"], spec=task["spec"] | {"end_date": end.isoformat()},
+    ))
+    assert updated.status_code == 200
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET departure_date=CAST(? AS TEXT) WHERE run_id=?",
+            (bad_date, broken),
+        )
+    counts = client.get(path + "/fare-scopes").json()["scopes"]
+    assert sum(row["total"] for row in counts) == 1
+    for endpoint, params in (("calendar", {"start": DAY, "end": end}), ("prices", {})):
+        response = client.get(path + "/" + endpoint, params=params)
+        assert response.status_code == 200
+        row, = response.json()
+        assert row["run_id"] == valid

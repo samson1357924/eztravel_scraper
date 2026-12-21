@@ -90,12 +90,19 @@ def decoded_times(conn, query):
         yield dict(row, observed_at=normalized_due(row["observed_at"]) or "")
 
 
+def _valid_departure():
+    # Audit history can span arbitrary dates. Require a canonical calendar
+    # day before fetching SQLite TEXT, including for unbounded API requests.
+    day = price_observations.c.departure_date
+    return and_(day >= "0001-01-01", day == func.date(day, "+0 days"))
+
+
 def _ranked_history(query, columns):
     """Determine preceding stable observations before pagination or aggregation."""
     p, r = price_observations.c, runs.c
     keys = (p.origin, p.destination, p.mode, p.scope, p.departure_date, p.source, p.currency)
     return (
-        query.with_only_columns(*columns).order_by(None)
+        query.where(_valid_departure()).with_only_columns(*columns).order_by(None)
         .join(runs, r.id == p.run_id)
         .add_columns(
             RUN_SEQUENCE.label("sequence"),
@@ -300,6 +307,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date, *, scope=N
             )),
             ~t.deleted,
             p.departure_date.between(start.isoformat(), end.isoformat()),
+            _valid_departure(),
             p.origin == t.spec["origin"].as_string(),
             p.destination == t.spec["destination"].as_string(),
             p.mode == t.spec["mode"].as_string(),
