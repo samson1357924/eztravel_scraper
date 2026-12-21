@@ -147,12 +147,20 @@ def _daily_rules(spec):
     return any((spec.notify_first, spec.history_low, spec.min_drop_minor, spec.relative_drop_pct))
 
 
-def _potential_price(spec, row):
+def _potential_price(spec, row, *, coverage):
+    """Rule conditions that cannot be changed by repairing an observation time."""
     if row["status"] != "price":
         return False
-    return (
-        not spec.target_price_minor or row["price_minor"] <= spec.target_price_minor
-        or _daily_rules(spec) or spec.range_lowest or spec.daily_summary
+    if coverage and spec.daily_summary:
+        return True  # Summary is independent of the AND/OR price rules.
+    if spec.rules.mode == "and":
+        if spec.range_lowest and not coverage:
+            return False
+        if spec.target_price_minor and row["price_minor"] > spec.target_price_minor:
+            return False
+    return bool(
+        _daily_rules(spec) or (coverage and spec.range_lowest)
+        or (spec.target_price_minor and row["price_minor"] <= spec.target_price_minor)
     )
 
 
@@ -165,7 +173,7 @@ def _all_prices_reserved(conn, run, spec, rows):
     # Range minimum and summary both attach to the same lowest day per source.
     slots = {
         (row["source"], row["departure_date"] if per_day else None)
-        for row in rows if _potential_price(spec, row)
+        for row in rows if _potential_price(spec, row, coverage=True)
         and (_invalid_price_time(spec, row, finished) or spec.alert_fresh(row, finished))
     }
     # As in _history, the linked run owns the event even if its redundant
@@ -279,7 +287,7 @@ def _history(conn, run, criteria, spec, today, candidates):
     # so recovery must use insertion order alone to identify earlier runs.
     query = (
         # Only the observed minimum participates in alert history.
-        _timed_prices().add_columns((p.observed_at <= r.finished_at).label("within_run"))
+        _timed_prices().add_columns(r.finished_at.cast(LargeBinary).label("finished_at"))
         .join(runs, p.run_id == r.id)
         .where(
             p.task_id == task_id,
@@ -301,11 +309,13 @@ def _history(conn, run, criteria, spec, today, candidates):
         if damaged:
             # An unreadable timestamp cannot invalidate a possible prior send.
             state.uncertain.add(row["price_minor"])
-        if not row["within_run"]:
-            continue
         try:
-            spec.alert_times(row, None)
-        except (ValueError, TypeError):
+            # ISO strings with different offsets do not sort chronologically.
+            _, observed, completed = spec.alert_times(row, row["finished_at"].decode())
+            if observed > completed:
+                continue
+            row["observed_at"] = utc(observed)
+        except (ValueError, TypeError, OverflowError):
             continue  # No reliable watermark, cooldown or comparison baseline.
         if damaged:
             if not state.alert or row["observed_at"] > state.alert["observed_at"]:
@@ -450,13 +460,9 @@ def _pending_dates(spec, rows, missing, day_count, summary):
     pending = set()
     # Independent daily conditions can still match an unreadable price even
     # when a different day is permanently absent. Sold-out rows never alert.
-    if not (spec.range_lowest and spec.rules.mode == "and"):
-        for row in missing:
-            if row["status"] == "price" and (
-                _daily_rules(spec)
-                or (spec.target_price_minor and row["price_minor"] <= spec.target_price_minor)
-            ):
-                pending.add(row["departure_date"])
+    for row in missing:
+        if _potential_price(spec, row, coverage=False):
+            pending.add(row["departure_date"])
     # Range and summary attach only to the lowest price. Delay that event
     # before queueing it, since retries cannot add reasons to a stored intent.
     if (summary or spec.range_lowest) and len(rows) + len(missing) == day_count:

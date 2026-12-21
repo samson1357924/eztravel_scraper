@@ -159,3 +159,61 @@ def test_unreachable_combined_target_does_not_expire_next_run(store):
     event, = store.list_events(key)
     assert event["run_id"] == second
     assert event["rule"] == "range_lowest,target"
+
+
+def test_above_target_damaged_price_cannot_block_next_and_match(store):
+    from v3_tests.test_source_rule_engine import enqueue_only
+
+    key = task(
+        store, days=2, sources=["EzTravel"], rules={"mode": "and"},
+        notify_first=True, target_price_minor=650000, alert_ttl_minutes=10,
+    )
+    enqueue_only(store, key, 0, 660000, "sold_out")
+    first, = store.unfinished_evaluations()
+    damaged = next(row for row in store.list_prices(key, run_id=first) if row["status"] == "price")
+    set_time(store, damaged, "broken")
+    enqueue_only(store, key, 1 / 60, 670000, 610000)
+    _, second = store.unfinished_evaluations()
+
+    # The second day first has a qualifying price in the next run.
+    worker = worker_at(store, NOW + 2 * MINUTE)
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [second]
+    worker.evaluate(second)
+    assert not store.unfinished_evaluations(task_id=key)
+    event, = store.list_events(key)
+    assert event["run_id"] == second
+    assert event["payload"]["departure_date"] == (DAY + timedelta(days=1)).isoformat()
+    assert event["payload"]["price_minor"] == 610000
+    assert event["payload"]["reasons"] == ["first", "target"]
+
+
+@pytest.mark.parametrize("mode, amount, summary, reasons", [
+    ("or", 660000, False, ["first"]),
+    ("and", 650000, False, ["first", "target"]),
+    ("and", 660000, True, ["summary"]),
+    ("or", 660000, True, ["first", "summary"]),
+])
+def test_damaged_time_waits_for_possible_daily_match_or_summary(store, mode, amount, summary, reasons):
+    from v3_tests.test_source_rule_engine import enqueue_only
+
+    key = task(
+        store, days=2, sources=["EzTravel"], rules={"mode": mode}, daily_summary=summary,
+        notify_first=True, target_price_minor=650000, alert_ttl_minutes=10,
+    )
+    enqueue_only(store, key, 0, amount, "sold_out")
+    rid, = store.unfinished_evaluations()
+    damaged = next(row for row in store.list_prices(key, run_id=rid) if row["status"] == "price")
+    set_time(store, damaged, "broken")
+    worker = worker_at(store, NOW + 2 * MINUTE)
+    worker.evaluate(rid)
+    assert store.unfinished_evaluations(task_id=key) == [rid]
+    assert not store.list_events(key)
+
+    set_time(store, damaged, damaged["observed_at"])
+    worker.evaluate(rid)
+    assert not store.unfinished_evaluations(task_id=key)
+    event, = store.list_events(key)
+    assert event["payload"]["reasons"] == reasons
+    assert event["payload"].get("summary_count") == (1 if summary else None)
+    assert event["payload"].get("summary_date") == (NOW.date().isoformat() if summary else None)

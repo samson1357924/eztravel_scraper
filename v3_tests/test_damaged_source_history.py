@@ -45,6 +45,29 @@ def test_expired_bad_time_never_blocks_next_target_or_replays_damaged_alert(stor
     assert len(store.list_events(key)) == 2
 
 
+@pytest.mark.parametrize("stamp, expected", [
+    ("2027-01-01T22:00:00+08:00", True),
+    ("2027-01-01T21:59:00+08:00", True),
+    ("2027-01-01T13:00:00-08:00", False),
+    ("2027-01-01T21:00:00+00:00", False),
+    ("2027-01-01T23:00:00+08:00", False),
+])
+def test_history_baseline_compares_absolute_observation_time(store, stamp, expected):
+    key = task(store, sources=["EzTravel"], rules={}, history_low=True)
+    enqueue_only(store, key, 0, 650000)
+    first, = store.unfinished_evaluations()
+    store.evaluation_complete(first)
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE price_observations SET observed_at=? WHERE run_id=?", (stamp, first))
+    enqueue_only(store, key, 1, 600000)
+    second, = store.unfinished_evaluations()
+    events = evaluate_run(store, second, NOW + 60 * MINUTE, ["line"])
+    assert len(events) == int(expected)
+    if expected:
+        assert events[0]["rule"] == "history_low"
+        assert events[0]["payload"]["baseline_minor"] == 650000
+
+
 def test_unreadable_historical_time_cannot_establish_a_low(store):
     key = task(store, rules={}, history_low=True)
     enqueue_only(store, key, 0, 650000)
