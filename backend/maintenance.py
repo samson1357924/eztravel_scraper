@@ -332,7 +332,7 @@ def _expired_observations(cutoff, uncertain):
     """Keep calendar results and the observations needed by future alerts."""
     from sqlalchemy import LargeBinary, case, func, literal_column, select
 
-    from backend.history import RUN_SEQUENCE, stable_observation
+    from backend.history import RUN_SEQUENCE, complete_observation
     from backend.schema import (
         notification_events,
         pending_evaluations,
@@ -381,7 +381,7 @@ def _expired_observations(cutoff, uncertain):
     # legacy events whose payload does not contain a scope.
     selected = price_observations.alias()
     last_alert = (
-        select(payload["observed_at"].as_string())
+        select(_utc_stamp(payload["observed_at"].as_string()))
         .where(
             e.task_id == p.task_id,
             e.rule != "summary",
@@ -397,25 +397,27 @@ def _expired_observations(cutoff, uncertain):
         .correlate(price_observations)
         .scalar_subquery()
     )
+    # Match alert history even when repaired timestamps use other offsets.
     # _history accepts only strictly advancing export times in collection
     # order. Keep the blocker before any repeated or out-of-order export
     # so a surviving stale row cannot start contributing after cleanup.
+    observed = _utc_stamp(p.observed_at)
     valid = (
         select(
             *keys,
             p.id,
-            p.observed_at,
+            observed.label("observed_at"),
             p.price_minor,
-            func.max(p.observed_at)
+            func.max(observed)
             .over(partition_by=keys, order_by=order, rows=(None, -1))
             .label("previous"),
-            func.lead(p.observed_at)
+            func.lead(observed)
             .over(partition_by=keys, order_by=order)
             .label("following"),
-            (p.observed_at > last_alert).label("after_alert"),
+            (observed > last_alert).label("after_alert"),
         )
         .select_from(joined)
-        .where(stable_observation(), eligible)
+        .where(complete_observation(), observed <= _utc_stamp(r.finished_at), eligible)
         .cte()
     )
     v = valid.c

@@ -183,10 +183,20 @@ def _all_prices_reserved(conn, run, spec, rows):
     return count == len(slots)
 
 
+def _departure_days(criteria):
+    # A lexical BETWEEN also admits impossible dates and malformed UTF-8.
+    # Match the actual calendar days before SQLite decodes any result rows.
+    return [
+        (criteria.start_date + timedelta(days=offset)).isoformat()
+        for offset in range(criteria.day_count)
+    ]
+
+
 def _history(conn, run, criteria, spec, today, candidates):
     """Only the low, latest and post-alert high are needed per series."""
     task_id = run["task_id"]
-    start, end = criteria.start_date.isoformat(), criteria.end_date.isoformat()
+    days = _departure_days(criteria)
+    start, end = days[0], days[-1]
     series = defaultdict(_Series)
     e = events.c
     summarized = set()
@@ -263,7 +273,7 @@ def _history(conn, run, criteria, spec, today, candidates):
             b.task_id == task_id,
             b.origin == spec.origin,
             b.destination == spec.destination,
-            b.departure_date.between(start, end),
+            b.departure_date.in_(days),
         )
         for row in conn.execute(baseline):
             series[row.source, row.departure_date].legacy = row.price_minor
@@ -284,7 +294,7 @@ def _history(conn, run, criteria, spec, today, candidates):
             p.mode == spec.mode,
             p.currency == "TWD",
             p.source.in_(spec.sources),
-            p.departure_date.between(start, end),
+            p.departure_date.in_(days),
             complete_observation(),
         )
         .order_by(RUN_SEQUENCE)

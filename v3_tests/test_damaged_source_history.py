@@ -14,6 +14,28 @@ from v3_tests.test_source_rule_engine import enqueue_only
 store = test_alerts.store
 
 
+@pytest.mark.parametrize("bad_date", [b"2027-03-01x", b"2027-03-01\xff"])
+def test_invalid_historical_departure_does_not_block_new_alert(store, tmp_path, bad_date):
+    key = task(store, days=2, sources=["EzTravel"], rules={}, notify_first=True)
+    enqueue_only(store, key, 0, 650000)
+    first, = store.unfinished_evaluations()
+    store.evaluation_complete(first)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET departure_date=CAST(? AS TEXT) WHERE run_id=?",
+            (bad_date, first),
+        )
+    enqueue_only(store, key, 1, 600000)
+    second, = store.unfinished_evaluations()
+    worker = Worker(tmp_path, now=lambda: NOW + 60 * MINUTE, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(second)
+    assert not store.unfinished_evaluations(task_id=key)
+    event, = store.list_events(key)
+    assert event["payload"]["price_minor"] == 600000
+    assert event["payload"]["reasons"] == ["first"]
+
+
 @pytest.mark.parametrize("stamp", [
     "2027-01-01T23:00:00+08:00", "2027-01-01T07:00:00-08:00",
     "2027-01-01T15:00:00+00:00",
