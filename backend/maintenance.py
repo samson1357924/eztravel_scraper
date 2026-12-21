@@ -328,6 +328,16 @@ def _utc_stamp(column):
     return utc_stamp(column)
 
 
+def _alert_observed_at(raw):
+    # Stored alerts accept timestamps (e.g. lowercase z) that the observation
+    # parser rejects. Use the event decoder's UTC value for rearm comparisons.
+    from backend.alert_payload import parse_alert_payload
+
+    if raw is None:
+        return None
+    return parse_alert_payload(raw)["observed_at"]
+
+
 def _expired_observations(cutoff, uncertain):
     """Keep calendar results and the observations needed by future alerts."""
     from sqlalchemy import LargeBinary, case, func, literal_column, select
@@ -381,7 +391,7 @@ def _expired_observations(cutoff, uncertain):
     # legacy events whose payload does not contain a scope.
     selected = price_observations.alias()
     last_alert = (
-        select(_utc_stamp(payload["observed_at"].as_string()))
+        select(func.alert_observed_at(e.payload.cast(LargeBinary)))
         .where(
             e.task_id == p.task_id,
             e.rule != "summary",
@@ -551,6 +561,9 @@ def _retention(conn, cutoff, runs_cutoff=None, *, dry_run=False):
     from backend.schema import price_observations, runs
 
     _check_retention_schema(conn)
+    conn.connection.driver_connection.create_function(
+        "alert_observed_at", 1, _alert_observed_at, deterministic=True
+    )
     expired = _expired_observations(cutoff, _protected_tasks(conn))
 
     def prune(table, ids):

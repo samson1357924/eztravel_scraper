@@ -263,18 +263,27 @@ def test_offset_sold_out_blocks_reused_price_after_retention(store, export_hour)
     assert record(store, key, 12, 35000) == ["history_low"]
 
 
-def test_retention_uses_absolute_event_time_for_rearm_peak(store):
+@pytest.mark.parametrize("clean", [False, True])
+@pytest.mark.parametrize("event_time", [
+    "2020-01-01T17:00:00+08:00",
+    "2020-01-01T09:00:00Z",
+    "2020-01-01T09:00:00z",
+    "2020-01-01t09:00:00.000z",
+])
+def test_retention_uses_absolute_event_time_for_rearm_peak(store, clean, event_time):
     key = task(store, rules={}, target_price_minor=10000, rearm_pct=10)
     assert record(store, key, 9, 10000) == ["target"]
     with store.write() as conn:
         conn.exec_driver_sql(
-            "UPDATE notification_events SET payload=json_set(payload, '$.observed_at', "
-            "'2020-01-01T17:00:00+08:00')"
+            "UPDATE notification_events SET payload=json_set(payload, '$.observed_at', ?)",
+            (event_time,),
         )
     assert not record(store, key, 10, 12000)
     assert not record(store, key, 11, 10500)
     assert not record(store, key, 12, 10400)
-    assert retain_observations(store, CUTOFF) == 1
+    if clean:
+        assert retain_observations(store, CUTOFF) == 1
+    assert 12000 in {row["price_minor"] for row in store.list_prices(key)}
     assert record(store, key, 13, 10000) == ["rearm,target"]
 
 
