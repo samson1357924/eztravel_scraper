@@ -76,7 +76,7 @@ def validate_stored_entries(payloads, owner_id, truncated, source, spec, spec_da
     return catalog
 
 
-def _source(conn, rows, spec, source, spec_day):
+def _source(conn, rows, spec, source, spec_day, content_digests=None):
     owner = rows.get((source, spec.fare_scope))
     info = dict(source=source, status="missing", observed_at=None, offer_count=None, truncated=False)
     if not owner or not owner.selected:
@@ -120,6 +120,13 @@ def _source(conn, rows, spec, source, spec_day):
     # Validate the whole stored sequence, including payloads outside this page.
     payloads = conn.execute(select(entries).where(e.observation_id == owner.id).order_by(e.ordinal)).mappings().all()
     validate_stored_entries(payloads, owner.id, owner.truncated, source, spec, spec_day)
+    if content_digests is not None:
+        digest = hashlib.sha256()
+        for row in payloads:
+            payload = row["payload"]
+            digest.update(len(payload).to_bytes(4, "big"))
+            digest.update(payload)
+        content_digests[source] = digest.hexdigest()
     has_unknown = any(row["kind"] == "unknown" for row in payloads)
     if owner.truncated:
         info["status"] = "truncated"
@@ -192,16 +199,27 @@ def catalog_page(store, run, spec, departure_date, *, source, kind, limit, offse
             # Pin counts, owners and payloads to one snapshot during cleanup.
             conn.exec_driver_sql("BEGIN")
             rows = _observations(conn, run, spec, day)
-            sources = [_source(conn, rows, spec, name, day.isoformat()) for name in spec.sources]
+            content_digests = {}
+            sources = [
+                _source(
+                    conn, rows, spec, name, day.isoformat(),
+                    content_digests if source is None or source == name else None,
+                )
+                for name in spec.sources
+            ]
             owners = {
                 item["source"]: rows[item["source"], spec.fare_scope]
                 for item in sources
                 if item["status"] in ("full", "partial", "truncated")
                 and source in (None, item["source"])
             }
+            # The response exposes metadata for every configured source, but a
+            # filtered snapshot identifies only the source contributing entries.
+            identity_sources = (item for item in sources if source is None or item["source"] == source)
             identity = [(item["source"], item["status"], item["offer_count"],
                          rows[(item["source"], spec.fare_scope)].id
-                         if (item["source"], spec.fare_scope) in rows else None) for item in sources]
+                         if (item["source"], spec.fare_scope) in rows else None,
+                         content_digests.get(item["source"])) for item in identity_sources]
             token = hashlib.sha256(json.dumps([identity, source, kind], separators=(",", ":")).encode()).hexdigest()
             if snapshot is not None and snapshot != token:
                 raise StaleCatalog("catalog snapshot changed")

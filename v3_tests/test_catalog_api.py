@@ -249,6 +249,156 @@ def test_snapshot_rejects_cleanup_between_pages(client):
     error(client.get(path(key), params=params(run, limit=1, offset=1, snapshot=first["snapshot"])), 409)
 
 
+def test_snapshot_rejects_same_owner_content_replacement_between_pages(client):
+    store, key, run = start(client, sources=("Ct",))
+    original = offer(100, ticketing_minutes=1)
+    row = store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[original], catalog=catalog(original))
+    store.finish(run, "succeeded", NOW, completed=1)
+    first = read(client, path(key), **params(run, limit=1))
+
+    with store.write() as conn:
+        payload = conn.scalar(select(entries.c.payload).where(entries.c.observation_id == row["id"]))
+        replacement = payload.replace(b'"ticketing_minutes":1', b'"ticketing_minutes":2')
+        assert replacement != payload and len(replacement) == len(payload)
+        conn.execute(entries.update().where(entries.c.observation_id == row["id"]).values(payload=replacement))
+
+    current = read(client, path(key), **params(run, limit=1, offset=1))
+    assert current["sources"] == first["sources"] and current["total"] == first["total"]
+    error(
+        client.get(path(key), params=params(run, limit=1, offset=1, snapshot=first["snapshot"])),
+        409,
+    )
+
+
+def test_source_filtered_snapshot_ignores_unrelated_content_replacement(client):
+    store, key, run = start(client, sources=("Ct", "EzTravel"))
+    ct = offer(100, ticketing_minutes=1)
+    ez = dict(source="EzTravel", price_minor=200, ticketing_minutes=1)
+    store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[ct], catalog=catalog(ct))
+    row = store.record_price(run, DAY, "EzTravel", NOW, "price", 200, offers=[ez], catalog=catalog(ez))
+    store.finish(run, "succeeded", NOW, completed=2)
+    first = read(client, path(key), **params(run, source="Ct", limit=1))
+
+    with store.write() as conn:
+        payload = conn.scalar(select(entries.c.payload).where(entries.c.observation_id == row["id"]))
+        replacement = payload.replace(b'"ticketing_minutes":1', b'"ticketing_minutes":2')
+        assert replacement != payload and len(replacement) == len(payload)
+        conn.execute(entries.update().where(entries.c.observation_id == row["id"]).values(payload=replacement))
+
+    second = read(
+        client, path(key),
+        **params(run, source="Ct", limit=1, offset=1, snapshot=first["snapshot"]),
+    )
+    assert second["snapshot"] == first["snapshot"] and second["total"] == 1 and not second["offers"]
+
+
+def test_source_filtered_snapshot_ignores_unrelated_status_change(client):
+    import json
+
+    store, key, run = start(client, sources=("Ct", "EzTravel"))
+    ct = offer(100, itinerary=classify([nonstop()]))
+    ez = dict(source="EzTravel", price_minor=200, itinerary=classify([nonstop()]))
+    store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[ct], catalog=catalog(ct))
+    ez_row = store.record_price(run, DAY, "EzTravel", NOW, "price", 200, offers=[ez], catalog=catalog(ez))
+    store.finish(run, "succeeded", NOW, completed=2)
+    args = params(run, limit=1)
+    first_filtered = read(client, path(key), **args, source="Ct")
+    first_unfiltered = read(client, path(key), **args)
+    assert [item["status"] for item in first_filtered["sources"]] == ["full", "full"]
+
+    # Removing valid itinerary evidence keeps the EzTravel entry valid but
+    # changes its derived status from full to partial (unknown catalog kind).
+    replacement = json.dumps(
+        dict(source="EzTravel", price_minor=200), sort_keys=True, separators=(",", ":")
+    ).encode()
+    with store.write() as conn:
+        conn.execute(
+            entries.update().where(entries.c.observation_id == ez_row["id"]).values(
+                payload=replacement, kind="unknown",
+            )
+        )
+        conn.execute(
+            headers.update().where(headers.c.observation_id == ez_row["id"]).values(
+                detail_bytes=len(replacement),
+            )
+        )
+
+    latest_filtered = read(client, path(key), **args, source="Ct")
+    assert [item["status"] for item in latest_filtered["sources"]] == ["full", "partial"]
+    assert latest_filtered["total"] == first_filtered["total"] == 1
+    assert latest_filtered["offers"] == first_filtered["offers"]
+    still_filtered = read(
+        client, path(key), **args, source="Ct", snapshot=first_filtered["snapshot"],
+    )
+    assert still_filtered["snapshot"] == first_filtered["snapshot"]
+    assert still_filtered["total"] == first_filtered["total"] == 1
+    assert still_filtered["offers"] == first_filtered["offers"]
+    assert [item["source"] for item in still_filtered["sources"]] == ["Ct", "EzTravel"]
+    assert [item["status"] for item in still_filtered["sources"]] == ["full", "partial"]
+
+    # An unfiltered token still includes every participating source.
+    error(
+        client.get(path(key), params=args | {"snapshot": first_unfiltered["snapshot"]}), 409,
+    )
+
+
+def test_source_filtered_snapshot_rejects_requested_source_content_replacement(client):
+    store, key, run = start(client, sources=("Ct", "EzTravel"))
+    ct = offer(100, ticketing_minutes=1)
+    ez = dict(source="EzTravel", price_minor=200, ticketing_minutes=1)
+    row = store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[ct], catalog=catalog(ct))
+    store.record_price(run, DAY, "EzTravel", NOW, "price", 200, offers=[ez], catalog=catalog(ez))
+    store.finish(run, "succeeded", NOW, completed=2)
+    args = params(run, source="Ct", limit=1)
+    first = read(client, path(key), **args)
+
+    with store.write() as conn:
+        payload = conn.scalar(select(entries.c.payload).where(entries.c.observation_id == row["id"]))
+        replacement = payload.replace(b'"ticketing_minutes":1', b'"ticketing_minutes":2')
+        assert replacement != payload and len(replacement) == len(payload)
+        conn.execute(entries.update().where(entries.c.observation_id == row["id"]).values(payload=replacement))
+
+    current = read(client, path(key), **(args | {"offset": 1}))
+    assert current["sources"] == first["sources"] and current["total"] == first["total"]
+    error(
+        client.get(path(key), params=args | {"offset": 1, "snapshot": first["snapshot"]}), 409,
+    )
+
+
+def test_unfiltered_snapshot_rejects_observation_completion_change(client):
+    from backend.schema import price_observations
+
+    store, key, run = start(client, sources=("Ct", "EzTravel"))
+    ct = offer(100, itinerary=classify([nonstop()]))
+    ez = dict(source="EzTravel", price_minor=200, itinerary=classify([nonstop()]))
+    store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[ct], catalog=catalog(ct))
+    ez_row = store.record_price(run, DAY, "EzTravel", NOW, "price", 200, offers=[ez], catalog=catalog(ez))
+    store.finish(run, "succeeded", NOW, completed=2)
+    args = params(run, limit=1)
+    first = read(client, path(key), **args)
+    assert [item["status"] for item in first["sources"]] == ["full", "full"]
+
+    with store.write() as conn:
+        payloads = conn.scalars(
+            select(entries.c.payload).where(entries.c.observation_id == ez_row["id"])
+        ).all()
+        conn.execute(
+            price_observations.update().where(price_observations.c.id == ez_row["id"]).values(
+                complete=False,
+            )
+        )
+        assert conn.scalars(
+            select(entries.c.payload).where(entries.c.observation_id == ez_row["id"])
+        ).all() == payloads
+
+    current = read(client, path(key), **args)
+    assert [item["status"] for item in current["sources"]] == ["full", "partial"]
+    assert current["total"] == first["total"] and current["offers"] == first["offers"]
+    error(
+        client.get(path(key), params=args | {"snapshot": first["snapshot"]}), 409,
+    )
+
+
 @pytest.mark.parametrize("compact", [False, True])
 def test_catalog_observation_uses_utc_instants(client, compact):
     from backend.schema import price_observations

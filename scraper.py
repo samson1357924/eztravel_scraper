@@ -1968,6 +1968,10 @@ def catalog_sort_key(offer):
     return offer['price_minor'], json.dumps(offer, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
+def _deadline_reached(deadline):
+    return deadline is not None and time.monotonic() >= deadline
+
+
 class _OfferCatalog:
     """Keep only the 500 cheapest distinct public rows, even with late ties."""
 
@@ -1975,9 +1979,6 @@ class _OfferCatalog:
         self.keys = []
         self.truncated = False
         self.deadline = deadline
-
-    def expired(self):
-        return self.deadline is not None and time.monotonic() >= self.deadline
 
     def add(self, offer):
         key = catalog_sort_key(offer)
@@ -1997,7 +1998,7 @@ class _OfferCatalog:
                     truncated=self.truncated or pagination != 'complete')
 
 
-def _scoped_projections(body, query, day, selected, to_minor, matching, pagination, catalog):
+def _scoped_projections(body, query, day, selected, to_minor, matching, pagination, catalog, deadline):
     """Rank within each scope before truncating. A missing scope is never sold out."""
     data = body['data']
     routes = data['routings']
@@ -2017,7 +2018,7 @@ def _scoped_projections(body, query, day, selected, to_minor, matching, paginati
     if not routes:
         issue(ranked, 'empty')
     for route in routes:
-        if catalog is not None and catalog.expired():
+        if _deadline_reached(deadline):
             raise _ListingDeadline
         problems = []
         itinerary = classify_itinerary(
@@ -2047,7 +2048,7 @@ def _scoped_projections(body, query, day, selected, to_minor, matching, paginati
         buckets = [ranked[scope] for scope in scopes]
         damaged = 0
         for item in prices:
-            if catalog is not None and catalog.expired():
+            if _deadline_reached(deadline):
                 raise _ListingDeadline
             amount = None
             invalid = 'price'
@@ -2173,7 +2174,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             diagnostic["reason"] = reason
             if not ok:
                 error = reason
-        if catalog is not None and catalog.expired():
+        if _deadline_reached(deadline):
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         outcome = _QueryResult(ok, price, error, causes, **kwargs)
         outcome.diagnostic = diagnostic
@@ -2399,7 +2400,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     if fare_scope is not None:
         try:
             projections, coverage, recoverable = _scoped_projections(
-                body, payload['data'], date_obj.isoformat(), fare_scope, to_minor, matching, pagination, catalog
+                body, payload['data'], date_obj.isoformat(), fare_scope, to_minor, matching,
+                pagination, catalog, deadline,
             )
         except _ListingDeadline:
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
@@ -2426,7 +2428,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     malformed_prices = False
     unverified_direct = False
     for routing in routings:
-        if catalog is not None and catalog.expired():
+        if _deadline_reached(deadline):
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         if not isinstance(routing, dict):
             malformed_routings += 1
@@ -2485,7 +2487,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if price_list:
             had_routings = True
         for price_info in price_list:
-            if catalog is not None and catalog.expired():
+            if _deadline_reached(deadline):
                 return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
             if not isinstance(price_info, dict):
                 malformed_prices = True

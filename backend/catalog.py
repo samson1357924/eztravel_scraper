@@ -102,6 +102,7 @@ def validate_observation_catalog(value, source, spec, day, projections, *, cover
     catalog = validate_catalog(value, source, spec, day)
     offers, truncated = catalog['offers'], catalog['truncated']
     cutoff = offers[-1] if truncated and len(offers) == MAX_CATALOG_OFFERS else None
+    paginated = False
     if coverage is not None:
         valid = {scope: facts['offers'] - facts['affected_offers'] for scope, facts in coverage.items()}
         # A missing supplier page blocks all projections. The independent
@@ -124,6 +125,8 @@ def validate_observation_catalog(value, source, spec, day, projections, *, cover
         if coverage is not None and len(candidates) > valid[scope]:
             raise ValueError('inconsistent catalog coverage')
         status = row['status']
+        if paginated and (row['complete'] or status == 'scope_gap'):
+            raise ValueError('truncated catalog cannot prove coverage')
         if truncated and cutoff is None and (row['complete'] or status == 'scope_gap'):
             raise ValueError('truncated catalog cannot prove coverage')
         if status == 'price':
