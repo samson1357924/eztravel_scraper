@@ -103,3 +103,18 @@ def test_full_manual_queue_has_distinct_response(client, monkeypatch):
     response = client.post(path)
     assert response.status_code == 429
     assert response.json()["error"]["code"] == "enrichment_queue_full"
+
+
+def test_retry_of_accepted_post_after_price_expires(client, data):
+    store = client.app.state.monitor
+    path, key, rid = seed(store, minutes=65)
+    error(client.post(path), 409)
+    day = store.list_prices(key)[0]["departure_date"]
+    then = datetime.now(UTC) - timedelta(minutes=65)
+    enrichment_jobs.enqueue(data, key, rid, day, 1, then)
+    claim = enrichment_jobs.claim(data, then)
+    saved = enrichment_jobs.finish(data, claim, "partial", 2, then)
+    replay = client.post(path).json()
+    assert replay == client.get(path).json()
+    assert (replay["status"], replay["requests"]) == (saved["status"], saved["requests"])
+    assert enrichment_jobs.claim(data, datetime.now(UTC)) is None

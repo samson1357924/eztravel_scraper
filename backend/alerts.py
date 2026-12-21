@@ -860,7 +860,9 @@ def _winner_view(store, event, current, view, *, legacy=False):
                 and len(group["offers"]) == 3
                 and all(o["price_minor"] < payload["price_minor"] for o in group["offers"])):
             return unknown("本來源報價未列入同輪前三名")
-        if not winner or any(winner[k] != payload[k] for k in ("price_minor", "observed_at")):
+        if (not winner or winner["price_minor"] != payload["price_minor"]
+                or utc(datetime.fromisoformat(winner["observed_at"]))
+                != utc(datetime.fromisoformat(payload["observed_at"]))):
             return unknown()
         baggage, rules, status = _condition_summary(winner)
         lines = [status.strip() or "購票條件 · 尚未補查或無補查紀錄", baggage, rules]

@@ -113,6 +113,7 @@ def test_aggregate_requires_exact_leg_coverage(segments, expected):
     ]}
     row = merge_conditions(quote, terms, None, penalties_status="unavailable")
     assert row.get("baggage_kg") == expected
+    assert all(1 <= bag["segment"] <= 2 for bag in row["baggage"])
     assert ("checked_baggage" in row) == bool(expected)
 
 
@@ -138,3 +139,37 @@ def test_combined_weight_disagreement_survives_grouping(other, same_field):
         assert row["baggage"] == [dict(segment=1, passenger="adult", check_in="20KG")]
     else:
         assert "baggage" not in row
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("label, conflict", [("1件", False), ("2件", True), ("1件每件30KG", True)])
+def test_piece_evidence(reverse, label, conflict):
+    labels = [label, "每人1件，每件20公斤。"]
+    if reverse:
+        labels.reverse()
+    terms = {"baggageFormats": [dict(segmentNo=1, passengerType="成人",
+                                    checkIn=dict(text=labels[0], weightPieceText=labels[1]))]}
+    row = merge_conditions(OFFER, None, terms, penalties_status="provided")
+    assert row["penalties_status"] == "unavailable"
+    if conflict:
+        assert row["condition_status"] == "conflict" and "baggage" not in row
+    else:
+        assert row["condition_status"] == "partial"
+        assert row["baggage"][0]["check_in"] == "1件每件20KG"
+    row = merge_conditions(OFFER, {"baggageTag": "成人30KG"}, terms, penalties_status="provided")
+    assert row["condition_status"] == "conflict"
+    if not conflict:
+        assert row["baggage"][0]["check_in"] == "1件每件20KG"
+
+
+def test_repeated_rule_counts_as_evidence():
+    row = merge_conditions(dict(OFFER, refundable=False), None, {"refundTag": "不可退票"},
+                           penalties_status="provided")
+    assert row["condition_status"] == "matched"
+    assert row["penalties_status"] == "provided"
+
+
+def test_same_currency_is_not_confirmation_of_an_existing_fee():
+    quote = dict(OFFER, change_fee_minor=1000, change_currency="TWD")
+    row = merge_conditions(quote, None, {"rebookTag": "TWD20起"}, penalties_status="provided")
+    assert row["penalties_status"] == "unavailable"

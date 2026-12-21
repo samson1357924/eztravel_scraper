@@ -84,6 +84,7 @@ class Worker:
         self._fares = PendingFares()
         self._exports = ExportCache()
         self._next_report = 0
+        self._manual_error = False
         if provider_factory is None:
             from .detail import DetailProvider
 
@@ -352,7 +353,10 @@ class Worker:
                     or run["status"] not in ("succeeded", "scope_gap")
                     or run["cancel_requested"]):
                 return "unavailable", 0
-            task = self.store.get_task(task_id, version=version)
+            try:
+                task = self.store.get_task(task_id, version=version)
+            except (Conflict, NotFound):
+                return "unavailable", 0
             current = TaskSpec.model_validate(task["spec"])
             if (task["version"] != run["task_version"]
                     or current.retain_connecting != spec.retain_connecting
@@ -454,15 +458,26 @@ class Worker:
         from . import enrichment_jobs
 
         try:
-            job = enrichment_jobs.claim(self.data_dir, self.now())
-            if job:
+            # Drain cheap jobs without delaying the next scheduling pass
+            # indefinitely. Never interrupt an already claimed job.
+            until = time.monotonic() + 5
+            for _ in range(4):
+                if self.stop.is_set() or time.monotonic() >= until:
+                    break
+                job = enrichment_jobs.claim(self.data_dir, self.now())
+                if not job:
+                    break
                 status, requests = self.supplement(
                     job["task_id"], job["run_id"], date.fromisoformat(job["departure_date"]),
                     version=job["version"],
                 )
                 enrichment_jobs.finish(self.data_dir, job, status, requests, self.now())
         except STORAGE_ERRORS + DATA_ERRORS:
-            _log("manual_supplement_error")
+            if not self._manual_error:
+                _log("manual_supplement_error")
+            self._manual_error = True
+        else:
+            self._manual_error = False
 
     def evaluate(self, run_id):
         try:
@@ -656,6 +671,7 @@ class Worker:
                 )
             except DeliveryReadError:
                 _log("delivery_read_error")
+                self._manual_job()
                 return finished
             except STORAGE_ERRORS + DATA_ERRORS:
                 _log(

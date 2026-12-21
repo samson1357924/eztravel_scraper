@@ -401,6 +401,14 @@ class MonitorService(Store):
                 or original.retain_connecting != current.retain_connecting
             ):
                 raise Conflict("manual requests require the current manual task")
+            # Expiry prevents new work, not a retry of an accepted POST.
+            try:
+                existing = enrichment_jobs.lookup(self.path.parent, task_id, run_id, departure_date, now)
+            except ValueError:
+                raise OSError("invalid manual queue") from None
+            if existing and existing["version"] == version:
+                self.get_task(task_id, version=version)
+                return existing
             ranked = comparison(self, task_id, run_id, departure_date, fresh_at=now)
             if not ranked["complete"] or not ranked["offers"]:
                 raise Conflict("no complete fresh comparison")

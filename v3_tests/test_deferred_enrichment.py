@@ -81,7 +81,7 @@ def test_manual_version_and_deadline(tmp_path, monkeypatch):
     changed = TaskSpec.model_validate(dict(old["spec"], name="renamed"))
     worker.store.update_task(done["task_id"], changed, 1, NOW)
     assert worker.supplement(*args, version=2) == ("unavailable", 0)
-    assert worker.supplement(*args, version=1) == ("failed", 0)
+    assert worker.supplement(*args, version=1) == ("unavailable", 0)
     assert http.call_count == 2
 
 
@@ -145,3 +145,42 @@ def test_only_guarded_notification_can_spend_last_slot(tmp_path, monkeypatch, mo
     else:
         assert worker.supplement(*args, guard=lambda: True)[1] == 1
     check_count(tmp_path, http, worker.store.get_run(done["id"]), 2 + int(mode == "notify"))
+
+
+def test_manual_job_survives_delivery_read_error(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+    from backend.alerts import DeliveryReadError
+
+    worker, http, done = collected(tmp_path, monkeypatch, "manual")
+    args = done["task_id"], done["id"], DAY
+    enrichment_jobs.enqueue(tmp_path, *args, 1, NOW)
+    monkeypatch.setattr("backend.alerts.deliver_due", Mock(side_effect=DeliveryReadError))
+    worker.tick()
+    assert enrichment_jobs.lookup(tmp_path, *args, NOW)["status"] == "partial"
+    assert http.call_count == 7
+
+
+def test_manual_queue_bounded_batch_and_error_recovery(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    worker, _, done = collected(tmp_path, monkeypatch, "manual")
+    log = Mock()
+    monkeypatch.setattr("backend.worker._log", log)
+    worker._manual_job()
+    assert not (tmp_path / ".enrichment-jobs.json.lock").exists()
+    path = tmp_path / ".enrichment-jobs.json"
+    path.write_text("bad")
+    worker._manual_job()
+    worker._manual_job()
+    log.assert_called_once_with("manual_supplement_error")
+    path.unlink()
+    for i in range(5):
+        enrichment_jobs.enqueue(tmp_path, done["task_id"], done["id"], DAY + timedelta(days=i), 1, NOW)
+    worker.supplement = Mock(return_value=("unavailable", 0))
+    worker._manual_job()
+    assert worker.supplement.call_count == 4
+    worker._manual_job()
+    assert worker.supplement.call_count == 5
+    path.write_text("bad")
+    worker._manual_job()
+    assert log.call_count == 2

@@ -146,18 +146,37 @@ def _bag_tag(terms):
         return match[1]
 
 
+def _allowance_value(values):
+    known = {value for value in values if value is not None}
+    # A piece count alone is compatible with a more precise per-piece limit.
+    for value in tuple(known):
+        if isinstance(value, str) and "每件" in value:
+            known.discard(value.split("每件", 1)[0])
+    return next(iter(known)) if len(known) == 1 else None
+
+
+def _weight_conflict(value, tag):
+    if "件" not in value:
+        return tag != value
+    if tag == "無":
+        return True
+    # A single bag cannot reach a higher advertised total. Never multiply
+    # per-piece limits to infer an entitlement for multiple bags.
+    return value.startswith("1件每件") and int(value[4:-2]) < int(tag[:-2])
+
+
 def _consistent_check_in(result, value):
     if value == "無":
         return "baggage_kg" not in result and result.get("checked_baggage") is not True
     if result.get("checked_baggage") is False:
         return False
-    return ("baggage_kg" not in result or "件" in value
-            or value == f"{result['baggage_kg']}KG")
+    return "baggage_kg" not in result or not _weight_conflict(value, f"{result['baggage_kg']}KG")
 
 
 def _merge_bags(result, sources):
     # Keep disagreements local to one traveler, leg and allowance. In particular,
     # a missing or disputed checked bag says nothing about hand luggage.
+    leg_count = len(result.get("itinerary", {}).get("legs", ()))
     groups = {}
     for terms in sources:
         for item in _items(terms.get("baggageFormats")):
@@ -165,6 +184,8 @@ def _merge_bags(result, sources):
             # Reconcile them like separate records for the same passenger.
             for field in ("weightPieceText", "text"):
                 for bag in _baggage_rows(item, field):
+                    if leg_count and not 1 <= bag["segment"] <= leg_count:
+                        continue
                     key = (bag["segment"], bag.get("sequence"), bag["passenger"])
                     groups.setdefault(key, []).append(bag)
     bags = []
@@ -174,7 +195,7 @@ def _merge_bags(result, sources):
     for (segment, sequence, passenger), rows in groups.items():
         allowances = {}
         for field in ("check_in", "carry_on", "personal", "combined_kg"):
-            value = _unique(row.get(field) for row in rows)
+            value = _allowance_value(row.get(field) for row in rows)
             if value is None and any(field in row for row in rows):
                 conflict = True
             if passenger == "adult" and field == "check_in" and any(field in row for row in rows):
@@ -195,10 +216,9 @@ def _merge_bags(result, sources):
     tags = {tag for terms in sources if (tag := _bag_tag(terms))}
     if adult:
         summary = _unique(adult) if all(adult) else None
-        if any((tag == "無") != (value == "無") or ("件" not in value and tag != value)
+        if any(_weight_conflict(value, tag)
                for value in adult if value for tag in tags):
             conflict = True
-        leg_count = len(result.get("itinerary", {}).get("legs", ()))
         if leg_count and checked_segments != set(range(1, leg_count + 1)):
             summary = None
     else:
@@ -304,14 +324,27 @@ def merge_conditions(offer, prices_terms, penalties_terms, *, penalties_status=N
     _merge_penalties(result, sources)
     _merge_tags(result, sources)
     if penalties_status is not None:
+        if penalties_status == "provided":
+            # Verify the endpoint independently, including rules that repeat
+            # list facts. Baggage alone cannot confirm refund/change terms.
+            rules = {}
+            terms = [penalties_terms] if isinstance(penalties_terms, dict) else []
+            _merge_penalties(rules, terms)
+            _merge_tags(rules, terms)
+            details = rules.pop("penalties", ())
+            rules.pop("change_currency", None)  # Currency alone confirms no fee.
+            if not (any(result.get(k) == v for k, v in rules.items())
+                    or any(row.items() <= saved.items() for row in details
+                           for saved in result.get("penalties", ()))):
+                penalties_status = "unavailable"
         if evidence == "conflict":
             status = "conflict"
         elif penalties_status == "failed":
             status = "partial" if result != offer else "failed"
-        elif result == offer:
-            status = "unavailable"
         elif penalties_status == "provided":
             status = "matched"
+        elif result == offer:
+            status = "unavailable"
         else:
             status = "partial"
         result.update(condition_status=status, baggage_evidence=evidence, penalties_status=penalties_status)
