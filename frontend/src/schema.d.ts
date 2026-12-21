@@ -842,18 +842,30 @@ export interface components {
             blocked: boolean;
             /** Cooldown Until */
             cooldown_until: string | null;
+            /** Daily Always Demand */
+            daily_always_demand: number | null;
+            /** Daily Base Demand */
+            daily_base_demand: number | null;
             /** Daily Demand */
             daily_demand: number | null;
             /** Daily Limit */
-            daily_limit: number;
+            daily_limit: number | null;
+            /** Daily Manual Demand */
+            daily_manual_demand: number | null;
+            /** Daily Notify Demand */
+            daily_notify_demand: number | null;
             /** Daily Remaining */
             daily_remaining: number | null;
+            /** Daily Retry Demand */
+            daily_retry_demand: number | null;
             /** Daily Used */
             daily_used: number | null;
             /** Daily Warning Percent */
-            daily_warning_percent: number;
+            daily_warning_percent: number | null;
             /** Detail In Flight */
             detail_in_flight: boolean;
+            /** General Limit */
+            general_limit: number | null;
             /** General Remaining */
             general_remaining: number | null;
             /** Heartbeat At */
@@ -887,7 +899,7 @@ export interface components {
             /** Partial Warning Threshold */
             partial_warning_threshold: number | null;
             /** Pause Reasons */
-            pause_reasons: ("ledger" | "budget" | "in_flight" | "restriction" | "cooldown" | "state" | "live_disabled")[];
+            pause_reasons: ("ledger" | "budget" | "general_budget" | "in_flight" | "restriction" | "cooldown" | "state" | "live_disabled")[];
             /** Pending Deliveries */
             pending_deliveries: number;
             /** Pending Evaluations */
@@ -895,7 +907,7 @@ export interface components {
             /** Queue Depth */
             queue_depth: number;
             /** Reserve Percent */
-            reserve_percent: number;
+            reserve_percent: number | null;
             /** Running Completed */
             running_completed: number | null;
             /** Running Id */

@@ -45,15 +45,15 @@ class ErrorResponse(BaseModel):
 
 class BudgetPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    version: int = Field(ge=0, lt=2**63)
+    version: int = Field(ge=0, le=2**53 - 1)
     daily_limit: int = Field(ge=1, le=100_000)
     warning_percent: int = Field(ge=1, le=100)
     reserve_percent: int = Field(ge=0, le=99)
 
 
 class BudgetUpdate(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    version: int = Field(ge=0, lt=2**63)
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=0, le=2**53 - 1)
     daily_limit: int = Field(ge=1, le=100_000)
     warning_percent: int = Field(ge=1, le=100)
     reserve_percent: int = Field(ge=0, le=99)
@@ -76,6 +76,7 @@ class Health(BaseModel):
         Literal[
             "ledger",
             "budget",
+            "general_budget",
             "in_flight",
             "restriction",
             "cooldown",
@@ -85,6 +86,11 @@ class Health(BaseModel):
     ]
     daily_remaining: int | None
     daily_demand: int | None
+    daily_base_demand: int | None
+    daily_retry_demand: int | None
+    daily_always_demand: int | None
+    daily_notify_demand: int | None
+    daily_manual_demand: int | None
     max_partial_streak: int
     latest_completed: int
     latest_planned: int
@@ -99,9 +105,10 @@ class Health(BaseModel):
     last_success_at: AwareDatetime | None
     last_failure_at: AwareDatetime | None
     daily_used: int | None
-    daily_limit: int
-    daily_warning_percent: int
-    reserve_percent: int
+    daily_limit: int | None
+    general_limit: int | None
+    daily_warning_percent: int | None
+    reserve_percent: int | None
     general_remaining: int | None
     notification_remaining: int | None
     blocked: bool

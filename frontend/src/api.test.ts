@@ -289,3 +289,13 @@ test("manual supplement lookup is read-only and explicit POST is CSRF-protected"
     method:"POST", headers:expect.objectContaining({"X-CSRF-Token":"manual"}),
   }));
 })
+
+test("budget writes with an uncertain outcome prompt a reread", async () => {
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(new Response("proxy error", { status: 503 }))
+    .mockRejectedValueOnce(new TypeError("network")));
+  for (const status of [503, 0]) {
+    await expect(api.updateBudget({ version: 1, daily_limit: 900, reserve_percent: 10, warning_percent: 80 }))
+      .rejects.toMatchObject({ status, message: "無法確認請求額度是否已更新，請重新讀取設定與用量。" });
+  }
+});

@@ -268,7 +268,7 @@ def create_app(
         except request_ledger.PolicyConflict:
             return _error(409, "budget_conflict", "請求額度設定已變更，請重新讀取後再試。")
         except (OSError, ValueError):
-            return _error(503, "budget_unavailable", "請求額度設定無法驗證，已停止新增查價。")
+            return _error(503, "budget_unavailable", "無法確認請求額度是否已更新，請重新讀取設定與用量。")
 
 
     @routes.get("/tasks", response_model=list[dto.TaskListItem])

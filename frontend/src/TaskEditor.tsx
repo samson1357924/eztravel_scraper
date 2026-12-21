@@ -115,26 +115,30 @@ function Rules({ spec, best, custom, observing }: {
 }
 
 export function DetailEstimate({pairs, interval, health}: {
-  pairs: number, interval: number, health?: Pick<Health, "daily_used" | "daily_limit" | "blocked"> & Partial<Pick<Health,"daily_demand" | "live_enabled" | "worker_status">>
+  pairs: number, interval: number, health?: Pick<Health, "daily_used" | "daily_limit" | "blocked"> & Partial<Pick<Health,"pause_reasons" | "general_limit" | "general_remaining" | "daily_demand" | "live_enabled" | "worker_status">>
 }) {
   const mins = Number.isFinite(interval) ? Math.max(60, interval) : 60
   const daily = pairs * Math.ceil(1440 / mins)
-  const remaining = health?.daily_used == null ? null : Math.max(0, health.daily_limit - health.daily_used)
+  const remaining = health?.daily_used == null || health.daily_limit == null ? null : Math.max(0, health.daily_limit - health.daily_used)
   const responseSeconds = 2
   const spacingSeconds = 1
   const capacity = Math.floor((300 + spacingSeconds) / (responseSeconds + spacingSeconds))
   return <>
     <p>明細查價須先獲准並在 Worker 啟用。未命中快取時，每輪最多 {pairs} 筆請求，每日約 {daily} 筆。
       {health && <>
-        <span className={daily > health.daily_limit ? "warning" : ""}>全站每日上限 {health.daily_limit} 筆。</span>
+        <span className={health.daily_limit == null || daily > health.daily_limit ? "warning" : ""}>全站每日上限 {health.daily_limit ?? "—"} 筆。</span>
         <span className={remaining == null || pairs > remaining ? "warning" : ""}>
           今日共享額度{remaining == null ? "未知" : `剩餘 ${remaining} 筆`}。
         </span>
+        {health.general_limit != null && <span className={daily > health.general_limit || pairs > (health.general_remaining ?? 0) ? "warning" : ""}>
+          一般查價每日上限 {health.general_limit} 筆，今日剩餘 {health.general_remaining ?? "—"} 筆。
+        </span>}
       </>}
       {health?.daily_demand != null && <span>目前已儲存的啟用任務合計每日約 {health.daily_demand} 筆。</span>}
       {health?.worker_status === "offline" ? <span className="warning">背景服務離線。</span>
         : health?.live_enabled === false && <span className="warning">背景服務未啟用明細查價。</span>}
-      {health?.blocked && <span className="warning">目前暫停對外查詢。</span>}
+      {health?.blocked && <span className="warning">{health.pause_reasons?.length === 1 && health.pause_reasons[0] === "general_budget"
+        ? "一般查價額度耗盡，剩餘額度僅供通知補查。" : "目前暫停對外查詢。"}</span>}
     </p>
     <p className={pairs > capacity ? "warning" : ""}>
       假設每筆回應 {responseSeconds} 秒、間隔 {spacingSeconds} 秒，300 秒約可查 {capacity} 筆。

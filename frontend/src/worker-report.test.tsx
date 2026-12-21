@@ -9,6 +9,7 @@ const data: Health = {
   worker_status:"busy", activity:"collecting", live_enabled:true,
   heartbeat_at:"2030-01-01T11:58:00Z", heartbeat_timeout_seconds:300,
   last_failure_at:null, last_success_at:null, next_run_at:null,
+  general_limit:720, daily_base_demand:990, daily_retry_demand:10, daily_always_demand:200, daily_notify_demand:90, daily_manual_demand:60,
   daily_limit:800, daily_warning_percent:80, reserve_percent:10, general_remaining:0, notification_remaining:10, daily_used:790, daily_remaining:10, daily_demand:1200,
   blocked:false, pause_reasons:[], detail_in_flight:false, cooldown_until:null,
   running_id:"r", running_completed:5, running_planned:40,
@@ -35,4 +36,15 @@ it("marks offline settings as historical and distinguishes unknown usage from ze
   const editor = renderToStaticMarkup(<DetailEstimate pairs={8} interval={120} health={offline}/>)
   expect(editor).toContain("合計每日約 1200 筆")
   expect(editor).toContain("背景服務離線")
+})
+
+it("distinguishes total, reserved, ordinary demand and actual threshold warnings", () => {
+  const health = {...data, daily_used:640, daily_remaining:160, notification_remaining:160,
+    general_remaining:80, daily_demand:750, daily_base_demand:540}
+  const report = (used: number) => renderToStaticMarkup(<WorkerReport data={{...health,daily_used:used}} now={now}/>)
+  const html = report(640)
+  for (const label of ["已達警告門檻 80%", "80 / 720", "僅供通知補查<span>80", "通知補查可用）<span>160",
+    "超出一般查價上限", "基礎 540", "重試最多 10", "每輪補查最多 200", "通知 90", "手動 60"])
+    expect(html).toContain(label)
+  expect(report(639)).not.toContain("已達警告門檻")
 })

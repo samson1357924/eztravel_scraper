@@ -963,7 +963,7 @@ def test_timeout_expiry_matches_original_request_across_api_runs(client, data, m
     assert post.call_count == 3
 
 
-def test_budget_policy_get_update_conflict_and_health_projection(client):
+def test_budget_policy_get_update_conflict_and_health_projection(client, data):
     response = client.get(API + "/budget")
     assert response.status_code == 200
     policy = response.json()
@@ -979,3 +979,69 @@ def test_budget_policy_get_update_conflict_and_health_projection(client):
     assert health["daily_warning_percent"] == 80
     assert health["reserve_percent"] == 15
     assert health["general_remaining"] == 850
+
+    for name in (".request_ledger.json", ".request_ledger.json.policy.json"):
+        path = data / name
+        saved = path.rename(data / "saved")
+        assert client.get(API + "/budget").status_code == 503
+        assert client.put(API + "/budget", json=updated.json()).status_code == 503
+        health = client.get(API + "/health").json()
+        assert health["blocked"] and "ledger" in health["pause_reasons"]
+        assert health["general_remaining"] is None
+        assert not path.exists()
+        saved.replace(path)
+        assert client.get(API + "/budget").json() == updated.json()
+        assert client.get(API + "/health").json()["general_remaining"] == 850
+
+
+def test_budget_rejects_coercion_and_corrupt_policy(client, data):
+    url = API + "/budget"
+    policy = client.get(url).json()
+    for key, value in (("version", 2**53), ("version", False), ("daily_limit", "500"), ("warning_percent", 10.0),
+                       ("reserve_percent", True), ("daily_limit", 100001), ("reserve_percent", 100)):
+        assert client.put(url, json={**policy, key: value}).status_code == 422
+    assert client.get(url).json() == policy
+    path = data / ".request_ledger.json.policy.json"
+    path.write_text("{")
+    assert client.get(url).status_code == client.put(url, json=policy).status_code == 503
+    health = client.get(API + "/health").json()
+    assert health["blocked"] and "ledger" in health["pause_reasons"]
+    for field in ("daily_limit", "general_limit", "daily_remaining", "general_remaining",
+                  "notification_remaining", "daily_warning_percent", "reserve_percent"):
+        assert health[field] is None
+    assert path.read_text() == "{"
+
+
+def test_budget_reserve_and_exhaustion(client, monkeypatch):
+    monkeypatch.setattr("request_ledger.read_used", lambda path: 720)
+    health = client.get(API + "/health").json()
+    assert "general_budget" in health["pause_reasons"]
+    assert health["general_remaining"] == 0
+    assert health["notification_remaining"] == 80
+    url = API + "/budget"
+    assert client.put(url, json={**client.get(url).json(), "daily_limit": 700}).status_code == 200
+    health = client.get(API + "/health").json()
+    assert "budget" in health["pause_reasons"]
+    assert health["notification_remaining"] == 0
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_budget_write_error_requires_reread(client, monkeypatch, replaced):
+    import state_util
+
+    url = API + "/budget"
+    configured = client.put(url, json=client.get(url).json())
+    assert configured.status_code == 200
+    policy = configured.json()
+    write = state_util.atomic_write_json
+
+    def fail_write(*args, **kwargs):
+        if replaced:
+            write(*args, **kwargs)
+        raise OSError("disk error")
+
+    monkeypatch.setattr(state_util, "atomic_write_json", fail_write)
+    response = client.put(url, json={**policy, "daily_limit": 600})
+    assert response.status_code == 503
+    assert response.json()["error"]["message"] == "無法確認請求額度是否已更新，請重新讀取設定與用量。"
+    assert client.get(url).json()["daily_limit"] == (600 if replaced else policy["daily_limit"])

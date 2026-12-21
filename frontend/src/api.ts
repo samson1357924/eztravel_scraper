@@ -48,6 +48,8 @@ async function request<T>(
   signal?: AbortSignal,
 ): Promise<T> {
   const generation = sessionGeneration;
+  const budgetWrite = method === "PUT" && path === "/budget";
+  const unknownBudget = "無法確認請求額度是否已更新，請重新讀取設定與用量。";
   const headers: Record<string, string> = {};
   if (method !== "GET") {
     headers["Content-Type"] = "application/json";
@@ -67,6 +69,7 @@ async function request<T>(
     if (response.ok) result = await response.json();
   } catch (error) {
     if (generation !== sessionGeneration) throw new StaleSessionError();
+    if (budgetWrite) throw new ApiError(0, unknownBudget);
     throw error;
   }
   if (generation !== sessionGeneration) throw new StaleSessionError();
@@ -105,7 +108,7 @@ async function request<T>(
     };
     throw new ApiError(
       response.status,
-      fallback[response.status] ?? "暫時無法完成操作，請稍後再試",
+      budgetWrite && response.status >= 500 ? unknownBudget : fallback[response.status] ?? "暫時無法完成操作，請稍後再試",
     );
   }
   return result!;

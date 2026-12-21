@@ -105,17 +105,9 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   await page.getByLabel("票價來源").selectOption("Ct");
   await expect(history).not.toContainText("EzTravel");
   await expect(history).toContainText("Ct");
-  await page.context().clearCookies();
-  await page.getByRole("link", { name: "通知設定" }).click();
-  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
-  await button("登入").click();
-  await page.getByRole("link", { name: "監控總覽" }).click();
-  await button("編輯任務").click();
   // The task heading updates before its versioned reads finish. The next
   // write would invalidate those reads and correctly cause HTTP 409.
-  const updateTask = async (action: string, version: number, withOffers = false) => {
-    const selected = page.locator('a[aria-current="page"][href^="/tasks/"]');
-    const path = "/api/v1" + await selected.getAttribute("href");
+  const waitForTaskReads = async (path: string, version: number, withOffers: boolean, action: () => Promise<void>) => {
     const endpoints = withOffers ? ["fare-scopes", "calendar", "prices", "offers"] : ["calendar", "prices"];
     const reads = endpoints.map(endpoint =>
       page.waitForResponse(response => {
@@ -123,11 +115,25 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
         return url.pathname === path + "/" + endpoint && url.searchParams.get("version") === String(version);
       }),
     );
-    const [responses] = await Promise.all([Promise.all(reads), button(action).click()]);
+    const [responses] = await Promise.all([Promise.all(reads), action()]);
     for (const response of responses) {
       expect(response.ok(), response.status() + " " + response.url()).toBe(true);
     }
   };
+  const updateTask = async (action: string, version: number, withOffers = false) => {
+    const selected = page.locator('a[aria-current="page"][href^="/tasks/"]');
+    const path = "/api/v1" + await selected.getAttribute("href");
+    await waitForTaskReads(path, version, withOffers, () => button(action).click());
+  };
+  const detailPath = "/api/v1" + new URL(page.url()).pathname;
+  const openOverview = (version: number) => waitForTaskReads(detailPath, version, true,
+    () => page.getByRole("link", { name: "監控總覽" }).click());
+  await page.context().clearCookies();
+  await page.getByRole("link", { name: "通知設定" }).click();
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await button("登入").click();
+  await openOverview(1);
+  await button("編輯任務").click();
   await page.getByLabel("任務名稱").fill("關西假期");
   await updateTask("儲存變更", 2, true);
   await expect(page.locator("article")).toContainText("關西假期");
@@ -176,7 +182,7 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   });
   await page.reload();
   await expect(button("測試 LINE")).toBeEnabled();
-  await page.getByRole("link", { name: "監控總覽" }).click();
+  await openOverview(3);
   await button("編輯任務").click();
   await button("刪除任務").click();
   await button("確認刪除").click();
@@ -1649,4 +1655,44 @@ test("manual conditions distinguish a stale run from a full queue without automa
     await expect(button).toBeEnabled();
     expect(posts).toBe(index + 1);
   }
+});
+
+test("budget edits preserve drafts and recover from concurrent updates", async ({page, context}) => {
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入"}).click();
+  await page.locator(".worker summary").click();
+  const limit = page.getByLabel("每日總額度");
+  await limit.fill("700");
+  const other = await context.newPage();
+  await other.goto("/");
+  await other.locator(".worker summary").click();
+  await other.getByLabel("每日總額度").fill("750");
+  await other.getByRole("button", {name:"儲存額度設定"}).click();
+  await expect(other.getByText("額度設定已更新。")).toBeVisible();
+  const save = page.getByRole("button", {name:"儲存額度設定"});
+  const conflict = page.waitForResponse(r => r.url().endsWith("/budget") && r.status() === 409);
+  await save.click();
+  await conflict;
+  await expect(limit).toHaveValue("700");
+  await expect(save).toBeDisabled();
+  await page.getByRole("button", {name:"捨棄草稿並重新讀取"}).click();
+  await expect(limit).toHaveValue("750");
+  // A background refetch must not attach the new version to an older draft.
+  const otherLimit = other.getByLabel("每日總額度");
+  await otherLimit.fill("710");
+  // Losing the health report during polling must not unmount the draft.
+  await other.route("**/api/v1/health", route => route.fulfill({status:503}), {times:1});
+  await limit.fill("800");
+  await save.click();
+  await expect(page.getByText("額度設定已更新。")).toBeVisible();
+  await expect(page.getByText("一般查價剩餘 / 上限")).toContainText("/ 720");
+  await other.bringToFront();
+  await Promise.all([
+    expect(other.getByText("設定已被其他程序修改，請重新讀取。")).toBeVisible({timeout:25000}),
+    expect(other.getByRole("region", {name:"背景服務狀態"}))
+      .toContainText("暫時無法完成操作", {timeout:25000}),
+  ]);
+  await expect(otherLimit).toHaveValue("710");
+  await expect(other.getByRole("button", {name:"儲存額度設定"})).toBeDisabled();
 });

@@ -54,24 +54,21 @@ def _request_status(data_dir: Path, now: datetime):
         used = request_ledger.read_used(data_dir / request_ledger.LEDGER_FILENAME)
     except (OSError, request_ledger.UnverifiableClockRollbackError):
         used = None
-    policy_valid = True
     try:
         policy = request_ledger.read_policy(data_dir / request_ledger.LEDGER_FILENAME)
         limit = policy["daily_limit"]
         general_limit = request_ledger.general_limit(policy)
     except (OSError, ValueError, request_ledger.UnverifiableClockRollbackError):
-        policy_valid = False
-        policy = {"version": 0, "daily_limit": request_ledger.DAILY_REQUEST_BUDGET,
-                  "warning_percent": 80, "reserve_percent": 10}
-        limit = policy["daily_limit"]
-        general_limit = request_ledger.general_limit(policy)
+        policy = {}
+        limit = general_limit = None
     reasons = []
-    if not policy_valid:
-        reasons.append("ledger")
-    if used is None:
+    if used is None or limit is None:
         reasons.append("ledger")
     elif used >= limit:
         reasons.append("budget")
+    elif used >= general_limit:
+        reasons.append("general_budget")
+    remaining = None if used is None or limit is None else max(0, limit - used)
     in_flight = False
     until = None
     state_path = data_dir / ".scraper_state.json"
@@ -101,12 +98,13 @@ def _request_status(data_dir: Path, now: datetime):
             reasons.append("state")
     return {
         "daily_limit": limit,
-        "daily_warning_percent": policy["warning_percent"],
-        "reserve_percent": policy["reserve_percent"],
+        "general_limit": general_limit,
+        "daily_warning_percent": policy.get("warning_percent"),
+        "reserve_percent": policy.get("reserve_percent"),
         "daily_used": used,
-        "daily_remaining": None if used is None else max(0, limit - used),
-        "general_remaining": None if used is None else max(0, general_limit - used),
-        "notification_remaining": None if used is None else max(0, limit - used),
+        "daily_remaining": remaining,
+        "general_remaining": None if remaining is None else max(0, general_limit - used),
+        "notification_remaining": remaining,
         "pause_reasons": reasons,
         "blocked": bool(reasons),
         "detail_in_flight": in_flight,
@@ -118,7 +116,8 @@ def _task_metrics(conn, now):
     """Read only current versions. Each indexed lookup stops after 100 final runs."""
     t = tasks.c
     query = select(t.id.cast(LargeBinary), t.version, t.spec.cast(LargeBinary)).where(~t.deleted)
-    demand = completed = planned = savings = longest = 0
+    costs = dict(base=0, retry=0, always=0, notify=0, manual=0)
+    completed = planned = savings = longest = 0
     valid = True
     for task_id, version, raw in conn.execute(query):
         try:
@@ -133,12 +132,13 @@ def _task_metrics(conn, now):
         if spec.mode == "detail":
             # At most three prices and three penalties calls per departure day,
             # shared across the chosen sources.
-            per_day = len(spec.sources) + (6 if spec.enrichment_policy == "always" else 0)
-            # Timeout retries share a single extra attempt across the entire run.
-            per_run = ((end - start).days + 1) * per_day + int(spec.retry_timeouts)
-            demand += per_run * (
-                (1440 + spec.interval_minutes - 1) // spec.interval_minutes
-            )
+            runs_per_day = (1440 + spec.interval_minutes - 1) // spec.interval_minutes
+            departures = ((end - start).days + 1) * runs_per_day
+            costs["base"] += departures * len(spec.sources)
+            if spec.retry_timeouts:
+                costs["retry"] += runs_per_day
+            if spec.enrichment_policy != "never":
+                costs[spec.enrichment_policy] += departures * 6
         # task_version_runs orders each task version by insertion, even if the
         # wall clock moved backwards. Stop at the first non-partial result.
         with recent_results(conn, task_id, version, 100) as recent:
@@ -156,7 +156,8 @@ def _task_metrics(conn, now):
                 streak += 1
             longest = max(longest, streak)
     return dict(
-        daily_demand=demand if valid else None,
+        daily_demand=sum(costs[k] for k in ("base", "retry", "always")) if valid else None,
+        **{f"daily_{k}_demand": v if valid else None for k, v in costs.items()},
         latest_completed=completed,
         latest_planned=planned,
         latest_cache_hits_estimate=savings,

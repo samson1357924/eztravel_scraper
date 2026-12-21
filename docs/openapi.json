@@ -105,7 +105,7 @@
             "type": "integer"
           },
           "version": {
-            "exclusiveMaximum": 9.223372036854776e+18,
+            "maximum": 9007199254740991.0,
             "minimum": 0.0,
             "title": "Version",
             "type": "integer"
@@ -142,7 +142,7 @@
             "type": "integer"
           },
           "version": {
-            "exclusiveMaximum": 9.223372036854776e+18,
+            "maximum": 9007199254740991.0,
             "minimum": 0.0,
             "title": "Version",
             "type": "integer"
@@ -1182,6 +1182,28 @@
             ],
             "title": "Cooldown Until"
           },
+          "daily_always_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Always Demand"
+          },
+          "daily_base_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Base Demand"
+          },
           "daily_demand": {
             "anyOf": [
               {
@@ -1194,8 +1216,37 @@
             "title": "Daily Demand"
           },
           "daily_limit": {
-            "title": "Daily Limit",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Limit"
+          },
+          "daily_manual_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Manual Demand"
+          },
+          "daily_notify_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Notify Demand"
           },
           "daily_remaining": {
             "anyOf": [
@@ -1207,6 +1258,17 @@
               }
             ],
             "title": "Daily Remaining"
+          },
+          "daily_retry_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Retry Demand"
           },
           "daily_used": {
             "anyOf": [
@@ -1220,12 +1282,30 @@
             "title": "Daily Used"
           },
           "daily_warning_percent": {
-            "title": "Daily Warning Percent",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Warning Percent"
           },
           "detail_in_flight": {
             "title": "Detail In Flight",
             "type": "boolean"
+          },
+          "general_limit": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "General Limit"
           },
           "general_remaining": {
             "anyOf": [
@@ -1380,6 +1460,7 @@
               "enum": [
                 "ledger",
                 "budget",
+                "general_budget",
                 "in_flight",
                 "restriction",
                 "cooldown",
@@ -1404,8 +1485,15 @@
             "type": "integer"
           },
           "reserve_percent": {
-            "title": "Reserve Percent",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reserve Percent"
           },
           "running_completed": {
             "anyOf": [
@@ -1463,6 +1551,11 @@
           "pause_reasons",
           "daily_remaining",
           "daily_demand",
+          "daily_base_demand",
+          "daily_retry_demand",
+          "daily_always_demand",
+          "daily_notify_demand",
+          "daily_manual_demand",
           "max_partial_streak",
           "latest_completed",
           "latest_planned",
@@ -1478,6 +1571,7 @@
           "last_failure_at",
           "daily_used",
           "daily_limit",
+          "general_limit",
           "daily_warning_percent",
           "reserve_percent",
           "general_remaining",

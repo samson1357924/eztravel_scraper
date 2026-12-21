@@ -509,15 +509,7 @@ USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
 
 # 每日帳本政策由 request_ledger 在鎖內讀取；單次執行仍限 800 次。
 REQUEST_LEDGER_FILE = None
-DAILY_REQUEST_BUDGET = request_ledger.DAILY_REQUEST_BUDGET
 
-
-def _request_budget_mode(path):
-    """Use an explicit configured policy, while preserving legacy test overrides."""
-    policy_path = os.fspath(path) + ".policy.json"
-    if os.path.exists(policy_path):
-        return "general"
-    return DAILY_REQUEST_BUDGET if DAILY_REQUEST_BUDGET != request_ledger.DAILY_REQUEST_BUDGET else "general"
 
 def _request_ledger_path():
     """本次執行的帳本路徑：REQUEST_LEDGER_FILE 明確設定（非 None，含空字串）
@@ -2584,7 +2576,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
         _ledger_path = _request_ledger_path()
         _today_local = request_ledger.local_today_str()
         _ledger_used, _ledger_fits = request_ledger.check_planned(
-            _ledger_path, n_requests, today=_today_local, budget=_request_budget_mode(_ledger_path))
+            _ledger_path, n_requests, today=_today_local, budget='general')
     except request_ledger.UnverifiableClockRollbackError as e:
         _report(f"警告：每日請求預算帳本偵測到時鐘回撥至無可驗證日期（{_ledger_error_class_name(e)}），fail-closed 本輪整輪拒絕執行不查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE}）")
         _emit_stop_reason(STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE)
@@ -2643,7 +2635,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
             # 終止本輪，fail-open 續行則可能在帳本不可寫時無上限超額查詢，故不採。
             # KeyboardInterrupt 等 BaseException 不在此攔截、照常向上傳播。
             try:
-                request_ledger.record_attempt(_ledger_path, budget=_request_budget_mode(_ledger_path))
+                request_ledger.record_attempt(_ledger_path, budget='general')
             except request_ledger.BudgetExhausted as e:
                 _report(f"每日請求預算不足：鎖內重檢已達每日上限（已用 {e.used} / 上限 {e.budget}），停止本輪後續查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE} 語意；已實際嘗試 {attempted} 次）")
                 if attempted == 0:
