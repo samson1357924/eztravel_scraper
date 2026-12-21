@@ -169,16 +169,41 @@ def _prior_intents(conn, run, spec, today, amount):
 
 def _configured(store, run, spec, now, channels):
     task_id = run["task_id"]
-    # All eligible quotes predate or match completion. An expired run can
-    # leave the queue even if a damaged historical sample still needs repair.
-    latest = dict(departure_date=spec.start_date.isoformat(), observed_at=run["finished_at"])
+    day = spec.start_date.isoformat()
+    # Validate before alert_fresh, which also returns False for bad data.
+    latest = dict(departure_date=day, observed_at=run["finished_at"])
+    _, finished, _ = spec.alert_times(latest, None)
     if not spec.alert_fresh(latest, now):
         return []
-    rows = list(samples(store, task_id, spec, through=run["id"]))
+    p = prices.c
+    with store.engine.connect() as conn:
+        # A sold-out companion also limits coverage. Check this run before a
+        # damaged historical snapshot can block an already expired evaluation.
+        # Decode separately so one invalid UTF-8 value cannot abort the scan.
+        observations = conn.scalars(select(p.observed_at.cast(LargeBinary)).where(
+            p.run_id == run["id"], p.task_id == task_id, p.selected,
+            p.scope == spec.fare_scope, p.departure_date == day, p.source.in_(spec.sources),
+        ))
+        # Any required source can prove expiry, even when another timestamp
+        # is unreadable. Otherwise retain uncertain coverage for repair.
+        damaged = False
+        for raw in observations:
+            try:
+                row = dict(departure_date=day, observed_at=raw.decode())
+                _, observed, _ = spec.alert_times(row, None)
+            except (ValueError, TypeError):
+                damaged = True
+                continue
+            if observed > finished:
+                damaged = True
+            elif not spec.alert_fresh(row, now):
+                return []
+        if damaged:
+            raise ValueError("invalid required observation time")
+        rows = list(samples(store, task_id, spec, conn=conn, through=run["id"]))
     if not rows or rows[-1]["run_id"] != run["id"]:
         return []
     winner = rows[-1]
-    finished = datetime.fromisoformat(winner["finished_at"])
     if (
         not winner["selected"]
         or not spec.alert_fresh(winner, now)
