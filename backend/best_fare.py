@@ -183,10 +183,21 @@ def _configured(store, run, spec, now, channels):
             p.run_id == run["id"], p.task_id == task_id, p.selected,
             p.scope == spec.fare_scope, p.departure_date == day, p.source.in_(spec.sources),
         )).mappings()
-        # A SQL text minimum could hide a malformed companion timestamp.
-        oldest = min(observations, key=lambda row: spec.alert_times(row, None)[1], default=None)
-        if oldest is not None and not spec.alert_fresh(oldest, now):
-            return []
+        # Any required source can prove expiry, even when another timestamp
+        # is unreadable. Otherwise retain uncertain coverage for repair.
+        damaged = False
+        for row in observations:
+            try:
+                _, observed, _ = spec.alert_times(row, None)
+            except (ValueError, TypeError):
+                damaged = True
+                continue
+            if observed > finished:
+                damaged = True
+            elif not spec.alert_fresh(row, now):
+                return []
+        if damaged:
+            raise ValueError("invalid required observation time")
         rows = list(samples(store, task_id, spec, conn=conn, through=run["id"]))
     if not rows or rows[-1]["run_id"] != run["id"]:
         return []

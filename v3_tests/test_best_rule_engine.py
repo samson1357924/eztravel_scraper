@@ -286,8 +286,9 @@ def test_invalid_completion_time_is_not_expiry(series, finished):
     assert store.unfinished_evaluations(task_id=key) == [first]
 
 
+@pytest.mark.parametrize("damage_companion", [False, True])
 @pytest.mark.parametrize("offset, price", [(0, 640000), (25, 640000), (25, 670000), (25, None)])
-def test_damaged_historical_sample_cannot_block_expired_winner(series, offset, price):
+def test_damaged_historical_sample_cannot_block_expired_winner(series, offset, price, damage_companion):
     store, key, run = configure(series, history_low=True, alert_ttl_minutes=30)
     assert not run(0, 680000, 690000)
     with store.write() as conn:
@@ -296,6 +297,13 @@ def test_damaged_historical_sample_cannot_block_expired_winner(series, offset, p
     with pytest.raises(ValueError):
         run(1, price, 650000, offset=offset)
     second, = store.unfinished_evaluations(task_id=key)
+    if damage_companion:
+        from backend.schema import price_observations as prices
+
+        with store.write() as conn:
+            conn.execute(prices.update().where(
+                prices.c.run_id == second, prices.c.price_minor == 650000
+            ).values(observed_at="broken"))
     now = NOW + timedelta(minutes=90 - offset) - timedelta(seconds=1)
     worker = Worker(store.path.parent, now=lambda: now, channels=Mock())
     worker.channels.enabled.return_value = ["telegram"]
@@ -307,7 +315,7 @@ def test_damaged_historical_sample_cannot_block_expired_winner(series, offset, p
     assert not store.list_events(key)
 
 
-@pytest.mark.parametrize("bad_time", ["broken", "2099-01-01T00:00:00"])
+@pytest.mark.parametrize("bad_time", ["broken", "2099-01-01T00:00:00", "2099-01-01T00:00:00+00:00"])
 def test_damaged_companion_timestamp_waits_for_repair(series, bad_time):
     from backend.schema import price_observations as prices
 
