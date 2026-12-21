@@ -1,8 +1,14 @@
 import { expect, it } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
-import { DetailEstimate } from "./TaskEditor"
+import { DetailEstimate, ScopeHistoryTime } from "./TaskEditor"
 import { RunStatus } from "./Runs"
 import type { Run } from "./api"
+
+it("distinguishes an empty scope from records with unknown observation times", () => {
+  expect(renderToStaticMarkup(<ScopeHistoryTime firstAt={null} total={0}/>)).toBe("尚無紀錄")
+  expect(renderToStaticMarkup(<ScopeHistoryTime firstAt={null} total={2}/>)).toBe("觀測時間不明")
+  expect(renderToStaticMarkup(<ScopeHistoryTime firstAt="2027-06-01T00:00:00Z" total={2}/>)).toMatch(/2027\/.* 起/)
+})
 
 it("flags both deadline and shared budget pressure for two sources over 62 days", () => {
   const health = {daily_limit:800, daily_used:760, blocked:false}

@@ -14,6 +14,7 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from alembic.util import CommandError
+from pydantic import AwareDatetime, TypeAdapter
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy import LargeBinary, Connection, create_engine, event, select
 from sqlalchemy.pool import NullPool
@@ -131,9 +132,21 @@ def _paired_outbound(raw):
     return None
 
 
+_AUDIT_TIME = TypeAdapter(AwareDatetime)
+
+
+def _audit_timestamp(raw):
+    """Preserve legacy API-readable instants without making them alert baselines."""
+    try:
+        return utc(_AUDIT_TIME.validate_python(raw.decode("utf-8")))
+    except (ValueError, OverflowError, AttributeError):
+        return None
+
+
 def _foreign_keys(connection, _record):
     connection.create_function("paired_outbound", 1, _paired_outbound)
     connection.create_function("normalized_due", 1, normalized_due, deterministic=True)
+    connection.create_function("audit_timestamp", 1, _audit_timestamp, deterministic=True)
     connection.execute("PRAGMA foreign_keys=ON")
     connection.execute("PRAGMA synchronous=FULL")
 

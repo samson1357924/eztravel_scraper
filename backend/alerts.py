@@ -165,7 +165,7 @@ def _potential_price(spec, row, *, coverage):
     )
 
 
-def _all_prices_reserved(conn, run, spec, rows):
+def _all_prices_reserved(conn, run, spec, rows, days):
     """Bound same-run intents without trusting a damaged event payload."""
     # Count even unreadable times and quotes that expired after completion:
     # one may own the damaged event while a fresh quote is still missing.
@@ -173,20 +173,49 @@ def _all_prices_reserved(conn, run, spec, rows):
     per_day = _daily_rules(spec) or spec.target_price_minor is not None
     # Range minimum and summary both attach to the same lowest day per source.
     slots = {
-        (row["source"], row["departure_date"] if per_day else None)
+        (row["source"], row["id"] if per_day else None)
         for row in rows if _potential_price(spec, row, coverage=True)
         and (_invalid_price_time(spec, row, finished) or spec.alert_fresh(row, finished))
     }
+    # An event may belong to a date that became unreadable after insertion.
+    # Include those possible reservations without decoding the date or using
+    # it as evidence of coverage. Each selected price has a unique row ID.
+    p = prices.c
+    excluded = select(
+        p.id, p.source, p.status, p.price_minor, p.observed_at.cast(LargeBinary).label("observed_at"),
+    ).where(
+        p.run_id == run["id"], p.task_id == run["task_id"], p.selected,
+        p.source.in_(spec.sources), p.scope == spec.fare_scope, p.complete,
+        p.status == "price", p.currency == "TWD", p.departure_date.not_in(days),
+    )
+    for row in decoded_times(conn, excluded):
+        # The original day is unknown. Even the last possible departure
+        # cannot make an observation already past its TTL eligible.
+        probe = dict(row, departure_date=days[-1])
+        if _potential_price(spec, row, coverage=True) and (
+            _invalid_price_time(spec, probe, finished) or spec.alert_fresh(probe, finished)
+        ):
+            slots.add((row["source"], row["id"] if per_day else None))
     # As in _history, the linked run owns the event even if its redundant
     # task key is damaged. The current run was already loaded by its ID.
     count = conn.scalar(select(func.count()).select_from(events).where(events.c.run_id == run["id"]))
     return count == len(slots)
 
 
+def _departure_days(criteria):
+    # A lexical BETWEEN also admits impossible dates and malformed UTF-8.
+    # Match the actual calendar days before SQLite decodes any result rows.
+    return [
+        (criteria.start_date + timedelta(days=offset)).isoformat()
+        for offset in range(criteria.day_count)
+    ]
+
+
 def _history(conn, run, criteria, spec, today, candidates):
     """Only the low, latest and post-alert high are needed per series."""
     task_id = run["task_id"]
-    start, end = criteria.start_date.isoformat(), criteria.end_date.isoformat()
+    days = _departure_days(criteria)
+    start, end = days[0], days[-1]
     series = defaultdict(_Series)
     e = events.c
     summarized = set()
@@ -223,7 +252,9 @@ def _history(conn, run, criteria, spec, today, candidates):
             # A manually replayed older run must not overtake later events.
             # Neither may supply a baseline or a cooldown timestamp.
             if payload is None:
-                if raw["run_rowid"] == current_order and not _all_prices_reserved(conn, run, spec, candidates):
+                if raw["run_rowid"] == current_order and not _all_prices_reserved(
+                    conn, run, spec, candidates, days
+                ):
                     raise UnreadableIntent("cannot verify partially queued fare notifications")
                 return None
             series[payload["source"], payload["departure_date"]].replay = True
@@ -263,7 +294,7 @@ def _history(conn, run, criteria, spec, today, candidates):
             b.task_id == task_id,
             b.origin == spec.origin,
             b.destination == spec.destination,
-            b.departure_date.between(start, end),
+            b.departure_date.in_(days),
         )
         for row in conn.execute(baseline):
             series[row.source, row.departure_date].legacy = row.price_minor
@@ -284,7 +315,7 @@ def _history(conn, run, criteria, spec, today, candidates):
             p.mode == spec.mode,
             p.currency == "TWD",
             p.source.in_(spec.sources),
-            p.departure_date.between(start, end),
+            p.departure_date.in_(days),
             complete_observation(),
         )
         .order_by(RUN_SEQUENCE)
@@ -420,14 +451,14 @@ def evaluation_intent(run, channels):
     return spec, rule
 
 
-def _run_prices(store, run, start, end):
+def _run_prices(store, run, criteria):
     # Read times independently so an invalid UTF-8 value cannot hide other
     # prices or prevent checking whether this run has any missing intents.
     p = prices.c
     query = (
         timed_prices()
         .where(p.task_id == run["task_id"], p.run_id == run["id"], p.selected,
-               p.departure_date.between(start.isoformat(), end.isoformat()))
+               p.departure_date.in_(_departure_days(criteria)))
         .order_by(p.observed_at.desc(), p.id)
     )
     with store.engine.connect() as conn:
@@ -491,7 +522,7 @@ def evaluate_run(store, run_id, now, channels):
     today = finished.astimezone(ZoneInfo(spec.timezone)).date()
     summary = summary_due(spec, finished)
     # A run has at most 366 calendar or 124 detail rows.
-    rows = _run_prices(store, run, start, end)
+    rows = _run_prices(store, run, criteria)
     cutoff = min(utc(now), utc(finished))
     # A damaged same-run event must not consume the pending evaluation
     # while a still-fresh price may be missing its notification.
