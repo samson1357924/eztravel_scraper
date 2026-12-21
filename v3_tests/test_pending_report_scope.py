@@ -53,6 +53,56 @@ def test_failed_summary_survives_switch_attempts_and_restart(observed, attempts)
     assert not send_reports(store, telegram, END + 8 * MINUTE)
 
 
+@pytest.mark.parametrize("extend", [True, False], ids=["extend", "observation-off"])
+@pytest.mark.parametrize("roundtrip", [False, True], ids=["control", "switch-back"])
+def test_retry_resumes_when_original_deadline_and_scope_return(observed, extend, roundtrip):
+    store, key, telegram = observed
+    telegram.success = False
+    assert not send_reports(store, telegram, END)
+    path = store.path.with_name("reports.json")
+    saved = path.read_bytes()
+    _edit(store, key, NOW + 5 * MINUTE, observe=extend,
+          observe_until=END + 30 * MINUTE if extend else None)
+    if roundtrip:
+        switch(store, key, "connecting", minute=6)
+        switch(store, key, "direct", minute=7)
+    _edit(store, key, NOW + 8 * MINUTE, observe=True, observe_until=END)
+    telegram.success = True
+    restored = Store(store.path)
+    assert not send_reports(restored, telegram, NOW + 8 * MINUTE)
+    assert path.read_bytes() == saved
+    blocked(restored, key, 8)
+    assert send_reports(restored, telegram, NOW + 9 * MINUTE) == 1
+    original, retry = telegram.messages
+    assert retry == original and "直飛" in retry and "4,082" in retry
+    switch(restored, key, "connecting", minute=10)
+    switch(restored, key, "direct", minute=11)
+    assert not send_reports(Store(store.path), telegram, NOW + 12 * MINUTE)
+
+
+def test_suspended_retry_requires_original_scope_deadline_and_recipient(observed):
+    store, key, telegram = observed
+    values = {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"}
+    store.channels.update("telegram", True, values)
+    telegram.revision = store.channels.enabled_revisions()["telegram"]
+    telegram.success = False
+    assert not send_reports(store, telegram, END)
+    path = store.path.with_name("reports.json")
+    saved = path.read_bytes()
+    _edit(store, key, NOW + 5 * MINUTE, observe_until=END + 30 * MINUTE)
+    telegram.success = True
+    assert not send_reports(store, telegram, NOW + 9 * MINUTE)
+    switch(store, key, "connecting", minute=10)
+    _edit(store, key, NOW + 11 * MINUTE, observe_until=END)
+    assert not send_reports(Store(store.path), telegram, NOW + 12 * MINUTE)
+    store.channels.update("telegram", True, values | {"TELEGRAM_CHAT_ID": "5678"})
+    telegram.revision = store.channels.enabled_revisions()["telegram"]
+    switch(store, key, "direct", minute=13)
+    assert not send_reports(Store(store.path), telegram, NOW + 14 * MINUTE)
+    assert path.read_bytes() == saved and len(telegram.messages) == 1
+    switch(store, key, "connecting", minute=15)
+
+
 def test_disabled_over_deadline_then_restored(observed):
     store, key, telegram = observed
     _edit(store, key, END - MINUTE, enabled=False)

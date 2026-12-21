@@ -124,8 +124,13 @@ def _slot(state, key, task, spec):
     return f"{key}:{spec.fare_scope}"
 
 
-def _end_slot(state, task, spec, end):
-    return _slot(state, f"end:{task['id']}:{end.astimezone(UTC).isoformat()}", task, spec)
+def _end_slot(state, task, spec, end, changed_at):
+    key = _slot(state, f"end:{task['id']}:{end.astimezone(UTC).isoformat()}", task, spec)
+    # A late switch cannot start a report. Restoring the exact scope and
+    # deadline can resume a suspended retry under its original delivery rules.
+    if changed_at is not None and changed_at >= end and key not in state:
+        return None
+    return key
 
 
 def _changed_at(task):
@@ -176,9 +181,11 @@ def pending_end_report(store, conn, task_id, spec, now):
             if isinstance(key, str) and state.get(key) == "closed":
                 return not _closed(path, key)
         end = deadline(task, spec, samples(store, task_id, spec, conn=conn))
-        if not end or now < end or (changed is not None and changed >= end):
+        if not end or now < end:
             return False
-        key = _end_slot(state, task, spec, end)
+        key = _end_slot(state, task, spec, end, changed)
+        if key is None:
+            return False
         slot = state.get(key)
         if slot == "closed":
             return not _closed(path, key)
@@ -213,7 +220,7 @@ def _task_reports(store, active, key, now, state):
         if not spec.observe:
             return
         slot = (
-            _end_slot(state, task, spec, spec.observe_until)
+            _end_slot(state, task, spec, spec.observe_until, changed_at)
             if spec.observe_until is not None
             else state.get(_slot(state, f"auto:{key}", task, spec))
         )
@@ -225,8 +232,8 @@ def _task_reports(store, active, key, now, state):
     if end and now < end:
         return
     if end:
-        summary_key = _end_slot(state, task, spec, end)
-        if state.get(summary_key) != "closed" and (changed_at is None or changed_at < end):
+        summary_key = _end_slot(state, task, spec, end, changed_at)
+        if summary_key is not None and state.get(summary_key) != "closed":
             yield summary_key, _summary(spec, rows, end), [task]
     if not daily:
         return
