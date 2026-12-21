@@ -464,3 +464,48 @@ def test_malformed_date_is_not_a_calendar_day_or_scope_result(history, bad_date)
         assert response.status_code == 200
         row, = response.json()
         assert row["run_id"] == valid
+
+
+@pytest.mark.parametrize("bad_time", [b"broken", b"2030-01-01T01:00:00", b"\xff"])
+def test_unreadable_observation_time_does_not_hide_other_sources(history, bad_time):
+    client, path, record, _, store = history
+    old = record(NOW, 100)
+    latest = record(NOW + timedelta(hours=1), 90)
+    other = record(NOW + timedelta(hours=2), 120, source="EzTravel")
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at=CAST(? AS TEXT) WHERE run_id=?",
+            (bad_time, latest),
+        )
+    rows = client.get(path + "/prices").json()
+    assert [row["run_id"] for row in rows] == [other, old]
+    # A bad latest observation must not turn an older fare into a current one.
+    rows = client.get(path + "/calendar", params={"start": DAY, "end": DAY}).json()
+    assert [row["run_id"] for row in rows] == [other]
+
+
+def test_readable_legacy_time_stays_in_audit_without_becoming_a_low(history):
+    client, path, record, _, store = history
+    rid = record(NOW, 100)
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE price_observations SET observed_at='2030-01-01T00:00:00z'")
+    row, = client.get(path + "/prices").json()
+    assert row["run_id"] == rid and row["comparison_eligible"] is False
+    assert client.get(path + "/prices", params={"observed_since": NOW.isoformat()}).json() == [row]
+    row, = client.get(path + "/calendar", params={"start": DAY, "end": DAY}).json()
+    assert row["low_minor"] is None and not row["complete"]
+
+
+@pytest.mark.parametrize("finished", [b"2030-01-01T11:00:00+08", b"\xff"])
+def test_missing_calendar_source_uses_readable_completion_time(history, finished):
+    client, path, record, _, store = history
+    record(NOW, 100)
+    latest = record(NOW + timedelta(hours=3), 120, source="EzTravel")
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE runs SET finished_at=CAST(? AS TEXT) WHERE id=?", (finished, latest))
+    rows = client.get(path + "/calendar", params={"start": DAY, "end": DAY}).json()
+    assert all(row["price_minor"] != 100 for row in rows)
+    assert any(row["price_minor"] == 120 for row in rows)
+    if finished != b"\xff":
+        missing, = [row for row in rows if row["status"] == "missing"]
+        assert missing["observed_at"].replace("Z", "+00:00") == (NOW + timedelta(hours=3)).isoformat()

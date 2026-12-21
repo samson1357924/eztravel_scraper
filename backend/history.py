@@ -115,11 +115,17 @@ def _ranked_history(query, columns):
     )
 
 
+def _display_time(c):
+    # The response model accepts some legacy timestamps that cannot
+    # establish a comparison baseline. Keep them in chronological audits.
+    return func.coalesce(c.observed_utc, func.audit_timestamp(c.observed_at.cast(LargeBinary)))
+
+
 def scope_counts(query):
     p = price_observations.c
     c = _ranked_history(query, (p.scope, p.observed_at, p.status)).c
     return select(
-        c.scope, func.min(c.observed_utc).label("first_at"),
+        c.scope, func.min(_display_time(c)).label("first_at"),
         func.count().label("total"),
         func.count().filter(c.stable).label("complete"),
         func.count().filter(_eligible(c)).label("comparable"),
@@ -129,7 +135,7 @@ def scope_counts(query):
 def _price_columns(c):
     # The response model accepts RFC 3339, while repaired SQLite timestamps
     # may use compact offsets. Emit the same instant used for comparisons.
-    stamp = func.coalesce(c.observed_utc, c.observed_at).label("observed_at")
+    stamp = _display_time(c).label("observed_at")
     return [stamp if col.name == "observed_at" else c[col.name] for col in HISTORY_COLUMNS]
 
 
@@ -143,9 +149,11 @@ def history_query(query, *, observed_since=None, trend=False):
         c.run_status,
         _eligible(c).label("comparison_eligible"),
     )
+    display_time = history.selected_columns.observed_at
+    history = history.where(display_time.is_not(None))
     if observed_since is not None:
         try:
-            history = history.where(c.observed_utc >= utc(observed_since))
+            history = history.where(display_time >= utc(observed_since))
         except OverflowError as exc:
             raise ValueError("time outside supported range") from exc
     if trend:
@@ -153,7 +161,7 @@ def history_query(query, *, observed_since=None, trend=False):
     return (
         history.add_columns(*_DISPLAY_COLUMNS)
         .join(price_observations, p.id == c.id)
-        .order_by(c.observed_utc.desc(), c.sequence.desc(), c.id)
+        .order_by(display_time.desc(), c.sequence.desc(), c.id)
     )
 
 
@@ -210,7 +218,9 @@ def _mask_uncollected(conn, task_id, rows):
             r.error,
             r.created_at,
             r.started_at,
-            r.finished_at,
+            func.coalesce(
+                utc_stamp(r.finished_at), func.audit_timestamp(r.finished_at.cast(LargeBinary))
+            ).label("finished_at"),
             r.snapshot.cast(LargeBinary).label("snapshot"),
         )
         .where(
@@ -334,7 +344,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date, *, scope=N
     query = (
         select(*(col for col in ranked.c if col.key != "position"), *_DISPLAY_COLUMNS)
         .join(price_observations, p.id == ranked.c.id)
-        .where(ranked.c.position == 1)
+        .where(ranked.c.position == 1, ranked.c.observed_at.is_not(None))
         .order_by(ranked.c.departure_date, ranked.c.source, ranked.c.currency)
     )
     with db.engine.connect() as conn:
@@ -345,4 +355,6 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date, *, scope=N
                 row["complete"] = False
         if result:
             _mask_uncollected(conn, task_id, result)
-        return result
+        # A missing source may have no usable completion time. Never
+        # resurrect its old fare or fail the other sources' response.
+        return [row for row in result if row["observed_at"] is not None]
