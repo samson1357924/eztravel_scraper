@@ -441,11 +441,14 @@ class Worker:
                     matching.clear()
                     if requests:
                         self.store.count_supplements(run_id, requests)
-            self.store.enrich_offers_batch(
-                run_id, day,
-                {source: row["offers"] for source, row in rows.items() if row.get("offers")},
-                deferred=mode,
-            )
+            try:
+                self.store.enrich_offers_batch(
+                    run_id, day,
+                    {source: row["offers"] for source, row in rows.items() if row.get("offers")},
+                    deferred=mode,
+                )
+            except (Conflict, NotFound):
+                return "unavailable", requests
             saved = comparison(self.store, task_id, run_id, day)["offers"]
             statuses = {item.get("condition_status") for item in saved}
             if statuses == {"matched"}:
@@ -585,7 +588,7 @@ class Worker:
             self._heartbeat()
 
     def _tick(self):
-        from .alerts import DeliveryReadError, deliver_due
+        from .alerts import DeliveryDeferError, DeliveryReadError, deliver_due
 
         self._fares.expire()
         now = self._heartbeat()
@@ -673,8 +676,8 @@ class Worker:
                     supplement=self.supplement,
                     on_invalid=lambda key: _log("alert_invalid_data", delivery_id=key),
                 )
-            except DeliveryReadError:
-                _log("delivery_read_error")
+            except (DeliveryReadError, DeliveryDeferError) as exc:
+                _log("delivery_read_error" if isinstance(exc, DeliveryReadError) else "delivery_defer_error")
                 self._manual_job()
                 return finished
             except STORAGE_ERRORS + DATA_ERRORS:
@@ -683,6 +686,10 @@ class Worker:
                     if self._pending_result
                     else "delivery_error"
                 )
+                # A known outcome is retried locally on the next tick. Manual
+                # jobs still perform their own storage, stop and budget checks.
+                if self._pending_result:
+                    self._manual_job()
                 return finished
             if deliveries:
                 statuses = [row["status"] for row in deliveries]

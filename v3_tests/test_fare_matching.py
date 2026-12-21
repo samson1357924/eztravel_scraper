@@ -216,3 +216,27 @@ def test_shared_remark_is_scoped_to_source_after_compaction(monkeypatch):
     assert post.call_count == 4
     assert rows["Ct"]["offers"][0]["condition_status"] == "matched"
     assert rows["EzTravel"]["offers"][0]["condition_status"] == "partial"
+
+
+@pytest.mark.parametrize("direct_only", [True, False])
+def test_legacy_baggage_requires_verified_leg_count(monkeypatch, direct_only):
+    match = FareMatching()
+    item = offer(100)
+    routing = route("AB1", item)
+    if not direct_only:
+        del routing["isDirectFlight"]
+    monkeypatch.setattr(scraper.requests, "post", Mock(return_value=response([routing])))
+    result = scraper.query_detail(
+        date(2030, 10, 12), "Ct", origin="AAA", destination="BBB", direct_only=direct_only,
+        matching=match, to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
+    )
+    row, = result.offers
+    assert "itinerary" not in row
+    terms = {"baggageFormats": [
+        dict(segmentNo=n, passengerType="成人", checkIn={"text": "20KG"}) for n in (1, 2, 99)
+    ]}
+    post = Mock(side_effect=[[dict(expanded(item), farePenalties=terms)], terms])
+    match.enrich({"Ct": dict(status="price", complete=True, offers=result.offers)}, post)
+    assert post.call_count == 2
+    assert [bag["segment"] for bag in row.get("baggage", ())] == ([1] if direct_only else [])
+    assert row.get("baggage_kg") == (20 if direct_only else None)

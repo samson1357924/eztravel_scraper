@@ -160,9 +160,9 @@ def _weight_conflict(value, tag):
         return tag != value
     if tag == "無":
         return True
-    # A single bag cannot reach a higher advertised total. Never multiply
-    # per-piece limits to infer an entitlement for multiple bags.
-    return value.startswith("1件每件") and int(value[4:-2]) < int(tag[:-2])
+    # The product only bounds the total. It never grants a weight allowance.
+    pieces, _, limit = value.partition("件每件")
+    return bool(limit) and int(pieces) * int(limit[:-2]) < int(tag[:-2])
 
 
 def _consistent_check_in(result, value):
@@ -173,10 +173,10 @@ def _consistent_check_in(result, value):
     return "baggage_kg" not in result or not _weight_conflict(value, f"{result['baggage_kg']}KG")
 
 
-def _merge_bags(result, sources):
+def _merge_bags(result, sources, legacy_leg_count):
     # Keep disagreements local to one traveler, leg and allowance. In particular,
     # a missing or disputed checked bag says nothing about hand luggage.
-    leg_count = len(result.get("itinerary", {}).get("legs", ()))
+    leg_count = len(result.get("itinerary", {}).get("legs", ())) or legacy_leg_count
     groups = {}
     for terms in sources:
         for item in _items(terms.get("baggageFormats")):
@@ -184,7 +184,7 @@ def _merge_bags(result, sources):
             # Reconcile them like separate records for the same passenger.
             for field in ("weightPieceText", "text"):
                 for bag in _baggage_rows(item, field):
-                    if leg_count and not 1 <= bag["segment"] <= leg_count:
+                    if leg_count is not None and not 1 <= bag["segment"] <= leg_count:
                         continue
                     key = (bag["segment"], bag.get("sequence"), bag["passenger"])
                     groups.setdefault(key, []).append(bag)
@@ -316,11 +316,11 @@ def _merge_tags(result, sources):
         result.update(change_fee_minor=int(Decimal(change[3:-1]) * 100), change_currency="TWD")
 
 
-def merge_conditions(offer, prices_terms, penalties_terms, *, penalties_status=None):
+def merge_conditions(offer, prices_terms, penalties_terms, *, penalties_status=None, legacy_leg_count=None):
     """Keep list facts, then prefer scoped details over supplemental summaries."""
     result = {k: v for k, v in offer.items() if v is not None}
     sources = [terms for terms in (prices_terms, penalties_terms) if isinstance(terms, dict)]
-    evidence = _merge_bags(result, sources)
+    evidence = _merge_bags(result, sources, legacy_leg_count)
     _merge_penalties(result, sources)
     _merge_tags(result, sources)
     if penalties_status is not None:

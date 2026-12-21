@@ -191,6 +191,14 @@ class FareMatching:
             remark = _handle(item.get("remarkId"))
             if remark in selected:
                 matches[remark] = item if remark not in matches else None
+        # Direct-only collection verified each accepted legacy route. In an
+        # unrestricted search a flat flight label alone proves no leg count.
+        legacy_leg_count = 1 if self._search.get("isDirectFlight") is True else 0
+
+        def reconcile(original, terms, penalties, status):
+            return merge_conditions(original, terms, penalties, penalties_status=status,
+                                    legacy_leg_count=legacy_leg_count)
+
         pending = []
         for remark, offer in selected.items():
             item = matches.get(remark)
@@ -199,12 +207,12 @@ class FareMatching:
                 continue
             terms = item.get("farePenalties")
             original = {k: v for k, v in offer.items() if k != "condition_status"}
-            offer.update(merge_conditions(original, terms, None, penalties_status="skipped"))
+            offer.update(reconcile(original, terms, None, "skipped"))
             engine = _handle(item.get("engineType"))
             if engine and self._source_remarks[offer["source"], remark] == 1:
                 pending.append((offer, original, remark, engine, terms))
         for offer, original, remark, engine, terms in pending:
-            offer.update(merge_conditions(original, terms, None, penalties_status="failed"))
+            offer.update(reconcile(original, terms, None, "failed"))
             penalties = post("penalties", dict(
                 remarkid=remark, engineType=engine, resourceType=offer["source"], scroll=True,
             ))
@@ -218,6 +226,6 @@ class FareMatching:
                 status = "provided"  # Validated against retained rules during reconciliation.
             else:
                 status = "failed"
-            merged = merge_conditions(original, terms, penalties, penalties_status=status)
+            merged = reconcile(original, terms, penalties, status)
             offer.clear()
             offer.update(merged)
