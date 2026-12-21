@@ -1746,6 +1746,16 @@ test("detail interval boundaries, budget preview and disabled copy", async ({pag
   const taskPath = "/api/v1" + new URL(page.url()).pathname;
   const spec = (await (await page.request.get(taskPath)).json()).spec;
   expect(spec).toMatchObject({enabled:false, interval_minutes:5});
+  const taskId = taskPath.split("/").at(-1);
+  const snapshot = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/v1/health" && url.searchParams.get("task_id") === taskId;
+  });
+  await click("啟用");
+  const health = await (await snapshot).json();
+  expect(health.task_daily_demand).toBe(0);
+  await expect(page.getByText(`儲存後啟用任務合計每日約 ${health.daily_demand + 576} 筆。`)).toBeVisible();
+  await click("返回");
   await click("複製為新任務");
   await expect(interval).toHaveValue("5");
   await expect(field("啟用排程")).not.toBeChecked();
