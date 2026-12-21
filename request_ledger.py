@@ -334,6 +334,8 @@ def _read_policy(path, data):
                     warning_percent=80, reserve_percent=10)
     if data is None:
         raise OSError('請求預算設定所需的帳本遺失，請停機核對')
+    if not data.get('policy_required'):
+        raise OSError('請求預算設定與未標記的帳本不相符，請停機核對')
     try:
         policy = state_util._read_dict_strict(target, max_bytes=MAX_LEDGER_BYTES)
         _validate_policy(policy, persisted=True)
@@ -438,8 +440,7 @@ def read_used(path, *, today=None):
     path = _normalize_path(path)
     today_str = _resolve_today(today)
     data = _read_ledger(path)
-    if data is None:
-        _read_policy(path, data)
+    _read_policy(path, data)
     return _resolve_ledger_state(data, today_str)['used']
 
 

@@ -1095,3 +1095,33 @@ def test_interrupted_first_budget_write_needs_offline_repair(client, data, monke
     with pytest.raises(FileExistsError):
         ledger.repair_first_policy_offline(path, confirmed_first_write=True, **settings)
     assert ledger.record_attempt(path, budget="general") == 2
+
+
+def test_budget_rejects_policy_paired_with_preconfiguration_ledger(client, data):
+    import request_ledger as ledger
+
+    path = data / ledger.LEDGER_FILENAME
+    policy_path = data / (ledger.LEDGER_FILENAME + ".policy.json")
+    ledger.record_attempt(path)
+    old = path.read_bytes()
+    url = API + "/budget"
+    policy = client.put(url, json=client.get(url).json()).json()
+    assert ledger.record_attempt(path, budget="general") == 2
+    current, configured = path.read_bytes(), policy_path.read_bytes()
+    path.write_bytes(old)
+
+    assert client.get(url).status_code == client.put(url, json=policy).status_code == 503
+    health = client.get(API + "/health").json()
+    assert health["blocked"] and "ledger" in health["pause_reasons"]
+    assert health["daily_remaining"] is None
+    with pytest.raises(OSError):
+        ledger.read_used(path)
+    for budget in ("general", "notification", 800):
+        with pytest.raises(OSError):
+            ledger.check_planned(path, 1, budget=budget)
+        with pytest.raises(OSError):
+            ledger.record_attempt(path, budget=budget)
+    assert (path.read_bytes(), policy_path.read_bytes()) == (old, configured)
+
+    path.write_bytes(current)
+    assert ledger.read_budget_snapshot(path) == (2, policy)

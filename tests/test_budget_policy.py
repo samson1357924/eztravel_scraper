@@ -69,7 +69,9 @@ def test_named_budgets_and_holdback_are_atomic(tmp_path):
 
 def test_malformed_policy_fails_closed(tmp_path):
     ledger = tmp_path / ".request_ledger.json"
-    request_ledger.record_attempt(ledger)
+    request_ledger.update_policy(
+        ledger, version=0, daily_limit=800, warning_percent=80, reserve_percent=10
+    )
     (tmp_path / ".request_ledger.json.policy.json").write_text(
         json.dumps({"version": 1})
     )
@@ -204,7 +206,9 @@ def test_policy_repair_preserves_usage(tmp_path, damage):
 def test_version_cannot_exceed_javascript_safe_integer(tmp_path):
     ledger = tmp_path / "ledger"
     path = tmp_path / "ledger.policy.json"
-    request_ledger.record_attempt(ledger)
+    request_ledger.update_policy(
+        ledger, version=0, daily_limit=800, warning_percent=80, reserve_percent=10
+    )
     policy = dict(
         version=2**53 - 1, daily_limit=800, warning_percent=80, reserve_percent=10
     )
