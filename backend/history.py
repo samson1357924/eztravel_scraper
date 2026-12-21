@@ -209,7 +209,13 @@ def _mask_uncollected(conn, task_id, rows):
     """Hide obsolete values without adding synthetic observations to price history."""
     remaining = {row["id"]: row for row in rows}
     sequence = {key: row.pop("sequence") for key, row in remaining.items()}
-    r = runs.c
+    r, p = runs.c, price_observations.c
+    # A completed run can lose coverage if a departure date is damaged
+    # later. Reuse its snapshot window to mask only older results.
+    damaged_day = select(1).where(
+        p.run_id == r.id, p.scope == rows[0]["scope"],
+        _valid_departure().is_not(True),
+    ).exists()
     incomplete = (
         select(
             RUN_SEQUENCE.label("sequence"),
@@ -227,7 +233,7 @@ def _mask_uncollected(conn, task_id, rows):
             r.task_id == task_id,
             RUN_SEQUENCE > min(sequence.values()),
             r.finished_at.is_not(None),
-            r.completed < r.planned,
+            (r.completed < r.planned) | damaged_day,
         )
         .order_by(RUN_SEQUENCE.desc())
     )
