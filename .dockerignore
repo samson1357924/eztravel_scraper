@@ -79,6 +79,8 @@
 !frontend/src/Dashboard.tsx
 !frontend/src/History.tsx
 !frontend/src/FareExpansion.tsx
+!frontend/src/fare-groups.ts
+!frontend/src/catalog-loader.ts
 !frontend/src/Notifications.tsx
 !frontend/src/Prices.tsx
 !frontend/src/ReliabilityPanel.tsx

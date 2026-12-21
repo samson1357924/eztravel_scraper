@@ -185,6 +185,8 @@ function CompareRuns({task,day,data,revision,scope}: {scope?:FareScope, task:Tas
       && <ManualConditions key={[task.id,task.version,run,day].join()} task={task} run={run} day={day}
         processed={comparison.offers.some(offer => !!offer.condition_status)}/>}
     {!result.error && comparison && <OfferCards comparison={comparison}/>}
+    {data.some(row => row.run_id === run && row.catalog_status === "summary_only") &&
+      <p className="muted">部分或全部來源僅保存前三筆摘要，無法列出這些來源的其他方案。</p>}
     {data.some(row => row.run_id === run && row.catalog_status === "available") &&
       <FareExpansion key={[task.id,task.version,run,day,scope].join()} task={task} run={run} day={day} scope={scope}
         reliable={!result.error && !!comparison?.complete && !data.some(row => row.run_id === run && row.diagnostic?.cached)}/>}

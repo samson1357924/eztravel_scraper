@@ -304,3 +304,16 @@ ul.fare-cards strong { color: inherit; }
 }
 .fare-source { overflow-wrap: anywhere; }
 .fare-source summary { padding-block: .65rem; font-weight: 600; }
+.fare-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(100%,10rem),1fr));
+  gap: .75rem;
+  align-items: end;
+  margin-block: 1rem;
+}
+.fare-filters label,.fare-filters select { min-width: 0; }
+@media (max-width: 24rem) {
+  .fare-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+.fare-catalog .fare-filters button { margin: 0; }
+.fare-catalog ul ul { padding-inline-start: .875rem; border-inline-start: 2px solid var(--line); }
