@@ -185,6 +185,22 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | `max_partial_streak` | 同一批任務中最長連續部分失敗次數，最多 100。預算或設定原因會中止連續計數。 |
 | `queue_depth`、`pending_deliveries`、`pending_evaluations` | 等待執行、待送或待重試的管道筆數、待評估輪次。對應最早時間為 `oldest_queued_at`、`oldest_delivery_at`（事件建立時間）、`oldest_evaluation_at`（工作結束時間），以有效時間換算 UTC 後排序，沒有有效時間時為 null。若心跳時間損壞，會顯示離線並保留積壓筆數。 |
 
+### 健康資訊客戶端升級
+
+升級前，請用下列兩組 `GET /api/v1/health` 欄位片段測試客戶端。若解碼器要求完整物件，可將片段覆蓋到測試環境的完整回應，再重新解碼。請依[目前的 OpenAPI 契約](openapi.json)更新型別，允許新增欄位。
+
+**帳本或設定無法驗證**時，舊版要求整數的 `daily_limit` 會拒絕 `null`。新版應顯示額度未知、停止查價，不可自行代入預設上限。
+
+```json
+{"daily_limit":null,"daily_used":null,"daily_remaining":null,"general_limit":null,"general_remaining":null,"notification_remaining":null,"daily_warning_percent":null,"reserve_percent":null,"blocked":true,"pause_reasons":["ledger"]}
+```
+
+**一般查價已用完可用額度**時，舊版列舉可能拒絕 `general_budget`。新版應顯示一般查價暫停，仍有 80 次可供符合資格的通知補查使用。其他停查原因仍可能禁止補查。
+
+```json
+{"daily_limit":800,"daily_used":720,"daily_remaining":80,"general_limit":720,"general_remaining":0,"notification_remaining":80,"daily_warning_percent":80,"reserve_percent":10,"blocked":true,"pause_reasons":["general_budget"]}
+```
+
 ### 本機多分頁基準
 
 在已安裝測試依賴的 Linux 環境執行 `python -m scripts.benchmark_health`。程式以暫存 SQLite 建立 100 個任務、36,500 筆已結束的合成工作。登入並暖機後，使用共用工作階段連續執行 40 次健康 API 請求。Python 3.15.2 實測如下。
