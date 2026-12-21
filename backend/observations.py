@@ -392,56 +392,81 @@ class Observations(Database):
                 )
             return row
 
-    def enrich_offers(self, run_id, day, source, offers):
-        """Only add conditions to an existing, still-active ranked observation."""
+    def count_supplements(self, run_id, requests):
+        """Account for optional POSTs independently of successful enrichment."""
+        if type(requests) is not int or not 1 <= requests <= 6:
+            raise ValueError("invalid request count")
+        with self.write() as conn:
+            conn.execute(runs.update().where(
+                runs.c.id == run_id,
+                runs.c.status.in_(("succeeded", "scope_gap")),
+            ).values(requests=runs.c.requests + requests))
+
+    def enrich_offers(self, run_id, day, source, offers, *, deferred=None):
+        """Only add conditions to eligible, selected offers without changing their rank."""
+        with self.write() as conn:
+            self._enrich_offers(conn, run_id, day, source, offers, deferred=deferred)
+
+    def enrich_offers_batch(self, run_id, day, offers_by_source, *, deferred):
+        """Apply all source updates in one transaction for a deferred day."""
+        with self.write() as conn:
+            for source, offers in offers_by_source.items():
+                self._enrich_offers(conn, run_id, day, source, offers, deferred=deferred)
+
+    def _enrich_offers(self, conn, run_id, day, source, offers, *, deferred):
         allowed = {
             "checked_baggage", "baggage_kg", "refundable", "change_fee_minor",
+            "condition_status", "baggage_evidence", "penalties_status",
             "change_currency", "baggage", "penalties", "refund_tag", "change_tag",
         }
-        with self.write() as conn:
-            run = _get(conn, runs, run_id)
-            if run["status"] != "running" or not TaskSpec.model_validate(
-                run["snapshot"]
-            ).enrich_conditions:
+        run = _get(conn, runs, run_id)
+        spec = TaskSpec.model_validate(run["snapshot"])
+        if deferred is None:
+            if run["status"] != "running" or spec.enrichment_policy != "always":
                 raise Conflict("not an active conditions run")
-            row = conn.execute(
-                select(prices.c.id, prices.c.offers, prices.c.price_minor).where(
-                    prices.c.run_id == run_id,
-                    prices.c.departure_date == _day(day),
-                    prices.c.source == source,
-                    prices.c.mode == "detail",
-                    prices.c.selected.is_(True),
-                    prices.c.status == "price",
-                    prices.c.complete.is_(True),
-                )
-            ).first()
-            if not row or not row.offers:
-                return
-            if not isinstance(offers, list) or len(offers) != len(row.offers):
-                return
-            updated = list(row.offers)
-            for index, (old, candidate) in enumerate(zip(row.offers, offers)):
-                try:
-                    new, = validate_offers([candidate], source, old["price_minor"])
-                except (TypeError, ValueError):
-                    continue
-                if new.keys() - old.keys() - allowed or any(
-                    new.get(key) != value for key, value in old.items()
-                ):
-                    continue
-                updated[index] = new
+        elif (
+            deferred not in ("manual", "notify") or spec.enrichment_policy != deferred
+            or run["status"] not in ("succeeded", "scope_gap") or run["cancel_requested"]
+        ):
+            raise Conflict("not an eligible deferred run")
+        row = conn.execute(
+            select(prices.c.id, prices.c.offers, prices.c.price_minor).where(
+                prices.c.run_id == run_id,
+                prices.c.departure_date == _day(day),
+                prices.c.source == source,
+                prices.c.mode == "detail",
+                prices.c.selected.is_(True),
+                prices.c.status == "price",
+                prices.c.complete.is_(True),
+            )
+        ).first()
+        if not row or not row.offers:
+            return
+        if not isinstance(offers, list) or len(offers) != len(row.offers):
+            return
+        updated = list(row.offers)
+        for index, (old, candidate) in enumerate(zip(row.offers, offers)):
+            try:
+                new, = validate_offers([candidate], source, old["price_minor"])
+            except (TypeError, ValueError):
+                continue
+            if new.keys() - old.keys() - allowed or any(
+                new.get(key) != value for key, value in old.items()
+            ):
+                continue
+            updated[index] = new
 
-            # Revert only colliding projections. A reverted offer can collide
-            # with another update, but each pass discards at least one change
-            # and the original (at most three) offers were distinct.
-            while any(updated.count(item) > 1 for item in updated):
-                updated = [
-                    old if updated.count(new) > 1 else new
-                    for old, new in zip(row.offers, updated)
-                ]
-            if updated == row.offers:
-                return
-            conn.execute(prices.update().where(prices.c.id == row.id).values(offers=updated))
+        # Revert only colliding projections. A reverted offer can collide
+        # with another update, but each pass discards at least one change
+        # and the original (at most three) offers were distinct.
+        while any(updated.count(item) > 1 for item in updated):
+            updated = [
+                old if updated.count(new) > 1 else new
+                for old, new in zip(row.offers, updated)
+            ]
+        if updated == row.offers:
+            return
+        conn.execute(prices.update().where(prices.c.id == row.id).values(offers=updated))
 
     def list_prices(
         self,

@@ -26,56 +26,53 @@ def _passenger(value):
     }.get(_label(value).upper())
 
 
-def _allowance(value, passenger):
+def _allowance(value, passenger, field):
     if not isinstance(value, dict):
         return None
-    for field in ("weightPieceText", "text"):
-        text = _label(value.get(field)).upper().replace("公斤", "KG")
-        text = text.removesuffix("。")
-        match = re.fullmatch(
-            r"每人([1-9][0-9]?(?:件|KG))(?:,(每件[1-9][0-9]?KG))?"
-            r"(?:,(?:每件)?長寬高不可超過[1-9][0-9]{0,2}(?:[*][1-9][0-9]{0,2}){2}公分)?", text
-        )
-        if match:
-            return match[1] + (match[2] or "")
-        if text in ("無", "無免費託運行李", "不含免費託運行李", "不提供", "無免費託運"):
-            return "無"
-        match = re.fullmatch(r"(行李每成人|每成人|成人)?([1-9][0-9]?(?:件(?:每件[1-9][0-9]?KG)?|KG))", text)
-        if match and (not match[1] or passenger == "adult"):
-            return match[2]
+    text = _label(value.get(field)).upper().replace("公斤", "KG")
+    text = text.removesuffix("。")
+    match = re.fullmatch(
+        r"每人([1-9][0-9]?(?:件|KG))(?:,(每件[1-9][0-9]?KG))?"
+        r"(?:,(?:每件)?長寬高不可超過[1-9][0-9]{0,2}(?:[*][1-9][0-9]{0,2}){2}公分)?", text
+    )
+    if match:
+        return match[1] + (match[2] or "")
+    if text in ("無", "無免費託運行李", "不含免費託運行李", "不提供", "無免費託運"):
+        return "無"
+    match = re.fullmatch(r"(行李每成人|每成人|成人)?([1-9][0-9]?(?:件(?:每件[1-9][0-9]?KG)?|KG))", text)
+    if match and (not match[1] or passenger == "adult"):
+        return match[2]
     return None
 
 
-def _combined_kg(item):
-    weights = set()
-    for field in ("carryOn", "personal", None):
-        bag = item.get(field) if field else item
+def _combined_weights(item, field):
+    for bag in (item.get("carryOn"), item.get("personal"), item):
         if isinstance(bag, dict):
-            for key in ("weightPieceText", "text"):
-                match = re.fullmatch(
-                    r"個人物品和手提行李的總重量不可超過([1-9][0-9]?)(?:公斤|KG)。?",
-                    _label(bag.get(key)),
-                )
-                if match:
-                    weights.add(int(match[1]))
-    return weights.pop() if len(weights) == 1 else None
+            match = re.fullmatch(
+                r"個人物品和手提行李的總重量不可超過([1-9][0-9]?)(?:公斤|KG)。?",
+                _label(bag.get(field)),
+            )
+            if match:
+                yield int(match[1])
 
 
-def _baggage(item):
+def _baggage_rows(item, field):
     passenger = _passenger(item.get("passengerType"))
     try:
         row = Baggage(
             segment=item.get("segmentNo"), sequence=item.get("sequenceNo"),
             passenger=passenger,
-            check_in=_allowance(item.get("checkIn"), passenger),
-            carry_on=_allowance(item.get("carryOn"), passenger),
-            personal=_allowance(item.get("personal"), passenger),
-            combined_kg=_combined_kg(item),
+            check_in=_allowance(item.get("checkIn"), passenger, field),
+            carry_on=_allowance(item.get("carryOn"), passenger, field),
+            personal=_allowance(item.get("personal"), passenger, field),
         ).model_dump(exclude_none=True)
-        if row.keys() & {"check_in", "carry_on", "personal", "combined_kg"}:
-            return row
     except ValidationError:
-        pass
+        return
+    if row.keys() & {"check_in", "carry_on", "personal"}:
+        yield row
+    # Even contradictory weights are evidence for the group reconciliation.
+    for weight in _combined_weights(item, field):
+        yield dict(row, combined_kg=weight)
 
 
 def _fee(value, kind):
@@ -164,19 +161,27 @@ def _merge_bags(result, sources):
     groups = {}
     for terms in sources:
         for item in _items(terms.get("baggageFormats")):
-            bag = _baggage(item)
-            if bag:
-                key = (bag["segment"], bag.get("sequence"), bag["passenger"])
-                groups.setdefault(key, []).append(bag)
+            # Both labels can contain independent facts, even on one item.
+            # Reconcile them like separate records for the same passenger.
+            for field in ("weightPieceText", "text"):
+                for bag in _baggage_rows(item, field):
+                    key = (bag["segment"], bag.get("sequence"), bag["passenger"])
+                    groups.setdefault(key, []).append(bag)
     bags = []
     adult = []
+    checked_segments = set()
+    conflict = False
     for (segment, sequence, passenger), rows in groups.items():
         allowances = {}
         for field in ("check_in", "carry_on", "personal", "combined_kg"):
             value = _unique(row.get(field) for row in rows)
+            if value is None and any(field in row for row in rows):
+                conflict = True
             if passenger == "adult" and field == "check_in" and any(field in row for row in rows):
                 if value and not _consistent_check_in(result, value):
+                    conflict = True
                     value = None
+                checked_segments.add(segment)
                 adult.append(value)
             if value is not None:
                 allowances[field] = value
@@ -187,14 +192,28 @@ def _merge_bags(result, sources):
 
     # Explicit per-segment detail outranks broad labels. Only summarize an
     # allowance shared by every adult segment, including those beyond the cap.
+    tags = {tag for terms in sources if (tag := _bag_tag(terms))}
     if adult:
         summary = _unique(adult) if all(adult) else None
+        if any((tag == "無") != (value == "無") or ("件" not in value and tag != value)
+               for value in adult if value for tag in tags):
+            conflict = True
+        leg_count = len(result.get("itinerary", {}).get("legs", ()))
+        if leg_count and checked_segments != set(range(1, leg_count + 1)):
+            summary = None
     else:
-        summary = _unique(_bag_tag(terms) for terms in sources)
+        summary = _unique(tags)
     if summary and _consistent_check_in(result, summary):
         result.setdefault("checked_baggage", summary != "無")
         if summary.endswith("KG") and "件" not in summary:
             result.setdefault("baggage_kg", int(summary[:-2]))
+    elif summary:
+        conflict = True
+    if conflict or len(tags) > 1:
+        return "conflict"
+    if adult:
+        return "detail"
+    return "tag" if summary else "unavailable"
 
 
 def _merge_penalties(result, sources):
@@ -277,11 +296,23 @@ def _merge_tags(result, sources):
         result.update(change_fee_minor=int(Decimal(change[3:-1]) * 100), change_currency="TWD")
 
 
-def merge_conditions(offer, prices_terms, penalties_terms):
+def merge_conditions(offer, prices_terms, penalties_terms, *, penalties_status=None):
     """Keep list facts, then prefer scoped details over supplemental summaries."""
     result = {k: v for k, v in offer.items() if v is not None}
     sources = [terms for terms in (prices_terms, penalties_terms) if isinstance(terms, dict)]
-    _merge_bags(result, sources)
+    evidence = _merge_bags(result, sources)
     _merge_penalties(result, sources)
     _merge_tags(result, sources)
+    if penalties_status is not None:
+        if evidence == "conflict":
+            status = "conflict"
+        elif penalties_status == "failed":
+            status = "partial" if result != offer else "failed"
+        elif result == offer:
+            status = "unavailable"
+        elif penalties_status == "provided":
+            status = "matched"
+        else:
+            status = "partial"
+        result.update(condition_status=status, baggage_evidence=evidence, penalties_status=penalties_status)
     return FareOffer.model_validate(result).model_dump(exclude_none=True)

@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 
 import requests
+from urllib3.exceptions import HTTPError
 
 import cli_policy
 import request_ledger
@@ -312,10 +313,7 @@ class DetailProvider:
         self._attempted = 0
         self._prior_attempts = 0
         try:
-            self._referer = (
-                "https://flight.eztravel.com.tw/tickets-oneway-"
-                f"{spec.origin.lower()}-{spec.destination.lower()}/"
-            )
+            self.prepare_conditions(spec)
             return self._fetch(spec, day, source, now.astimezone(timezone.utc), matching)
         except StopQuery as exc:
             self._stop = exc.reason
@@ -346,6 +344,23 @@ class DetailProvider:
         # Count attempts only at the POST boundary, independently of the ledger.
         self._attempted = 1
         return min(scraper.API_TIMEOUT, remaining / 2)
+
+    def prepare_conditions(self, spec):
+        self._referer = (
+            "https://flight.eztravel.com.tw/tickets-oneway-"
+            f"{spec.origin.lower()}-{spec.destination.lower()}/"
+        )
+
+    def post_matched(self, endpoint, data):
+        """Preserve the distinction between data=null and a failed exchange."""
+        from .fare_matching import NO_REQUEST, REQUEST_FAILED
+
+        before = self.extra_requests
+        self._valid_reply = False
+        value = self.post(endpoint, data)
+        if value is not None or self._valid_reply:
+            return value
+        return NO_REQUEST if self.extra_requests == before else REQUEST_FAILED
 
     def post(self, endpoint, data):
         """Only for in-memory matches from this live provider, never replayed."""
@@ -380,6 +395,7 @@ class DetailProvider:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
+            "Accept-Encoding": "identity",
             "appid": scraper.APP_ID,
             "clientid": client,
             "transactionid": transaction,
@@ -403,7 +419,13 @@ class DetailProvider:
             if status != 200 or not self._remaining():
                 return None
             raw = bytearray()
-            for chunk in response.iter_content(chunk_size=16384):
+            # A streaming read that waits for a full chunk can stall on a
+            # trickle of bytes long after an optional lookup should end.
+            if isinstance(response, requests.Response) and hasattr(response.raw, "read1"):
+                chunks = iter(lambda: response.raw.read1(16384, decode_content=True), b"")
+            else:
+                chunks = response.iter_content(chunk_size=16384)
+            for chunk in chunks:
                 if len(raw) + len(chunk) > MAX_CONDITION_BYTES or not self._remaining():
                     return None
                 raw.extend(chunk)
@@ -413,11 +435,12 @@ class DetailProvider:
                 parse_constant=state_util._reject_json_constant,
             )
             code = body["head"]["code"]
-            if type(code) is int and code == 0:
-                return body.get("data")
+            if type(code) is int and code == 0 and "data" in body:
+                self._valid_reply = True
+                return body["data"]
         except scraper._RateLimitedError:
             raise
-        except (requests.RequestException, TimeoutError) as exc:
+        except (requests.RequestException, HTTPError, TimeoutError) as exc:
             if timeout < scraper.API_TIMEOUT and scraper._is_timeout_error(exc):
                 raise StopQuery("timeout", self._attempted) from None
             return None

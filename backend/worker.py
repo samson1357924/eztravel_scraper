@@ -3,7 +3,8 @@
 import argparse
 from contextlib import contextmanager
 from collections.abc import Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from inspect import signature
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ import sqlite3
 import sys
 import threading
 import time
+from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
@@ -19,6 +21,7 @@ from .calendar import ExportCache, OfflineCalendar
 from .channels import Channels, ConfigUnavailable
 from .contracts import TaskSpec
 from .observations import EVALUATION_RETRY_SECONDS
+from .pending_fares import PendingFares
 from .providers import CalendarProvider, Provider
 from .store import Conflict, NotFound, Store
 
@@ -78,6 +81,7 @@ class Worker:
         self._future_evaluations = {}
         self._pending_result = {}
         self._interrupted = None
+        self._fares = PendingFares()
         self._exports = ExportCache()
         self._next_report = 0
         if provider_factory is None:
@@ -155,7 +159,7 @@ class Worker:
                 return pairs[cursor:] + pairs[:cursor]
         return pairs
 
-    def _enrich_day(self, run_id, day, matching, rows, post):
+    def _enrich_day(self, run_id, day, matching, rows, post, policy):
         # A missing price projection could change which offers make the top three.
         if not all(
             row["complete"] and (
@@ -165,6 +169,9 @@ class Worker:
             for row in rows.values()
         ):
             matching.clear()
+            return
+        if policy != "always":
+            self._fares.remember(run_id, day, matching, rows)
             return
         try:
             matching.enrich(rows, post)
@@ -199,7 +206,7 @@ class Worker:
                 raise StopQuery("timeout")
             before = provider.extra_requests
             try:
-                result = provider.post(endpoint, data)
+                result = getattr(provider, "post_matched", provider.post)(endpoint, data)
             finally:
                 requests += provider.extra_requests - before
             # On a stop, finish() records the final counts with the stop reason.
@@ -223,6 +230,11 @@ class Worker:
                     requests=0,
                 )
             with self._provider(spec, start, end, run_id, deadline) as provider:
+                # Offline providers without a matching hook can still collect.
+                collect_matches = spec.enrichment_policy != "never" and any(
+                    p.name == "matching" or p.kind == p.VAR_KEYWORD
+                    for p in signature(provider.fetch).parameters.values()
+                )
                 for day, source in self._pairs(run, spec, start, end):
                     self._heartbeat("collecting")
                     if (
@@ -241,7 +253,7 @@ class Worker:
                         raise TimeoutError()
                     if spec.retry_timeouts:
                         provider.remaining_pairs = run["planned"] - completed - 1
-                    if spec.enrich_conditions:
+                    if collect_matches:
                         from .fare_matching import FareMatching
 
                         # Rotation may split one date across the start and end.
@@ -268,10 +280,10 @@ class Worker:
                     else:
                         errors += 1
                     self.store.progress(run_id, completed=completed, requests=requests)
-                    if spec.enrich_conditions and len(rows) == len(spec.sources):
+                    if collect_matches and len(rows) == len(spec.sources):
                         del pending[day]
                         try:
-                            self._enrich_day(run_id, day, matching, rows, post)
+                            self._enrich_day(run_id, day, matching, rows, post, spec.enrichment_policy)
                         except StopQuery as exc:
                             if exc.reason == "cancelled":
                                 raise
@@ -323,6 +335,134 @@ class Worker:
             self._heartbeat("evaluating")
             self.evaluate(run_id)
         return finished
+
+    def supplement(self, task_id, run_id, day, *, version=None, guard=None):
+        """Consume one volatile join after a manual claim or a delivery preflight."""
+        from .fare_matching import FareMatching
+        from .offers import comparison
+
+        requests = 0
+        try:
+            mode = "manual" if version is not None else "notify"
+            if mode == "notify" and guard is None:
+                return "unavailable", 0
+            run = self.store.get_run(run_id)
+            spec = TaskSpec.model_validate(run["snapshot"])
+            if (run["task_id"] != task_id or spec.enrichment_policy != mode
+                    or run["status"] not in ("succeeded", "scope_gap")
+                    or run["cancel_requested"]):
+                return "unavailable", 0
+            task = self.store.get_task(task_id, version=version)
+            current = TaskSpec.model_validate(task["spec"])
+            if (task["version"] != run["task_version"]
+                    or current.retain_connecting != spec.retain_connecting
+                    or current.enrichment_policy != mode or spec.fare_scope != current.fare_scope
+                    or spec.origin != current.origin or spec.destination != current.destination
+                    or set(spec.sources) != set(current.sources)):
+                return "unavailable", 0
+            now = self.now()
+            finished = datetime.fromisoformat(run["finished_at"])
+            if now < finished:
+                return "unavailable", 0
+            summary = comparison(self.store, task_id, run_id, day, fresh_at=now)
+            if not summary["complete"] or not summary["offers"]:
+                return "unavailable", 0
+            if any(item.get("condition_status") for item in summary["offers"]):
+                return "unavailable", 0
+            rows = {row["source"]: row for row in self.store.list_prices(
+                task_id, day, day, run_id=run_id, scope=spec.fare_scope,
+            ) if row["selected"]}
+            if rows.keys() != set(spec.sources):
+                return "unavailable", 0
+            # Delivery TTL from event creation cannot be earlier than TTL
+            # from observation. Best-fare alerts also cover other dates.
+            oldest = min(datetime.fromisoformat(row["observed_at"]) for row in rows.values())
+            if mode == "notify" and spec.best_fare:
+                from .best_fare import samples
+
+                sample = next(row for row in samples(self.store, task_id, spec, through=run_id)
+                              if row["run_id"] == run_id)
+                oldest = min(oldest, datetime.fromisoformat(sample["oldest_at"]))
+            cutoff = min(
+                oldest + timedelta(minutes=spec.alert_ttl_minutes),
+                datetime.combine(day + timedelta(days=1), datetime.min.time(), ZoneInfo(spec.timezone)),
+            )
+            remaining = (cutoff - now).total_seconds()
+            # Leave headroom for the original alert. A slow optional exchange
+            # must not consume the entire delivery lifetime.
+            deadline = time.monotonic() + min(self.timeout, 20, remaining - 10)
+
+            def cancelled():
+                if self.stop.is_set() or time.monotonic() >= deadline:
+                    return True
+                self.store.get_task(task_id, version=task["version"])
+                stamp = self.now()
+                return (stamp < now or stamp + timedelta(seconds=10) >= cutoff
+                        or any(not spec.alert_fresh(row, stamp) for row in rows.values())
+                        or (guard is not None and not guard()))
+
+            if cancelled():
+                return "unavailable", 0
+            matching = self._fares.take(run_id, day, rows)
+            if matching is None:
+                # A cache hit, eviction or restart never triggers a list refresh.
+                FareMatching().enrich(rows, None)
+            else:
+                try:
+                    with self._provider(spec, day, day, run_id, deadline) as provider:
+                        if hasattr(provider, "prepare_conditions"):
+                            provider.prepare_conditions(spec)
+                            provider.cancelled = cancelled
+
+                        def post(endpoint, data):
+                            nonlocal requests
+                            self._heartbeat("collecting")
+                            if cancelled():
+                                raise InterruptedError
+                            before = provider.extra_requests
+                            try:
+                                return getattr(provider, "post_matched", provider.post)(endpoint, data)
+                            finally:
+                                requests += provider.extra_requests - before
+
+                        matching.enrich(rows, post)
+                except Exception:
+                    # Preserve partial trustworthy evidence even on a stop.
+                    _log("supplement_stopped", run_id=run_id)
+                finally:
+                    matching.clear()
+                    if requests:
+                        self.store.count_supplements(run_id, requests)
+            self.store.enrich_offers_batch(
+                run_id, day,
+                {source: row["offers"] for source, row in rows.items() if row.get("offers")},
+                deferred=mode,
+            )
+            saved = comparison(self.store, task_id, run_id, day)["offers"]
+            statuses = {item.get("condition_status") for item in saved}
+            if statuses == {"matched"}:
+                return "complete", requests
+            if statuses & {"matched", "partial", "conflict"}:
+                return "partial", requests
+            return ("failed" if "failed" in statuses else "unavailable"), requests
+        except Exception:
+            # No exception text, upstream data or credentials in worker logs.
+            _log("supplement_failed", run_id=run_id)
+            return "failed", requests
+
+    def _manual_job(self):
+        from . import enrichment_jobs
+
+        try:
+            job = enrichment_jobs.claim(self.data_dir, self.now())
+            if job:
+                status, requests = self.supplement(
+                    job["task_id"], job["run_id"], date.fromisoformat(job["departure_date"]),
+                    version=job["version"],
+                )
+                enrichment_jobs.finish(self.data_dir, job, status, requests, self.now())
+        except STORAGE_ERRORS + DATA_ERRORS:
+            _log("manual_supplement_error")
 
     def evaluate(self, run_id):
         try:
@@ -428,6 +568,7 @@ class Worker:
     def _tick(self):
         from .alerts import DeliveryReadError, deliver_due
 
+        self._fares.expire()
         now = self._heartbeat()
         try:
             current = time.monotonic()
@@ -510,6 +651,7 @@ class Worker:
                     clock=self.now,
                     heartbeat=lambda: self._heartbeat("delivering"),
                     pending_result=self._pending_result,
+                    supplement=self.supplement,
                     on_invalid=lambda key: _log("alert_invalid_data", delivery_id=key),
                 )
             except DeliveryReadError:
@@ -544,6 +686,8 @@ class Worker:
                         _log("reports", sent=count)
                 except STORAGE_ERRORS + DATA_ERRORS + (ConfigUnavailable,):
                     _log("report_error")
+        if not self.stop.is_set():
+            self._manual_job()
         return finished
 
     def serve(self, once=False, poll=5):

@@ -1,5 +1,5 @@
-import { type ReactNode, useState } from "react"
-import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { type ReactNode, useEffect, useState } from "react"
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight } from "lucide-react"
 import { api, ApiError, type CalendarRow, type FareScope, type OfferComparison, type Price, type Task } from "./api"
 import { money, stamp, status, taskToday } from "./format"
@@ -135,13 +135,21 @@ function Itinerary({offer}: {offer: Offer}) {
   </div>
 }
 
+const conditionMessages = {
+  matched:"已核對購票條件", unavailable:"供應商未提供條件", skipped:"因快取、驗證或限制跳過",
+  unmatched:"無法配對相同報價", failed:"補查失敗", partial:"僅取得部分條件", conflict:"行李證據衝突",
+}
+const baggageSources = { detail:"航段明細", tag:"供應商摘要", conflict:"證據衝突", unavailable:"無明確資料" }
+const penaltySources = { provided:"已取得", unavailable:"供應商未提供", skipped:"已跳過", failed:"補查失敗" }
+
 function OfferList({offers,candidate=false}: {offers:Offer[],candidate?:boolean}) {
   const List = candidate ? "ul" : "ol"
   return <List className="fare-cards" aria-label={candidate ? "候選報價" : "票價方案"}>
     {offers.map((offer,index) => {
       const minutes = offer.ticketing_minutes
       const duration = minutes && minutes % 60 === 0 ? minutes / 60 + " 小時" : minutes + " 分鐘"
-      const baggage = offer.baggage_kg != null ? "託運 " + offer.baggage_kg + " kg"
+      const baggage = offer.baggage_evidence === "conflict" || offer.condition_status === "conflict" ? "託運未知"
+        : offer.baggage_kg != null ? "託運 " + offer.baggage_kg + " kg"
         : offer.checked_baggage == null ? "託運未知" : offer.checked_baggage ? "含託運，重量未知" : "不含免費託運"
       const refund = offer.refundable == null ? "退票條件未知" : offer.refundable ? "可退票" : "不可退票"
       const change = offer.change_tag === "不可改票" ? offer.change_tag
@@ -153,8 +161,12 @@ function OfferList({offers,candidate=false}: {offers:Offer[],candidate?:boolean}
         <p>{offer.source} · {offer.overseas ? "海外供應商" : "供應商未知"}</p>
         <p>{offer.tax_included == null ? "含稅狀態未知" : offer.tax_included ? "含稅" : "未含稅"}</p>
         <Itinerary offer={offer}/>
-        <p className="mt-2">{baggage} · {refund}{offer.refund_tag && " · 退票費 " + offer.refund_tag}</p>
+        <p className="mt-2">{offer.condition_status ? conditionMessages[offer.condition_status] : "尚未補查或舊紀錄狀態未知"}</p>
+        <p>{baggage}{offer.baggage_evidence && " · " + baggageSources[offer.baggage_evidence]}</p>
+        {offer.baggage_code != null && <small className="muted">清單代碼 {offer.baggage_code} 不代表重量或權益</small>}
+        <p>{refund}{offer.refund_tag && " · 退票費 " + offer.refund_tag}</p>
         <p>{change}</p>
+        {offer.penalties_status && <small className="muted">退改明細 · {penaltySources[offer.penalties_status]}</small>}
         <FareConditions offer={offer}/>
         <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
         <small className="muted">查價 <time dateTime={offer.observed_at} title={offer.observed_at}>{stamp(offer.observed_at,true)}</time></small>
@@ -189,6 +201,48 @@ export function OfferCards({comparison}: {comparison: OfferComparison}) {
   </>
 }
 
+const jobLabels = {
+  queued:"排隊中", running:"補查中", complete:"補查完成", partial:"部分完成", unavailable:"無法補查", failed:"補查失敗",
+}
+
+function ManualConditions({task, run, day, processed}: {task:Task, run:string, day:string, processed:boolean}) {
+  const client = useQueryClient()
+  const args = [task.id, run, day, task.version] as const
+  const queryKey = ["enrichment", ...args]
+  const lookup = useQuery({
+    queryKey,
+    queryFn:({signal}) => api.enrichment(...args,signal),
+    refetchInterval:query => {
+      const state = query.state.data?.status
+      return !query.state.error && (state === "queued" || state === "running") ? 2000 : false
+    },
+  })
+  const request = useMutation({
+    mutationFn:() => api.requestEnrichment(...args),
+    retry:false,
+    onSettled:() => client.invalidateQueries({queryKey}),
+  })
+  const job = lookup.data
+  const terminal = job && job.status !== "queued" && job.status !== "running"
+  useEffect(() => {
+    if (terminal) {
+      void client.invalidateQueries({queryKey:["offers",task.id,task.version,run,day]})
+    }
+  }, [client, task.id, task.version, run, day, terminal])
+  if (lookup.error) return <div><Feedback error={lookup.error}/>
+    <button onClick={() => void lookup.refetch()}>重查補查狀態</button></div>
+  if (job) return <p role="status" className="mb-2">{jobLabels[job.status]}{terminal && <> · {job.requests == null ? "請求數未知" : "請求 " + job.requests + " 筆"}</>}
+    {job.status === "unavailable" && "。本輪可能已過期、命中快取或無法配對，不會重新查價。"}</p>
+  if (processed || lookup.isPending) return null
+  return <div className="mb-2">
+    <p className="muted">僅能補查目前版本、同輪仍有效的方案，最多增加 6 筆請求。不會另發通知。</p>
+    <button disabled={request.isPending || lookup.isFetching} onClick={() => request.mutate()}>手動補查前三筆</button>
+    {request.error instanceof ApiError && (request.error.status === 409 || request.error.status === 429)
+      ? <p role="alert">{request.error.status === 429 ? "補查佇列已滿，請稍候再試。" : "請確認本輪仍有效、任務版本未變且查價時已選手動補查。"}</p>
+      : <Feedback error={request.error} pending={request.isPending}/>}
+  </div>
+}
+
 function CompareRuns({task,day,data,revision,scope}: {scope?:FareScope, task:Task, day:string, data:Price[], revision:string}) {
   const [selected,setSelected] = useState("")
   const runs = new Map<string,Price>()
@@ -212,6 +266,10 @@ function CompareRuns({task,day,data,revision,scope}: {scope?:FareScope, task:Tas
     <p className="muted my-2">本頁所選輪次 · {scope ? {all:"全部",direct:"僅直飛",connecting:"轉機"}[scope] + " · " : task.spec.direct_only && "僅直飛 · "}完整來源合併排名，最多三筆。票價與條件請至訂票頁核對。</p>
     {!!run && <Feedback error={result.error} pending={result.isPending}/>}
     {result.error && <button onClick={() => void result.refetch()}>重新載入方案</button>}
+    {!result.error && comparison?.complete && comparison.offers.length > 0 && task.spec.enrichment === "manual"
+      && (!scope || scope === (task.spec.connecting_only ? "connecting" : task.spec.direct_only ? "direct" : "all"))
+      && <ManualConditions key={[task.id,task.version,run,day].join()} task={task} run={run} day={day}
+        processed={comparison.offers.some(offer => !!offer.condition_status)}/>}
     {!result.error && comparison && <OfferCards comparison={comparison}/>}
   </section>
 }
