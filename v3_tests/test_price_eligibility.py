@@ -163,6 +163,32 @@ def test_equal_timestamp_runs_ordered_by_rowid_desc_regardless_of_uuids(history)
     assert [r["comparison_eligible"] for r in rows] == [False, False, True]
 
 
+@pytest.mark.parametrize("view", ["ordering", "since", "trend"])
+def test_history_and_monthly_trend_use_utc_for_offset_observations(history, view):
+    client, path, record, _, store = history
+    first = record(datetime(2030, 1, 31, 15, tzinfo=UTC), 100)
+    middle = record(datetime(2030, 1, 31, 16, 30, tzinfo=UTC), 150)
+    high = record(datetime(2030, 1, 31, 17, 30, tzinfo=UTC), 200)
+    february = record(datetime(2030, 2, 1, 1, tzinfo=UTC), 125)
+    with store.write() as conn:
+        for rid, stamp in (
+            (middle, "2030-02-01T00:30:00+08:00"),
+            (high, "2030-01-31T09:30:00-08:00"),
+        ):
+            conn.execute(update(price_observations).where(price_observations.c.run_id == rid)
+                         .values(observed_at=stamp))
+    if view == "ordering":
+        result = client.get(path + "/prices").json()
+        expected = [february, high, middle, first]
+    elif view == "since":
+        result = client.get(path + "/prices", params={"observed_since": "2030-01-31T17:00:00Z"}).json()
+        expected = [february, high]
+    else:
+        result = client.get(path + "/price-trend", params={"departure_date": DAY}).json()
+        expected = [february, high, first]
+    assert [r["run_id"] for r in result] == expected
+
+
 def test_eligibility_edge_cases_sold_out_empty_cancel_future_and_overflow(history):
     client, path, record, key, store = history
     hour = timedelta(hours=1)

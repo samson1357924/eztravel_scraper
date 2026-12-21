@@ -323,16 +323,16 @@ def _protected_tasks(conn):
 
 
 def _utc_stamp(column):
-    from sqlalchemy import LargeBinary, func
+    from backend.history import utc_stamp
 
-    return func.normalized_due(column.cast(LargeBinary))
+    return utc_stamp(column)
 
 
 def _expired_observations(cutoff, uncertain):
     """Keep calendar results and the observations needed by future alerts."""
     from sqlalchemy import LargeBinary, case, func, literal_column, select
 
-    from backend.history import RUN_SEQUENCE, complete_observation
+    from backend.history import RUN_SEQUENCE, stable_observation
     from backend.schema import (
         notification_events,
         pending_evaluations,
@@ -417,7 +417,7 @@ def _expired_observations(cutoff, uncertain):
             (observed > last_alert).label("after_alert"),
         )
         .select_from(joined)
-        .where(complete_observation(), observed <= _utc_stamp(r.finished_at), eligible)
+        .where(stable_observation(), eligible)
         .cte()
     )
     v = valid.c

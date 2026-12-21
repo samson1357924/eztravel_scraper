@@ -31,9 +31,17 @@ def complete_observation():
     )
 
 
+def utc_stamp(column):
+    """SQL counterpart to normalized_due for offset-aware alert comparisons."""
+    return func.normalized_due(column.cast(LargeBinary))
+
+
 def stable_observation():
     """Complete prices and sold-out results both advance observation time."""
-    return and_(complete_observation(), price_observations.c.observed_at <= runs.c.finished_at)
+    return and_(
+        complete_observation(),
+        (utc_stamp(price_observations.c.observed_at) <= utc_stamp(runs.c.finished_at)).is_(True),
+    )
 
 
 def stable_price():
@@ -48,13 +56,13 @@ RUN_SEQUENCE = literal_column("runs.rowid")
 
 def _previous_time(keys):
     p = price_observations.c
-    return func.max(case((stable_observation(), p.observed_at))).over(
+    return func.max(case((stable_observation(), utc_stamp(p.observed_at)))).over(
         partition_by=keys, order_by=RUN_SEQUENCE, rows=(None, -1)
     )
 
 
 def _advances(c):
-    return c.previous.is_(None) | (c.observed_at > c.previous)
+    return c.previous.is_(None) | (c.observed_utc > c.previous)
 
 
 def _eligible(c):
@@ -92,6 +100,7 @@ def _ranked_history(query, columns):
         .add_columns(
             RUN_SEQUENCE.label("sequence"),
             r.status.label("run_status"),
+            utc_stamp(p.observed_at).label("observed_utc"),
             stable_observation().label("stable"),
             _previous_time(keys).label("previous"),
         )
@@ -103,7 +112,7 @@ def scope_counts(query):
     p = price_observations.c
     c = _ranked_history(query, (p.scope, p.observed_at, p.status)).c
     return select(
-        c.scope, func.min(c.observed_at).label("first_at"),
+        c.scope, func.min(c.observed_utc).label("first_at"),
         func.count().label("total"),
         func.count().filter(c.stable).label("complete"),
         func.count().filter(_eligible(c)).label("comparable"),
@@ -122,23 +131,23 @@ def history_query(query, *, observed_since=None, trend=False):
     )
     if observed_since is not None:
         try:
-            history = history.where(c.observed_at >= utc(observed_since))
+            history = history.where(c.observed_utc >= utc(observed_since))
         except OverflowError as exc:
             raise ValueError("time outside supported range") from exc
     if trend:
-        return _trend_query(history.where(_eligible(c)).subquery())
+        return _trend_query(history.add_columns(c.observed_utc).where(_eligible(c)).subquery())
     return (
         history.add_columns(*_DISPLAY_COLUMNS)
         .join(price_observations, p.id == c.id)
-        .order_by(c.observed_at.desc(), c.sequence.desc(), c.id)
+        .order_by(c.observed_utc.desc(), c.sequence.desc(), c.id)
     )
 
 
 def _trend_query(rows):
     """UTC monthly extrema for one departure, plus one older period per source."""
     c = rows.c
-    month = func.substr(c.observed_at, 1, 4).cast(Integer) * 12 + func.substr(
-        c.observed_at, 6, 2
+    month = func.substr(c.observed_utc, 1, 4).cast(Integer) * 12 + func.substr(
+        c.observed_utc, 6, 2
     ).cast(Integer)
     # A single common cutoff keeps comparisons across sources meaningful.
     buckets = select(
@@ -157,7 +166,7 @@ def _trend_query(rows):
                 b.currency,
                 b.bucket,
             ),
-            order_by=(amount, b.observed_at, b.id),
+            order_by=(amount, b.observed_utc, b.id),
         )
 
     ranked = select(
@@ -167,10 +176,10 @@ def _trend_query(rows):
     ).subquery()
     result = ranked.c
     return (
-        select(*(result[col.name] for col in rows.c), *_DISPLAY_COLUMNS)
+        select(*(result[col.name] for col in rows.c if col.key != "observed_utc"), *_DISPLAY_COLUMNS)
         .join(price_observations, price_observations.c.id == result.id)
         .where((result.lowest == 1) | (result.highest == 1))
-        .order_by(result.observed_at.desc(), result.id)
+        .order_by(result.observed_utc.desc(), result.id)
     )
 
 
@@ -249,7 +258,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date, *, scope=N
     p, t, r = price_observations.c, monitor_tasks.c, runs.c
     keys = (p.departure_date, p.source, p.currency)
     # Only strictly advancing observations can establish new alert baselines.
-    valid_time = case((stable_observation(), p.observed_at))
+    valid_time = case((stable_observation(), utc_stamp(p.observed_at)))
     previous = _previous_time(keys)
     # Match alerts: the first valid result at the newest timestamp wins.
     # Its amount is NULL for sold-out observations.
@@ -267,6 +276,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date, *, scope=N
         select(
             *HISTORY_COLUMNS,
             RUN_SEQUENCE.label("sequence"),
+            utc_stamp(p.observed_at).label("observed_utc"),
             stable_observation().label("stable"),
             latest_amount.label("latest_amount"),
             previous.label("previous"),
@@ -292,7 +302,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date, *, scope=N
     )
     c = rows.c
     advancing = _advances(c)
-    repeated = (c.observed_at == c.previous) & c.price_minor.is_not_distinct_from(
+    repeated = (c.observed_utc == c.previous) & c.price_minor.is_not_distinct_from(
         c.latest_amount
     )
     eligible = _eligible(c)
