@@ -263,6 +263,16 @@ def test_scheduled_demand_counts_unconditional_supplements_only(service, policy)
         assert health[f"daily_{mode}_demand"] == (180 if mode == policy else 0)
 
 
+@pytest.mark.parametrize("policy, expected", [("never", 90), ("notify", 180), ("always", 0)])
+def test_notification_baggage_reuses_rule_demand(service, policy, expected):
+    spec = SPEC.model_copy(update={"enrichment": policy, "interval_minutes": 100,
+                                   "notify_baggage": True})
+    service.create_task(spec, NOW)
+    health = service.health()
+    assert health["daily_notify_demand"] == expected
+    assert health["daily_demand"] == 60 + (180 if policy == "always" else 0)
+
+
 def test_five_minute_two_source_daily_base_excludes_disabled(service):
     fast = TaskSpec(name="fast", origin="TPE", destination="KIX", rolling_days=1,
                     interval_minutes=5, enrichment="never")

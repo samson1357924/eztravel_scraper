@@ -202,6 +202,12 @@ export const api = {
     request<CalendarRow[]>(
       query("/tasks/" + key(id) + "/calendar", { start, end, version, scope }),
     ),
+  catalog: (id: string, run_id: string, departure_date: string, version: number, offset: number, signal: AbortSignal) =>
+    request<Models["FareCatalogPage"]>(query("/tasks/" + key(id) + "/fare-catalog", { run_id, departure_date, version, offset, limit:20 }), "GET", undefined, signal),
+  expansion: (id: string, params: Models["ExpansionRequest"], signal: AbortSignal) =>
+    request<Models["Job"] | null>(query("/tasks/" + key(id) + "/fare-expansion", params), "GET", undefined, signal),
+  requestExpansion: (id: string, params: Models["ExpansionRequest"]) =>
+    request<Models["Job"]>("/tasks/" + key(id) + "/fare-expansion", "POST", params),
   enrichment: (id: string, run_id: string, departure_date: string, version: number, signal?: AbortSignal) =>
     request<Models["EnrichmentJob"] | null>(query("/tasks/" + key(id) + "/enrichment", { run_id, departure_date, version }), "GET", undefined, signal),
   requestEnrichment: (id: string, run_id: string, departure_date: string, version: number) =>

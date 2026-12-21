@@ -282,3 +282,8 @@ ul.fare-cards strong { color: inherit; }
 .source-card dl div:nth-child(2) { background: var(--wash); margin-inline: -.5rem; padding-inline: .5rem; color: var(--accent); font-weight: 600; }
 .source-card dd { margin-left: auto; }
 .source-card p { color: var(--secondary); }
+
+.fare-catalog { margin-block: 1rem; overflow-wrap: anywhere; }
+.fare-catalog :is(button, h4) { margin-block: .5rem; }
+.fare-catalog ul > li { border-top: 1px solid var(--line); padding-block: .75rem; }
+.fare-catalog section { background: var(--wash); padding: .75rem; }

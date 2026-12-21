@@ -22,6 +22,7 @@ from .channels import Channels, ConfigUnavailable
 from .contracts import TaskSpec
 from .observations import EVALUATION_RETRY_SECONDS
 from .pending_fares import PendingFares
+from .pending_expansions import DayExpansion, PendingExpansions
 from .providers import CalendarProvider, Provider
 from .store import Conflict, NotFound, Store
 
@@ -83,6 +84,7 @@ class Worker:
         self._pending_result = {}
         self._interrupted = None
         self._fares = PendingFares()
+        self._expansions = PendingExpansions()
         self._exports = ExportCache()
         self._next_report = 0
         self._manual_error = False
@@ -165,7 +167,7 @@ class Worker:
                 return pairs[cursor:] + pairs[:cursor]
         return pairs
 
-    def _enrich_day(self, run_id, day, matching, rows, post, policy):
+    def _enrich_day(self, run_id, day, matching, rows, post, policy, expansion=None):
         # A missing price projection could change which offers make the top three.
         if not all(
             row["complete"] and (
@@ -180,7 +182,11 @@ class Worker:
             self._fares.remember(run_id, day, matching, rows)
             return
         try:
-            matching.enrich(rows, post)
+            if expansion:
+                if expansion.fresh(self.now()):
+                    expansion.enrich(rows, post)
+            else:
+                matching.enrich(rows, post)
         except (ValueError, TypeError, LookupError, OverflowError):
             _log("conditions_invalid", run_id=run_id)
         finally:
@@ -208,7 +214,7 @@ class Worker:
             self._heartbeat("collecting")
             if self.stop.is_set() or self.store.get_run(run_id)["cancel_requested"]:
                 raise InterruptedError()
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline or (expansion and not expansion.fresh(self.now())):
                 raise StopQuery("timeout")
             before = provider.extra_requests
             try:
@@ -238,9 +244,12 @@ class Worker:
                 scheduled_at=created_at if run["trigger"] == "scheduled" else None,
             ) as provider:
                 # Offline providers without a matching hook can still collect.
-                collect_matches = spec.enrichment_policy != "never" and any(
+                collect_matches = (spec.enrichment_policy != "never" or spec.notify_baggage) and any(
                     p.name == "matching" or p.kind == p.VAR_KEYWORD
                     for p in signature(provider.fetch).parameters.values()
+                )
+                capture = collect_matches and self.collect_catalog and (
+                    "expansion" in signature(provider.fetch).parameters
                 )
                 for day, source in self._pairs(run, spec, start, end):
                     self._heartbeat("collecting")
@@ -248,6 +257,7 @@ class Worker:
                         self.stop.is_set()
                         or self.store.get_run(run_id)["cancel_requested"]
                     ):
+                        self._expansions.expire(self.now(), discard_run=run_id)
                         return self.store.finish(
                             run_id,
                             "cancelled",
@@ -265,9 +275,15 @@ class Worker:
 
                         # Rotation may split one date across the start and end.
                         if day not in pending:
-                            pending[day] = (FareMatching(), {})
-                        matching, rows = pending[day]
-                        value = provider.fetch(spec, day, source, self.now(), matching=matching)
+                            pending[day] = (FareMatching(), {}, DayExpansion(spec) if capture else None)
+                        matching, rows, expansion = pending[day]
+                        if expansion:
+                            value = provider.fetch(
+                                spec, day, source, self.now(), matching=matching, expansion=expansion
+                            )
+                            expansion.observe(source, value["observed_at"], value)
+                        else:
+                            value = provider.fetch(spec, day, source, self.now(), matching=matching)
                     else:
                         value = provider.fetch(spec, day, source, self.now())
                     requests += value.pop("requests")
@@ -292,11 +308,29 @@ class Worker:
                     self.store.progress(run_id, completed=completed, requests=requests)
                     if collect_matches and len(rows) == len(spec.sources):
                         del pending[day]
+                        # Legacy direct searches can prove a ranked offer without
+                        # detailed legs. Choose one join for the entire day, never
+                        # retry a failed or ambiguous expansion via legacy handles.
+                        if expansion and not expansion.has_itinerary and expansion.fresh(self.now()):
+                            expansion.clear()
+                            expansion = None
+                        if expansion:
+                            matching.clear()
+                            self._expansions.remember(
+                                (run["task_id"], run_id, run["task_version"], day), expansion, self.now()
+                            )
+                        previous_guard = getattr(provider, "cancelled", None)
+                        if expansion and previous_guard:
+                            provider.cancelled = lambda: (
+                                previous_guard() or not expansion.fresh(self.now())
+                            )
                         try:
-                            self._enrich_day(run_id, day, matching, rows, post, spec.enrichment_policy)
+                            self._enrich_day(
+                                run_id, day, matching, rows, post, spec.enrichment_policy, expansion
+                            )
                         except StopQuery as exc:
                             if exc.reason == "cancelled":
-                                raise
+                                raise StopQuery("cancelled") from None
                             # The callback counted this attempt. A supplementary
                             # stop cannot invalidate a complete base comparison.
                             reason = exc.reason if exc.reason in _STOP_REASONS else "provider"
@@ -304,6 +338,11 @@ class Worker:
                             if completed < run["planned"]:
                                 raise StopQuery(reason) from None
                             break
+                        finally:
+                            if expansion:
+                                if previous_guard:
+                                    provider.cancelled = previous_guard
+                                self._expansions.expire(self.now())
         except StopQuery as exc:
             requests += exc.requests
             error = exc.reason if exc.reason in _STOP_REASONS else "provider"
@@ -320,9 +359,12 @@ class Worker:
             error = "internal"
             errors += 1
         finally:
-            for matching, _ in pending.values():
+            for matching, _, expansion in pending.values():
                 matching.clear()
+                if expansion:
+                    expansion.clear()
         if self.stop.is_set() or self.store.get_run(run_id)["cancel_requested"]:
+            self._expansions.expire(self.now(), discard_run=run_id)
             return self.store.finish(
                 run_id, "cancelled", self.now(), completed=completed, requests=requests
             )
@@ -346,6 +388,68 @@ class Worker:
             self.evaluate(run_id)
         return finished
 
+    def _finish_expansion(self, entry, task_id, run_id, day, version, requests):
+        try:
+            if entry and entry.revoked:
+                from .expansion_jobs import invalidate_day
+
+                try:
+                    if entry.revoked_offers:
+                        self.store.revoke_enrichment(run_id, day, entry.revoked_offers)
+                finally:
+                    invalidate_day(self.data_dir, task_id, run_id, day.isoformat(), version, self.now())
+                entry.revoked_offers.clear()
+                entry.revoked = False
+        finally:
+            if requests:
+                self.store.count_supplements(run_id, requests)
+
+    def expand(self, task_id, run_id, day, *, version, source, ordinal, page=0, guard=None):
+        """Explicit, serialized expansion of one verified same-run catalog entry."""
+        from .detail import StopQuery
+        from .expansion_lookup import lookup_offer
+
+        requests = 0
+        deadline = time.monotonic() + min(20, self.timeout)
+        try:
+            if (not self.collect_catalog or not self.live_enabled or type(version) is not int
+                    or type(page) is not int or not 0 <= page <= 166):
+                return None, 0
+            spec, offer, oldest = lookup_offer(
+                self.store, task_id, run_id, day, version=version, source=source, ordinal=ordinal
+            )
+            entry = self._expansions.get((task_id, run_id, version, day), spec, oldest, self.now())
+            if not entry or not entry.matches(source, ordinal, offer):
+                return None, 0
+
+            def cancelled():
+                self.store.get_task(task_id, version=version)
+                now = self.now()
+                return (self.stop.is_set() or not entry.fresh(now)
+                        or now.astimezone(ZoneInfo(spec.timezone)).date() > day
+                        or self.store.get_run(run_id)["cancel_requested"]
+                        or (guard is not None and not guard()))
+
+            if cancelled() or time.monotonic() >= deadline:
+                return None, 0
+            with self._provider(spec, day, day, run_id, deadline) as provider:
+                provider.prepare_conditions(spec)
+                provider.cancelled = cancelled
+                before = provider.extra_requests
+                try:
+                    result = entry.expand(offer, provider.post_matched, page=page)
+                except StopQuery:
+                    result = entry.expand(offer, provider.post_matched, page=page, penalties=False)
+                finally:
+                    requests = provider.extra_requests - before
+                    self._finish_expansion(entry, task_id, run_id, day, version, requests)
+            return (None if cancelled() else result), requests
+        except Exception:
+            _log("expansion_unavailable", run_id=run_id)
+            return None, requests
+        finally:
+            self._expansions.expire(self.now())
+
     def supplement(self, task_id, run_id, day, *, version=None, guard=None):
         """Consume one volatile join after a manual claim or a delivery preflight."""
         from .fare_matching import FareMatching
@@ -359,7 +463,8 @@ class Worker:
                 return "unavailable", 0
             run = self.store.get_run(run_id)
             spec = TaskSpec.model_validate(run["snapshot"])
-            if (run["task_id"] != task_id or spec.enrichment_policy != mode
+            if (run["task_id"] != task_id
+                    or not (spec.notify_conditions if mode == "notify" else spec.enrichment_policy == "manual")
                     or run["status"] not in ("succeeded", "scope_gap")
                     or run["cancel_requested"]):
                 return "unavailable", 0
@@ -370,7 +475,9 @@ class Worker:
             current = TaskSpec.model_validate(task["spec"])
             if (task["version"] != run["task_version"]
                     or current.retain_connecting != spec.retain_connecting
-                    or current.enrichment_policy != mode or spec.fare_scope != current.fare_scope
+                    or current.enrichment_policy != spec.enrichment_policy
+                    or current.notify_baggage != spec.notify_baggage
+                    or spec.fare_scope != current.fare_scope
                     or spec.origin != current.origin or spec.destination != current.destination
                     or set(spec.sources) != set(current.sources)):
                 return "unavailable", 0
@@ -391,6 +498,9 @@ class Worker:
             # Delivery TTL from event creation cannot be earlier than TTL
             # from observation. Best-fare alerts also cover other dates.
             oldest = min(datetime.fromisoformat(row["observed_at"]) for row in rows.values())
+            expansion = self._expansions.get(
+                (task_id, run_id, task["version"], day), spec, oldest, now
+            )
             if mode == "notify" and spec.best_fare:
                 from .best_fare import samples
 
@@ -411,7 +521,8 @@ class Worker:
                     return True
                 self.store.get_task(task_id, version=task["version"])
                 stamp = self.now()
-                return (stamp < now or stamp + timedelta(seconds=10) >= cutoff
+                return (stamp < now or (expansion and not expansion.fresh(stamp))
+                        or stamp + timedelta(seconds=10) >= cutoff
                         or any(not spec.alert_fresh(row, stamp) for row in rows.values())
                         or (guard is not None and not guard()))
 
@@ -440,14 +551,16 @@ class Worker:
                             finally:
                                 requests += provider.extra_requests - before
 
-                        matching.enrich(rows, post)
+                        (expansion or matching).enrich(
+                            rows, post, penalties=spec.enrichment_policy != "never"
+                        )
                 except Exception:
                     # Preserve partial trustworthy evidence even on a stop.
                     _log("supplement_stopped", run_id=run_id)
                 finally:
                     matching.clear()
-                    if requests:
-                        self.store.count_supplements(run_id, requests)
+                    self._finish_expansion(expansion, task_id, run_id, day, task["version"], requests)
+                    self._expansions.expire(self.now())
             try:
                 self.store.enrich_offers_batch(
                     run_id, day,
@@ -497,6 +610,42 @@ class Worker:
             self._manual_error = True
         else:
             self._manual_error = False
+
+        # Keep a separate slot even when manual supplements consume their budget.
+        if not self.stop.is_set():
+            self._expansion_job()
+
+    def _expansion_job(self):
+        from . import expansion_jobs as jobs
+
+        try:
+            job = jobs.claim(self.data_dir, self.now())
+            if not job:
+                return
+
+            def current():
+                return jobs.lookup(
+                    self.data_dir, job["task_id"], job["run_id"], job["departure_date"],
+                    job["version"], job["source"], job["ordinal"], job["page"], self.now(),
+                ) == job
+
+            result, requests = self.expand(
+                job["task_id"], job["run_id"], date.fromisoformat(job["departure_date"]),
+                version=job["version"], source=job["source"], ordinal=job["ordinal"],
+                page=job["page"], guard=current,
+            )
+            status = "failed" if requests else "unavailable"
+            if result:
+                status = {"ok": "complete", "partial": "partial", "failed": "failed"}.get(
+                    result["status"], "unavailable"
+                )
+            try:
+                jobs.finish(self.data_dir, job, status, requests, self.now(), result)
+            except jobs.QueueFull:
+                jobs.finish(self.data_dir, job, "failed", requests, self.now())
+        except STORAGE_ERRORS + DATA_ERRORS:
+            # A published claim expires terminally. Never replay provider I/O.
+            _log("expansion_job_error")
 
     def evaluate(self, run_id):
         try:
@@ -604,6 +753,7 @@ class Worker:
 
         self._fares.expire()
         now = self._heartbeat()
+        self._expansions.expire(now)
         try:
             current = time.monotonic()
             self._deferred = {

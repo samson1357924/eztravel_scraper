@@ -408,7 +408,7 @@ class DetailProvider:
         fd, self._fd = self._fd, None
         os.close(fd)
 
-    def fetch(self, spec: TaskSpec, day: date, source: str, now: datetime, *, matching=None) -> dict:
+    def fetch(self, spec: TaskSpec, day: date, source: str, now: datetime, *, matching=None, expansion=None) -> dict:
         if self._fd is None:
             raise StopQuery("provider")
         if self._stop:
@@ -426,7 +426,7 @@ class DetailProvider:
         self._prior_attempts = 0
         try:
             self.prepare_conditions(spec)
-            return self._fetch(spec, day, source, now.astimezone(timezone.utc), matching)
+            return self._fetch(spec, day, source, now.astimezone(timezone.utc), matching, expansion)
         except StopQuery as exc:
             self._stop = exc.reason
             exc.requests = self._prior_attempts + self._attempted
@@ -459,7 +459,7 @@ class DetailProvider:
 
     def prepare_conditions(self, spec, *, notification=False):
         # Only Worker.supplement opts in after checking delivery eligibility.
-        self._notification = notification and spec.enrichment_policy == "notify"
+        self._notification = notification and spec.notify_conditions
         self._referer = (
             "https://flight.eztravel.com.tw/tickets-oneway-"
             f"{spec.origin.lower()}-{spec.destination.lower()}/"
@@ -653,7 +653,7 @@ class DetailProvider:
             )
         )
 
-    def _fetch(self, spec, day, source, now, matching):
+    def _fetch(self, spec, day, source, now, matching, expansion=None):
         _check_cooldown(_read(self._state))
         key = f"{spec.origin}>{spec.destination}|{day}|{source}"
         if spec.retain_connecting:
@@ -731,6 +731,7 @@ class DetailProvider:
                     direct_only=spec.direct_only and not spec.retain_connecting,
                     **({"fare_scope": spec.fare_scope} if spec.retain_connecting else {}),
                     **({"matching": matching} if matching is not None else {}),
+                    **({"expansion": expansion} if expansion is not None else {}),
                     **({"collect_catalog": True} if self.collect_catalog else {}),
                     to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
                     get_timeout=self._retry_timeout if retry else self._request_timeout,

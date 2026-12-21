@@ -163,6 +163,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const [enrichment, setEnrichment] = useState<Enrichment>(
     spec ? spec.enrichment ?? (spec.enrich_conditions ? "always" : "never") : "notify"
   )
+  const [notifyBaggage, setNotifyBaggage] = useState(spec?.notify_baggage ?? false)
   const [directOnly, setDirectOnly] = useState(spec?.direct_only ?? false)
   const [retain, setRetain] = useState(spec?.retain_connecting ?? false)
   const [connecting, setConnecting] = useState(spec?.connecting_only ?? false)
@@ -298,7 +299,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     save.reset()
   }
 
-  const cannotSave = !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
+  const cannotSave = (!calendar && enrichment === "manual" && notifyBaggage) || (calendar && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (cannotSave) return
@@ -346,6 +347,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       retain_connecting: !calendar && retain,
       connecting_only: !calendar && connecting,
       retry_timeouts: !calendar && retry,
+      notify_baggage: notifyBaggage,
       enrich_conditions: !calendar && enrichment === "always",
       ...(!calendar && {enrichment}),
       start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
@@ -448,8 +450,11 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             notify: "票價通知符合投遞條件時才補查，未觸發時只查清單。",
             manual: "僅在票價歷史手動要求時補查。請趁報價仍有效時操作。",
             always: "每輪查價時補查，即使未觸發通知也會使用額度。",
-            never: "只顯示清單已有資訊，不另行查詢行李與退改規定。",
+            never: notifyBaggage ? "僅在符合投遞條件時補查行李額度，不補查退改規定。" : "只顯示清單已有資訊，不另行查詢行李與退改規定。",
           }[enrichment]}</p>
+          <label><input type="checkbox" checked={notifyBaggage} disabled={enrichment === "manual" && !notifyBaggage} onChange={e => setNotifyBaggage(e.target.checked)}/>查詢託運行李額度</label>
+          <p className="muted">通知符合投遞條件時查詢額度，不影響票價提醒。僅手動補查不能搭配此選項。通知時或每輪補查會沿用已有結果。請先取消勾選或改選其他補查方式。</p>
+          {enrichment === "manual" && notifyBaggage && <p role="alert">請取消勾選查詢託運行李額度，或改選其他補查方式。</p>}
           {enrichment !== "never" && <p className="muted">補查所選範圍最低三筆的行李與退改規定。每輪每個出發日最多增加 6 筆請求，各來源共用此上限和每日額度。快取命中或 Worker 重啟後可能無法配對。</p>}
         </div>}
         {!calendar && <div className="col-span-full">
@@ -480,7 +485,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
             <DetailEstimate health={health} now={new Date(now)} previous={task?.spec} spec={{
               interval_minutes:interval, timezone:timezone.trim(), enabled, sources, retry_timeouts:retry,
-              enrichment, enrich_conditions:enrichment === "always",
+              enrichment, enrich_conditions:enrichment === "always", notify_baggage:notifyBaggage,
               rolling_days:rolling ? days : null, start_date:rolling ? null : start, end_date:rolling ? null : end,
             }}/>}
         </div>
@@ -545,6 +550,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <button type="button" disabled={save.isPending} onClick={restoreFilters}>還原直飛與最低價設定</button>
       </>
         : blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
+      {calendar && notifyBaggage && <p role="alert">日曆模式不支援查詢託運行李額度，請先切回明細模式取消勾選。</p>}
       <div className="actions">
         {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending || !!blocked} onClick={() => setRemove(true)}>刪除任務</button>}
         <button type="button" onClick={close}>取消</button>

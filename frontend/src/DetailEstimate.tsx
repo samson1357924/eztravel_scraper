@@ -3,7 +3,7 @@ import { taskToday } from "./format"
 import { validInterval } from "./schedule"
 
 type DemandSpec = Pick<TaskSpec, "interval_minutes" | "timezone" | "start_date" | "end_date" |
-  "rolling_days" | "sources" | "enabled" | "retry_timeouts" | "enrichment" | "enrich_conditions">
+  "rolling_days" | "sources" | "enabled" | "retry_timeouts" | "enrichment" | "enrich_conditions" | "notify_baggage">
 type Budget = Pick<Health, "daily_used" | "daily_limit" | "blocked"> & Partial<Pick<Health,
   "pause_reasons" | "general_limit" | "general_remaining" | "daily_demand" | "live_enabled" | "worker_status">>
 
@@ -25,7 +25,7 @@ function demand(spec: DemandSpec, now: Date) {
   const extra = days * 6
   const always = policy === "always" ? extra : 0
   const pairs = base + retry + always
-  return {runs, base, retry, policy, extra, always, pairs, daily:pairs * runs}
+  return {runs, base, retry, policy, extra, baggageExtra:days * 3, always, pairs, daily:pairs * runs}
 }
 
 type Props = {spec: DemandSpec, previous?: TaskSpec}
@@ -33,7 +33,7 @@ type Props = {spec: DemandSpec, previous?: TaskSpec}
 export function DetailEstimate({spec, previous, health, now = new Date()}: Props & {health?: Budget, now?: Date}) {
   const cost = demand(spec, now)
   if (!cost) return null
-  const {runs, base, retry, policy, extra, always, pairs, daily} = cost
+  const {runs, base, retry, policy, extra, baggageExtra, always, pairs, daily} = cost
   const original = previous?.enabled && previous.mode === "detail" ? demand(previous, now)?.daily ?? 0 : 0
   const scheduled = spec.enabled ? daily : 0
   const projected = health?.daily_demand == null || health.daily_demand < original
@@ -46,6 +46,7 @@ export function DetailEstimate({spec, previous, health, now = new Date()}: Props
   const spacingSeconds = 1
   const capacity = Math.floor((300 + spacingSeconds) / (responseSeconds + spacingSeconds))
   return <>
+    {policy === "never" && spec.notify_baggage && <p>以下估算不含通知行李補查。若所有出發日均補查，每輪另計最多 {baggageExtra} 筆，每日另計最多 {baggageExtra * runs} 筆。</p>}
     {(policy === "notify" || policy === "manual") && <p>以下估算不含{policy === "notify" ? "通知" : "手動"}補查。若所有出發日均補查，每輪另計最多 {extra} 筆，每日另計最多 {extra * runs} 筆。</p>}
     <p>明細查價須先獲准並在 Worker 啟用。{!spec.enabled && "停用期間每日排程需求為 0 筆。若啟用，"}未命中快取時，每輪最多 {pairs} 筆請求，每日約 {daily} 筆。</p>
     <p>每日基礎 {base * runs} 筆，重試最多 {retry * runs} 筆，「每輪補查」最多 {always * runs} 筆。</p>

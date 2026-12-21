@@ -35,7 +35,7 @@ it("marks offline settings as historical and distinguishes unknown usage from ze
     expect(html).toContain(label)
   const editor = renderToStaticMarkup(<DetailEstimate spec={{
     enabled:true, rolling_days:4, start_date:null, end_date:null, timezone:"UTC", sources:["Ct","EzTravel"],
-    interval_minutes:120, retry_timeouts:false, enrich_conditions:false,
+    interval_minutes:120, retry_timeouts:false, enrich_conditions:false, notify_baggage:false,
   }} health={offline}/>)
   expect(editor).toContain("合計每日約 1200 筆")
   expect(editor).toContain("背景服務離線")
