@@ -10,6 +10,10 @@ import { useHealth } from "./useHealth"
 
 type Props = { task?: Task, close: () => void }
 
+export function ScopeHistoryTime({ firstAt, total }: { firstAt: string | null, total: number }) {
+  return <>{total === 0 ? "尚無紀錄" : firstAt ? stamp(firstAt, true) + " 起" : "觀測時間不明"}</>
+}
+
 export function TaskAction({ task, close, remove = false, done, blocked }: Required<Props> & {
   remove?: boolean, done?: () => void, blocked?: string,
 }) {
@@ -432,7 +436,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             {lock === "history" && info && (info.retained_history || task.spec.retain_connecting) && <>
               <p>歷史涵蓋（含快取，觀測時間依瀏覽器時區）</p>
               <p>出發日 {info.start_date} 至 {info.end_date}（任務時區 {task.spec.timezone}）</p>
-              {info.scopes.map(row => <p key={row.scope}>{scopeNames[row.scope]} · {row.first_at ? stamp(row.first_at,true) + " 起" : "尚無紀錄"} · 完整 {row.complete}/{row.total} · 可比有價 {row.comparable} 筆</p>)}
+              {info.scopes.map(row => <p key={row.scope}>{scopeNames[row.scope]} · <ScopeHistoryTime firstAt={row.first_at} total={row.total}/> · 完整 {row.complete}/{row.total} · 可比有價 {row.comparable} 筆</p>)}
               <p className="muted">按所選範圍沿用各日期與來源的可比歷史，缺少基準時從下一次有效票價開始。跨來源最低價需同輪涵蓋全部來源。更改範圍請勿同時變更航線、日期、來源或時區。</p>
               <p className="muted">關閉額外保存只停止新增其他範圍，保留既有紀錄。跨來源最低價設定仍須複製為新任務才能變更。</p>
               {!info.retained_history && <p className="warning">尚未保存其他範圍。現在關閉後須複製任務才能重新開啟。</p>}

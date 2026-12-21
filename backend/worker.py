@@ -18,6 +18,7 @@ from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from .calendar import ExportCache, OfflineCalendar
 from .channels import Channels, ConfigUnavailable
 from .contracts import TaskSpec
+from .observations import EVALUATION_RETRY_SECONDS
 from .providers import CalendarProvider, Provider
 from .store import Conflict, NotFound, Store
 
@@ -339,7 +340,7 @@ class Worker:
         except DATA_ERRORS:
             # Do not erase a conflicting intent or try it every poll. Only this
             # task waits for repair; its successor must not overtake it.
-            self._deferred[run_id] = time.monotonic() + 300
+            self._deferred[run_id] = time.monotonic() + EVALUATION_RETRY_SECONDS
             _log("evaluation_deferred", run_id=run_id, error="data")
 
     def _evaluate(self, run):

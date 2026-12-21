@@ -163,6 +163,53 @@ def test_equal_timestamp_runs_ordered_by_rowid_desc_regardless_of_uuids(history)
     assert [r["comparison_eligible"] for r in rows] == [False, False, True]
 
 
+@pytest.mark.parametrize("stamp", [
+    "2030-01-01T08:00:00+08", "20300101T080000+0800", "2030-01-01T08:00:00+08:00",
+])
+@pytest.mark.parametrize("view", ["prices", "calendar", "price-trend"])
+def test_offset_timestamps_serialize_to_utc_across_views(history, stamp, view):
+    client, path, record, _, store = history
+    rid = record(NOW, 120)
+    with store.write() as conn:
+        conn.execute(update(price_observations).where(price_observations.c.run_id == rid)
+                     .values(observed_at=stamp))
+    params = {"start": DAY, "end": DAY} if view == "calendar" else (
+        {"departure_date": DAY} if view == "price-trend" else {}
+    )
+    response = client.get(path + "/" + view, params=params)
+    assert response.status_code == 200
+    row, = response.json()
+    assert row["run_id"] == rid
+    assert row["price_minor"] == 120
+    assert row["observed_at"].replace("Z", "+00:00") == NOW.isoformat()
+
+
+@pytest.mark.parametrize("view", ["ordering", "since", "trend"])
+def test_history_and_monthly_trend_use_utc_for_offset_observations(history, view):
+    client, path, record, _, store = history
+    first = record(datetime(2030, 1, 31, 15, tzinfo=UTC), 100)
+    middle = record(datetime(2030, 1, 31, 16, 30, tzinfo=UTC), 150)
+    high = record(datetime(2030, 1, 31, 17, 30, tzinfo=UTC), 200)
+    february = record(datetime(2030, 2, 1, 1, tzinfo=UTC), 125)
+    with store.write() as conn:
+        for rid, stamp in (
+            (middle, "2030-02-01T00:30:00+08:00"),
+            (high, "2030-01-31T09:30:00-08:00"),
+        ):
+            conn.execute(update(price_observations).where(price_observations.c.run_id == rid)
+                         .values(observed_at=stamp))
+    if view == "ordering":
+        result = client.get(path + "/prices").json()
+        expected = [february, high, middle, first]
+    elif view == "since":
+        result = client.get(path + "/prices", params={"observed_since": "2030-01-31T17:00:00Z"}).json()
+        expected = [february, high]
+    else:
+        result = client.get(path + "/price-trend", params={"departure_date": DAY}).json()
+        expected = [february, high, first]
+    assert [r["run_id"] for r in result] == expected
+
+
 def test_eligibility_edge_cases_sold_out_empty_cancel_future_and_overflow(history):
     client, path, record, key, store = history
     hour = timedelta(hours=1)
@@ -392,3 +439,93 @@ def test_alerts_calendar_and_prices_parity(tmp_path):
         assert ev6[0]["payload"]["price_minor"] == 170
         assert cal6["price_minor"] == 170 and cal6["complete"] is True and cal6["low_minor"] == 170
         assert p6["comparison_eligible"] is True
+
+
+@pytest.mark.parametrize("bad_date", [b"2035-01-01x", b"2035-01-01\xff", b"2035-02-30"])
+def test_malformed_date_is_not_a_calendar_day_or_scope_result(history, bad_date):
+    client, path, record, _, store = history
+    broken = record(NOW, 100)
+    valid = record(NOW + timedelta(hours=1), 120)
+    end = date(2035, 3, 1)
+    task = client.get(path).json()
+    updated = client.put(path, json=dict(
+        version=task["version"], spec=task["spec"] | {"end_date": end.isoformat()},
+    ))
+    assert updated.status_code == 200
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET departure_date=CAST(? AS TEXT) WHERE run_id=?",
+            (bad_date, broken),
+        )
+    counts = client.get(path + "/fare-scopes").json()["scopes"]
+    assert sum(row["total"] for row in counts) == 1
+    for endpoint, params in (("calendar", {"start": DAY, "end": end}), ("prices", {})):
+        response = client.get(path + "/" + endpoint, params=params)
+        assert response.status_code == 200
+        row, = response.json()
+        assert row["run_id"] == valid
+
+
+@pytest.mark.parametrize("bad_time", [b"broken", b"2030-01-01T01:00:00", b"\xff"])
+def test_unreadable_observation_time_does_not_hide_other_sources(history, bad_time):
+    client, path, record, _, store = history
+    old = record(NOW, 100)
+    latest = record(NOW + timedelta(hours=1), 90)
+    other = record(NOW + timedelta(hours=2), 120, source="EzTravel")
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at=CAST(? AS TEXT) WHERE run_id=?",
+            (bad_time, latest),
+        )
+    rows = client.get(path + "/prices").json()
+    assert [row["run_id"] for row in rows] == [other, old]
+    # A bad latest observation must not turn an older fare into a current one.
+    rows = client.get(path + "/calendar", params={"start": DAY, "end": DAY}).json()
+    assert [row["run_id"] for row in rows] == [other]
+
+
+def test_readable_legacy_time_stays_in_audit_without_becoming_a_low(history):
+    client, path, record, _, store = history
+    rid = record(NOW, 100)
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE price_observations SET observed_at='2030-01-01T00:00:00z'")
+    row, = client.get(path + "/prices").json()
+    assert row["run_id"] == rid and row["comparison_eligible"] is False
+    assert client.get(path + "/prices", params={"observed_since": NOW.isoformat()}).json() == [row]
+    row, = client.get(path + "/calendar", params={"start": DAY, "end": DAY}).json()
+    assert row["low_minor"] is None and not row["complete"]
+
+
+@pytest.mark.parametrize("finished", [b"2030-01-01T11:00:00+08", b"\xff"])
+def test_missing_calendar_source_uses_readable_completion_time(history, finished):
+    client, path, record, _, store = history
+    record(NOW, 100)
+    latest = record(NOW + timedelta(hours=3), 120, source="EzTravel")
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE runs SET finished_at=CAST(? AS TEXT) WHERE id=?", (finished, latest))
+    rows = client.get(path + "/calendar", params={"start": DAY, "end": DAY}).json()
+    assert all(row["price_minor"] != 100 for row in rows)
+    assert any(row["price_minor"] == 120 for row in rows)
+    if finished != b"\xff":
+        missing, = [row for row in rows if row["status"] == "missing"]
+        assert missing["observed_at"].replace("Z", "+00:00") == (NOW + timedelta(hours=3)).isoformat()
+
+
+@pytest.mark.parametrize("clock", ["created_at", "started_at"])
+@pytest.mark.parametrize("rolling", [False, True])
+def test_incomplete_calendar_run_with_unreadable_clock_masks_old_fare(history, clock, rolling):
+    client, path, record, _, store = history
+    if rolling:
+        task = client.get(path).json()
+        spec = task["spec"] | {"start_date": None, "end_date": None, "rolling_days": 1}
+        assert client.put(path, json=dict(version=task["version"], spec=spec)).status_code == 200
+    stamp = NOW.replace(year=DAY.year)
+    record(stamp, 100)
+    latest = record(stamp + timedelta(hours=1), 120, source="EzTravel")
+    with store.write() as conn:
+        conn.exec_driver_sql(f"UPDATE runs SET {clock}=CAST(x'ff' AS TEXT) WHERE id=?", (latest,))
+    response = client.get(path + "/calendar", params={"start": DAY, "end": DAY})
+    assert response.status_code == 200
+    rows = {row["source"]: row for row in response.json()}
+    assert rows["Ct"]["status"] == "missing" and rows["Ct"]["price_minor"] is None
+    assert rows["EzTravel"]["run_id"] == latest and rows["EzTravel"]["price_minor"] == 120

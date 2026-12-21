@@ -1,6 +1,8 @@
 """Synthetic configurable best-price decisions over stored task snapshots."""
 
+from contextlib import closing
 from datetime import timedelta
+import sqlite3
 from unittest.mock import Mock
 
 import pytest
@@ -8,7 +10,7 @@ import pytest
 from backend.alerts import deliver_due, evaluate_run, fare_view
 from backend.contracts import TaskSpec
 from backend.observations import UnreadableIntent
-from backend.schema import notification_events
+from backend.schema import notification_events, runs
 from backend.worker import Worker
 from backend.store import Store
 from v3_tests import test_best_fare, test_scoped_best
@@ -200,3 +202,213 @@ def test_completed_winner_without_channels_cannot_be_replayed(series):
     assert not store.unfinished_evaluations(task_id=key)
     assert not evaluate_run(Store(store.path), rid, NOW, ["telegram"])
     assert not store.list_events(key)
+
+
+@pytest.mark.parametrize("retained", [None, 200000])
+def test_damaged_direct_event_requires_verified_scope_after_switch(store, retained):
+    scoped = test_scoped_best
+    key = store.create_task(scoped.spec(rules={}, alert_ttl_minutes=30), scoped.NOW)["id"]
+    first, at = scoped.record(store, key, 0, retained, pending=True)
+    event, = evaluate_run(store, first, at, ["telegram"])
+    deliver_due(store, at, lambda *_: True)
+    store.evaluation_complete(first)
+    scoped.switch(store, key, "connecting")
+    rid, now = scoped.record(store, key, 2, 190000, pending=True)
+    original = store.get_run(first)["snapshot"]
+    update = runs.update().where(runs.c.id == first)
+    with store.write() as conn:
+        conn.execute(notification_events.update().where(
+            notification_events.c.id == event["id"]
+        ).values(payload={}))
+        conn.execute(update.values(snapshot={"direct_only": True}))
+
+    # A retained price also needs its original snapshot for sample validation.
+    with pytest.raises(ValueError if retained else UnreadableIntent):
+        evaluate_run(store, rid, now, ["telegram"])
+    assert store.unfinished_evaluations(task_id=key) == [rid]
+    with store.write() as conn:
+        conn.execute(update.values(snapshot=original))
+    current, = evaluate_run(store, rid, now, ["telegram"])
+    assert current["rule"] == ("history_low" if retained else "first")
+    assert current["payload"]["baseline_minor"] == retained
+
+
+@pytest.mark.parametrize("damage", ["wrong_owner", "same_scope"])
+def test_damaged_event_needs_proof_of_unrelated_scope(store, damage):
+    scoped = test_scoped_best
+    key = store.create_task(scoped.spec(rules={}), scoped.NOW)["id"]
+    first, at = scoped.record(store, key, 0, None, pending=True)
+    event, = evaluate_run(store, first, at, ["telegram"])
+    deliver_due(store, at, lambda *_: True)
+    store.evaluation_complete(first)
+    scoped.switch(store, key, "connecting")
+    if damage == "same_scope":
+        scoped.switch(store, key, "direct", minute=2)
+    rid, now = scoped.record(store, key, 3, 190000, direct=395000, pending=True)
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("PRAGMA foreign_keys=OFF")
+        db.execute("UPDATE notification_events SET payload='{}' WHERE id=?", (event["id"],))
+        if damage == "wrong_owner":
+            # The event key is the only link left to this task. A foreign
+            # snapshot cannot prove its scope even when it is well formed.
+            db.execute("UPDATE runs SET task_id='missing-task' WHERE id=?", (first,))
+        db.commit()
+    with pytest.raises(UnreadableIntent):
+        evaluate_run(store, rid, now, ["telegram"])
+    assert store.unfinished_evaluations(task_id=key) == [rid]
+
+
+def test_foreign_run_owns_damaged_event_despite_misdirected_task_key(series):
+    store, key, run = configure(series, notify_first=True)
+    first, = run(0, 680000, 690000)
+    other = store.create_task(TaskSpec.model_validate(store.get_task(key)["spec"]), NOW)["id"]
+    with store.write() as conn:
+        conn.execute(notification_events.update().where(
+            notification_events.c.id == first["id"]
+        ).values(task_id=other, payload={}))
+    at = NOW + timedelta(minutes=5)
+    rid = store.enqueue(other, at)["id"]
+    assert store.claim(at)["id"] == rid
+    for source in SPEC.sources:
+        store.record_price(rid, SPEC.start_date, source, at, "price", 640000)
+    store.finish(rid, "succeeded", at, completed=2)
+    current, = evaluate_run(store, rid, at, ["telegram"])
+    assert current["rule"] == "first"
+
+
+@pytest.mark.parametrize("finished", ["broken", "2020-01-01T00:00:00"])
+def test_invalid_completion_time_is_not_expiry(series, finished):
+    store, key, (first, _) = backlog(series)
+    with store.write() as conn:
+        conn.execute(runs.update().where(runs.c.id == first).values(finished_at=finished))
+    with pytest.raises(ValueError):
+        evaluate_run(store, first, NOW, ["telegram"])
+    assert store.unfinished_evaluations(task_id=key) == [first]
+
+
+@pytest.mark.parametrize("damage_companion", [None, "broken", "utf8", "utf8_last"])
+@pytest.mark.parametrize("offset, price", [(0, 640000), (25, 640000), (25, 670000), (25, None)])
+def test_damaged_historical_sample_cannot_block_expired_winner(series, offset, price, damage_companion):
+    store, key, run = configure(series, history_low=True, alert_ttl_minutes=30)
+    assert not run(0, 680000, 690000)
+    with store.write() as conn:
+        conn.execute(runs.update().where(runs.c.task_id == key).values(snapshot={}))
+    # At 01:00 the oldest source (winner, companion or sold out) is still fresh.
+    with pytest.raises(ValueError):
+        run(1, price, 650000, offset=offset)
+    second, = store.unfinished_evaluations(task_id=key)
+    if damage_companion:
+        with store.write() as conn:
+            if damage_companion == "utf8":
+                # Put invalid text on the first source, leaving the other as proof of expiry.
+                stamp = NOW + timedelta(minutes=60 - offset)
+                conn.exec_driver_sql(
+                    "UPDATE price_observations SET observed_at=CASE WHEN price_minor=650000 "
+                    "THEN ? ELSE CAST(X'FF' AS TEXT) END WHERE run_id=?", (stamp.isoformat(), second),
+                )
+            else:
+                conn.exec_driver_sql(
+                    "UPDATE price_observations SET observed_at=CAST(? AS TEXT) "
+                    "WHERE run_id=? AND price_minor=650000",
+                    (b"broken" if damage_companion == "broken" else b"\xff", second),
+                )
+    now = NOW + timedelta(minutes=90 - offset) - timedelta(seconds=1)
+    worker = Worker(store.path.parent, now=lambda: now, channels=Mock())
+    worker.channels.enabled.return_value = ["telegram"]
+    worker.evaluate(second)
+    assert store.unfinished_evaluations(task_id=key) == [second]
+    now += timedelta(seconds=1)
+    worker.evaluate(second)
+    assert not store.unfinished_evaluations(task_id=key)
+    assert not store.list_events(key)
+
+
+@pytest.mark.parametrize("bad_time", ["broken", "2099-01-01T00:00:00", "2099-01-01T00:00:00+00:00"])
+def test_damaged_companion_timestamp_waits_for_repair(series, bad_time):
+    from backend.schema import price_observations as prices
+
+    store, key, (first, second) = backlog(series)
+    companion = prices.c.run_id == first
+    companion &= prices.c.price_minor == 660000
+    with store.write() as conn:
+        original = conn.execute(prices.select().where(companion)).mappings().one()
+        conn.execute(prices.update().where(companion).values(observed_at=bad_time))
+    worker = Worker(store.path.parent, now=lambda: NOW + timedelta(hours=1), channels=Mock())
+    worker.channels.enabled.return_value = ["telegram"]
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [first]
+    assert not store.list_events(key)
+    with store.write() as conn:
+        conn.execute(prices.update().where(companion).values(observed_at=original["observed_at"]))
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [second]
+    event, = store.list_events(key)
+    assert event["payload"]["price_minor"] == 650000
+
+
+def test_expired_run_with_invalid_utf8_cannot_block_next_best_fare(series):
+    store, key, (first, second) = backlog(series)
+    with store.write() as conn:
+        # A leading zero sorts before the completion time in a SQLite TEXT filter.
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at=CAST(X'30FF' AS TEXT) "
+            "WHERE run_id=? AND source='Ct'", (first,),
+        )
+    now = NOW + timedelta(hours=3) - timedelta(seconds=1)
+    worker = Worker(store.path.parent, now=lambda: now, channels=Mock())
+    worker.channels.enabled.return_value = ["telegram"]
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [first]
+    now += timedelta(seconds=1)
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [second]
+    worker.evaluate(second)
+    assert not store.unfinished_evaluations(task_id=key)
+    event, = store.list_events(key)
+    assert event["run_id"] == second
+    assert event["rule"] == "first"
+    assert event["payload"]["price_minor"] == 650100
+
+
+@pytest.mark.parametrize("observed, finished, qualified", [
+    ("2020-01-01T08:00:00+08:00", "2020-01-01T00:00:00+00:00", True),
+    ("2020-01-01T00:00:00+00:00", "2019-12-31T16:00:00-08:00", True),
+    ("2019-12-31T20:00:00-08:00", "2020-01-01T00:00:00+00:00", False),
+    ("2020-01-01T00:00:00+00:00", "2020-01-01T00:00:00", False),
+])
+def test_best_history_uses_absolute_time_before_advancing_source_clocks(
+    series, observed, finished, qualified,
+):
+    from backend.best_fare import samples
+
+    store, key, (first, second) = backlog(series)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at=? WHERE run_id=? AND source='Ct'",
+            (observed, first),
+        )
+        conn.execute(runs.update().where(runs.c.id == first).values(finished_at=finished))
+    history = list(samples(store, key, SPEC))
+    assert [row["run_id"] for row in history] == ([first, second] if qualified else [second])
+    if qualified:
+        assert history[0]["observed_at"] == history[0]["oldest_at"] == NOW.isoformat()
+        assert history[0]["finished_at"] == NOW.isoformat()
+
+
+def test_repaired_winner_and_cached_companion_share_absolute_clock(series):
+    from backend.best_fare import samples
+
+    store, key, (first, second) = backlog(series)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at='2020-01-01T08:00:00+08:00' "
+            "WHERE run_id=? AND source='Ct'", (first,),
+        )
+        # The second run reuses EzTravel's first quote, expressed in another zone.
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at='2020-01-01T01:00:00+01:00' "
+            "WHERE run_id=? AND source='EzTravel'", (second,),
+        )
+    event, = evaluate_run(store, first, NOW, ["telegram"])
+    assert event["payload"]["observed_at"] == NOW.isoformat()
+    assert [row["run_id"] for row in samples(store, key, SPEC)] == [first]

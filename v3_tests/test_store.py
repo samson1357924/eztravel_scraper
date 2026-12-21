@@ -1069,3 +1069,30 @@ def test_reverse_pair_lock_matches_loaded_return_spec(store, case):
             store.update_task(key, changed, 1, NOW)
     else:
         store.update_task(key, changed, 1, NOW)
+
+
+@pytest.mark.parametrize("bad_day", [b"2026-10-08x", b"2026-10-08\xff", b"2026-02-30"])
+def test_completed_run_with_bad_day_cannot_revive_an_old_calendar_fare(store, bad_day):
+    from backend.history import calendar_rows
+
+    key = store.create_task(SPEC, NOW)["id"]
+    tomorrow = DAY + timedelta(days=1)
+    for at, price in [(NOW, 500), (LATER, 600)]:
+        rid = store.enqueue(key, at)["id"]
+        store.claim(at)
+        for day in (DAY, tomorrow):
+            for source in SPEC.sources:
+                store.record_price(rid, day, source, at, "price", price)
+        store.finish(rid, "succeeded", at, completed=4)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET departure_date=CAST(? AS TEXT) "
+            "WHERE run_id=? AND departure_date=? AND source='Ct'",
+            (bad_day, rid, DAY.isoformat()),
+        )
+    rows = calendar_rows(store, key, DAY, tomorrow)
+    assert len(rows) == 4
+    assert all(row["run_id"] == rid for row in rows)
+    missing, = [row for row in rows if row["status"] == "missing"]
+    assert missing["price_minor"] is None and missing["low_minor"] == 500
+    assert all(row["price_minor"] == 600 for row in rows if row != missing)

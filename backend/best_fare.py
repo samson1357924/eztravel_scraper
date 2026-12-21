@@ -11,7 +11,8 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import LargeBinary, func, select
 
 from .contracts import TaskSpec, validate_scope
-from .history import HISTORY_COLUMNS, RUN_SEQUENCE, stable_observation
+from .database import normalized_due
+from .history import RUN_SEQUENCE, complete_observation, decoded_times, timed_prices
 from .observation_window import allows, deadline
 from .observations import UnreadableIntent, decode_event, event_query
 from .rules import decide, summary_due
@@ -35,12 +36,11 @@ def samples(store, task_id, spec, *, conn=None, through=None):
     """Yield the winning observations in collection order, excluding reused quotes."""
     p, r = prices.c, runs.c
     query = (
-        select(
+        timed_prices().add_columns(
             # Reports materialize this entire series. Keep per-offer details
             # out of history scans. Fetch a missing first departure separately.
-            *HISTORY_COLUMNS,
             r.snapshot.cast(LargeBinary).label("raw_snapshot"),
-            r.finished_at,
+            r.finished_at.cast(LargeBinary).label("raw_finished_at"),
             r.status.label("run_status"),
             ((r.completed == r.planned) & r.error.is_(None)).label("round_complete"),
         )
@@ -55,7 +55,7 @@ def samples(store, task_id, spec, *, conn=None, through=None):
             p.departure_date == spec.start_date.isoformat(),
             p.currency == "TWD",
             p.source.in_(spec.sources),
-            stable_observation(),
+            complete_observation(),
         )
         .order_by(RUN_SEQUENCE, p.source)
     )
@@ -66,20 +66,25 @@ def samples(store, task_id, spec, *, conn=None, through=None):
     last_winner_at = ""
     itinerary_known = False
     with store.engine.connect() if conn is None else nullcontext(conn) as conn:
-        rows = conn.execute(query).mappings()
+        rows = decoded_times(conn, query)
         for _, group in groupby(rows, itemgetter("run_id")):
             batch = list(group)
+            head = batch[0]
+            finished_at = normalized_due(head["raw_finished_at"])
+            if not finished_at:
+                continue
             # A partial run or a sold-out source also advances its own clock.
-            reused = False
+            eligible = True
             for row in batch:
                 source = row["source"]
-                if row["observed_at"] <= watermark.get(source, ""):
-                    reused = True
+                # Both bounds are canonical UTC. Invalid or late observations
+                # cannot establish a comparison or advance a source clock.
+                if not watermark.get(source, "") < row["observed_at"] <= finished_at:
+                    eligible = False
                 else:
                     watermark[source] = row["observed_at"]
-            head = batch[0]
             if (
-                reused
+                not eligible
                 or (head["run_status"] != "succeeded" and (
                     head["selected"] or not head["round_complete"]
                 ))
@@ -89,7 +94,7 @@ def samples(store, task_id, spec, *, conn=None, through=None):
             # Later TTL changes must not alter which historical runs qualified.
             try:
                 original = TaskSpec.model_validate_json(head["raw_snapshot"])
-                finished = datetime.fromisoformat(head["finished_at"])
+                finished = datetime.fromisoformat(finished_at)
             except (ValueError, TypeError, OverflowError, RecursionError):
                 logging.getLogger(__name__).warning(
                     "Unreadable fare history for run %s", head["run_id"]
@@ -115,7 +120,7 @@ def samples(store, task_id, spec, *, conn=None, through=None):
                 # Reports retain the series in memory. Drop the serialized
                 # snapshot after validation and keep only the window settings.
                 sample = dict(winner)
-                del sample["raw_snapshot"], sample["round_complete"]
+                del sample["raw_snapshot"], sample["round_complete"], sample["raw_finished_at"]
                 if original.retain_connecting and not itinerary_known:
                     departure = _itinerary_departure(conn, winner, original)
                     if departure:
@@ -123,6 +128,7 @@ def samples(store, task_id, spec, *, conn=None, through=None):
                         itinerary_known = True
                 yield dict(
                     sample,
+                    finished_at=finished_at,
                     observe=original.observe,
                     observe_until=original.observe_until,
                     oldest_at=min(row["observed_at"] for row in batch),
@@ -143,12 +149,19 @@ def _prior_intents(conn, run, spec, today, amount):
         if raw["run_rowid"] is not None and raw["run_rowid"] >= current:
             return None  # Already processed, or superseded by a later event.
         event, original = decode_event(raw)
-        if original is None:
-            # Preserve the pending evaluation for repair while its fare is fresh.
-            raise UnreadableIntent("cannot verify prior best-fare event")
-        if original.fare_scope != spec.fare_scope:
+        if original is None and raw["run_task_id"] == run["task_id"].encode():
+            # A damaged event cannot supply a baseline, but its owning run
+            # can still prove that it belongs to a different fare scope.
+            try:
+                original = TaskSpec.model_validate_json(raw["snapshot"])
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                pass
+        if original is not None and original.fare_scope != spec.fare_scope:
             continue
         payload = event["payload"]
+        if payload is None:
+            # Preserve the pending evaluation for repair while its fare is fresh.
+            raise UnreadableIntent("cannot verify prior best-fare event")
         if payload.get("summary_date") == today.isoformat():
             summarized = True
         if payload["reasons"] == ["summary"]:
@@ -162,13 +175,43 @@ def _prior_intents(conn, run, spec, today, amount):
 
 def _configured(store, run, spec, now, channels):
     task_id = run["task_id"]
-    rows = list(samples(store, task_id, spec, through=run["id"]))
+    day = spec.start_date.isoformat()
+    # Validate before alert_fresh, which also returns False for bad data.
+    latest = dict(departure_date=day, observed_at=run["finished_at"])
+    _, finished, _ = spec.alert_times(latest, None)
+    if not spec.alert_fresh(latest, now):
+        return []
+    p = prices.c
+    with store.engine.connect() as conn:
+        # A sold-out companion also limits coverage. Check this run before a
+        # damaged historical snapshot can block an already expired evaluation.
+        # Decode separately so one invalid UTF-8 value cannot abort the scan.
+        observations = conn.scalars(select(p.observed_at.cast(LargeBinary)).where(
+            p.run_id == run["id"], p.task_id == task_id, p.selected,
+            p.scope == spec.fare_scope, p.departure_date == day, p.source.in_(spec.sources),
+        ))
+        # Any required source can prove expiry, even when another timestamp
+        # is unreadable. Otherwise retain uncertain coverage for repair.
+        damaged = False
+        for raw in observations:
+            try:
+                row = dict(departure_date=day, observed_at=raw.decode())
+                _, observed, _ = spec.alert_times(row, None)
+            except (ValueError, TypeError):
+                damaged = True
+                continue
+            if observed > finished:
+                damaged = True
+            elif not spec.alert_fresh(row, now):
+                return []
+        if damaged:
+            raise ValueError("invalid required observation time")
+        rows = list(samples(store, task_id, spec, conn=conn, through=run["id"]))
     if not rows or rows[-1]["run_id"] != run["id"]:
         return []
     winner = rows[-1]
-    finished = datetime.fromisoformat(winner["finished_at"])
     if (
-        not winner["selected"] or finished > now
+        not winner["selected"]
         or not spec.alert_fresh(winner, now)
         or not spec.alert_fresh(dict(winner, observed_at=winner["oldest_at"]), now)
         or not allows(store, task_id, spec, rows, run["id"], now)

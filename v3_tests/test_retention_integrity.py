@@ -221,3 +221,76 @@ def test_equal_event_times_preserve_latest_alert_after_retention(store, clean):
     if clean:
         assert retain_observations(store, CUTOFF) == 1
     assert record(store, key, 5, 4800) == ["rearm,target"]
+
+
+@pytest.mark.parametrize("clean", [False, True])
+@pytest.mark.parametrize("observed, finished", [
+    ("2020-01-01T17:00:00+08:00", "2020-01-01T09:00:00+00:00"),
+    ("2020-01-01T09:00:00+00:00", "2020-01-01T01:00:00-08:00"),
+])
+def test_repaired_offset_low_survives_retention(store, clean, observed, finished):
+    key = task(store, rules={}, history_low=True)
+    assert not record(store, key, 9, 40000)
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE price_observations SET observed_at=?", (observed,))
+        conn.exec_driver_sql("UPDATE runs SET finished_at=?", (finished,))
+    assert not record(store, key, 10, 50000)
+    assert not record(store, key, 11, 60000)
+    assert calendar_rows(store, key, DAY, DAY)[0]["low_minor"] == 40000
+    if clean:
+        retain_observations(store, CUTOFF)
+    assert calendar_rows(store, key, DAY, DAY)[0]["low_minor"] == 40000
+    assert not record(store, key, 12, 45000)
+    assert record(store, key, 13, 39000) == ["history_low"]
+    event, = store.list_events(key)
+    assert event["payload"]["baseline_minor"] == 40000
+
+
+@pytest.mark.parametrize("export_hour", [8.5, 9])
+def test_offset_sold_out_blocks_reused_price_after_retention(store, export_hour):
+    key = task(store, rules={}, history_low=True)
+    record(store, key, 8, 40000)
+    record(store, key, 9, None, "empty")
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at='2020-01-01T01:00:00-08:00' "
+            "WHERE status='sold_out'"
+        )
+    # A stale export at or before the sold-out observation cannot lower the baseline.
+    assert not record(store, key, 10, 30000, observed=START + timedelta(hours=export_hour))
+    assert not record(store, key, 11, 50000)
+    retain_observations(store, CUTOFF)
+    assert record(store, key, 12, 35000) == ["history_low"]
+
+
+@pytest.mark.parametrize("clean", [False, True])
+@pytest.mark.parametrize("event_time", [
+    "2020-01-01T17:00:00+08:00",
+    "2020-01-01T09:00:00Z",
+    "2020-01-01T09:00:00z",
+    "2020-01-01t09:00:00.000z",
+])
+def test_retention_uses_absolute_event_time_for_rearm_peak(store, clean, event_time):
+    key = task(store, rules={}, target_price_minor=10000, rearm_pct=10)
+    assert record(store, key, 9, 10000) == ["target"]
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE notification_events SET payload=json_set(payload, '$.observed_at', ?)",
+            (event_time,),
+        )
+    assert not record(store, key, 10, 12000)
+    assert not record(store, key, 11, 10500)
+    assert not record(store, key, 12, 10400)
+    if clean:
+        assert retain_observations(store, CUTOFF) == 1
+    assert 12000 in {row["price_minor"] for row in store.list_prices(key)}
+    assert record(store, key, 13, 10000) == ["rearm,target"]
+
+
+def test_invalid_completion_is_not_comparable(store):
+    key = task(store, rules={}, history_low=True)
+    record(store, key, 9, 40000)
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE runs SET finished_at='!'")
+    row, = store.list_prices(key, audit=True)
+    assert row["comparison_eligible"] is False

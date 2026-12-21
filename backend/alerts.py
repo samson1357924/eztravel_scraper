@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import re
 import sqlite3
@@ -19,9 +19,10 @@ from .alert_rendering import fits_telegram, render_alert
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec, validate_scope
 from .database import NotFound, normalized_due, utc
-from .history import HISTORY_COLUMNS, RUN_SEQUENCE, stable_observation
+from .history import RUN_SEQUENCE, complete_observation, decoded_times, timed_prices
 from .observations import (
     CHANNELS,
+    EVALUATION_RETRY_SECONDS,
     delivery_query,
     event_query,
     UnreadableIntent,
@@ -135,10 +136,86 @@ def _possible_summary_sources(conn, raw, today, sources):
     return {known[key] for key in keys}
 
 
-def _history(conn, run, criteria, spec, today):
+def _invalid_price_time(spec, row, finished):
+    try:
+        _, observed, _ = spec.alert_times(row, None)
+    except (TypeError, ValueError):
+        return True
+    return observed > finished
+
+
+def _daily_rules(spec):
+    return any((spec.notify_first, spec.history_low, spec.min_drop_minor, spec.relative_drop_pct))
+
+
+def _potential_price(spec, row, *, coverage):
+    """Rule conditions that cannot be changed by repairing an observation time."""
+    if row["status"] != "price":
+        return False
+    if coverage and spec.daily_summary:
+        return True  # Summary is independent of the AND/OR price rules.
+    if spec.rules.mode == "and":
+        if spec.range_lowest and not coverage:
+            return False
+        if spec.target_price_minor and row["price_minor"] > spec.target_price_minor:
+            return False
+    return bool(
+        _daily_rules(spec) or (coverage and spec.range_lowest)
+        or (spec.target_price_minor and row["price_minor"] <= spec.target_price_minor)
+    )
+
+
+def _all_prices_reserved(conn, run, spec, rows, days):
+    """Bound same-run intents without trusting a damaged event payload."""
+    # Count even unreadable times and quotes that expired after completion:
+    # one may own the damaged event while a fresh quote is still missing.
+    finished = datetime.fromisoformat(run["finished_at"])
+    per_day = _daily_rules(spec) or spec.target_price_minor is not None
+    # Range minimum and summary both attach to the same lowest day per source.
+    slots = {
+        (row["source"], row["id"] if per_day else None)
+        for row in rows if _potential_price(spec, row, coverage=True)
+        and (_invalid_price_time(spec, row, finished) or spec.alert_fresh(row, finished))
+    }
+    # An event may belong to a date that became unreadable after insertion.
+    # Include those possible reservations without decoding the date or using
+    # it as evidence of coverage. Each selected price has a unique row ID.
+    p = prices.c
+    excluded = select(
+        p.id, p.source, p.status, p.price_minor, p.observed_at.cast(LargeBinary).label("observed_at"),
+    ).where(
+        p.run_id == run["id"], p.task_id == run["task_id"], p.selected,
+        p.source.in_(spec.sources), p.scope == spec.fare_scope, p.complete,
+        p.status == "price", p.currency == "TWD", p.departure_date.not_in(days),
+    )
+    for row in decoded_times(conn, excluded):
+        # The original day is unknown. Even the last possible departure
+        # cannot make an observation already past its TTL eligible.
+        probe = dict(row, departure_date=days[-1])
+        if _potential_price(spec, row, coverage=True) and (
+            _invalid_price_time(spec, probe, finished) or spec.alert_fresh(probe, finished)
+        ):
+            slots.add((row["source"], row["id"] if per_day else None))
+    # As in _history, the linked run owns the event even if its redundant
+    # task key is damaged. The current run was already loaded by its ID.
+    count = conn.scalar(select(func.count()).select_from(events).where(events.c.run_id == run["id"]))
+    return count == len(slots)
+
+
+def _departure_days(criteria):
+    # A lexical BETWEEN also admits impossible dates and malformed UTF-8.
+    # Match the actual calendar days before SQLite decodes any result rows.
+    return [
+        (criteria.start_date + timedelta(days=offset)).isoformat()
+        for offset in range(criteria.day_count)
+    ]
+
+
+def _history(conn, run, criteria, spec, today, candidates):
     """Only the low, latest and post-alert high are needed per series."""
     task_id = run["task_id"]
-    start, end = criteria.start_date.isoformat(), criteria.end_date.isoformat()
+    days = _departure_days(criteria)
+    start, end = days[0], days[-1]
     series = defaultdict(_Series)
     e = events.c
     summarized = set()
@@ -175,6 +252,10 @@ def _history(conn, run, criteria, spec, today):
             # A manually replayed older run must not overtake later events.
             # Neither may supply a baseline or a cooldown timestamp.
             if payload is None:
+                if raw["run_rowid"] == current_order and not _all_prices_reserved(
+                    conn, run, spec, candidates, days
+                ):
+                    raise UnreadableIntent("cannot verify partially queued fare notifications")
                 return None
             series[payload["source"], payload["departure_date"]].replay = True
             if payload.get("summary_date") == today:
@@ -213,7 +294,7 @@ def _history(conn, run, criteria, spec, today):
             b.task_id == task_id,
             b.origin == spec.origin,
             b.destination == spec.destination,
-            b.departure_date.between(start, end),
+            b.departure_date.in_(days),
         )
         for row in conn.execute(baseline):
             series[row.source, row.departure_date].legacy = row.price_minor
@@ -223,7 +304,7 @@ def _history(conn, run, criteria, spec, today):
     # so recovery must use insertion order alone to identify earlier runs.
     query = (
         # Only the observed minimum participates in alert history.
-        select(*HISTORY_COLUMNS)
+        timed_prices().add_columns(r.finished_at.cast(LargeBinary).label("finished_at"))
         .join(runs, p.run_id == r.id)
         .where(
             p.task_id == task_id,
@@ -234,17 +315,21 @@ def _history(conn, run, criteria, spec, today):
             p.mode == spec.mode,
             p.currency == "TWD",
             p.source.in_(spec.sources),
-            p.departure_date.between(start, end),
-            stable_observation(),
+            p.departure_date.in_(days),
+            complete_observation(),
         )
         .order_by(RUN_SEQUENCE)
     )
-    for row in conn.execute(query).mappings():
+    for row in decoded_times(conn, query):
         state = series[row["source"], row["departure_date"]]
-        if row["status"] == "price" and row["run_id"].encode() in damaged_runs:
-            # Any complete price in this run might have been sent. Do not
-            # re-arm it, but allow a genuinely lower price after cooldown.
+        damaged = row["status"] == "price" and row["run_id"].encode() in damaged_runs
+        if damaged:
+            # An unreadable timestamp cannot invalidate a possible prior send.
             state.uncertain.add(row["price_minor"])
+        completed = normalized_due(row["finished_at"])
+        if not row["observed_at"] or not completed or row["observed_at"] > completed:
+            continue  # No reliable watermark, cooldown or comparison baseline.
+        if damaged:
             if not state.alert or row["observed_at"] > state.alert["observed_at"]:
                 state.inferred_alert = True
                 state.alert = {
@@ -366,6 +451,46 @@ def evaluation_intent(run, channels):
     return spec, rule
 
 
+def _run_prices(store, run, criteria):
+    # Read times independently so an invalid UTF-8 value cannot hide other
+    # prices or prevent checking whether this run has any missing intents.
+    p = prices.c
+    query = (
+        timed_prices()
+        .where(p.task_id == run["task_id"], p.run_id == run["id"], p.selected,
+               p.departure_date.in_(_departure_days(criteria)))
+        .order_by(p.observed_at.desc(), p.id)
+    )
+    with store.engine.connect() as conn:
+        return list(decoded_times(conn, query))
+
+
+def _pending_dates(spec, rows, missing, day_count, summary):
+    """Return dates whose event reasons can still change after repair."""
+    if not missing:
+        return set()
+    pending = set()
+    # Independent daily conditions can still match an unreadable price even
+    # when a different day is permanently absent. Sold-out rows never alert.
+    for row in missing:
+        if _potential_price(spec, row, coverage=False):
+            pending.add(row["departure_date"])
+    # Range and summary attach only to the lowest price. Delay that event
+    # before queueing it, since retries cannot add reasons to a stored intent.
+    if (summary or spec.range_lowest) and len(rows) + len(missing) == day_count:
+        winner = min(
+            (r for r in rows + missing if r["status"] == "price"),
+            key=lambda r: (r["price_minor"], r["departure_date"]),
+            default=None,
+        )
+        if winner and (
+            summary or spec.rules.mode != "and" or not spec.target_price_minor
+            or winner["price_minor"] <= spec.target_price_minor
+        ):
+            pending.add(winner["departure_date"])
+    return pending
+
+
 def evaluate_run(store, run_id, now, channels):
     """Queue a complete price once across matching rules. No notification I/O."""
     channels = channels if isinstance(channels, dict) else set(channels)
@@ -387,32 +512,66 @@ def evaluate_run(store, run_id, now, channels):
         return []
     criteria = SearchCriteria(spec.origin, spec.destination, start, end, cabin="Any")
     finished = datetime.fromisoformat(run["finished_at"])
-    if spec.rules is not None and finished > now:
-        return []
+    if spec.rules is not None:
+        # Even an unreadable SQLite price row cannot outlive the last
+        # departure or the TTL measured from the end of collection.
+        latest = dict(departure_date=end.isoformat(), observed_at=run["finished_at"])
+        spec.alert_times(latest, None)
+        if not spec.alert_fresh(latest, now):
+            return []
     today = finished.astimezone(ZoneInfo(spec.timezone)).date()
     summary = summary_due(spec, finished)
+    # A run has at most 366 calendar or 124 detail rows.
+    rows = _run_prices(store, run, criteria)
+    cutoff = min(utc(now), utc(finished))
+    # A damaged same-run event must not consume the pending evaluation
+    # while a still-fresh price may be missing its notification.
+    candidates = [
+        row for row in rows
+        if row["source"] in spec.sources
+        and row["scope"] == spec.fare_scope
+        and row["complete"]
+        and row["status"] in ("price", "sold_out")
+        and row["currency"] == "TWD"
+    ]
+    rows = [
+        row for row in candidates
+        if row["observed_at"] <= cutoff and spec.alert_fresh(row, now)
+    ]
+    # Completion is the latest possible observation. An unreadable time
+    # cannot prove expiry while a missing price could still be recovered.
+    uncertain = defaultdict(list)
+    if spec.rules is not None:
+        for row in candidates:
+            if _invalid_price_time(spec, row, finished) and spec.alert_fresh(
+                dict(row, observed_at=run["finished_at"]), now
+            ):
+                uncertain[row["source"]].append(row)
+    if not uncertain and not any(row["status"] == "price" for row in rows):
+        return []
     with store.engine.connect() as conn:
-        history = _history(conn, run, criteria, spec, today.isoformat())
+        history = _history(conn, run, criteria, spec, today.isoformat(), candidates)
         if history is None:
             return []
         series, summarized = history
-    # A run has at most 366 calendar or 124 detail rows.
-    rows = store.list_prices(run["task_id"], start, end, run_id=run_id, limit=500)
-    cutoff = min(utc(now), run["finished_at"])
     queued = []
+    deferred = False
     for source in spec.sources:
         source_rows = [
             row
             for row in rows
             if row["source"] == source
-            and row["scope"] == spec.fare_scope
-            and row["complete"]
-            and row["status"] in ("price", "sold_out")
-            and row["currency"] == "TWD"
-            and row["observed_at"] <= cutoff
-            and spec.alert_fresh(row, now)
             and series[source, row["departure_date"]].accepts(row)
         ]
+        pending = _pending_dates(
+            spec, source_rows, uncertain.get(source), criteria.day_count,
+            summary and source not in summarized,
+        )
+        if any(
+            r["departure_date"] in pending and not series[source, r["departure_date"]].replay
+            for r in uncertain[source]
+        ):
+            deferred = True
         valid = [row for row in source_rows if row["status"] == "price"]
         if not valid:
             continue
@@ -423,6 +582,9 @@ def evaluate_run(store, run_id, now, channels):
             state = series[source, row["departure_date"]]
             if state.replay:
                 continue
+            # Evaluate a possible winner with coverage first. If another
+            # condition rules it out, waiting could starve the next run.
+            provisional = row["departure_date"] in pending
             if row["observed_at"] == state.watermark:
                 # Repeated calendar exports can still supply a new day's summary.
                 reasons, baseline, generation = set(), None, 0
@@ -430,15 +592,27 @@ def evaluate_run(store, run_id, now, channels):
                 continue  # Re-evaluation
             else:
                 reasons, baseline, generation = _match(
-                    spec, rule, current, state, covered and row is lowest
+                    spec, rule, current, state, (covered or provisional) and row is lowest
                 )
             if (
                 summary
                 and source not in summarized
                 and row is lowest
-                and (covered if spec.rules is not None else state.last or spec.notify_first)
+                and ((covered or provisional) if spec.rules is not None else state.last or spec.notify_first)
             ):
                 reasons.add("summary")
+            if provisional and reasons.intersection({"summary", "range_lowest"}):
+                # Waiting for coverage must not expire an independent alert.
+                # Re-evaluate without coverage instead of dropping the range
+                # reason, which would incorrectly bypass an AND requirement.
+                retry = now.astimezone(UTC) + timedelta(seconds=EVALUATION_RETRY_SECONDS)
+                if spec.alert_fresh(row, retry) or row["observed_at"] == state.watermark:
+                    deferred = True
+                    continue
+                reasons, baseline, generation = _match(spec, rule, current, state, False)
+                if not reasons:
+                    deferred = True
+                    continue
             if reasons:
                 try:
                     event = store.queue_event(
@@ -457,6 +631,8 @@ def evaluate_run(store, run_id, now, channels):
                     continue
                 if event["run_id"] == run_id:
                     queued.append(event)
+    if deferred:
+        raise UnreadableIntent("cannot verify fare observation time")
     return queued
 
 

@@ -323,9 +323,19 @@ def _protected_tasks(conn):
 
 
 def _utc_stamp(column):
-    from sqlalchemy import LargeBinary, func
+    from backend.history import utc_stamp
 
-    return func.normalized_due(column.cast(LargeBinary))
+    return utc_stamp(column)
+
+
+def _alert_observed_at(raw):
+    # Stored alerts accept timestamps (e.g. lowercase z) that the observation
+    # parser rejects. Use the event decoder's UTC value for rearm comparisons.
+    from backend.alert_payload import parse_alert_payload
+
+    if raw is None:
+        return None
+    return parse_alert_payload(raw)["observed_at"]
 
 
 def _expired_observations(cutoff, uncertain):
@@ -381,7 +391,7 @@ def _expired_observations(cutoff, uncertain):
     # legacy events whose payload does not contain a scope.
     selected = price_observations.alias()
     last_alert = (
-        select(payload["observed_at"].as_string())
+        select(func.alert_observed_at(e.payload.cast(LargeBinary)))
         .where(
             e.task_id == p.task_id,
             e.rule != "summary",
@@ -397,22 +407,24 @@ def _expired_observations(cutoff, uncertain):
         .correlate(price_observations)
         .scalar_subquery()
     )
+    # Match alert history even when repaired timestamps use other offsets.
     # _history accepts only strictly advancing export times in collection
     # order. Keep the blocker before any repeated or out-of-order export
     # so a surviving stale row cannot start contributing after cleanup.
+    observed = _utc_stamp(p.observed_at)
     valid = (
         select(
             *keys,
             p.id,
-            p.observed_at,
+            observed.label("observed_at"),
             p.price_minor,
-            func.max(p.observed_at)
+            func.max(observed)
             .over(partition_by=keys, order_by=order, rows=(None, -1))
             .label("previous"),
-            func.lead(p.observed_at)
+            func.lead(observed)
             .over(partition_by=keys, order_by=order)
             .label("following"),
-            (p.observed_at > last_alert).label("after_alert"),
+            (observed > last_alert).label("after_alert"),
         )
         .select_from(joined)
         .where(stable_observation(), eligible)
@@ -549,6 +561,9 @@ def _retention(conn, cutoff, runs_cutoff=None, *, dry_run=False):
     from backend.schema import price_observations, runs
 
     _check_retention_schema(conn)
+    conn.connection.driver_connection.create_function(
+        "alert_observed_at", 1, _alert_observed_at, deterministic=True
+    )
     expired = _expired_observations(cutoff, _protected_tasks(conn))
 
     def prune(table, ids):
