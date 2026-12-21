@@ -1,11 +1,43 @@
 """Opt-in rules over persisted source histories, using only temporary stores."""
 
+import pytest
+
 from backend.alerts import evaluate_run, fare_view
+from backend.maintenance import import_legacy
 from backend.store import Store
 from v3_tests import test_alerts
-from v3_tests.test_alerts import DAY, HOUR, NOW, collect, task
+from v3_tests.test_alerts import DAY, HOUR, NOW, task
 
 store = test_alerts.store
+
+
+def collect(store, key, *args, **kwargs):
+    """Finish the pending evaluation as the worker does, even without a match."""
+    events = test_alerts.collect(store, key, *args, **kwargs)
+    run_id, = store.unfinished_evaluations(task_id=key)
+    store.evaluation_complete(run_id)
+    return events
+
+
+def enqueue_only(store, key, *args, **kwargs):
+    assert not test_alerts.collect(store, key, *args, channels=(), **kwargs)
+
+
+@pytest.mark.parametrize("mode, expected", [("or", "history_low,summary"), ("and", "summary")])
+def test_legacy_target_suppression_respects_combination_and_summary(store, tmp_path, mode, expected):
+    key = task(store, rules={"mode": mode, "summary_time": "23:00"},
+               history_low=True, target_price_minor=500000, daily_summary=True)
+    legacy = tmp_path / "legacy.json"
+    legacy.write_text('{"notified": {"TPE->KIX|2027-03-01": 4800}}')
+    import_legacy(store, legacy, confirm_single_source=True, task_id=key,
+                  origin="TPE", destination="KIX", source="EzTravel", now=NOW)
+    assert not collect(store, key, 0, 510000)
+    # Equal to the imported price, so only the new low can match at summary time.
+    event, = collect(store, key, 1, 480000)
+    assert event["rule"] == expected
+    lower, = collect(store, key, 1.5, 470000)
+    assert lower["rule"] == "history_low,target"
+    assert lower["payload"]["baseline_minor"] == 480000
 
 
 def test_first_only_independent_sources_and_replay(store):
@@ -87,9 +119,12 @@ def test_range_requires_complete_source_and_summary_accepts_first(store):
 
 def test_superseded_run_cannot_use_later_event_on_recovery(store):
     key = task(store, rules={"baseline": "notified"}, target_price_minor=600000, min_drop_minor=10000)
-    assert not collect(store, key, 0, 500000, channels=())
-    old = store.list_runs(task_id=key)[0]["id"]
-    assert collect(store, key, 1, 600000)
+    enqueue_only(store, key, 0, 500000)
+    enqueue_only(store, key, 1, 600000)
+    old, later = store.unfinished_evaluations()
+    # Simulate a later intent persisted before recovery of the earlier run.
+    row, = store.list_prices(key, run_id=later)
+    store.queue_event(row["id"], {"target"}, ["line"], NOW + HOUR, baseline_minor=600000)
     assert not evaluate_run(store, old, NOW + HOUR, ["line"])
     assert len(store.list_events(key)) == 1
 
@@ -101,11 +136,12 @@ def test_backlog_first_prices_recover_in_task_order_across_partial_sources(store
 
     key = task(store, rules={}, notify_first=True, alert_ttl_minutes=180)
     for i, source in enumerate(("Ct", "EzTravel")):
-        assert not collect(store, key, i, 650000 + i * 100, source=source, channels=())
+        enqueue_only(store, key, i, 650000 + i * 100, source=source)
     worker = Worker(tmp_path, now=lambda: NOW + HOUR, channels=Mock())
     worker.channels.enabled.return_value = ["line"]
     pending = store.unfinished_evaluations()
     assert len(pending) == 2
+    assert not evaluate_run(store, pending[1], NOW + HOUR, ["line"])
     worker.evaluate(pending[1])
     assert not store.list_events(key)
     for rid in pending:
@@ -120,7 +156,7 @@ def test_backlog_first_prices_recover_in_task_order_across_partial_sources(store
 def test_first_price_survives_same_source_backlog_and_finished_replay(store):
     key = task(store, rules={}, notify_first=True)
     for hour in range(2):
-        assert not collect(store, key, hour, 650000 + hour * 100, channels=())
+        enqueue_only(store, key, hour, 650000 + hour * 100)
     first, second = store.unfinished_evaluations()
     event, = evaluate_run(store, first, NOW + HOUR, ["line"])
     assert event["payload"]["price_minor"] == 650000
@@ -129,6 +165,26 @@ def test_first_price_survives_same_source_backlog_and_finished_replay(store):
     assert not evaluate_run(store, second, NOW + HOUR, ["line"])
     store.evaluation_complete(second)
     assert len(store.list_events(key)) == 1
+
+
+def test_partial_replay_finishes_only_the_missing_day(store):
+    key = task(store, days=2, rules={}, notify_first=True)
+    enqueue_only(store, key, 0, 650000, 660000)
+    rid, = store.unfinished_evaluations()
+    first = next(row for row in store.list_prices(key, run_id=rid) if row["price_minor"] == 650000)
+    store.queue_event(first["id"], {"first"}, ["line"], NOW)
+    recovered, = evaluate_run(Store(store.path), rid, NOW, ["line"])
+    assert recovered["payload"]["price_minor"] == 660000
+    assert not evaluate_run(store, rid, NOW, ["line"])
+    assert len(store.list_events(key)) == 2
+
+
+def test_completed_source_without_channels_cannot_be_replayed(store):
+    key = task(store, rules={}, notify_first=True)
+    assert not collect(store, key, 0, 650000, channels=())
+    rid = store.list_runs(task_id=key)[0]["id"]
+    assert not evaluate_run(Store(store.path), rid, NOW, ["line"])
+    assert not store.list_events(key)
 
 
 def test_damaged_event_cannot_supply_notified_baseline_for_any_day(store):
@@ -145,3 +201,13 @@ def test_damaged_event_cannot_supply_notified_baseline_for_any_day(store):
     drop, = collect(store, key, 5, 480000, 640000)
     assert drop["rule"] == "relative_drop,target"
     assert drop["payload"]["baseline_minor"] == 490000
+
+
+def test_cached_quote_cannot_open_summary_before_run_finishes(store):
+    key = task(store, rules={"summary_time": "23:00"}, daily_summary=True)
+    enqueue_only(store, key, 1, 600000, observed=NOW)
+    rid, = store.unfinished_evaluations()
+    # The quote is already fresh at 22:00, but this run finishes at 23:00.
+    assert not evaluate_run(store, rid, NOW, ["line"])
+    event, = evaluate_run(store, rid, NOW + HOUR, ["line"])
+    assert event["rule"] == "summary"

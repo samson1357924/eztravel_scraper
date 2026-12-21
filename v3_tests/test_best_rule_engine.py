@@ -1,10 +1,15 @@
 """Synthetic configurable best-price decisions over stored task snapshots."""
 
 from datetime import timedelta
+from unittest.mock import Mock
 
-from backend.alerts import deliver_due, evaluate_run
+import pytest
+
+from backend.alerts import deliver_due, evaluate_run, fare_view
 from backend.contracts import TaskSpec
+from backend.observations import UnreadableIntent
 from backend.schema import notification_events
+from backend.worker import Worker
 from backend.store import Store
 from v3_tests import test_best_fare, test_scoped_best
 from v3_tests.test_best_fare import NOW, SPEC
@@ -53,10 +58,13 @@ def test_summary_independent_of_threshold_and_shared_across_winners(series):
     assert not run(0, 650000, 660000)
     summary, = run(1, 650000, 660000)
     assert summary["rule"] == "summary"
+    text = fare_view(summary["payload"], configurable=True, best_fare=True).plain_text()
+    assert "跨來源最低價" in text and "本輪有價" not in text
     assert not run(2, 650000, 590000)  # summary-only did not seed notified baseline
 
 
-def test_merged_summary_notified_drop_and_damaged_event(series):
+@pytest.mark.parametrize("repair", [True, False])
+def test_merged_summary_notified_drop_and_damaged_event(series, repair):
     store, key, run = configure(
         series, daily_summary=True, min_drop_minor=50000, notify_first=True,
         rules=dict(baseline="notified"),
@@ -68,9 +76,27 @@ def test_merged_summary_notified_drop_and_damaged_event(series):
     assert event["rule"] == "relative_drop"
     assert event["payload"]["baseline_minor"] == 650000
     with store.write() as conn:
-        conn.execute(notification_events.update().values(rule="broken"))
-    assert not run(3, 520000, 530000)
+        update = notification_events.update().where(notification_events.c.id == event["id"])
+        conn.execute(update.values(rule="broken"))
+    with pytest.raises(UnreadableIntent):
+        run(3, 520000, 530000)
+    rid, = store.unfinished_evaluations(task_id=key)
+    now = NOW + timedelta(hours=3)
+    worker = Worker(store.path.parent, now=lambda: now, channels=Mock())
+    worker.channels.enabled.return_value = ["telegram"]
+    worker.evaluate(rid)
+    assert store.unfinished_evaluations(task_id=key) == [rid]
     assert len(store.list_events(key)) == 2
+    if repair:
+        with store.write() as conn:
+            conn.execute(update.values(rule="relative_drop"))
+    now += timedelta(minutes=5 if repair else 31)
+    worker.evaluate(rid)
+    assert not store.unfinished_evaluations(task_id=key)
+    assert len(store.list_events(key)) == (3 if repair else 2)
+    if repair:
+        latest, = [row for row in store.list_events(key) if row["run_id"] == rid]
+        assert latest["payload"]["baseline_minor"] == 600000
 
 
 def test_observation_average_only_uses_earlier_in_window_samples(series):
@@ -110,8 +136,11 @@ def test_retained_history_before_switch_is_a_baseline(store):
     key = store.create_task(scoped.spec(rules=dict(low_drop_minor=10000)), scoped.NOW)["id"]
     scoped.record(store, key, 0, 200000)
     scoped.switch(store, key, "connecting")
-    assert not evaluate_run(store, *scoped.record(store, key, 2, 199999), ["telegram"])
-    low, = evaluate_run(store, *scoped.record(store, key, 3, 189999), ["telegram"])
+    rid, now = scoped.record(store, key, 2, 199999, pending=True)
+    assert not evaluate_run(store, rid, now, ["telegram"])
+    store.evaluation_complete(rid)
+    rid, now = scoped.record(store, key, 3, 189999, pending=True)
+    low, = evaluate_run(store, rid, now, ["telegram"])
     assert low["payload"]["baseline_minor"] == 199999
 
 
@@ -149,4 +178,25 @@ def test_superseded_winner_without_pending_slot_is_not_replayed(series):
     store.evaluation_complete(first)
     assert store.unfinished_evaluations(task_id=key) == [second]
     assert not evaluate_run(store, first, NOW + timedelta(hours=1), ["telegram"])
+    assert not store.list_events(key)
+
+
+def test_winner_clock_must_advance_across_sources(series):
+    _, _, run = configure(series, min_drop_minor=10000)
+    # EzTravel wins at 00:15. Ct advances from 00:05 to 00:10 and
+    # then 00:15, but neither quote can use the 00:15 winner as history.
+    assert not run(0.25, 660000, 650000, offset=10)
+    assert not run(0.5, 610000, 650000, offset=20)
+    assert not run(0.6, 600000, 650000, offset=21)
+    event, = run(1, 640000, 650000)
+    assert event["rule"] == "relative_drop"
+    assert event["payload"]["baseline_minor"] == 650000
+
+
+def test_completed_winner_without_channels_cannot_be_replayed(series):
+    store, key, run = configure(series, notify_first=True)
+    assert not run(0, 650000, 660000, channels=())
+    rid = store.list_runs(task_id=key)[0]["id"]
+    assert not store.unfinished_evaluations(task_id=key)
+    assert not evaluate_run(Store(store.path), rid, NOW, ["telegram"])
     assert not store.list_events(key)

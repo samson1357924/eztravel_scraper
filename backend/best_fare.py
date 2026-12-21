@@ -63,6 +63,7 @@ def samples(store, task_id, spec, *, conn=None, through=None):
         cutoff = select(RUN_SEQUENCE).select_from(runs).where(r.id == through).correlate(None)
         query = query.where(RUN_SEQUENCE <= cutoff.scalar_subquery())
     watermark = {}
+    last_winner_at = ""
     itinerary_known = False
     with store.engine.connect() if conn is None else nullcontext(conn) as conn:
         rows = conn.execute(query).mappings()
@@ -106,6 +107,11 @@ def samples(store, task_id, spec, *, conn=None, through=None):
             candidates = [row for row in batch if row["status"] == "price"]
             if candidates:
                 winner = min(candidates, key=itemgetter("price_minor", "source"))
+                # A different source can advance its own clock but still
+                # predate the last winner. Preserve legacy snapshot semantics.
+                if original.rules is not None and winner["observed_at"] <= last_winner_at:
+                    continue
+                last_winner_at = max(last_winner_at, winner["observed_at"])
                 # Reports retain the series in memory. Drop the serialized
                 # snapshot after validation and keep only the window settings.
                 sample = dict(winner)
@@ -134,11 +140,12 @@ def _prior_intents(conn, run, spec, today, amount):
     alert = None
     seen = summarized = False
     for raw in conn.execute(query).mappings():
+        if raw["run_rowid"] is not None and raw["run_rowid"] >= current:
+            return None  # Already processed, or superseded by a later event.
         event, original = decode_event(raw)
-        if original is None or raw["run_rowid"] >= current:
-            # Do not invent a previous price or a free dedupe slot on damage,
-            # or treat this run's (or a later run's) event as history.
-            return None
+        if original is None:
+            # Preserve the pending evaluation for repair while its fare is fresh.
+            raise UnreadableIntent("cannot verify prior best-fare event")
         if original.fare_scope != spec.fare_scope:
             continue
         payload = event["payload"]
@@ -155,13 +162,9 @@ def _prior_intents(conn, run, spec, today, amount):
 
 def _configured(store, run, spec, now, channels):
     task_id = run["task_id"]
-    # Only the oldest pending evaluation can consume an earlier winner.
-    # Replaying a completed evaluation must still reject superseded quotes.
-    pending = store.unfinished_evaluations(task_id=task_id)
-    through = run["id"] if pending == [run["id"]] else None
-    rows = list(samples(store, task_id, spec, through=through))
+    rows = list(samples(store, task_id, spec, through=run["id"]))
     if not rows or rows[-1]["run_id"] != run["id"]:
-        return []  # No eligible winner or a superseded run.
+        return []
     winner = rows[-1]
     finished = datetime.fromisoformat(winner["finished_at"])
     if (

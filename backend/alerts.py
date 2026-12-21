@@ -37,7 +37,6 @@ from .schema import (
     legacy_baselines,
     monitor_tasks as tasks,
     notification_events as events,
-    pending_evaluations,
     price_observations as prices,
     runs,
 )
@@ -149,10 +148,7 @@ def _history(conn, run, criteria, spec, today):
     # Stream bytes and retain the original event keys, including failed sends.
     history = (
         event_query()
-        .add_columns(
-            runs.c.finished_at.cast(LargeBinary).label("finished_at"),
-            RUN_SEQUENCE.label("run_order"),
-        )
+        .add_columns(runs.c.finished_at.cast(LargeBinary).label("finished_at"))
         # A run linked to an existing task owns the event even if its payload
         # is unreadable. Use the event key only when that link is unavailable.
         .outerjoin(tasks, tasks.c.id == runs.c.task_id)
@@ -174,7 +170,7 @@ def _history(conn, run, criteria, spec, today):
         if original is not None and original.fare_scope != spec.fare_scope:
             continue
         payload = event["payload"]
-        if spec.rules is not None and raw["run_order"] is not None and raw["run_order"] >= current_order:
+        if spec.rules is not None and raw["run_rowid"] is not None and raw["run_rowid"] >= current_order:
             # A partial replay can already own some of this run's intents.
             # A manually replayed older run must not overtake later events.
             # Neither may supply a baseline or a cooldown timestamp.
@@ -378,6 +374,9 @@ def evaluate_run(store, run_id, now, channels):
     if intent is None:
         return []
     spec, rule = intent
+    # Direct recovery must respect the same per-task FIFO as the worker.
+    if spec.rules is not None and store.unfinished_evaluations(task_id=run["task_id"]) != [run_id]:
+        return []
     if spec.best_fare:
         return best_fare.evaluate(store, run, spec, now, channels)
     start, end = spec.run_dates(
@@ -388,15 +387,11 @@ def evaluate_run(store, run_id, now, channels):
         return []
     criteria = SearchCriteria(spec.origin, spec.destination, start, end, cabin="Any")
     finished = datetime.fromisoformat(run["finished_at"])
+    if spec.rules is not None and finished > now:
+        return []
     today = finished.astimezone(ZoneInfo(spec.timezone)).date()
     summary = summary_due(spec, finished)
     with store.engine.connect() as conn:
-        # Worker processes pending evaluations in FIFO order per task.
-        # A newer observation must not invalidate an earlier pending first.
-        if spec.rules is not None and not conn.scalar(
-            select(1).where(pending_evaluations.c.run_id == run_id)
-        ):
-            return []
         history = _history(conn, run, criteria, spec, today.isoformat())
         if history is None:
             return []
@@ -497,7 +492,7 @@ class FareView:
         return "\n".join((self.route_date, self.price, "", *self.details, "", self.disclaimer, self.url))
 
 
-def fare_view(payload, *, direct_only=False, connecting_only=False, configurable=False):
+def fare_view(payload, *, direct_only=False, connecting_only=False, configurable=False, best_fare=False):
     """Only structured fields are rendered. Never interpolate settings or errors."""
     origin, destination = payload["origin"], payload["destination"]
     day = date.fromisoformat(payload["departure_date"])
@@ -514,6 +509,7 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
     lines = ["、".join(labels[r] for r in reasons)]
     if payload.get("summary_count"):
         lines.append(
+            f"{payload['summary_date']} 跨來源最低價" if best_fare else
             f"{payload['summary_date']} 本輪有價 {payload['summary_count']} 日中最低"
         )
     baseline = payload["baseline_minor"]
@@ -749,7 +745,7 @@ def deliver_due(
             payload = event["payload"]
             view = fare_view(
                 payload, direct_only=spec.direct_only, connecting_only=spec.connecting_only,
-                configurable=spec.rules is not None,
+                configurable=spec.rules is not None, best_fare=spec.best_fare,
             )
             text = view.plain_text()
         except (
