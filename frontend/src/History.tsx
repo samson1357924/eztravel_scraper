@@ -136,11 +136,11 @@ function Itinerary({offer}: {offer: Offer}) {
 }
 
 const conditionMessages = {
-  matched:"已核對購票條件", unavailable:"供應商未提供條件", skipped:"因快取、驗證或限制跳過",
+  matched:"已核對購票條件", unavailable:"未取得可核對的補充條件", skipped:"因快取、驗證或限制跳過",
   unmatched:"無法配對相同報價", failed:"補查失敗", partial:"僅取得部分條件", conflict:"行李證據衝突",
 }
 const baggageSources = { detail:"航段明細", tag:"供應商摘要", conflict:"證據衝突", unavailable:"無明確資料" }
-const penaltySources = { provided:"已取得", unavailable:"供應商未提供", skipped:"已跳過", failed:"補查失敗" }
+const penaltySources = { provided:"已取得", unavailable:"未取得更多資料", skipped:"已跳過", failed:"補查失敗" }
 
 function OfferList({offers,candidate=false}: {offers:Offer[],candidate?:boolean}) {
   const List = candidate ? "ul" : "ol"
@@ -166,7 +166,7 @@ function OfferList({offers,candidate=false}: {offers:Offer[],candidate?:boolean}
         {offer.baggage_code != null && <small className="muted">清單代碼 {offer.baggage_code} 不代表重量或權益</small>}
         <p>{refund}{offer.refund_tag && " · 退票費 " + offer.refund_tag}</p>
         <p>{change}</p>
-        {offer.penalties_status && <small className="muted">退改條件 · {penaltySources[offer.penalties_status]}</small>}
+        {offer.penalties_status && <small className="muted">退改補查 · {penaltySources[offer.penalties_status]}</small>}
         <FareConditions offer={offer}/>
         <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
         <small className="muted">查價 <time dateTime={offer.observed_at} title={offer.observed_at}>{stamp(offer.observed_at,true)}</time></small>
