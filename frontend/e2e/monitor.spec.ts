@@ -17,7 +17,7 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   const failures: string[] = [];
   page.on("pageerror", (e) => failures.push(e.message));
   page.on("response", (r) => {
-    if (r.status() >= 400 && r.status() !== 401) failures.push(r.url());
+    if (r.status() >= 400 && r.status() !== 401) failures.push(r.status() + " " + r.url());
   });
   await page.route("**/*", (route) => {
     if (new URL(route.request().url()).origin === baseURL)
@@ -111,8 +111,25 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   await button("登入").click();
   await page.getByRole("link", { name: "監控總覽" }).click();
   await button("編輯任務").click();
+  // The task heading updates before its versioned reads finish. The next
+  // write would invalidate those reads and correctly cause HTTP 409.
+  const updateTask = async (action: string, version: number, withOffers = false) => {
+    const selected = page.locator('a[aria-current="page"][href^="/tasks/"]');
+    const path = "/api/v1" + await selected.getAttribute("href");
+    const endpoints = withOffers ? ["calendar", "prices", "offers"] : ["calendar", "prices"];
+    const reads = endpoints.map(endpoint =>
+      page.waitForResponse(response => {
+        const url = new URL(response.url());
+        return url.pathname === path + "/" + endpoint && url.searchParams.get("version") === String(version);
+      }),
+    );
+    const [responses] = await Promise.all([Promise.all(reads), button(action).click()]);
+    for (const response of responses) {
+      expect(response.ok(), response.status() + " " + response.url()).toBe(true);
+    }
+  };
   await page.getByLabel("任務名稱").fill("關西假期");
-  await button("儲存變更").click();
+  await updateTask("儲存變更", 2, true);
   await expect(page.locator("article")).toContainText("關西假期");
   await button("停用").click();
   await button("確認停用").click();
@@ -188,20 +205,20 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   await page.getByLabel("開始日期").fill("2000-01-01");
   await page.getByLabel("結束日期").fill("2000-01-02");
   await expect(page.getByText(/排程預覽.*出發日已過/)).toBeVisible();
-  await button("儲存變更").click();
+  await updateTask("儲存變更", 2);
   await expect(button("立即執行")).toBeDisabled();
   await expect(button("啟用")).toBeDisabled();
   await button("編輯任務").click();
   await page.getByLabel("日期區間").selectOption("rolling");
-  await button("儲存變更").click();
+  await updateTask("儲存變更", 3);
   await expect(button("立即執行")).toBeEnabled();
   await button("啟用").click();
-  await button("確認啟用").click();
+  await updateTask("確認啟用", 4);
   await expect(button("停用")).toBeVisible();
   await button("編輯任務").click();
   await page.getByLabel("間隔（分鐘）").fill("180");
   await expect(page.getByText(/排程預覽.*儲存後 180 分鐘/)).toBeVisible();
-  await button("儲存變更").click();
+  await updateTask("儲存變更", 5);
   await expect(page.locator("article")).toContainText("每 3 小時");
   await button("編輯任務").click();
   await button("刪除任務").click();
