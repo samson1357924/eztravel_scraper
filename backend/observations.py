@@ -221,6 +221,9 @@ def _delivery_row(conn, condition):
     return raw
 
 
+EVALUATION_RETRY_SECONDS = 300
+
+
 class UnreadableIntent(Conflict):
     """A damaged prior notification still reserves its deduplication key."""
 

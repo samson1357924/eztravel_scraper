@@ -217,3 +217,51 @@ def test_damaged_time_waits_for_possible_daily_match_or_summary(store, mode, amo
     assert event["payload"]["reasons"] == reasons
     assert event["payload"].get("summary_count") == (1 if summary else None)
     assert event["payload"].get("summary_date") == (NOW.date().isoformat() if summary else None)
+
+
+@pytest.mark.parametrize("mode, settings, expected", [
+    ("or", {"notify_first": True, "range_lowest": True}, ["first"]),
+    ("or", {"target_price_minor": 650000, "range_lowest": True}, ["target"]),
+    ("and", {"notify_first": True, "range_lowest": True}, []),
+    ("and", {"notify_first": True, "target_price_minor": 650000, "daily_summary": True},
+     ["first", "target"]),
+    ("or", {"daily_summary": True}, []),
+])
+def test_unrepaired_coverage_preserves_only_independent_reasons_before_expiry(
+    store, mode, settings, expected,
+):
+    from v3_tests.test_source_rule_engine import enqueue_only
+
+    key = task(
+        store, days=2, sources=["EzTravel"], rules={"mode": mode},
+        alert_ttl_minutes=60, **settings,
+    )
+    enqueue_only(store, key, 0, 650000, "sold_out")
+    rid, = store.unfinished_evaluations()
+    sold = next(row for row in store.list_prices(key, run_id=rid) if row["status"] == "sold_out")
+    set_time(store, sold, "broken")
+
+    now = NOW + MINUTE
+    worker = Worker(store.path.parent, now=lambda: now, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(rid)
+    assert store.unfinished_evaluations(task_id=key) == [rid]
+    assert not store.list_events(key)
+
+    # The last five-minute retry before the winner expires is at minute 56.
+    for minute in range(6, 60, 5):
+        now = NOW + minute * MINUTE
+        worker.evaluate(rid)
+    events = store.list_events(key)
+    if expected:
+        event, = events
+        assert event["payload"]["reasons"] == expected
+        assert "summary_date" not in event["payload"]
+        assert "summary_count" not in event["payload"]
+    else:
+        assert not events
+
+    now = NOW + HOUR
+    worker.evaluate(rid)
+    assert not store.unfinished_evaluations(task_id=key)
+    assert store.list_events(key) == events

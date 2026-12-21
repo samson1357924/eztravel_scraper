@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import re
 import sqlite3
@@ -22,6 +22,7 @@ from .database import NotFound, normalized_due, utc
 from .history import HISTORY_COLUMNS, RUN_SEQUENCE, complete_observation
 from .observations import (
     CHANNELS,
+    EVALUATION_RETRY_SECONDS,
     delivery_query,
     event_query,
     UnreadableIntent,
@@ -590,8 +591,17 @@ def evaluate_run(store, run_id, now, channels):
             ):
                 reasons.add("summary")
             if provisional and reasons.intersection({"summary", "range_lowest"}):
-                deferred = True
-                continue
+                # Waiting for coverage must not expire an independent alert.
+                # Re-evaluate without coverage instead of dropping the range
+                # reason, which would incorrectly bypass an AND requirement.
+                retry = now.astimezone(UTC) + timedelta(seconds=EVALUATION_RETRY_SECONDS)
+                if spec.alert_fresh(row, retry) or row["observed_at"] == state.watermark:
+                    deferred = True
+                    continue
+                reasons, baseline, generation = _match(spec, rule, current, state, False)
+                if not reasons:
+                    deferred = True
+                    continue
             if reasons:
                 try:
                     event = store.queue_event(
