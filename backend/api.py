@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
-from . import dto, enrichment_jobs
+from . import catalog_policy, catalog_retention, dto, enrichment_jobs
 import request_ledger
 from .auth import Auth, AuthError, validate_bind
 from .contracts import FareScope, TaskSpec, iso_date
@@ -253,6 +253,32 @@ def create_app(
     @routes.get("/health", response_model=dto.Health)
     def health(service: Service):
         return service.health()
+
+    @routes.get("/catalog-retention", response_model=dto.CatalogRetention)
+    def retention_status(service: Service):
+        with service.engine.connect() as conn:
+            policy = catalog_policy.read_policy(conn)
+        return {"policy": policy, "capacity": catalog_policy.capacity(service, datetime.now(UTC))}
+
+    @routes.put("/catalog-retention", response_model=dto.CatalogPolicy)
+    def update_retention(body: dto.CatalogPolicy, service: Service):
+        try:
+            return catalog_policy.update_policy(service, **body.model_dump())
+        except Conflict:
+            return _error(409, "retention_conflict", "保留設定已變更，請重新讀取。")
+
+    @routes.post("/catalog-retention/preview", response_model=dto.CatalogPreview)
+    def preview_retention(service: Service):
+        return catalog_retention.preview(service, datetime.now(UTC))
+
+    @routes.post("/catalog-retention/prune", response_model=dto.CatalogPruned)
+    def prune_catalogs(body: dto.CatalogPrune, service: Service):
+        try:
+            return catalog_retention.prune(
+                service, datetime.now(UTC), **body.model_dump(exclude={"confirm"})
+            )
+        except Conflict:
+            return _error(409, "retention_conflict", "設定或清理範圍已變更，請重新預覽。")
 
     @routes.get("/budget", response_model=dto.BudgetPolicy)
     def budget(service: Service):

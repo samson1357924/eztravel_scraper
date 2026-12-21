@@ -292,3 +292,13 @@ detail_progress = Table(
         name="ck_detail_progress_bounds",
     ),
 )
+
+catalog_policy = Table(
+    'catalog_policy', metadata,
+    Column('id', Integer, primary_key=True),
+    Column('version', Integer, nullable=False),
+    Column('days', Integer),
+    CheckConstraint('id = 1'),
+    CheckConstraint("typeof(version) = 'integer' AND version BETWEEN 1 AND 9007199254740991"),
+    CheckConstraint("days IS NULL OR (typeof(days) = 'integer' AND days BETWEEN 1 AND 3650)"),
+)

@@ -276,3 +276,9 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 登入後以 `GET /api/v1/tasks/{id}/fare-catalog` 查詢已保存目錄，必填 `run_id` 與 `departure_date`；可帶任務 `version`、`source`、`kind`、`limit`（1–100，預設 50）及 `offset`。結果按價格、來源及序號排序；序號從零開始，於標準排序與去重後產生，並非供應商順序。`kind` 可為 `direct`、`connecting`、`stopover` 或 `unknown`。`sources` 不受篩選條件影響，`total` 則是篩選後的筆數；完整也僅指供應商實際回傳清單的涵蓋。此唯讀分頁不執行比較或補查。目錄是否完整須參考覆蓋與截斷資訊，舊紀錄可能只有摘要。啟用方式和限制見[票價目錄](detail.md#選用票價目錄)。
 
 篩選與分頁前會核對各來源的報價筆數、來源、價格與航程分類。若索引與已保存的內容不符，或當頁報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。
+
+## 票價目錄留存 API
+
+`GET /api/v1/catalog-retention` 回傳政策及容量；`PUT /api/v1/catalog-retention` 接受 `version` 與 `days`（1–3650，`null` 停用），版本不符回傳 409 `retention_conflict`。`POST /api/v1/catalog-retention/preview` 回傳截止時間、符合及受保護數量與單批 token；`POST /api/v1/catalog-retention/prune` 須提交預覽的 `version`、`cutoff`、`batch_token` 和 `confirm: true`。衝突時重新預覽。清理不會自動執行，資格與備份程序見[維護說明](maintenance.md#票價目錄保留與清理)。
+
+歷史價格的 `catalog_status` 為 `available`、`pruned` 或 `summary_only`，分別表示可查目錄、明細已清理或只有摘要。無法對應目錄狀態時為 `null`。

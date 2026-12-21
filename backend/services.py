@@ -2,11 +2,12 @@
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import json
 import stat
 from threading import Lock
 import time
 
-from sqlalchemy import LargeBinary, func, select
+from sqlalchemy import LargeBinary, func, select, text
 
 import cli_policy
 import request_ledger
@@ -495,7 +496,35 @@ class MonitorService(Store):
                         compatible[run_id] = _same_offer_search(current, original, scope)
                     except (ValueError, TypeError, RecursionError):
                         compatible[run_id] = False
+        catalogs = {}
+        if current.mode == "detail" and run_ids:
+            with self.engine.connect() as conn:
+                keys = [[row["run_id"], row["source"], row["departure_date"]] for row in rows]
+                owners = conn.execute(text("""
+                    SELECT p.run_id, p.source, p.departure_date, p.observed_at,
+                           p.status, h.observation_id, h.pruned
+                    FROM json_each(:keys) AS k
+                    CROSS JOIN price_observations AS p
+                    LEFT JOIN fare_catalogs AS h ON h.observation_id = p.id
+                    WHERE p.run_id = json_extract(k.value, '$[0]')
+                      AND p.source = json_extract(k.value, '$[1]')
+                      AND p.departure_date = json_extract(k.value, '$[2]')
+                      AND p.selected = 1 AND p.task_id = :task_id
+                      AND p.mode = 'detail' AND p.origin = :origin
+                      AND p.destination = :destination
+                """), dict(keys=json.dumps(keys), task_id=task_id,
+                           origin=spec["origin"], destination=spec["destination"]))
+                for owner in owners:
+                    catalogs[(owner.run_id, owner.source, owner.departure_date)] = owner
         for row in rows:
+            owner = catalogs.get((row["run_id"], row["source"], row["departure_date"]))
+            status = None
+            if owner and owner.observed_at == row["observed_at"]:
+                if owner.observation_id is not None:
+                    status = "pruned" if owner.pruned else "available"
+                elif owner.status in ("price", "sold_out", "scope_gap"):
+                    status = "summary_only"
+            row["catalog_status"] = status
             row["offer_comparison_available"] = compatible.get(row["run_id"], False)
         self.get_task(task_id, version=task["version"])
         return rows

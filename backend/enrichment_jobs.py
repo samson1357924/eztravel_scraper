@@ -78,14 +78,14 @@ def _read(path):
 
 
 @contextmanager
-def _queue(directory, now, *, readonly=False):
+def _queue(directory, now, *, readonly=False, lock_missing=False):
     directory = Path(directory)
     if (".." in directory.parts or directory.is_symlink() or directory.stat().st_mode & 0o077
             or state_util.fcntl is None):
         raise OSError("manual queue requires private locked storage")
     path = directory / ".enrichment-jobs.json"
     stamp = utc(now)
-    if not path.is_symlink() and not path.exists() and readonly:
+    if not path.is_symlink() and not path.exists() and readonly and not lock_missing:
         yield {}
         return
     with state_util.state_lock(path):

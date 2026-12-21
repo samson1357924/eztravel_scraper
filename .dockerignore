@@ -87,3 +87,7 @@
 !frontend/src/fare-import.ts
 !frontend/src/main.tsx
 !frontend/src/ui.tsx
+!backend/catalog_policy.py
+!backend/catalog_retention.py
+!migrations/versions/0015_catalog_policy.py
+!frontend/src/CatalogRetention.tsx
