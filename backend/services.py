@@ -120,18 +120,18 @@ def _task_metrics(conn, now, demand_task_id=None):
         try:
             task_id = task_id.decode()
             selected = task_id == demand_task_id
-            if selected:
+            if selected and type(version) is int and version > 0:
                 selected_version = version
             spec = TaskSpec.model_validate_json(raw)
             if not spec.enabled or spec.expired(now):
-                if selected:
+                if selected and selected_version is not None:
                     selected_demand = 0
                 continue
             start, end = spec.run_dates(now, now)
         except (ValueError, TypeError, OverflowError, RecursionError):
             valid = False
             continue
-        if selected:
+        if selected and selected_version is not None:
             selected_demand = 0
         if spec.mode == "detail":
             # At most three prices and three penalties calls per departure day,
@@ -141,7 +141,7 @@ def _task_metrics(conn, now, demand_task_id=None):
             base = departures * len(spec.sources)
             retry = runs_per_day if spec.retry_timeouts else 0
             always = departures * 6 if spec.enrichment_policy == "always" else 0
-            if selected:
+            if selected and selected_version is not None:
                 selected_demand = base + retry + always
             costs["base"] += base
             if spec.retry_timeouts:

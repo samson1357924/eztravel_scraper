@@ -349,3 +349,15 @@ def test_selected_invalid_spec_does_not_claim_zero_cost(service):
     health = service.health(task["id"])
     assert health["daily_demand"] is health["task_daily_demand"] is None
     assert health["demand_task_version"] == task["version"]
+
+
+def test_selected_invalid_version_is_unknown_without_breaking_health(service):
+    from sqlalchemy import update
+    from backend.dto import Health
+    from backend.schema import monitor_tasks
+
+    task = service.create_task(SPEC, NOW)
+    with service.engine.begin() as conn:
+        conn.execute(update(monitor_tasks).where(monitor_tasks.c.id == task["id"]).values(version="bad"))
+    health = Health.model_validate(service.health(task["id"]))
+    assert health.task_daily_demand is health.demand_task_version is None
