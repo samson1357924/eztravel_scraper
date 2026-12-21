@@ -377,7 +377,18 @@ it("keeps unverified codes, conflicting evidence and missing penalties separate"
     ],
   }}))
   for (const label of ["無法配對相同報價", "清單代碼 0 不代表重量或權益", "託運未知 · 證據衝突",
-    "手提 1件", "合計上限 7 kg", "退改條件 · 供應商未提供", "不含免費託運 · 航段明細",
-    "退改條件 · 補查失敗", "不可退票", "改票費未知"]) expect(html).toContain(label)
+    "手提 1件", "合計上限 7 kg", "退改補查 · 未取得更多資料", "不含免費託運 · 航段明細",
+    "退改補查 · 補查失敗", "不可退票", "改票費未知"]) expect(html).toContain(label)
   expect(html).not.toContain("託運 30 kg")
+})
+
+it("preserves a known restriction when the penalty lookup adds only baggage", () => {
+  const html = renderToStaticMarkup(createElement(OfferCards, {comparison:{
+    task_id:"a", run_id:"b", departure_date:quote.departure_date, direct_only:true,
+    complete:true, sources:["Ct"], covered_sources:["Ct"], received_sources:["Ct"], candidates:[], source_status:{Ct:"complete"},
+    offers:[{source:"Ct", observed_at:quote.observed_at, price_minor:420000, refundable:false,
+      baggage_kg:20, condition_status:"partial", penalties_status:"unavailable"}],
+  }}))
+  for (const label of ["不可退票", "託運 20 kg", "退改補查 · 未取得更多資料"]) expect(html).toContain(label)
+  expect(html).not.toContain("供應商未提供")
 })
