@@ -143,12 +143,19 @@ def _prior_intents(conn, run, spec, today, amount):
         if raw["run_rowid"] is not None and raw["run_rowid"] >= current:
             return None  # Already processed, or superseded by a later event.
         event, original = decode_event(raw)
-        if original is None:
-            # Preserve the pending evaluation for repair while its fare is fresh.
-            raise UnreadableIntent("cannot verify prior best-fare event")
-        if original.fare_scope != spec.fare_scope:
+        if original is None and raw["run_task_id"] == run["task_id"].encode():
+            # A damaged event cannot supply a baseline, but its owning run
+            # can still prove that it belongs to a different fare scope.
+            try:
+                original = TaskSpec.model_validate_json(raw["snapshot"])
+            except (ValueError, TypeError, OverflowError, RecursionError):
+                pass
+        if original is not None and original.fare_scope != spec.fare_scope:
             continue
         payload = event["payload"]
+        if payload is None:
+            # Preserve the pending evaluation for repair while its fare is fresh.
+            raise UnreadableIntent("cannot verify prior best-fare event")
         if payload.get("summary_date") == today.isoformat():
             summarized = True
         if payload["reasons"] == ["summary"]:
@@ -162,13 +169,18 @@ def _prior_intents(conn, run, spec, today, amount):
 
 def _configured(store, run, spec, now, channels):
     task_id = run["task_id"]
+    # All eligible quotes predate or match completion. An expired run can
+    # leave the queue even if a damaged historical sample still needs repair.
+    latest = dict(departure_date=spec.start_date.isoformat(), observed_at=run["finished_at"])
+    if not spec.alert_fresh(latest, now):
+        return []
     rows = list(samples(store, task_id, spec, through=run["id"]))
     if not rows or rows[-1]["run_id"] != run["id"]:
         return []
     winner = rows[-1]
     finished = datetime.fromisoformat(winner["finished_at"])
     if (
-        not winner["selected"] or finished > now
+        not winner["selected"]
         or not spec.alert_fresh(winner, now)
         or not spec.alert_fresh(dict(winner, observed_at=winner["oldest_at"]), now)
         or not allows(store, task_id, spec, rows, run["id"], now)
