@@ -73,6 +73,29 @@ def test_manual_does_not_re_evaluate(tmp_path, monkeypatch):
     assert len(worker.store.list_prices(done["task_id"])) == 2
 
 
+def test_manual_task_changed_during_final_response_keeps_usage_only(tmp_path, monkeypatch):
+    worker, http, done = collected(tmp_path, monkeypatch, "manual")
+    task_id, run_id = done["task_id"], done["id"]
+    old = worker.store.get_task(task_id)
+    changed = TaskSpec.model_validate(dict(old["spec"], name="renamed"))
+    before = worker.store.list_prices(task_id)
+    replies = http.side_effect
+
+    def reply(*args, **kwargs):
+        response = next(replies)
+        if http.call_count == 7:
+            worker.store.update_task(task_id, changed, 1, NOW)
+        return response
+
+    http.side_effect = reply
+    job = enrichment_jobs.enqueue(tmp_path, task_id, run_id, DAY, 1, NOW)
+    worker._manual_job()
+    assert worker.store.get_task(task_id)["version"] == 2
+    assert enrichment_jobs.lookup(tmp_path, task_id, run_id, DAY, NOW) == dict(job, status="unavailable", requests=5)
+    assert worker.store.list_prices(task_id) == before
+    check_count(tmp_path, http, worker.store.get_run(run_id), 7)
+
+
 def test_manual_version_and_deadline(tmp_path, monkeypatch):
     worker, http, done = collected(tmp_path, monkeypatch, "manual")
     args = done["task_id"], done["id"], DAY
@@ -165,3 +188,27 @@ def test_manual_queue_bounded_batch_and_error_recovery(tmp_path, monkeypatch):
     path.write_text("bad")
     worker._manual_job()
     assert log.call_count == 2
+
+
+@pytest.mark.parametrize("failure", ["defer", "write", "unknown"])
+def test_manual_work_only_continues_for_isolated_outbox_failures(tmp_path, monkeypatch, failure):
+    from unittest.mock import Mock
+    from backend.alerts import DeliveryDeferError
+
+    worker, http, done = collected(tmp_path, monkeypatch, "manual")
+    args = done["task_id"], done["id"], DAY
+    enrichment_jobs.enqueue(tmp_path, *args, 1, NOW)
+    busy = sqlite3.OperationalError("busy")
+    if failure == "write":
+        worker._pending_result.update(delivery_id="pending")
+        monkeypatch.setattr(worker.store, "record_delivery", Mock(side_effect=busy))
+    error = DeliveryDeferError() if failure == "defer" else busy
+    monkeypatch.setattr("backend.alerts.deliver_due", Mock(side_effect=error))
+    worker.tick()
+    job = enrichment_jobs.lookup(tmp_path, *args, NOW)
+    if failure == "unknown":
+        assert job["status"] == "queued" and http.call_count == 2
+    else:
+        assert job["status"] == "partial" and http.call_count == 7
+    if failure == "write":
+        assert worker._pending_result == {"delivery_id": "pending"}

@@ -429,6 +429,10 @@ class Observations(Database):
             or run["status"] not in ("succeeded", "scope_gap") or run["cancel_requested"]
         ):
             raise Conflict("not an eligible deferred run")
+        else:
+            # The task may change during the last provider call. Check under
+            # the same write lock that protects the deferred offer updates.
+            _get(conn, tasks, run["task_id"], version=run["task_version"])
         row = conn.execute(
             select(prices.c.id, prices.c.offers, prices.c.price_minor).where(
                 prices.c.run_id == run_id,
