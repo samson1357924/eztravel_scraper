@@ -14,11 +14,37 @@ from pydantic import (
     model_validator,
 )
 
-from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, TaskSpec
+from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, TaskSpec, iso_date
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
 Mode = Literal["detail", "calendar"]
+
+
+class ExpansionQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(gt=0, lt=2**63)
+    run_id: str = Field(pattern="^[0-9a-f]{32}$")
+    departure_date: date
+    source: Source
+    ordinal: int = Field(ge=0, lt=500)
+    page: int = Field(ge=0, le=166)
+
+    @field_validator("version", "ordinal", "page", mode="before")
+    @classmethod
+    def decimal_only(cls, value):
+        if isinstance(value, str) and not (value.isascii() and value.isdecimal()):
+            raise ValueError("expected decimal integer")
+        return value
+
+    @field_validator("departure_date", mode="before")
+    @classmethod
+    def parse_day(cls, value):
+        return date.fromisoformat(iso_date(value)) if isinstance(value, str) else iso_date(value)
+
+
+class ExpansionRequest(ExpansionQuery):
+    model_config = ConfigDict(strict=True)
 
 
 class Login(BaseModel):
@@ -41,6 +67,64 @@ class Error(BaseModel):
 
 class ErrorResponse(BaseModel):
     error: Error
+
+
+class CatalogPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=1, le=2**53 - 1)
+    days: int | None = Field(ge=1, le=3650)
+
+
+class CatalogCapacity(BaseModel):
+    active_catalogs: int
+    active_offers: int
+    active_bytes: int
+    pruned_catalogs: int
+    summary_only_observations: int
+    growth_bytes_per_day: float
+    forecast_30d_bytes: int
+    growth_basis_days: float | None
+    db_bytes: int
+    wal_bytes: int
+    free_bytes: int
+
+
+class CatalogRetention(BaseModel):
+    policy: CatalogPolicy
+    capacity: CatalogCapacity
+
+
+class CatalogPreview(CatalogPolicy):
+    cutoff: str | None
+    eligible_catalogs: int
+    eligible_offers: int
+    eligible_bytes: int
+    protected_catalogs: int
+    batch_token: str
+    batch_catalogs: int
+    batch_offers: int
+    batch_bytes: int
+
+
+class CatalogPrune(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=1, le=2**53 - 1)
+    cutoff: str = Field(max_length=32, pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?\+00:00$")
+    batch_token: str = Field(pattern="^[a-f0-9]{64}$")
+    confirm: Literal[True]
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def require_confirmation(cls, value):
+        if value is not True:
+            raise ValueError("explicit confirmation required")
+        return value
+
+
+class CatalogPruned(BaseModel):
+    pruned_catalogs: int
+    pruned_offers: int
+    pruned_bytes: int
 
 
 class BudgetPolicy(BaseModel):
@@ -144,6 +228,7 @@ class TaskSnapshot(TaskSpec):
     connecting_only: bool = Field(default=False, strict=True)
     retry_timeouts: bool = Field(default=False, strict=True)
     enrich_conditions: bool = Field(default=False, strict=True)
+    notify_baggage: bool = Field(default=False, strict=True)
 
 
 class Task(BaseModel):
@@ -235,6 +320,35 @@ class RankedOffer(FareOffer):
     observed_at: AwareDatetime
 
 
+CatalogKind = Literal["direct", "connecting", "stopover", "unknown"]
+
+
+class CatalogOffer(RankedOffer):
+    ordinal: int = Field(ge=0, lt=500)
+    kind: CatalogKind
+
+
+class CatalogSource(BaseModel):
+    """Coverage of the stored list before filtering, independent of alert eligibility."""
+
+    source: Source
+    status: Literal["full", "partial", "truncated", "summary_only", "pruned", "missing"]
+    observed_at: AwareDatetime | None
+    offer_count: int | None = Field(ge=0, le=500)
+    truncated: bool
+
+
+class FareCatalogPage(BaseModel):
+    task_id: str
+    run_id: str
+    departure_date: date
+    sources: list[CatalogSource]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=100)
+    offset: int = Field(ge=0)
+    offers: list[CatalogOffer] = Field(max_length=100)
+
+
 class ScopeSummary(BaseModel):
     scope: FareScope
     first_at: AwareDatetime | None
@@ -296,6 +410,8 @@ class PriceObservation(Observation):
 
 
 class Price(PriceObservation):
+    summary_offer: RankedOffer | None = None
+    catalog_status: Literal["available", "pruned", "summary_only"] | None = None
     offer_comparison_available: bool = False
     run_status: RunStatus
     comparison_eligible: bool

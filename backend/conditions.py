@@ -191,13 +191,16 @@ def _merge_bags(result, sources, legacy_leg_count):
     bags = []
     adult = []
     checked_segments = set()
-    conflict = False
+    conflict = cabin_conflict = False
     for (segment, sequence, passenger), rows in groups.items():
         allowances = {}
         for field in ("check_in", "carry_on", "personal", "combined_kg"):
             value = _allowance_value(row.get(field) for row in rows)
             if value is None and any(field in row for row in rows):
-                conflict = True
+                if field == "check_in":
+                    conflict = True
+                else:
+                    cabin_conflict = True
             if passenger == "adult" and field == "check_in" and any(field in row for row in rows):
                 if value and not _consistent_check_in(result, value):
                     conflict = True
@@ -230,10 +233,9 @@ def _merge_bags(result, sources, legacy_leg_count):
     elif summary:
         conflict = True
     if conflict or len(tags) > 1:
-        return "conflict"
-    if adult:
-        return "detail"
-    return "tag" if summary else "unavailable"
+        return "conflict", True
+    evidence = "detail" if adult else "tag" if summary else "unavailable"
+    return evidence, cabin_conflict
 
 
 def _merge_penalties(result, sources):
@@ -316,11 +318,24 @@ def _merge_tags(result, sources):
         result.update(change_fee_minor=int(Decimal(change[3:-1]) * 100), change_currency="TWD")
 
 
+class _UnattributedQuote(FareOffer):
+    source: None = None
+
+
+def unattributed_conditions(offer, prices_terms, leg_count):
+    """A mixed prices response can prove terms without proving a supplier."""
+    return _project(_UnattributedQuote, offer, prices_terms, None, "skipped", leg_count)
+
+
 def merge_conditions(offer, prices_terms, penalties_terms, *, penalties_status=None, legacy_leg_count=None):
+    return _project(FareOffer, offer, prices_terms, penalties_terms, penalties_status, legacy_leg_count)
+
+
+def _project(model, offer, prices_terms, penalties_terms, penalties_status, legacy_leg_count):
     """Keep list facts, then prefer scoped details over supplemental summaries."""
     result = {k: v for k, v in offer.items() if v is not None}
     sources = [terms for terms in (prices_terms, penalties_terms) if isinstance(terms, dict)]
-    evidence = _merge_bags(result, sources, legacy_leg_count)
+    evidence, bag_conflict = _merge_bags(result, sources, legacy_leg_count)
     _merge_penalties(result, sources)
     _merge_tags(result, sources)
     if penalties_status is not None:
@@ -338,7 +353,7 @@ def merge_conditions(offer, prices_terms, penalties_terms, *, penalties_status=N
                            if "fee" in row or "allowed" in row
                            for saved in result.get("penalties", ()))):
                 penalties_status = "unavailable"
-        if evidence == "conflict":
+        if bag_conflict:
             status = "conflict"
         elif penalties_status == "failed":
             status = "partial" if result != offer else "failed"
@@ -349,4 +364,4 @@ def merge_conditions(offer, prices_terms, penalties_terms, *, penalties_status=N
         else:
             status = "partial"
         result.update(condition_status=status, baggage_evidence=evidence, penalties_status=penalties_status)
-    return FareOffer.model_validate(result).model_dump(exclude_none=True)
+    return model.model_validate(result).model_dump(exclude_none=True)

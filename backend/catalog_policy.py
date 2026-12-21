@@ -1,0 +1,98 @@
+"""Opt-in, versioned catalog retention policy."""
+
+from sqlalchemy import select, update
+from .database import Conflict
+from .schema import catalog_policy
+
+
+def read_policy(conn):
+    row = conn.execute(
+        select(catalog_policy.c.version, catalog_policy.c.days).where(
+            catalog_policy.c.id == 1
+        )
+    ).one()
+    return {"version": row.version, "days": row.days}
+
+
+def update_policy(store, *, version, days):
+    if type(version) is not int or not 1 <= version < 9007199254740991:
+        raise ValueError("invalid policy version")
+    if days is not None and (type(days) is not int or not 1 <= days <= 3650):
+        raise ValueError("invalid retention days")
+    with store.engine.begin() as conn:
+        result = conn.execute(
+            update(catalog_policy)
+            .where(catalog_policy.c.id == 1, catalog_policy.c.version == version)
+            .values(version=version + 1, days=days)
+        )
+        if result.rowcount != 1:
+            raise Conflict("catalog policy version mismatch")
+        return read_policy(conn)
+
+
+def capacity(store, now):
+    """Return logical detail usage and physical disk usage without reading payloads.
+
+    Growth is current active logical bytes divided by elapsed days since the
+    oldest active catalog observation, with a one-day minimum. The 30-day
+    forecast extrapolates this average; pruning and future workloads can make
+    actual growth differ substantially.
+    """
+    from datetime import UTC, datetime
+    from pathlib import Path
+    import shutil
+    from sqlalchemy import text
+
+    if not isinstance(now, datetime) or now.utcoffset() is None:
+        raise ValueError("now must be an aware datetime")
+    with store.engine.connect() as conn:
+        conn.exec_driver_sql("BEGIN")
+        row = conn.execute(
+            text("""SELECT
+            COUNT(CASE WHEN c.pruned = 0 THEN 1 END),
+            COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.offer_count ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.detail_bytes ELSE 0 END), 0),
+            COUNT(CASE WHEN c.pruned = 1 THEN 1 END),
+            MIN(CASE WHEN c.pruned = 0 THEN o.observed_at END)
+            FROM fare_catalogs c JOIN price_observations o ON o.id = c.observation_id""")
+        ).one()
+        summary_only = conn.execute(
+            text("""SELECT COUNT(*) FROM price_observations o
+            WHERE o.selected = 1 AND o.mode = 'detail' AND o.status IN ('price', 'sold_out', 'scope_gap')
+            AND NOT EXISTS (SELECT 1 FROM fare_catalogs c WHERE c.observation_id = o.id)""")
+        ).scalar_one()
+    earliest = row[4]
+    age_days = None
+    if earliest is not None:
+        try:
+            first = datetime.fromisoformat(earliest.replace("Z", "+00:00"))
+            if first.utcoffset() is not None:
+                age_days = max(
+                    1.0,
+                    (now.astimezone(UTC) - first.astimezone(UTC)).total_seconds()
+                    / 86400,
+                )
+        except (ValueError, TypeError):
+            pass
+    growth = row[2] / age_days if age_days is not None else 0.0
+    path = Path(store.path)
+
+    def file_size(p):
+        try:
+            return p.stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    return {
+        "active_catalogs": row[0],
+        "active_offers": row[1],
+        "active_bytes": row[2],
+        "pruned_catalogs": row[3],
+        "summary_only_observations": summary_only,
+        "growth_bytes_per_day": growth,
+        "forecast_30d_bytes": round(row[2] + growth * 30),
+        "growth_basis_days": age_days,
+        "db_bytes": file_size(path),
+        "wal_bytes": file_size(Path(str(path) + "-wal")),
+        "free_bytes": shutil.disk_usage(path.parent).free,
+    }

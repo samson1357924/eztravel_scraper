@@ -18,10 +18,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
-from . import dto, enrichment_jobs
+from . import catalog_policy, catalog_retention, dto, enrichment_jobs, expansion_jobs
 import request_ledger
 from .auth import Auth, AuthError, validate_bind
-from .contracts import FareScope, TaskSpec, iso_date
+from .contracts import FareScope, PreservedSettingsError, TaskSpec, iso_date
 from .store import FlightFilterConflict, ScheduleConflict
 from .services import ChannelTestCooldown, Conflict, MonitorService, NotFound
 
@@ -254,6 +254,32 @@ def create_app(
     def health(service: Service, task_id: str | None = None):
         return service.health(task_id)
 
+    @routes.get("/catalog-retention", response_model=dto.CatalogRetention)
+    def retention_status(service: Service):
+        with service.engine.connect() as conn:
+            policy = catalog_policy.read_policy(conn)
+        return {"policy": policy, "capacity": catalog_policy.capacity(service, datetime.now(UTC))}
+
+    @routes.put("/catalog-retention", response_model=dto.CatalogPolicy)
+    def update_retention(body: dto.CatalogPolicy, service: Service):
+        try:
+            return catalog_policy.update_policy(service, **body.model_dump())
+        except Conflict:
+            return _error(409, "retention_conflict", "保留設定已變更，請重新讀取。")
+
+    @routes.post("/catalog-retention/preview", response_model=dto.CatalogPreview)
+    def preview_retention(service: Service):
+        return catalog_retention.preview(service, datetime.now(UTC))
+
+    @routes.post("/catalog-retention/prune", response_model=dto.CatalogPruned)
+    def prune_catalogs(body: dto.CatalogPrune, service: Service):
+        try:
+            return catalog_retention.prune(
+                service, datetime.now(UTC), **body.model_dump(exclude={"confirm"})
+            )
+        except Conflict:
+            return _error(409, "retention_conflict", "設定或清理範圍已變更，請重新預覽。")
+
     @routes.get("/budget", response_model=dto.BudgetPolicy)
     def budget(service: Service):
         try:
@@ -292,6 +318,8 @@ def create_app(
             return service.update_task(
                 id, body.spec, body.version, datetime.now(UTC), **options
             )
+        except PreservedSettingsError:
+            return _http_error(422)
         except FlightFilterConflict as exc:
             message = {
                 "omitted": "關閉已啟用的航程、保留轉機或跨來源選項時，須明確傳入 false。停用自訂規則請明確傳入 rules=null。",
@@ -368,6 +396,45 @@ def create_app(
         scope: FareScope | None = None,
     ):
         return service.offers(id, run_id, departure_date, version=version, scope=scope)
+
+    @routes.get("/tasks/{id}/fare-catalog", response_model=dto.FareCatalogPage)
+    def fare_catalog(
+        id: str,
+        service: Service,
+        run_id: Annotated[str, Query(min_length=1, max_length=64)],
+        departure_date: Day,
+        version: Version = None,
+        source: dto.Source | None = None,
+        kind: dto.CatalogKind | None = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        offset: Offset = 0,
+    ):
+        """Browse stored list candidates by price, source and ordinal. No comparison or enrichment."""
+        try:
+            return service.fare_catalog(
+                id, run_id, departure_date, version=version, source=source,
+                kind=kind, limit=limit, offset=offset,
+            )
+        except OSError:
+            return _error(503, "catalog_unavailable", "無法驗證已保存的報價清單。")
+
+    def expansion_response(service, task_id, request, *, enqueue):
+        try:
+            return service.fare_expansion(task_id, request, enqueue=enqueue)
+        except expansion_jobs.QueueFull:
+            return _error(429, "expansion_queue_full", "票價展開佇列已滿，請稍候再試。")
+        except Conflict:
+            return _error(409, "expansion_conflict", "請確認任務版本、補查設定、票價完整性與時效。")
+        except OSError:
+            return _error(503, "expansion_unavailable", "票價展開佇列無法使用。")
+
+    @routes.get("/tasks/{id}/fare-expansion", response_model=expansion_jobs.Job | None)
+    def fare_expansion_status(id: str, service: Service, query: Annotated[dto.ExpansionQuery, Query()]):
+        return expansion_response(service, id, query, enqueue=False)
+
+    @routes.post("/tasks/{id}/fare-expansion", response_model=expansion_jobs.Job)
+    def request_fare_expansion(id: str, service: Service, body: dto.ExpansionRequest):
+        return expansion_response(service, id, body, enqueue=True)
 
     @routes.get("/tasks/{id}/enrichment", response_model=dto.EnrichmentJob | None)
     def enrichment_status(

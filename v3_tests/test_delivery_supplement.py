@@ -68,7 +68,7 @@ def test_enrichment_gate_before_and_after_io(tmp_path, monkeypatch, during, reas
 def test_all_channels_show_evidence_for_correct_offer(tmp_path):
     from v3_tests.test_offer_telegram import collect as fare_round, NOW as observed
 
-    store = fare_round(tmp_path, channels=("line", "email", "telegram"), terms=[
+    store = fare_round(tmp_path, notify_baggage=True, channels=("line", "email", "telegram"), terms=[
         dict(condition_status="partial", baggage_evidence="detail", penalties_status="unavailable",
              baggage=[dict(segment=1, passenger="adult", check_in="無", carry_on="1件", combined_kg=7)]),
         dict(condition_status="unmatched", baggage_code=3),
@@ -78,13 +78,13 @@ def test_all_channels_show_evidence_for_correct_offer(tmp_path):
     deliver_due(store, observed, lambda ch, text: sent.setdefault(ch, text) == text)
     assert set(sent) == {"line", "email", "telegram"}
     for channel, body in sent.items():
-        assert "取得部分條件" in body and "按旅客與航段" in body
-        assert "無免費託運" in body and "不可退票" in body
+        assert "取得部分條件" in body and "航段 1 · 成人" in body
+        assert "不含免費託運行李" in body and "不可退票" in body
         assert "手提與個人物品合計上限 7 kg" in body
         assert "供應商未提供可核對的補充條件" in body
         assert ("無法配對方案" in body) == (channel == "telegram")
-        assert ("行李證據衝突" in body) == (channel == "telegram")
-    assert "託運未知" in sent["telegram"].split("#2")[1].split("#3")[0]
+        assert ("條件證據衝突" in body) == (channel == "telegram")
+    assert "額度未確認" in sent["telegram"].split("#2")[1].split("#3")[0]
 
 
 @pytest.mark.parametrize("status,label", [
@@ -105,16 +105,16 @@ def test_per_source_notification_conditions_not_taken_from_cheaper_companion(tmp
     event["payload"]["observed_at"] = stamp.astimezone(timezone(timedelta(hours=8))).isoformat()
     view = fare_view(event["payload"])
     body = _winner_view(store, event, observed, view).plain_text()
-    assert label in body and "託運未知" in body and "無免費託運" not in body
+    assert label in body and "不含免費託運行李" in body
     event["payload"]["price_minor"] += 1
     mismatch = _winner_view(store, event, observed, view).plain_text()
-    assert "無法核對本次報價" in mismatch and "行李與退改條件未知" in mismatch
-    assert label not in mismatch and "無免費託運" not in mismatch
+    assert "無法核對本次報價" in mismatch and "退改條件未知 · 行李資訊未知" in mismatch
+    assert label not in mismatch and "不含免費託運行李" not in mismatch
 
 
 @pytest.mark.parametrize("checked,detail", [
     (dict(checked_baggage=False), "30公斤"),
-    (dict(checked_baggage=True, baggage_kg=30), "無免費託運行李"),
+    (dict(checked_baggage=True, baggage_kg=30), "不含免費託運行李"),
 ])
 def test_conflicting_baggage_never_promises_a_checked_allowance(checked, detail):
     from backend.alerts import _condition_lines, _condition_summary
@@ -127,9 +127,9 @@ def test_conflicting_baggage_never_promises_a_checked_allowance(checked, detail)
         None, penalties_status="unavailable",
     )
     baggage, _, status = _condition_summary(offer)
-    assert baggage == "託運未知（行李證據衝突，請核對）"
+    assert baggage == "行李資訊未知"
     assert "證據衝突" in status
-    assert "手提 7KG" in "\n".join(_condition_lines(offer))
+    assert "手提 7KG" in "\n".join(_condition_lines(offer, True))
 
 
 def test_displaced_source_cannot_borrow_top_three_conditions(tmp_path, monkeypatch):
@@ -146,5 +146,5 @@ def test_displaced_source_cannot_borrow_top_three_conditions(tmp_path, monkeypat
     supplement.assert_called_once()
     comparison.assert_called_once()
     body = send.call_args.args[1]
-    assert "未列入同輪前三名" in body and "行李與退改條件未知" in body
+    assert "未列入同輪前三名" in body and "退改條件未知 · 行李資訊未知" in body
     assert "23 kg" not in body

@@ -1,6 +1,7 @@
 """One search day's temporary joins. No upstream handles enter observations."""
 
 from collections import Counter, defaultdict
+from datetime import datetime
 import json
 from operator import itemgetter
 
@@ -45,6 +46,65 @@ def _segment(routing, itinerary=None):
             flight["departure"], flight["arrival"])
 
 
+def _consistent_route(item, itinerary):
+    """A prices row may omit the route, but explicit claims must agree."""
+    first, last = itinerary["legs"][0], itinerary["legs"][-1]
+    if item.get("itinerary", itinerary) != itinerary:
+        return False
+    if "sectors" in item or "segments" in item:
+        actual = scraper.classify_itinerary(item, first["departure_city"], last["arrival_city"],
+                                            first["departure"][:10])
+        if actual != itinerary:
+            return False
+    else:
+        # Mirror classify_itinerary's header checks against the verified list legs.
+        legs = itinerary["legs"]
+        stops = sum(leg["stop_count"] for leg in legs)
+        if "isDirectFlight" in item and item["isDirectFlight"] is not (itinerary["kind"] == "direct"):
+            return False
+        for key, expected in (
+            ("stopCount", stops), ("transitType", int(len(legs) > 1)),
+            ("transferStayMinutes", sum(leg.get("transfer_minutes", 0) for leg in legs)),
+        ):
+            if key in item and (type(item[key]) is not int or item[key] != expected):
+                return False
+        if "stopList" in item and (not isinstance(item["stopList"], list) or len(item["stopList"]) != stops):
+            return False
+    for key, expected in (
+        ("flightNo", first.get("flight_number")), ("airlineCode", first.get("airline")),
+        ("departureAirportCode", first["departure_airport"]), ("arrivalAirportCode", last["arrival_airport"]),
+        ("departureCityCode", first["departure_city"]), ("arrivalCityCode", last["arrival_city"]),
+    ):
+        if key in item and item[key] != expected:
+            return False
+    for prefix, leg in (("departure", first), ("arrival", last)):
+        if not scraper._itinerary_times_match(item, prefix, datetime.fromisoformat(leg[prefix]), header=True):
+            return False
+    return True
+
+
+def _matches_segment(item, segment, query, offer):
+    itinerary = offer.get("itinerary")
+    if itinerary:
+        return _segment({}, itinerary) == segment and _consistent_route(item, itinerary)
+    if len(segment) != 6:
+        return False
+    # Legacy flat routes establish endpoints and local times. Only a verified
+    # direct search establishes topology. Never infer legs from a flat label.
+    if any(key in item for key in ("itinerary", "sectors", "segments")):
+        return False
+    if query.get("isDirectFlight") is not True and any(key in item for key in (
+        "isDirectFlight", "stopCount", "transitType", "transferStayMinutes", "stopList"
+    )):
+        return False
+    origin, destination, airline, number, departure, arrival = segment
+    leg = dict(departure_airport=origin, arrival_airport=destination,
+               departure_city=query.get("fromCityCode"), arrival_city=query.get("toCityCode"),
+               departure=departure, arrival=arrival, airline=airline, flight_number=number,
+               stop_count=0)
+    return _consistent_route(item, {"kind": "direct", "legs": [leg]})
+
+
 def _key(offer):
     return json.dumps(offer, sort_keys=True)
 
@@ -63,6 +123,28 @@ def _same_quote(item, offer):
     return True
 
 
+class _SourceConflicts:
+    """A contradictory list route cannot establish ownership under either source."""
+
+    def __init__(self):
+        self.segments = set()
+        self.tokens = set()
+        self.remarks = set()
+
+    def observe(self, source, routing, segment):
+        prices = routing["prices"]
+        if routing.get("resourceType", source) == source and all(
+            p.get("resourceType", source) == source for p in prices if isinstance(p, dict)
+        ):
+            return
+        if segment:
+            self.segments.add(segment)
+        for price in prices:
+            if isinstance(price, dict):
+                self.tokens.add(_handle(price.get("routeSearchToken")))
+                self.remarks.add(_handle(price.get("remarkId")))
+
+
 class FareMatching:
     """Group a single day by concrete flight; resolve a quote only via unique IDs."""
 
@@ -71,6 +153,7 @@ class FareMatching:
 
     def clear(self):
         self._search = None
+        self._conflicts = _SourceConflicts()
         self._tokens = defaultdict(dict)
         self._remarks = defaultdict(Counter)
         self._token_segments = {}
@@ -97,6 +180,7 @@ class FareMatching:
         remarks = [_handle(p.get("remarkId")) for p in prices if isinstance(p, dict)]
         self._source_remarks.update((source, remark) for remark in remarks if remark)
         segment = _segment(routing, itinerary)
+        self._conflicts.observe(source, routing, segment)
         first = prices[0]
         token = _handle(first.get("routeSearchToken")) if isinstance(first, dict) else None
         if token:
@@ -124,6 +208,10 @@ class FareMatching:
             if key not in self._matches and segment else None
         )
 
+    def _conflicted(self, segment, source, remark):
+        return (segment in self._conflicts.segments or remark in self._conflicts.remarks
+                or self._tokens[segment].get(source) in self._conflicts.tokens)
+
     def compact(self, rows):
         """Drop unrelated handles, keeping original collision counts even for hidden offers."""
         keys = {_key(o): o["source"] for row in rows.values() for o in row.get("offers") or []}
@@ -134,14 +222,18 @@ class FareMatching:
         for key, match in self._matches.items():
             if match:
                 segment, remark = match
+                if self._conflicted(segment, keys[key], remark):
+                    self._matches[key] = None
+                    continue
                 tokens[segment] = self._tokens[segment]
                 pair = (keys[key], remark)
                 remarks[segment][pair] = self._remarks[segment][pair]
                 counts[pair] = self._source_remarks[pair]
         self._tokens, self._remarks, self._source_remarks = tokens, remarks, counts
         self._token_segments.clear()
+        self._conflicts = _SourceConflicts()
 
-    def enrich(self, rows, post):
+    def enrich(self, rows, post, *, penalties=True):
         """Enrich selected offers in place. A stop retains all earlier evidence."""
         try:
             offers = [
@@ -159,16 +251,18 @@ class FareMatching:
                 if not match:
                     continue
                 segment, remark = match
+                if self._conflicted(segment, offer["source"], remark):
+                    continue
                 if (remark and self._remarks[segment][offer["source"], remark] == 1
                         and self._tokens[segment].get(offer["source"])):
                     offer["condition_status"] = "skipped"
                     groups[segment, offer["source"]][remark] = offer
             for (segment, source), selected in groups.items():
-                self._enrich_segment(segment, source, selected, post)
+                self._enrich_segment(segment, source, selected, post, penalties)
         finally:
             self.clear()
 
-    def _enrich_segment(self, segment, source, selected, post):
+    def _enrich_segment(self, segment, source, selected, post, fetch_penalties):
         # A mixed response may include extra quotes from the other source
         # with the same ID and price. Send exactly one source token per
         # group, bounded by the three selected offers.
@@ -202,14 +296,15 @@ class FareMatching:
         pending = []
         for remark, offer in selected.items():
             item = matches.get(remark)
-            if not item or item.get("resourceType", source) != source or not _same_quote(item, offer):
+            if (not item or item.get("resourceType", source) != source or not _same_quote(item, offer)
+                    or not _matches_segment(item, segment, self._search, offer)):
                 offer["condition_status"] = "unmatched"
                 continue
             terms = item.get("farePenalties")
             original = {k: v for k, v in offer.items() if k != "condition_status"}
             offer.update(reconcile(original, terms, None, "skipped"))
             engine = _handle(item.get("engineType"))
-            if engine and self._source_remarks[offer["source"], remark] == 1:
+            if fetch_penalties and engine and self._source_remarks[offer["source"], remark] == 1:
                 pending.append((offer, original, remark, engine, terms))
         for offer, original, remark, engine, terms in pending:
             offer.update(reconcile(original, terms, None, "failed"))

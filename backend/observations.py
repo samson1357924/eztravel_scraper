@@ -11,12 +11,15 @@ from sqlalchemy import LargeBinary, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .alert_payload import parse_alert_payload, validate_delivery
+from .catalog import catalog_rows, validate_observation_catalog
 from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .database import Conflict, Database, NotFound, _get, _page, normalized_due, utc
 from .history import history_query
 from .schema import (
     deliveries,
     detail_progress,
+    fare_catalog_entries,
+    fare_catalogs,
     notification_events as events,
     price_observations as prices,
     runs,
@@ -228,6 +231,21 @@ class UnreadableIntent(Conflict):
     """A damaged prior notification still reserves its deduplication key."""
 
 
+def _same_catalog(conn, observation_id, catalog):
+    header = conn.execute(select(fare_catalogs).where(
+        fare_catalogs.c.observation_id == observation_id
+    )).mappings().first()
+    if catalog is None:
+        return header is None
+    expected, entries = catalog_rows(observation_id, catalog)
+    if header != expected:
+        return False
+    stored = conn.execute(select(fare_catalog_entries).where(
+        fare_catalog_entries.c.observation_id == observation_id
+    ).order_by(fare_catalog_entries.c.ordinal)).mappings()
+    return list(stored) == entries
+
+
 class Observations(Database):
     def detail_cursor(self, task_id, version):
         with self.engine.connect() as conn:
@@ -255,6 +273,7 @@ class Observations(Database):
         offers=None,
         diagnostic=None,
         other_scopes=None,
+        catalog=None,
     ):
         if status not in PRICE_STATES or currency != "TWD":
             raise ValueError("invalid price status or currency")
@@ -354,6 +373,11 @@ class Observations(Database):
                     ))
             elif other_scopes is not None:
                 raise ValueError("unexpected scope data")
+            if catalog is not None:
+                catalog = validate_observation_catalog(
+                    catalog, source, spec, day,
+                    {item["scope"]: item for item in records}, coverage=coverage,
+                )
             old = {
                 record["scope"]: record for record in conn.execute(
                     select(prices).where(
@@ -368,12 +392,18 @@ class Observations(Database):
                     item["scope"] not in old
                     or any(old[item["scope"]][k] != v for k, v in item.items())
                     for item in records
-                ):
+                ) or not _same_catalog(conn, old[scope]["id"], catalog):
                     raise Conflict("observation already recorded")
                 return dict(old[scope])
             rows = [dict(id=uuid4().hex, **item) for item in records]
             conn.execute(prices.insert(), rows)
             row = rows[0]
+            if catalog is not None:
+                # All projections share one list. Only the selected row owns it.
+                header, entries = catalog_rows(row["id"], catalog)
+                conn.execute(fare_catalogs.insert(), header)
+                if entries:
+                    conn.execute(fare_catalog_entries.insert(), entries)
             if spec.mode == "detail":
                 # Persist progress atomically with the observation, before the
                 # separate run counters. Rolling windows rotate by relative day
@@ -402,6 +432,47 @@ class Observations(Database):
                 runs.c.status.in_(("succeeded", "scope_gap")),
             ).values(requests=runs.c.requests + requests))
 
+    def revoke_enrichment(self, run_id, day, pairs):
+        """Restore original selected offers only when their enriched projection matches."""
+        allowed = {
+            "checked_baggage", "baggage_kg", "refundable", "change_fee_minor",
+            "condition_status", "baggage_evidence", "penalties_status",
+            "change_currency", "baggage", "penalties", "refund_tag", "change_tag",
+        }
+        if not isinstance(pairs, list):
+            return
+        with self.write() as conn:
+            rows = conn.execute(select(prices.c.id, prices.c.source, prices.c.offers).where(
+                prices.c.run_id == run_id, prices.c.departure_date == _day(day),
+                prices.c.mode == "detail", prices.c.selected.is_(True),
+                prices.c.status == "price", prices.c.complete.is_(True),
+            )).all()
+            for row in rows:
+                if not isinstance(row.offers, list):
+                    continue
+                updated = []
+                for offer in row.offers:
+                    matches = []
+                    for pair in pairs:
+                        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                            continue
+                        original, enriched = pair
+                        if not isinstance(original, dict) or not isinstance(enriched, dict):
+                            continue
+                        if original.get("source") != row.source:
+                            continue
+                        original = {k: v for k, v in original.items()
+                                    if k != "itinerary" or k in offer}
+                        enriched = {k: v for k, v in enriched.items()
+                                    if k != "itinerary" or k in offer}
+                        if (enriched == offer and not (enriched.keys() - original.keys() - allowed)
+                                and all(k in enriched and enriched[k] == v
+                                        for k, v in original.items())):
+                            matches.append(original)
+                    updated.append(matches[0] if len(matches) == 1 else offer)
+                if updated != row.offers and len({json.dumps(o, sort_keys=True) for o in updated}) == len(updated):
+                    conn.execute(prices.update().where(prices.c.id == row.id).values(offers=updated))
+
     def enrich_offers(self, run_id, day, source, offers, *, deferred=None):
         """Only add conditions to eligible, selected offers without changing their rank."""
         with self.write() as conn:
@@ -425,7 +496,8 @@ class Observations(Database):
             if run["status"] != "running" or spec.enrichment_policy != "always":
                 raise Conflict("not an active conditions run")
         elif (
-            deferred not in ("manual", "notify") or spec.enrichment_policy != deferred
+            not ((deferred == "manual" and spec.enrichment_policy == "manual")
+                 or (deferred == "notify" and spec.notify_conditions))
             or run["status"] not in ("succeeded", "scope_gap") or run["cancel_requested"]
         ):
             raise Conflict("not an eligible deferred run")

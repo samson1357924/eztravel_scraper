@@ -234,7 +234,7 @@ it("renders History missing cells, non-warning valid sold_out, observed_since ba
     )
     expect(tableHtml).toContain("<td>—</td>")
     expect(tableHtml).toContain('<td class="">完整<small class="block">不可比較</small></td>')
-    expect(tableHtml).toContain('<td class="warning">不完整<small class="block">不可比較</small></td>')
+    expect(tableHtml).toContain('<td class="warning">缺漏<small class="block">不可比較</small></td>')
     expect(tableHtml).toContain("圖表包含不可比較票價")
 
     const since = "2028-01-15T00:00:00Z"
@@ -275,6 +275,7 @@ const editorTask: Task = {
     connecting_only: false,
     best_fare: false,
     enrich_conditions: true,
+    notify_baggage: false,
     retry_timeouts: true,
     observe: false,
     observe_until: null,

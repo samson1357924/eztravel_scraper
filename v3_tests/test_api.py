@@ -1141,3 +1141,13 @@ def test_health_selected_task_demand_is_exposed(client):
     assert health["task_daily_demand"] == health["daily_demand"] == 96
     assert health["demand_task_version"] == task["version"]
     assert datetime.fromisoformat(health["daily_demand_at"]).utcoffset() == UTC.utcoffset(None)
+
+
+def test_update_rejects_incompatible_preserved_baggage(client):
+    created = client.post(API + "/tasks", json=SPEC | {"enrichment": "never", "notify_baggage": True}).json()
+    path = API + "/tasks/" + created["id"]
+    response = client.put(path, json={"spec": SPEC | {"enrichment": "manual"}, "version": 1})
+    error(response, 422)
+    assert client.get(path).json()["spec"]["notify_baggage"] is True
+    created = client.post(API + "/tasks", json=SPEC).json()
+    assert created["spec"]["notify_baggage"] is False

@@ -87,7 +87,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 任務、執行、歷史觀測與事件清單回傳陣列，預設 `limit=50&offset=0`，limit 為 1 至 500。未指定的篩選條件請省略。日期使用 YYYY-MM-DD，時間戳使用 UTC，金額為新台幣的百分之一元。保留多範圍時，`scope_gap` 觀測代表有效清單中該範圍無可核對報價（`complete=false`）。該輪若只有這類缺口且其餘查詢完整，輪次也回傳 `scope_gap`。缺價不等於零元，[日曆](calendar.md)價格只供參考。
 
-錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多、手動補查佇列已滿或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘，503 表示服務尚未就緒或日曆無法安全讀取（`calendar_unavailable`）。
+錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多、手動補查或航班展開佇列已滿或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘，503 表示服務尚未就緒或日曆無法安全讀取（`calendar_unavailable`）。
 
 ## 票價歷史及比較資格
 
@@ -213,6 +213,12 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 結果包括驗證、SQLite 查詢和 API 序列化，不含網路、其他頁面查詢或 Worker 同時寫入的影響。四個分頁各每 15 秒輪詢一次，平均每秒約 0.27 次健康查詢。此樣本支持保留現有刷新間隔，實際負載仍取決於任務數、歷史量及磁碟速度。
 
+## 歷史票價摘要
+
+`GET /tasks/{id}/prices` 的 `summary_offer` 提供同一筆觀測、同一來源排名第一的方案。航段的 `departure_airport` 與 `arrival_airport` 才是實際機場。請勿用城市碼代替。僅在 `overseas=true` 時標示海外供應商。
+
+是否可比較仍依 `comparison_eligible` 判斷。部分資料的方案只供查閱。舊紀錄缺少方案、查詢範圍不相容或無法驗證時，摘要為 null，不能借用同價方案的條件。查閱摘要不會發起查價或補查。
+
 ## 單輪明細方案
 
 登入後以 `GET /api/v1/tasks/{id}/offers?run_id=…&departure_date=2030-03-31&version=1` 讀取[同日最低三筆](detail.md#同日最低三筆方案)。請沿用票價列的任務、執行 ID 和出發日。建議帶目前任務的 `version` 避免切換任務或編輯時錯配資料。此查詢只讀取本機資料庫。
@@ -235,6 +241,8 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 `complete=false` 時，只能將傳回的報價作為局部資訊。空陣列也可能是舊資料缺乏明細。每筆方案附上來源和原始觀測時間，`price_minor`、`change_fee_minor` 是新台幣百分之一元，超出 JavaScript 安全整數的值以十進位字串提供。缺少的票規欄位表示未知。
 
 明細任務使用 `enrichment` 選擇[購票條件補查](detail.md#購票條件補查)，可選 `never`、`notify`、`always` 或 `manual`。新建明細任務省略此欄與 `enrich_conditions` 時預設 `notify`。舊快照缺少策略時沿用布林值，true 為每輪，false 或缺欄為不補查。更新請明確指定策略，僅省略欄位不會關閉原設定。舊開關為 true 時不可同時指定非 always 策略。日曆只允許不補查。`planned` 與 `completed` 按日期和來源計算，`requests` 含重試及補查，結算後仍可能增加。
+
+明細任務的 `notify_baggage` 預設為 false。更新時省略會保留原值。設為 true 時，`never` 只對符合投遞條件的方案查行李，每輪每個出發日最多 3 次，計入 `daily_notify_demand`。`notify` 和 `always` 沿用退改補查的結果。日曆或 `manual` 與 true 不相容，切換前請明確傳入 false，否則回應 422。
 
 `GET /tasks/{id}/enrichment` 讀取手動工作或回傳 null。`POST` 需登入和 CSRF，限目前版本的手動模式與完整、仍有效的所選範圍。兩者均需查詢參數 `version`、`run_id` 和 `departure_date`。重複提交同版本、同輪、同日且仍保留的工作會回傳原工作，即使票價已過期也不重新補查。狀態依序為 queued、running，結束時為 complete、partial、unavailable 或 failed。請求數未知時為 null。版本衝突或不具資格回傳 409。佇列已滿回傳 429 和 `enrichment_queue_full`，請稍候再試。佇列無法使用回傳 503。
 
@@ -287,3 +295,36 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 ### 請求額度設定
 
 `GET /api/v1/budget` 讀取版本、每日總額度（1 至 100,000）、警告百分比（1 至 100）和通知補查保留百分比（0 至 99）。四個欄位均須為整數，寫入需要登入與 CSRF 驗證。`PUT /api/v1/budget` 需帶目前 `version` 和三個設定值，成功後版本加一。版本過期回傳 409 `budget_conflict`。設定檔無法驗證或寫入結果不明時回傳 503 `budget_unavailable`。寫入失敗可能發生在替換檔案之前或之後，請重新讀取設定及用量，勿假定查價已停止或新設定已生效。健康資訊會同時顯示總額度、一般查價可用量、通知補查可用量、警告門檻和保留比例。
+
+## 票價目錄
+
+登入後以 `GET /api/v1/tasks/{id}/fare-catalog` 查詢已保存目錄，必填 `run_id` 與 `departure_date`；可帶任務 `version`、`source`、`kind`、`limit`（1–100，預設 50）及 `offset`。結果按價格、來源及序號排序；序號從零開始，於標準排序與去重後產生，並非供應商順序。`kind` 可為 `direct`、`connecting`、`stopover` 或 `unknown`。`sources` 不受篩選條件影響，`total` 則是篩選後的筆數；完整也僅指供應商實際回傳清單的涵蓋。此唯讀分頁不執行比較或補查。目錄是否完整須參考覆蓋與截斷資訊，舊紀錄可能只有摘要。啟用方式和限制見[票價目錄](detail.md#選用票價目錄)。
+
+篩選與分頁前會核對各來源的報價筆數、來源、價格與航程分類。若索引與已保存的內容不符，或當頁報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。
+
+## 票價目錄留存 API
+
+`GET /api/v1/catalog-retention` 回傳政策及容量；`PUT /api/v1/catalog-retention` 接受 `version` 與 `days`（1–3650，`null` 停用），版本不符回傳 409 `retention_conflict`。`POST /api/v1/catalog-retention/preview` 回傳截止時間、符合及受保護數量與單批 token；`POST /api/v1/catalog-retention/prune` 須提交預覽的 `version`、`cutoff`、`batch_token` 和 `confirm: true`。衝突時重新預覽。清理不會自動執行，資格與備份程序見[維護說明](maintenance.md#票價目錄保留與清理)。
+
+歷史價格的 `catalog_status` 為 `available`、`pruned` 或 `summary_only`，分別表示可查目錄、明細已清理或只有摘要。無法對應目錄狀態時為 `null`。
+
+## 按航班展開報價
+
+`POST /tasks/{id}/fare-expansion` 需登入與 CSRF。從目前任務版本的 `fare-catalog` 取出所選範圍候選，傳入該筆的來源和來源內序號。序號從 0 起算，不能用畫面排序位置代替。以下為合成請求。
+
+```json
+{
+  "version": 1,
+  "run_id": "0123456789abcdef0123456789abcdef",
+  "departure_date": "2027-03-31",
+  "source": "Ct",
+  "ordinal": 3,
+  "page": 0
+}
+```
+
+`GET` 同一路徑，以相同六欄作查詢參數，只讀取工作或回傳 null。重複提交相同參數會沿用尚在佇列的工作。每頁三筆，依 `result.has_more` 決定是否讓使用者要求下一頁。首次每航程最多 1 次 prices，每頁最多 3 次 penalties，另計一般額度。`requests` 為本工作實際請求數，無法確認時為 null。狀態從 queued、running 到 complete、partial、unavailable 或 failed。請一併檢查 result 和每筆條件。
+
+- `result.candidates` 保留清單報價。verified 表示同輪核對成功，missing 表示未返回，changed 表示價格或關聯變更，ambiguous 表示無法唯一核對，unavailable 表示無法取得。
+- `result.quotes` 為當頁展開報價。new 表示展開新增，unknown_source 表示來源不明。只有 verified 能對照原方案，只有 verified 和來源明確的 new 才可能另查退改。未取得詳細規定時仍可保留已知欄位。
+- 409 表示版本、補查政策、資料完整性或時效不符，429 表示佇列已滿，503 表示無法安全存取。Worker 重啟或配對逾期可能回傳 unavailable。不要以其他輪次或相同價格替代。

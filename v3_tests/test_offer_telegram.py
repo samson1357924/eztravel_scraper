@@ -14,12 +14,12 @@ DAY = NOW.date() + timedelta(days=40)
 MINUTE = timedelta(minutes=1)
 
 
-def collect(tmp_path, *, observe=False, partial=False, legacy=False, offset=0, best=True, sold=False, channels=None, terms=None):
+def collect(tmp_path, *, observe=False, partial=False, legacy=False, offset=0, best=True, sold=False, channels=None, terms=None, notify_baggage=False):
     path = tmp_path / "db"
     migrate(path)
     store = Store(path)
     spec = TaskSpec(
-        name="private", origin="TPE", destination="NRT", start_date=DAY, end_date=DAY,
+        name="private", notify_baggage=notify_baggage, origin="TPE", destination="NRT", start_date=DAY, end_date=DAY,
         direct_only=True, history_low=True, notify_first=True, best_fare=best,
         target_price_minor=None if best else 45000, observe=observe, alert_ttl_minutes=10,
     )
@@ -71,8 +71,8 @@ def test_telegram_only_same_flight_distinct_conditions_and_booking_link(tmp_path
     assert text.count("XA234") == 2 and text.count("查價") == 3
     for part in (
         "#1 TWD 410.00", "#2 TWD 510.00", "#3 TWD 550.00", "直飛", "direct=true",
-        "Ct · 海外供應商 · 含稅", "EzTravel · 供應商未知", "託運未知", "退票未知",
-        "不可退票", "託運 20 kg", "無免費託運", "改票 TWD 123.00 起",
+        "來源 Ct", "海外供應商 · 含稅", "來源 EzTravel", "供應商未知", "行李資訊未知", "退票未知",
+        "不可退票", "含免費託運行李", "不含免費託運行李", "改票 TWD 123.00 起",
         "付款後 1 小時出票", "06:00", "10:30", "未保證可下單",
     ):
         assert part in text
@@ -171,7 +171,7 @@ def test_expired_comparison_falls_back_before_sending(tmp_path, monkeypatch, bes
 
 def test_enriched_comparison_includes_scoped_conditions(tmp_path):
     terms = [
-        dict(change_tag="TWD123起", baggage=[
+        dict(condition_status="partial", baggage_evidence="detail", change_tag="TWD123起", baggage=[
             dict(segment=1, passenger="adult", check_in="無", carry_on="1件", combined_kg=7),
             dict(segment=2, passenger="child", sequence=0, personal="1件"),
         ], penalties=[
@@ -187,15 +187,15 @@ def test_enriched_comparison_includes_scoped_conditions(tmp_path):
         dict(refundable=True, refund_tag="JPY2500起", change_tag="不可改票",
              change_fee_minor=None, change_currency=None),
     ]
-    store = collect(tmp_path, terms=terms)
+    store = collect(tmp_path, terms=terms, notify_baggage=True)
     sent = {}
     deliver_due(store, NOW, lambda ch, text: sent.setdefault(ch, text) == text)
-    assert "改票服務費" not in sent["line"]
+    assert "改票服務費 TWD350" in sent["line"] and "JPY2500" not in sent["line"]
     text = sent["telegram"]
     first, rest = text.split("#2")
     second, third = rest.split("#3")
     for fact in (
-        "改票費 TWD123起", "航段 1 · 成人 · 託運 無 · 手提 1件 · 個人物品 未知",
+        "改票費 TWD123起", "航段 1 · 成人 · 不含免費託運行李 · 手提 1件 · 個人物品 未知",
         "手提與個人物品合計上限 7 kg", "航段 2 · 兒童 · 序號 0", "個人物品 1件",
         "全程未使用 · 改票服務費 TWD350", "成人 · 起飛前48小時或之前 · 改票 TWD123/人",
         "起飛後 · 不可退票及退稅", "兒童 · 時段未知 · 可改票 · 費用未知",
@@ -209,7 +209,7 @@ def test_enriched_comparison_includes_scoped_conditions(tmp_path):
 
 
 def test_oversize_details_keep_all_summaries_and_booking_link(tmp_path):
-    terms = dict(
+    terms = dict(condition_status="matched", baggage_evidence="detail", checked_baggage=True, baggage_kg=None,
         baggage=[dict(segment=i, passenger="adult", sequence=i, check_in="2件每件23KG",
                       carry_on="1件每件10KG", personal="1件", combined_kg=10)
                  for i in range(8)],
@@ -217,12 +217,12 @@ def test_oversize_details_keep_all_summaries_and_booking_link(tmp_path):
                         period=f"班機起飛前{1000+i}小時或之前", fee="JPY123456789.99起/人")
                    for i in range(12)],
     )
-    store = collect(tmp_path, channels=["telegram"], terms=[terms] * 3)
+    store = collect(tmp_path, notify_baggage=True, channels=["telegram"], terms=[terms] * 3)
     sent = []
     deliver_due(store, NOW, lambda _, text: sent.append(text) or True)
     text, = sent
     assert len(text.encode("utf-16-le")) <= 8192
-    for part in ("#1 TWD 410.00", "#2 TWD 510.00", "#3 TWD 550.00", "明細過長", "託運 20 kg"):
+    for part in ("#1 TWD 410.00", "#2 TWD 510.00", "#3 TWD 550.00", "明細過長", "按旅客與航段"):
         assert part in text
     assert "direct=true" in text.splitlines()[-1]
 
@@ -235,7 +235,7 @@ def test_comparison_fits_transport_before_link_is_truncated(monkeypatch, size):
     group = dict(offers=[{}], complete=True, coverage=["Ct"])
     monkeypatch.setattr(alerts, "comparison", lambda *a, **kw: group)
     monkeypatch.setattr(alerts, "_offer_line", lambda *_: "#1")
-    monkeypatch.setattr(alerts, "_condition_lines", lambda _: ["費" * count])
+    monkeypatch.setattr(alerts, "_condition_lines", lambda *_: ["費" * count])
     original = "票價提醒\nhttps://example.invalid/booking"
     count = 1
 
@@ -329,7 +329,7 @@ def test_only_link_label_counts_towards_rich_comparison(tmp_path, monkeypatch, f
     channels.update("telegram", True, dict(TELEGRAM_BOT_TOKEN="123456:fixture_token", TELEGRAM_CHAT_ID="123"))
     store = collect(tmp_path, channels=channels.enabled_revisions())
     # Three sets of terms cross 4000 characters only with the full booking URL.
-    monkeypatch.setattr("backend.alerts._condition_lines", lambda _: ["費" * 1130])
+    monkeypatch.setattr("backend.alerts._condition_lines", lambda *_: ["費" * 1110])
     if fallback:
         monkeypatch.setattr("backend.alerts.render_alert", Mock(side_effect=ValueError))
     post = Mock(return_value=SimpleNamespace(status_code=200, json=lambda: {"ok": True}))
@@ -346,7 +346,7 @@ def test_only_link_label_counts_towards_rich_comparison(tmp_path, monkeypatch, f
     else:
         link, = [entity for entity in payload["entities"] if entity["type"] == "text_link"]
         assert len(text) - link["length"] + len(link["url"]) > 4000
-        assert "費" * 1130 in text and "明細過長" not in text
+        assert "費" * 1110 in text and "明細過長" not in text
 
 
 @pytest.mark.parametrize("reason", ["expired", "recipient_changed"])
