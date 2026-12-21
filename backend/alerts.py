@@ -31,6 +31,7 @@ from .observations import (
     scope_current,
 )
 from .offers import comparison
+from .rules import decide, summary_due
 from .schema import (
     deliveries,
     legacy_baselines,
@@ -266,6 +267,25 @@ def _match(spec, rule, current, state, is_lowest):
     alert = state.alert
     generation = alert["generation"] if alert else 0
     skip = (set(), None, generation)
+    if spec.rules is not None:
+        amount = current.amount_minor
+        # A confirmed legacy import suppresses only its own target condition.
+        if spec.target_price_minor and state.legacy and amount >= state.legacy:
+            if spec.rules.mode == "and":
+                return skip
+            spec = spec.model_copy(update={"target_price_minor": None})
+        decision = decide(
+            spec, amount=amount, observed_at=current.observed_at,
+            previous=state.last.amount_minor if state.last else None,
+            low=state.low.amount_minor if state.low else None,
+            notified=alert["price_minor"] if alert else None,
+            notified_at=datetime.fromisoformat(alert["observed_at"]) if alert else None,
+            generation=generation, peak=state.peak, is_lowest=is_lowest,
+            seen=amount in state.seen, uncertain=amount in state.uncertain,
+        )
+        if not decision.reasons:
+            return skip
+        return set(decision.reasons), decision.baseline_minor, decision.generation
     if current.amount_minor in state.uncertain:
         return skip
     if not state.last and not spec.notify_first:
@@ -324,6 +344,11 @@ def evaluation_intent(run, channels):
     ):
         return None
     spec = TaskSpec.model_validate(run["snapshot"])
+    if spec.rules is not None:
+        if any((spec.notify_first, spec.history_low, spec.min_drop_minor,
+                spec.relative_drop_pct, spec.target_price_minor, spec.range_lowest, spec.daily_summary)):
+            return spec, None
+        return None
     rule = _rule(spec, run["task_id"])
     if not rule and not spec.daily_summary and not spec.range_lowest:
         return None
@@ -347,12 +372,22 @@ def evaluate_run(store, run_id, now, channels):
     if end < start:
         return []
     criteria = SearchCriteria(spec.origin, spec.destination, start, end, cabin="Any")
-    today = (
-        datetime.fromisoformat(run["finished_at"])
-        .astimezone(ZoneInfo(spec.timezone))
-        .date()
-    )
+    finished = datetime.fromisoformat(run["finished_at"])
+    today = finished.astimezone(ZoneInfo(spec.timezone)).date()
+    summary = summary_due(spec, finished)
     with store.engine.connect() as conn:
+        # A resumed evaluation must not use a newer run's events as its
+        # baseline. Compare insertion order, even across wall-clock rollback.
+        if spec.rules is not None and conn.scalar(
+            select(1).select_from(runs).where(
+                runs.c.task_id == run["task_id"],
+                runs.c.status.in_(("succeeded", "partial", "scope_gap", "empty")),
+                RUN_SEQUENCE > select(RUN_SEQUENCE).select_from(runs).where(
+                    runs.c.id == run_id
+                ).correlate(None).scalar_subquery(),
+            ).limit(1)
+        ):
+            return []
         series, summarized = _history(conn, run, criteria, spec, today.isoformat())
     # A run has at most 366 calendar or 124 detail rows.
     rows = store.list_prices(run["task_id"], start, end, run_id=run_id, limit=500)
@@ -389,10 +424,10 @@ def evaluate_run(store, run_id, now, channels):
                     spec, rule, current, state, covered and row is lowest
                 )
             if (
-                spec.daily_summary
+                summary
                 and source not in summarized
                 and row is lowest
-                and (state.last or spec.notify_first)
+                and (covered if spec.rules is not None else state.last or spec.notify_first)
             ):
                 reasons.add("summary")
             if reasons:
@@ -448,7 +483,7 @@ class FareView:
         return "\n".join((self.route_date, self.price, "", *self.details, "", self.disclaimer, self.url))
 
 
-def fare_view(payload, *, direct_only=False, connecting_only=False):
+def fare_view(payload, *, direct_only=False, connecting_only=False, configurable=False):
     """Only structured fields are rendered. Never interpolate settings or errors."""
     origin, destination = payload["origin"], payload["destination"]
     day = date.fromisoformat(payload["departure_date"])
@@ -461,7 +496,8 @@ def fare_view(payload, *, direct_only=False, connecting_only=False):
         mode = "轉機明細價"
     route_date = f"{origin} → {destination}　{day.isoformat()} 出發"
     source_mode = f"{payload['source']} {mode}"
-    lines = ["、".join(_LABELS[r] for r in reasons)]
+    labels = _LABELS | {"relative_drop": "達降價門檻"} if configurable else _LABELS
+    lines = ["、".join(labels[r] for r in reasons)]
     if payload.get("summary_count"):
         lines.append(
             f"{payload['summary_date']} 本輪有價 {payload['summary_count']} 日中最低"
@@ -480,6 +516,8 @@ def fare_view(payload, *, direct_only=False, connecting_only=False):
             ),
             "前次有效價",
         )
+        if configurable and "relative_drop" in reasons:
+            label = "比較基準"
         delta = abs(baseline - amount)
         direction = (
             "高出" if amount > baseline else "低於" if amount < baseline else "差額"
@@ -695,7 +733,10 @@ def deliver_due(
             if spec is None or created_at is None:
                 raise ValueError("invalid stored event")
             payload = event["payload"]
-            view = fare_view(payload, direct_only=spec.direct_only, connecting_only=spec.connecting_only)
+            view = fare_view(
+                payload, direct_only=spec.direct_only, connecting_only=spec.connecting_only,
+                configurable=spec.rules is not None,
+            )
             text = view.plain_text()
         except (
             ValueError,

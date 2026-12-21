@@ -316,6 +316,14 @@ def pending_scope_change(conn, task_id):
 
 
 def _check_filter_change(store, conn, task_id, previous, spec, now):
+    if previous.rules is not None and spec.rules is None and "rules" not in spec.model_fields_set:
+        raise FlightFilterConflict("omitted")
+    # Selecting a single supplier changes the series even if best_fare is
+    # unchanged. Preserve the old source-edit policy on legacy tasks.
+    if (previous.rules is not None or spec.rules is not None) and set(previous.sources) != set(spec.sources):
+        reason = flight_filter_lock(conn, task_id)
+        if reason:
+            raise FlightFilterConflict(reason)
     flags = ("direct_only", "best_fare", "retain_connecting", "connecting_only")
     if all(getattr(previous, field) == getattr(spec, field) for field in flags):
         return

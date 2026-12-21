@@ -7,7 +7,7 @@ import { CalendarCheck, copyTaskSpec, ImportSummary, liveEditorTask, PreviousRun
 import History, { Diagnostic, Trend } from "./History"
 import TaskEditor, { TaskAction } from "./TaskEditor"
 import { ApiError, type Price, type Run, type Task } from "./api"
-import { stamp } from "./format"
+import { stamp, rules } from "./format"
 
 vi.mock("@radix-ui/react-dialog", () => ({
   Root: ({ children }: { children: ReactNode }) => <>{children}</>,
@@ -522,4 +522,35 @@ it("defaults to dedicated searches and keeps retained alert scope in a copy", ()
   expect(draft).toMatch(/<option value="connecting" selected="">轉機/)
   expect(draft).toContain("不增加")
   expect(draft).toContain("只提醒轉機")
+})
+
+const customOptions = {
+  mode:"and", baseline:"notified", low_drop_minor:10000, summary_time:"19:30",
+  dedupe:true, observation_min_samples:8, observation_drop_pct:20,
+} as const
+
+it("summarizes custom triggers without advertising mandatory first fare alerts", () => {
+  const spec = {...editorTask.spec, rules:customOptions, best_fare:true, history_low:true,
+    relative_drop_pct:10, daily_summary:true, rolling_days:null, start_date:"2099-01-01", end_date:"2099-01-01"}
+  const summary = rules(spec)
+  expect(summary).toContain("跨來源最低價")
+  expect(summary).toContain("歷史新低至少降 TWD 100 且 降幅 10%")
+  expect(summary).toContain("上次通知價")
+  expect(summary).toContain("每日摘要 19:30")
+  expect(summary).not.toContain("首次")
+  const draft = copyTaskSpec(spec)
+  expect(draft.rules).toEqual(customOptions)
+  const html = renderEditor({initialSpec:draft})
+  expect(html).toContain('value="19:30"')
+  expect(html).toMatch(/name="lowDrop"[^>]*value="100"/)
+  expect(html).not.toContain("首次與歷史新低")
+})
+
+it("locks source choices for existing custom rule history but frees a copied draft", () => {
+  const task: Task = {...editorTask, flight_filter_lock:"history",
+    spec:{...editorTask.spec, history_low:true, rules:{...customOptions, summary_time:"00:00"}}}
+  const locked = renderEditor({task})
+  expect(locked).toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
+  const copy = renderEditor({initialSpec:copyTaskSpec(task.spec)})
+  expect(copy).not.toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
 })

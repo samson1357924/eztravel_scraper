@@ -75,7 +75,30 @@ export function runLabel(run: Run) {
   return active(run) && run.cancel_requested ? "取消中" : status[run.status]
 }
 
+export const baselineLabels = {
+  previous:"上次有效查價", notified:"上次通知價", low:"歷史最低價", observation_mean:"觀察期平均價",
+}
+
 export function rules(spec: TaskSpec) {
+  const options = spec.rules
+  if (options) {
+    const triggers = [
+      spec.notify_first && "首次有價",
+      spec.target_price_minor && "目標 TWD " + money(spec.target_price_minor),
+      spec.history_low && ("歷史新低" + (options.low_drop_minor ? "至少降 TWD " + money(options.low_drop_minor) : "")),
+      spec.min_drop_minor && "降價 TWD " + money(spec.min_drop_minor),
+      spec.relative_drop_pct && "降幅 " + spec.relative_drop_pct + "%",
+      spec.range_lowest && "區間最低",
+    ].filter(Boolean)
+    return [
+      spec.best_fare ? "跨來源最低價" : spec.sources.length === 1 ? "單一來源" : "各來源獨立",
+      triggers.join(options.mode === "and" ? " 且 " : " 或 ") || (!spec.daily_summary && "僅記錄票價"),
+      (spec.min_drop_minor || spec.relative_drop_pct) && "基準為" + baselineLabels[options.baseline],
+      spec.daily_summary && "每日摘要 " + options.summary_time + "（" + spec.timezone + "）",
+      spec.observe && (spec.observe_until ? "觀察至 " + stamp(spec.observe_until,true) + "（瀏覽器時間）" : "自動觀察期"),
+      spec.pair_with && "每日配對摘要",
+    ].filter(Boolean).join(" · ")
+  }
   if (spec.best_fare) return [
     "跨來源最低價 · 首次與歷史新低",
     spec.observe && (spec.observe_until ? "觀察至 " + stamp(spec.observe_until,true) + "（瀏覽器時間）" : "自動觀察期"),

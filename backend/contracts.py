@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .rules import RuleOptions
+
 
 def iso_date(value):
     """Reject datetime objects and implicit epoch conversions at data boundaries."""
@@ -261,6 +263,7 @@ class TaskSpec(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     origin: str = Field(pattern=r"^[A-Z]{3,4}$")
     destination: str = Field(pattern=r"^[A-Z]{3,4}$")
+    rules: RuleOptions | None = Field(default=None, exclude_if=lambda v: v is None)
     best_fare: bool = Field(default=False, strict=True)
     observe: bool = Field(default=False, strict=True)
     observe_until: AwareDatetime | None = None
@@ -355,6 +358,8 @@ class TaskSpec(BaseModel):
             raise ValueError("observation deadline requires observation mode")
         if (self.observe or self.pair_with is not None) and not self.best_fare:
             raise ValueError("observation and pairing require best fare")
+        if self.rules is not None:
+            self.rules.validate_for(self)
         if self.best_fare:
             if (
                 self.mode != "detail"
@@ -362,7 +367,7 @@ class TaskSpec(BaseModel):
                 or self.start_date != self.end_date
             ):
                 raise ValueError("best fare requires a fixed single-day detail task")
-            if (
+            if self.rules is None and (
                 not self.notify_first
                 or not self.history_low
                 or self.target_price_minor is not None

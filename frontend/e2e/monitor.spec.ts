@@ -1485,3 +1485,55 @@ test("an observation ending during an edit preserves a task without runs", async
   await expect(direct).toBeChecked();
   await expect(page.getByRole("button", {name:"儲存變更"})).toBeEnabled();
 });
+
+test("custom minimum across sources survives editing and copying", async ({page,baseURL}) => {
+  const click = (name:string) => page.getByRole("button", {name, exact:true}).click();
+  const field = (name:string) => page.getByLabel(name, {exact:true});
+  const openRules = async () => {
+    if (!await field("歷史新低").isVisible()) {
+      await page.locator("[role=dialog] summary, dialog summary").filter({hasText:"通知條件"}).click();
+    }
+  };
+  await page.route("**/*", route => new URL(route.request().url()).origin === baseURL
+    ? route.continue() : route.abort());
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  await field("任務名稱").fill("自訂新低");
+  await field("出發地").fill("TPE");
+  await field("目的地").fill("BKI");
+  await page.getByLabel("查詢模式").selectOption("detail");
+  await field("啟用排程").uncheck();
+  await field("跨來源最低價提醒").check();
+  await field("開始日期").fill("2099-01-25");
+  await field("自訂通知規則").check();
+  await openRules();
+  await field("首次有價").uncheck();
+  await field("歷史新低").check();
+  await field("新低至少降價（元）").fill("100");
+  await field("每日摘要").check();
+  await field("摘要時間（任務時區）").fill("19:30");
+  await click("建立任務");
+  await expect(page).toHaveURL(/\/tasks\//);
+  const url = "/api/v1" + new URL(page.url()).pathname;
+  const check = async () => expect((await (await page.request.get(url)).json()).spec).toMatchObject({
+    enabled:false, best_fare:true, history_low:true, notify_first:false, daily_summary:true,
+    rules:{low_drop_minor:10000, summary_time:"19:30"},
+  });
+  await check();
+  await page.reload();
+  await click("編輯任務");
+  await expect(field("自訂通知規則")).toBeChecked();
+  await openRules();
+  await expect(field("新低至少降價（元）")).toHaveValue("100");
+  await field("任務名稱").fill("新低通知");
+  await click("儲存變更");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await check();
+  await click("複製為新任務");
+  await openRules();
+  await expect(field("摘要時間（任務時區）")).toHaveValue("19:30");
+  await expect(field("啟用排程")).not.toBeChecked();
+  await click("取消");
+});

@@ -34,6 +34,7 @@
 !backend/offers.py
 !backend/observation_window.py
 !backend/reports.py
+!backend/rules.py
 !backend/providers.py
 !backend/reliability.py
 !backend/schema.py

@@ -3,7 +3,7 @@ import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tansta
 import { useNavigate } from "react-router-dom"
 import { api, ApiError, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { parseFareLink } from "./fare-import"
-import { rules, stamp } from "./format"
+import { baselineLabels, rules, stamp } from "./format"
 import { localMinute, observationEstimate, expired, schedulePreview } from "./schedule"
 import { Modal, Feedback } from "./ui"
 import { useHealth } from "./useHealth"
@@ -53,25 +53,55 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
   </Modal>
 }
 
-function Rules({ spec, best }: { spec?: TaskSpec, best:boolean }) {
+type RuleOptions = NonNullable<TaskSpec["rules"]>
+
+function Rules({ spec, best, custom, observing }: {
+  spec?: TaskSpec, best:boolean, custom:boolean, observing:boolean,
+}) {
+  const options = spec?.rules
+  const [low,setLow] = useState(spec?.history_low ?? false)
+  const [daily,setDaily] = useState(spec?.daily_summary ?? false)
+  const [dedupe,setDedupe] = useState(options?.dedupe ?? true)
+  const legacyBest = best && !custom
   return <fieldset className="fields">
     <legend className="sr-only">通知條件</legend>
-    <fieldset disabled={best} style={{display:best ? "none" : "contents"}}>
+    <fieldset disabled={legacyBest} style={{display:legacyBest ? "none" : "contents"}}>
     <label>目標價（元）<input name="target" type="number" min="0.01" max="21474836.47" step="0.01"
       defaultValue={spec?.target_price_minor ? spec.target_price_minor / 100 : ""} placeholder="選填"/></label>
-    <label>最低降價（元）<input name="drop" type="number" min="0.01" max="21474836.47" step="0.01"
+    <label>{custom ? "降價金額（元）" : "最低降價（元）"}<input name="drop" type="number" min="0.01" max="21474836.47" step="0.01"
       defaultValue={spec?.min_drop_minor ? spec.min_drop_minor / 100 : ""} placeholder="選填"/></label>
     <label>降幅（%）<input name="percent" type="number" min="1" max="100" defaultValue={spec?.relative_drop_pct ?? ""} placeholder="選填"/></label>
-    <label>回升後再提醒（%）<input name="rearm" type="number" min="1" max="100" defaultValue={spec?.rearm_pct ?? ""} placeholder="選填"/></label>
+    <label>回升後再提醒（%）<input name="rearm" disabled={custom && !dedupe} type="number" min="1" max="100" defaultValue={spec?.rearm_pct ?? ""} placeholder="選填"/></label>
     <label>冷卻時間（分鐘）<input required name="cooldown" type="number" min="0" max="525600" defaultValue={spec?.cooldown_minutes ?? 0}/></label>
     </fieldset>
     <label>通知有效期（分鐘）<input required name="ttl" type="number" min="1" max="10080" defaultValue={spec?.alert_ttl_minutes ?? 1440}/></label>
     <p className="muted col-span-full">從觀測時間起算，超過任務時區的出發日也會停止投遞。修改不影響既有通知。</p>
-    <fieldset disabled={best} className="checks col-span-full" style={{display:best ? "none" : undefined}}>
-      <label><input type="checkbox" name="history" defaultChecked={spec?.history_low}/>歷史新低</label>
-      <label><input type="checkbox" name="lowest" defaultChecked={spec?.range_lowest}/>區間最低</label>
-      <label><input type="checkbox" name="summary" defaultChecked={spec?.daily_summary}/>每日摘要</label>
-      <label><input type="checkbox" name="first" defaultChecked={spec?.notify_first}/>首次符合也通知</label>
+    <fieldset disabled={legacyBest} className="checks col-span-full" style={{display:legacyBest ? "none" : undefined}}>
+      <label><input type="checkbox" name="history" checked={low} onChange={e => setLow(e.target.checked)}/>歷史新低</label>
+      <label hidden={best}><input type="checkbox" disabled={best} name="lowest" defaultChecked={spec?.range_lowest}/>區間最低</label>
+      <label><input type="checkbox" name="summary" checked={daily} onChange={e => setDaily(e.target.checked)}/>每日摘要</label>
+      <label><input type="checkbox" name="first" defaultChecked={spec?.notify_first}/>{custom ? "首次有價" : "首次符合也通知"}</label>
+    </fieldset>
+    <fieldset disabled={!custom} style={{display:custom ? "contents" : "none"}}>
+      <label>即時條件組合<select name="logic" defaultValue={options?.mode ?? "or"}>
+        <option value="or">任一符合（OR）</option><option value="and">全部符合（AND）</option>
+      </select></label>
+      <label>降價基準<select name="baseline" defaultValue={options?.baseline ?? "previous"}>
+        {Object.entries(baselineLabels).map(([value,text]) => <option key={value} value={value}>{text}</option>)}
+      </select></label>
+      <label>新低至少降價（元）<input name="lowDrop" type="number" min="0.01" max="21474836.47" step="0.01"
+        disabled={!low} placeholder="留白即嚴格新低" defaultValue={options?.low_drop_minor ? options.low_drop_minor / 100 : ""}/></label>
+      <label>摘要時間（任務時區）<input name="summaryTime" type="time" required disabled={!daily}
+        defaultValue={options?.summary_time ?? "00:00"}/></label>
+      <label><input name="dedupe" type="checkbox" checked={dedupe} onChange={e => setDedupe(e.target.checked)}/>同價去重</label>
+      <p className="muted col-span-full">首次有價可獨立觸發。歷史新低固定比較歷史最低價，降價金額與降幅才使用所選基準。缺少基準的條件不成立。上次通知價採已建立的即時通知，含投遞失敗。每日摘要在指定時間後首個符合資格的完整輪次另行判定。</p>
+      <fieldset disabled={!observing} style={{display:observing ? "contents" : "none"}}>
+        <legend className="sr-only">觀察期嚴格例外</legend>
+        <label>觀察期最少樣本<input name="sampleCount" type="number" min={2} max={2147483647} required defaultValue={options?.observation_min_samples ?? 8}/></label>
+        <label>低於中位數至少（%）<input name="exceptionDrop" type="number" min={1} max={100} required defaultValue={options?.observation_drop_pct ?? 20}/></label>
+        <label>觀察期例外上限（元）<input name="exceptionCap" type="number" min="0.01" max="21474836.47" step="0.01"
+          defaultValue={options?.observation_target_minor ? options.observation_target_minor / 100 : ""} placeholder="選填"/></label>
+      </fieldset>
     </fieldset>
   </fieldset>
 }
@@ -124,6 +154,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const [name, setName] = useState(spec?.name ?? "")
   const [from, setFrom] = useState(spec?.origin ?? "")
   const [to, setTo] = useState(spec?.destination ?? "")
+  const [custom,setCustom] = useState(!!spec?.rules)
   const [best, setBest] = useState(spec?.best_fare ?? false)
   const [observe, setObserve] = useState(spec?.observe ?? false)
   const [until, setUntil] = useState(localMinute(spec?.observe_until))
@@ -158,7 +189,11 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const rolling = !best && rollingDraft
   const end = best ? start : endDraft
   const frozenSeries = !!task?.spec.best_fare
-  const staleFilters = task && ((lock && best !== task.spec.best_fare) ||
+  const lockSources = !!task && !!lock && (custom || !!task.spec.rules)
+  const selectedSources: TaskSpec["sources"] = calendar ? ["EzTravel"] : sources
+  const sourceChanged = lockSources && (selectedSources.length !== task.spec.sources.length ||
+    task.spec.sources.some(source => !selectedSources.includes(source)))
+  const staleFilters = task && (sourceChanged || (lock && best !== task.spec.best_fare) ||
     (scopeChanged && ((lock && !retain) || !canSwitch)) ||
     (retain !== task.spec.retain_connecting && !canSwitch && !canStop))
   const [timezone, setTimezone] = useState(spec?.timezone ?? "Asia/Taipei")
@@ -252,6 +287,10 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     setConnecting(task.spec.connecting_only)
     setRetain(task.spec.retain_connecting)
     setDirectOnly(task.spec.direct_only)
+    if (sourceChanged) {
+      setSources(task.spec.sources)
+      setCalendar(task.spec.mode === "calendar")
+    }
     setBest(task.spec.best_fare)
     if (task.spec.direct_only || task.spec.best_fare || task.spec.retain_connecting) setCalendar(false)
     setMessage("")
@@ -284,10 +323,25 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         return setMessage("請確認觀察到期時間。")
       expiry = until === localMinute(spec?.observe_until) ? spec?.observe_until : date.toISOString()
     }
+    const options: RuleOptions | null = custom ? {
+      mode: field("logic") as RuleOptions["mode"],
+      baseline: field("baseline") as RuleOptions["baseline"],
+      dedupe: form.has("dedupe"),
+      low_drop_minor: amount("lowDrop"),
+      summary_time: field("summaryTime") || "00:00",
+      observation_min_samples: Number(field("sampleCount")) || 8,
+      observation_drop_pct: Number(field("exceptionDrop")) || 20,
+      observation_target_minor: amount("exceptionCap"),
+    } : null
+    if (options?.mode === "and" && form.has("first") && (form.has("history") || amount("drop") || field("percent")))
+      return setMessage("首次有價無歷史可比較，請取消首次有價或改用任一符合。")
+    if (options?.baseline === "observation_mean" && !(best && observe))
+      return setMessage("使用觀察期平均價須啟用跨來源最低價和觀察期，或請改選降價基準。")
     save.mutate({
+      ...(custom || spec?.rules ? {rules: options} : {}),
       observe:best && observe, observe_until:expiry ?? null, pair_with:best && pair || null,
       name: field("name"), origin, destination, timezone: field("timezone"),
-      mode: calendar ? "calendar" : "detail", sources: calendar ? ["EzTravel"] : sources,
+      mode: calendar ? "calendar" : "detail", sources: selectedSources,
       retain_connecting: !calendar && retain,
       connecting_only: !calendar && connecting,
       retry_timeouts: !calendar && retry,
@@ -297,8 +351,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       target_price_minor: amount("target"), min_drop_minor: amount("drop"),
       relative_drop_pct: Number(field("percent")) || null, rearm_pct: Number(field("rearm")) || null,
       alert_ttl_minutes: Number(field("ttl")),
-      cooldown_minutes: Number(field("cooldown")), history_low: best || form.has("history"),
-      range_lowest: form.has("lowest"), daily_summary: form.has("summary"), notify_first: best || form.has("first"),
+      cooldown_minutes: Number(field("cooldown")), history_low: (best && !custom) || form.has("history"),
+      range_lowest: form.has("lowest"), daily_summary: form.has("summary"), notify_first: (best && !custom) || form.has("first"),
     }, {
       // Per-call callbacks only run if this editor is still mounted.
       onSuccess: result => {
@@ -328,16 +382,17 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <label className="col-span-full">任務名稱<input name="name" required maxLength={200} value={name} onChange={e => setName(e.target.value)}/></label>
         <label>出發地<input name="origin" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={frozenSeries} value={from} onChange={e => setFrom(e.target.value)} placeholder="TPE"/></label>
         <label>目的地<input name="destination" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={frozenSeries} value={to} onChange={e => setTo(e.target.value)} placeholder="KIX"/></label>
-        <label>查詢模式<select disabled={best || directOnly || retain || frozenSeries} value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
+        <label>查詢模式<select disabled={best || directOnly || retain || frozenSeries || (lockSources && task.spec.sources.includes("Ct"))} value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
           <option value="detail">明細票價</option><option value="calendar">日曆參考價</option>
         </select></label>
         <fieldset><legend>票價來源</legend>
           <div className="checks">
             {(["Ct", "EzTravel"] as const).map(source => <label key={source}>
-              <input type="checkbox" disabled={calendar || frozenSeries} checked={calendar ? source === "EzTravel" : sources.includes(source)}
+              <input type="checkbox" disabled={calendar || frozenSeries || lockSources} checked={calendar ? source === "EzTravel" : sources.includes(source)}
                 onChange={e => setSources(e.target.checked ? [...sources, source] : sources.filter(v => v !== source))}/>{source}
             </label>)}
           </div>
+          {lockSources && <p className="muted">變更自訂規則的票價來源請複製為新任務。</p>}
           {!calendar && <p className="muted">Ct 和 EzTravel 是查價來源代碼。抽樣中 Ct 報價有「由海外供應商提供」標示，仍須逐筆核對。未標示時供應商身分未知。</p>}
         </fieldset>
         {!calendar && <div className="col-span-full">
@@ -385,8 +440,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         </div>}
         {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={best} disabled={!!lock} onChange={e => setBest(e.target.checked)}/>跨來源最低價提醒</label>
-          {best && <p className="muted">限固定單日。所有所選來源查詢完整後，首次有價與其後嚴格創新低才通知。儲存後航線、日期、來源與時區固定。</p>}
-          {best && !spec?.best_fare && <p className="muted">儲存時只保留開始日期，取代分來源提醒條件並清除冷卻時間。</p>}
+          {best && <p className="muted">限固定單日。所有所選來源查詢完整後，{custom ? "依自訂通知規則判斷。" : "首次有價與其後嚴格創新低才通知。"}儲存後航線、日期、來源與時區固定。</p>}
+          {best && !custom && (!spec?.best_fare || spec.rules) && <p className="muted">儲存時只保留開始日期，改用首次有價與歷史新低，清除其他條件與冷卻時間。</p>}
           {!best && spec?.best_fare && <p className="muted">儲存後改為分來源提醒，會解除觀察期與去回程配對。{frozenSeries && "如需變更航線、查詢模式、日期、來源或時區，請先儲存再編輯。" }</p>}
         </div>}
         <label>日期區間<select disabled={best || frozenSeries} value={rolling ? "rolling" : "fixed"} onChange={e => setRolling(e.target.value === "rolling")}>
@@ -419,7 +474,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             {!until && <p>從建立任務至起飛的天數取 10% 四捨五入，最多 7 天，0 天即正常提醒。
               {estimate !== null && "按出發日期粗估 " + estimate + " 天，取得班表後依首筆起飛時間校正。"}</p>}
             {task && <p>事後啟用不會重新起算。自動或指定期限若已過，將直接恢復一般提醒，並可能立即收到到期報表。</p>}
-            <p>期間暫停一般提醒。累積至少 8 筆有效樣本後，僅在創新低且比先前中位數低至少 20% 時通知。期滿由 Telegram 傳送票價分布與樣本數。</p>
+            <p>期間暫停一般提醒。{custom ? "僅在創新低並符合通知條件及觀察期嚴格例外時通知。" : "累積至少 8 筆有效樣本後，僅在創新低且比先前中位數低至少 20% 時通知。"}期滿由 Telegram 傳送票價分布與樣本數。</p>
           </div>
         </>}
         <label className="col-span-full">配對去程任務
@@ -435,9 +490,15 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <Feedback pending={options.isPending} error={options.error}/>
         <p className="muted col-span-full">在回程選擇反向、同時區、相同通知範圍的去程。兩段均啟用且觀察期結束後，每日 20:00（任務時區）由 Telegram 彙整。</p>
       </fieldset>}
+      <label><input type="checkbox" checked={custom} onChange={e => setCustom(e.target.checked)}/>自訂通知規則</label>
+      {custom && <p className="muted">請展開通知條件設定門檻。未勾選或填寫條件時只記錄票價。取消自訂後儲存，將恢復傳統規則。</p>}
+      {!custom && spec?.rules && <p className="warning">儲存後移除自訂基準、組合、同價去重設定與摘要時間，恢復傳統觸發方式。</p>}
+      {custom && spec?.rules && !(best && observe) && (spec.rules.observation_target_minor ||
+        spec.rules.observation_min_samples !== 8 || spec.rules.observation_drop_pct !== 20) &&
+        <p className="warning">未啟用觀察期，儲存時會移除自訂觀察期例外。</p>}
       <details className="conditions" onInvalidCapture={event => { event.currentTarget.open = true }}>
-        <summary>通知條件 <span className="muted">{best ? "首次與歷史新低" : spec && !spec.best_fare ? "目前 · " + rules(spec) : "選填"}</span></summary>
-        <Rules spec={spec} best={best}/>
+        <summary>通知條件 <span className="muted">{custom ? "自訂" : best ? "首次與歷史新低" : spec && !spec.best_fare ? "目前 · " + rules(spec) : "選填"}</span></summary>
+        <Rules spec={spec} best={best} custom={custom} observing={best && observe}/>
       </details>
       {staleFilters ? <>
         <p role="alert">{info?.pending ? "請等候待送通知或報表完成。" : lock ? filterReasons[lock] : "目前無法確認通知範圍。"}還原後可保留其他修改。</p>

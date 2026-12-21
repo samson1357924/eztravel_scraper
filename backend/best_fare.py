@@ -2,16 +2,19 @@
 
 from contextlib import nullcontext
 from datetime import datetime
+from fractions import Fraction
 import logging
 from itertools import groupby
 from operator import itemgetter
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import LargeBinary, func, select
 
 from .contracts import TaskSpec, validate_scope
 from .history import HISTORY_COLUMNS, RUN_SEQUENCE, stable_observation
 from .observation_window import allows, deadline
-from .observations import UnreadableIntent
+from .observations import UnreadableIntent, decode_event, event_query
+from .rules import decide, summary_due
 from .schema import notification_events, price_observations as prices, runs, monitor_tasks as tasks
 
 
@@ -117,10 +120,100 @@ def samples(store, task_id, spec, *, conn=None):
                 )
 
 
+def _prior_intents(conn, run, spec, today, amount):
+    """Share notification history across winners, including failed deliveries."""
+    current = conn.scalar(select(RUN_SEQUENCE).select_from(runs).where(runs.c.id == run["id"]))
+    query = (
+        event_query().outerjoin(tasks, tasks.c.id == runs.c.task_id)
+        .where(func.coalesce(tasks.c.id, notification_events.c.task_id) == run["task_id"])
+        .order_by(RUN_SEQUENCE.desc())
+    )
+    alert = None
+    seen = summarized = False
+    for raw in conn.execute(query).mappings():
+        event, original = decode_event(raw)
+        if original is None or raw["run_rowid"] >= current:
+            # Do not invent a previous price or a free dedupe slot on damage,
+            # or treat this run's (or a later run's) event as history.
+            return None
+        if original.fare_scope != spec.fare_scope:
+            continue
+        payload = event["payload"]
+        if payload.get("summary_date") == today.isoformat():
+            summarized = True
+        if payload["reasons"] == ["summary"]:
+            continue
+        if alert is None:
+            alert = payload
+        if payload["generation"] == alert["generation"] and payload["price_minor"] == amount:
+            seen = True
+    return alert, seen, summarized
+
+
+def _configured(store, run, spec, now, channels):
+    task_id = run["task_id"]
+    rows = list(samples(store, task_id, spec))
+    if not rows or rows[-1]["run_id"] != run["id"]:
+        return []  # No eligible winner or a superseded run.
+    winner = rows[-1]
+    finished = datetime.fromisoformat(winner["finished_at"])
+    if (
+        not winner["selected"] or finished > now
+        or not spec.alert_fresh(winner, now)
+        or not spec.alert_fresh(dict(winner, observed_at=winner["oldest_at"]), now)
+        or not allows(store, task_id, spec, rows, run["id"], now)
+    ):
+        return []
+    amount = winner["price_minor"]
+    today = finished.astimezone(ZoneInfo(spec.timezone)).date()
+    with store.engine.connect() as conn:
+        history = _prior_intents(conn, run, spec, today, amount)
+    if history is None:
+        return []
+    alert, seen, summarized = history
+    end = deadline(store.get_task(task_id), spec, rows) if spec.observe else None
+    previous = rows[:-1]
+    learning = [
+        row["price_minor"] for row in previous
+        if end and datetime.fromisoformat(row["finished_at"]) < end
+    ]
+    peak = max((
+        row["price_minor"] for row in previous
+        if alert and row["observed_at"] > alert["observed_at"]
+    ), default=0)
+    decision = decide(
+        spec, amount=amount, observed_at=datetime.fromisoformat(winner["observed_at"]),
+        previous=previous[-1]["price_minor"] if previous else None,
+        low=min((row["price_minor"] for row in previous), default=None),
+        notified=alert["price_minor"] if alert else None,
+        notified_at=datetime.fromisoformat(alert["observed_at"]) if alert else None,
+        generation=alert["generation"] if alert else 0, peak=peak, seen=seen,
+        observation_mean=Fraction(sum(learning), len(learning)) if learning else None,
+    )
+    reasons = set(decision.reasons)
+    if not summarized and summary_due(spec, finished):
+        reasons.add("summary")
+    if not reasons:
+        return []
+    try:
+        event = store.queue_event(
+            winner["id"], reasons, channels, now,
+            baseline_minor=decision.baseline_minor if decision.reasons else None,
+            generation=decision.generation,
+            summary_date=today if "summary" in reasons else None,
+            summary_count=1 if "summary" in reasons else None,
+        )
+    except UnreadableIntent:
+        return []
+    return [event] if event["run_id"] == run["id"] else []
+
+
 def evaluate(store, run, spec, now, channels):
-    """Emit at most one first or strict new low across all selected sources."""
+    """Evaluate a single complete winner across all configured sources."""
     if run["status"] != "succeeded":
         return []
+    if spec.rules is not None:
+        return _configured(store, run, spec, now, channels)
     with store.engine.connect() as conn:
         # Match alert history ownership even if the redundant event key
         # is damaged. Fall back to it only when no task resolves via the run.
