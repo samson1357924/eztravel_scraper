@@ -277,7 +277,7 @@ def create_app(
         except FlightFilterConflict as exc:
             message = {
                 "omitted": "關閉已啟用的航程、保留轉機或跨來源選項時，須明確傳入 false。",
-                "pending": "仍有待評估或待送通知，請稍後再變更航程範圍。",
+                "pending": "仍有待評估的紀錄、待送通知或觀察期結束報表，請稍後再變更航程範圍。",
                 "active": "任務正在排隊或執行，暫時無法變更直飛或跨來源最低價設定。",
                 "history": "任務已有執行紀錄或比價基準，請複製為新任務再變更設定。",
                 "paired": "此任務已配對回程，請先解除配對或複製為新任務。",
@@ -360,11 +360,12 @@ def create_app(
         departure_date: Day | None = None,
         source: dto.Source | None = None,
         retry_timeouts: bool | None = None,
+        scope: FareScope | None = None,
         version: Version = None,
     ):
         """Detail list observations by run creation time [start, end), up to 31 days."""
         return service.reliability(
-            id, start, end, departure_date, source, retry_timeouts, version=version
+            id, start, end, departure_date, source, retry_timeouts, version=version, scope=scope
         )
 
     @routes.get("/tasks/{id}/prices", response_model=list[dto.Price])

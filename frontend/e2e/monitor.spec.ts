@@ -1425,3 +1425,63 @@ test("retained itinerary browsing is read-only and notification changes are reve
   expect(writes).toEqual(["PUT","PUT"]);
   expect(unexpected).toEqual([]);
 });
+
+test("reliability distinguishes unrestricted runs from mixed notification scopes", async ({page,baseURL}) => {
+  const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "mixed"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  await page.route("**/*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    return url.origin === baseURL && (request.method() === "GET" || url.pathname === "/api/v1/login")
+      ? route.continue() : route.abort();
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/" + key);
+  await page.getByRole("button", {name:"查價可靠性", exact:true}).click();
+  const panel = page.getByRole("region", {name:"查價可靠性統計"});
+  const ct = panel.getByRole("region", {name:"Ct", exact:true});
+  const filter = panel.getByLabel("執行時通知範圍");
+  await expect(filter).toHaveValue("");
+  await expect(ct).toContainText("實站樣本 2 筆");
+  await expect(panel).toContainText("混合不同通知範圍");
+  for (const [value, label] of [["all","全部航程"], ["direct","直飛"], ["",""]]) {
+    await filter.selectOption(value);
+    await panel.getByRole("button", {name:"套用篩選"}).click();
+    await expect(ct).toContainText(value ? "實站樣本 1 筆" : "實站樣本 2 筆");
+    if (value) {
+      await expect(panel).toContainText("輪次通知範圍 · " + label);
+      await expect(panel).not.toContainText("混合不同通知範圍");
+    } else await expect(panel).toContainText("混合不同通知範圍");
+  }
+});
+
+test("an observation ending during an edit preserves a task without runs", async ({page,baseURL}) => {
+  const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "report-due"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  const click = (name: string) => page.getByRole("button", {name,exact:true}).click();
+  // Simulate opening the editor immediately before expiry. The PUT and
+  // subsequent refresh both consult the real, now due, local report guard.
+  await page.route("**/tasks/" + key + "/fare-scopes?*", async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    expect(data.report_pending).toBe(true);
+    await route.fulfill({response,json:{...data, report_pending:false, pending:false}});
+  }, {times:1});
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/" + key);
+  await click("編輯任務");
+  const direct = page.getByLabel("僅限直飛", {exact:true});
+  await direct.uncheck();
+  await click("儲存變更");
+  await expect(page.getByText(/觀察期結束報表待送/)).toBeVisible();
+  await expect(direct).toBeDisabled();
+  await click("還原直飛與最低價設定");
+  await expect(direct).toBeChecked();
+  await expect(page.getByRole("button", {name:"儲存變更"})).toBeEnabled();
+});

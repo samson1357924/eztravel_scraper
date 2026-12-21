@@ -160,14 +160,14 @@ def _diagnostic(row, observed_at, *, cached):
     )
 
 
-def _cache_hit(row, source):
+def _cache_hit(row, source, *, scoped=False):
     status, price, complete = row["status"], row["price_minor"], row["complete"]
     if (
         type(complete) is not bool
-        or status not in ("price", "sold_out", "error")
+        or (status not in ("price", "sold_out", "error") and not (scoped and status == "scope_gap"))
         or (status == "price" and (type(price) is not int or not 0 < price < 2**63))
         or (status != "price" and price is not None)
-        or (status == "error" and complete)
+        or (status in ("error", "scope_gap") and complete)
     ):
         raise StopQuery("provider")
     flight = None
@@ -203,7 +203,7 @@ def _cache_hit(row, source):
 
 
 def _scoped_cache_hit(row, spec, day, source):
-    hit = _cache_hit(row, source)
+    hit = _cache_hit(row, source, scoped=True)
     others = row.get("other_scopes")
     if others is None and hit["status"] == "error":
         return hit
@@ -235,6 +235,10 @@ def _observation(result, now):
     )
     if getattr(result, "other_scopes", None) is not None:
         row["other_scopes"] = result.other_scopes
+        # A successful scoped list without a selected fare does not prove
+        # unavailability, even if the unrestricted list was empty.
+        if ok and amount is None:
+            row.update(status="scope_gap", complete=False)
     facts = getattr(result, "diagnostic", None)
     if isinstance(facts, dict):
         row["diagnostic"] = dict(facts, cached=False)

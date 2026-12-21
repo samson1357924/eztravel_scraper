@@ -30,7 +30,7 @@ def comparison(store, task_id, run_id, departure_date, *, fresh_at=None, scope=N
     offers = []
     if (
         not run["cancel_requested"]
-        and (run["status"] in ("succeeded", "empty", "partial") or inactive_round)
+        and (run["status"] in ("succeeded", "empty", "partial", "scope_gap") or inactive_round)
         and run["finished_at"]
     ):
         finished = datetime.fromisoformat(run["finished_at"])
@@ -63,11 +63,13 @@ def comparison(store, task_id, run_id, departure_date, *, fresh_at=None, scope=N
 
     # Stable sorting preserves the source's original order at a tied price.
     offers.sort(key=itemgetter("price_minor", "source"))
+    # A gap elsewhere in the run cannot invalidate a fully covered day.
+    settled = run["status"] in ("succeeded", "empty", "scope_gap") or inactive_round
     result = dict(
         task_id=task_id, run_id=run_id, departure_date=day.isoformat(),
         direct_only=scope == "direct", sources=list(spec.sources),
         covered_sources=sorted(covered),
-        complete=(run["status"] in ("succeeded", "empty") or inactive_round) and set(covered) == set(spec.sources),
+        complete=settled and set(covered) == set(spec.sources),
         offers=offers[:3],
     )
     if fresh_at is not None:

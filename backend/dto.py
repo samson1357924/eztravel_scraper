@@ -122,6 +122,7 @@ RunStatus = Literal[
     "succeeded",
     "empty",
     "partial",
+    "scope_gap",
     "failed",
     "cancelled",
     "interrupted",
@@ -201,9 +202,12 @@ class ScopeSummary(BaseModel):
 
 
 class FareScopes(BaseModel):
+    start_date: date
+    end_date: date
     current: FareScope
     retained_history: bool
     pending: bool
+    report_pending: bool
     scopes: list[ScopeSummary]
 
 
@@ -226,6 +230,7 @@ class PriceObservation(Observation):
     status: Literal[
         "price",
         "sold_out",
+        "scope_gap",
         "blank",
         "not_loaded",
         "missing",
@@ -357,6 +362,7 @@ class SourceReliability(BaseModel):
     attempts: int
     price: int
     sold_out: int
+    scope_gaps: int
     incomplete: int
     errors: int
     first_success: ReliabilityRate
@@ -388,4 +394,5 @@ class Reliability(BaseModel):
     start: AwareDatetime
     end: AwareDatetime
     runs: ReliabilityRuns
+    scopes: list[FareScope] = Field(description="Distinct run snapshot scopes before source and departure filters.")
     sources: list[SourceReliability]

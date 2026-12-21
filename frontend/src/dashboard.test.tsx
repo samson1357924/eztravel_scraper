@@ -481,11 +481,11 @@ it("reports typed failures and never infers a timeout from duration or echoes un
 })
 
 it("marks incomplete detail observations without guessing a failure for missing data", () => {
-  for (const status of ["sold_out", "unknown", "stale", "blank", "not_loaded", "missing"] as const) {
+  for (const status of ["sold_out", "unknown", "stale", "blank", "not_loaded", "missing", "scope_gap"] as const) {
     for (const diagnostic of [undefined, {cached:true}]) {
       const row = makePrice({status, complete:false, price_minor:null, diagnostic})
       const html = renderToStaticMarkup(<Diagnostic row={row}/>)
-      expect(html.includes("原因未記錄")).toBe(status !== "missing")
+      expect(html.includes("原因未記錄")).toBe(status !== "missing" && status !== "scope_gap")
     }
   }
 })

@@ -26,6 +26,7 @@ from .schema import (
 PRICE_STATES = {
     "price",
     "sold_out",
+    "scope_gap",
     "blank",
     "not_loaded",
     "missing",
@@ -275,6 +276,8 @@ class Observations(Database):
             if run["status"] != "running":
                 raise Conflict("run is not active")
             spec = TaskSpec.model_validate(run["snapshot"])
+            if status == "scope_gap" and (complete or not spec.retain_connecting):
+                raise ValueError("unexpected or complete scope gap")
             start, end = spec.run_dates(
                 datetime.fromisoformat(run["created_at"]),
                 datetime.fromisoformat(run["started_at"]),
@@ -520,12 +523,14 @@ class Observations(Database):
             run = _get(conn, runs, row["run_id"])
             if (
                 run["cancel_requested"]
-                or run["status"] not in ("succeeded", "partial")
+                or run["status"] not in ("succeeded", "partial", "scope_gap")
                 or not run["finished_at"]
                 or row["observed_at"] > min(stamp, run["finished_at"])
             ):
                 raise Conflict("run not eligible for notification")
             spec = TaskSpec.model_validate(run["snapshot"])
+            if run["status"] == "scope_gap" and spec.best_fare:
+                raise Conflict("incomplete cross-source coverage")
             if (
                 not row["selected"] or row["scope"] != spec.fare_scope
                 or not scope_current(conn, row["task_id"], spec)

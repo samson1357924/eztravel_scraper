@@ -89,8 +89,8 @@ def seed_offers(root):
     return key
 
 
-def seed_scopes(root):
-    """One completed round with the same connection in two different rankings."""
+def seed_scopes(root, *, mixed=False):
+    """Include the same connection in two rankings and optionally switch scope."""
     store = Store(root / "monitor.sqlite3")
     now = datetime.now(UTC) - timedelta(minutes=5)
     day = now.date() + timedelta(days=30)
@@ -123,11 +123,22 @@ def seed_scopes(root):
         return dict(status="price", price_minor=first["price_minor"], complete=True, offers=[first, *rest])
 
     store.record_price(
-        rid, day, "Ct", now, **projection(direct),
+        rid, day, "Ct", now, **projection(direct), diagnostic=dict(cached=False),
         other_scopes={"all": projection(connecting, direct), "connecting": projection(connecting)},
     )
     store.finish(rid, "succeeded", now, completed=1, requests=1)
     store.evaluation_complete(rid)
+    if mixed:
+        later = now + timedelta(minutes=1)
+        store.update_task(key, spec.model_copy(update={"direct_only": False}), 1, later)
+        rid = store.enqueue(key, later)["id"]
+        assert store.claim(later)["id"] == rid
+        store.record_price(
+            rid, day, "Ct", later, **projection(connecting, direct), diagnostic=dict(cached=False),
+            other_scopes={"direct": projection(direct), "connecting": projection(connecting)},
+        )
+        store.finish(rid, "succeeded", later, completed=1, requests=1)
+        store.evaluation_complete(rid)
     return key
 
 
@@ -183,8 +194,18 @@ def main():
     name = UUID(os.environ["WEB_TEST_ID"])
     port = int(sys.argv[1])
     root = Path(gettempdir()) / f"monitor-e2e-{name}-{port}"
-    if sys.argv[2:] == ["scopes"]:
-        print(seed_scopes(root))
+    if sys.argv[2:] == ["report-due"]:
+        now = datetime.now(UTC) - timedelta(minutes=5)
+        day = now.date() + timedelta(days=30)
+        spec = TaskSpec(
+            name="等待結束報表", origin="BKI", destination="TPE", start_date=day, end_date=day,
+            enabled=False, best_fare=True, history_low=True, notify_first=True,
+            observe=True, observe_until=now + timedelta(minutes=4), direct_only=True,
+        )
+        print(Store(root / "monitor.sqlite3").create_task(spec, now)["id"])
+        return
+    if sys.argv[2:] in (["scopes"], ["mixed"]):
+        print(seed_scopes(root, mixed=sys.argv[2] == "mixed"))
         return
     if sys.argv[2:] == ["diagnostics"]:
         print(seed_diagnostics(root))

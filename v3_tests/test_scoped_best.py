@@ -9,7 +9,7 @@ from backend.best_fare import samples
 from backend.contracts import TaskSpec
 from backend.observation_window import deadline
 from backend.reports import _leg, send_reports
-from backend.store import Store, migrate
+from backend.store import FlightFilterConflict, Store, migrate
 from v3_tests.test_itinerary import nonstop, via
 from v3_tests.test_reports import Telegram
 from v3_tests.test_scope_record import DAY, NOW, projection
@@ -133,6 +133,12 @@ def test_end_report_uses_scope_change_time_between_runs(store, minute):
     end = NOW + timedelta(minutes=4)
     key = store.create_task(spec(observe=True, observe_until=end), NOW)["id"]
     record(store, key, 0, 100000)
+    if minute >= 4:
+        with pytest.raises(FlightFilterConflict, match="pending"):
+            switch(store, key, "connecting", minute=minute)
+        telegram = Telegram()
+        assert send_reports(Store(store.path), telegram, NOW + timedelta(minutes=minute)) == 1
+        assert "直飛" in telegram.messages[0]
     current = switch(store, key, "connecting", minute=minute)
     # Another edit after the deadline must not obscure the switch time.
     store.update_task(key, current.model_copy(update={"name": "renamed"}), 2, end + timedelta(minutes=1))

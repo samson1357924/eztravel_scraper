@@ -39,7 +39,7 @@ Alembic migrations 管理 schema；部署時明確執行 `backend.database.migra
 
 建立及更新任務時會再次驗證設定。排程器遇到損壞的舊設定時會暫停該任務，避免其他任務一起停擺。清單會略過無法解析的設定、快照與建立時間，原始資料留在庫中。排隊快照損壞時，認領階段會將該輪標為 `config_error`。若任務本身的設定損壞，請先停止服務並備份，在還原副本用唯讀查詢 `SELECT id, version FROM monitor_tasks WHERE deleted = 0` 核對日誌指出的任務和版本。使用完整的新設定和該版本呼叫 `update_task` 即可替換損壞的設定，請重新核對下次執行時間。歷史執行快照不隨此操作改寫。
 
-`succeeded` 和 `empty` 要求已保存的完整觀測涵蓋認領當下仍有效的每個日期及來源。前者至少一筆有價，後者全部售罄。若只取得部分可用資料，須以 `partial` 結束。執行中的候選價可以顯示，但歷史低價只採計已完成且未取消的成功或部分成功輪次中，觀測時間不晚於完成時間的完整正價。若結算時發現觀測時間晚於完成時間，該輪會轉為 `failed`，異常觀測標記為不完整。離線匯出可早於執行開始，時效由日曆提供者檢查。
+`succeeded` 和 `empty` 要求已保存的完整觀測涵蓋認領當下仍有效的每個日期及來源。前者至少一筆有價，後者全部售罄。多範圍查詢若有航程缺價且其餘查詢完整，記為 `scope_gap`，不更新最近成功或失敗時間，不累計連續部分失敗。若因錯誤只取得部分可用資料，須以 `partial` 結束。執行中的候選價可以顯示，但歷史低價只採計已完成且未取消的成功、部分成功或航程缺價輪次中，觀測時間不晚於完成時間的完整正價。若結算時發現觀測時間晚於完成時間，該輪會轉為 `failed`，異常觀測標記為不完整。離線匯出可早於執行開始，時效由日曆提供者檢查。
 
 `backend.history.calendar_rows(db, task_id, start, end)` 依目前任務的航線、模式和來源讀取最多 366 天的最新結果。若新一輪漏查某日，原有的舊價在日曆會改顯示為 `missing`，原始觀測仍保留在歷史查詢中。從未觀測的日期不產生資料列。取消、中斷或仍在執行的候選價格在日曆標示 `complete=false`，不能納入區間最低價。歷史低價和提醒基準依執行順序採計嚴格遞增的觀測時間，回退或重複的時間不會改寫低點。
 
@@ -49,7 +49,7 @@ Alembic migrations 管理 schema；部署時明確執行 `backend.database.migra
 
 - 任務：`create_task(spec, now)`、`get_task(id)`、`list_tasks(limit=50, offset=0)`、`update_task(id, spec, version, now)`、`delete_task(id, version)`。更新/刪除需提供當前版本；刪除有作用中的 run 時會衝突。分頁限制 limit 1–500。
 - 執行：`enqueue(id, now, trigger='manual')`（trigger 可為 manual/scheduled/cli）、`enqueue_due(now)`、`get_run(id)`、`list_runs(task_id=None, limit=50, offset=0)`。worker 端使用 `worker_lock(now)`、`claim(now)`、`progress(...)`、`finish(...)`、`cancel(...)` 及 `heartbeat(now)`；`health()` 回傳 heartbeat、queue depth、下次排程與最近成功/失敗時間。
-- 觀測/通知：`record_price(...)`、`list_prices(...)`、`queue_event(...)`、`list_events(...)`、`list_deliveries(...)`、`record_delivery(...)`。只允許 succeeded 或 partial 結束的執行建立通知。觀測查詢只讀資料庫，不會觸發網路抓取。
+- 觀測/通知：`record_price(...)`、`list_prices(...)`、`queue_event(...)`、`list_events(...)`、`list_deliveries(...)`、`record_delivery(...)`。只有 succeeded、partial 或有完整有效報價的 scope_gap 輪次可建立票價通知。觀測查詢只讀資料庫，不會觸發網路抓取。
 - 維護：`backend.maintenance` 提供一致性 SQLite backup/restore、明確欄位映射的舊 JSON 基線匯入及觀測 retention CLI；restore 目的地須是新檔，切換前應停止使用者。
 
 錯誤以 `Conflict` 表示版本過舊、狀態不允許或 worker 已執行；`NotFound` 表示資源不存在；輸入不合法會拋 `ValueError`。這些是 Python repository 介面，尚不是 HTTP 狀態碼或 Pydantic API 回應契約。

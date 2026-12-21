@@ -40,7 +40,7 @@ class DetailDiagnostic(BaseModel):
             (self.reason == "connect_timeout" and code is not None)
             or (status != "error" and non_success)
             or (status != "error" and self.reason is not None
-                and (complete or self.reason != "invalid_response"))
+                and (complete or status == "scope_gap" or self.reason != "invalid_response"))
             or (code is not None and self.reason is not None
                 and non_success != (self.reason == "http_error"))
         ):
@@ -469,7 +469,7 @@ def validate_scope(scope: FareScope, projection, source, spec: TaskSpec, day: st
         raise ValueError("invalid scope projection")
     row = dict.fromkeys(("price_minor", "flight", "offers")) | projection
     price = row["price_minor"]
-    if row.get("status") == "error":
+    if row.get("status") in ("error", "scope_gap"):
         if not row["complete"] and price is None and row["flight"] is None and row["offers"] is None:
             return row
         raise ValueError("invalid scope error")
@@ -510,6 +510,11 @@ def validate_projections(projections, source, spec: TaskSpec, day: str):
     }
     if len({row["complete"] for row in rows.values() if row["status"] == "price"}) > 1:
         raise ValueError("inconsistent scope completeness")
+    if any(row["status"] == "scope_gap" for row in rows.values()) and (
+        not spec.retain_connecting
+        or any(row["status"] != "scope_gap" and not row["complete"] for row in rows.values())
+    ):
+        raise ValueError("inconsistent scope gap")
     combined = rows["all"]["offers"] or []
     for kind in ("direct", "connecting"):
         offers = rows[kind]["offers"] or []

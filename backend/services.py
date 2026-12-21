@@ -313,21 +313,24 @@ class MonitorService(Store):
             if spec.mode != "detail":
                 raise ValueError("scope data requires detail searches")
             p = price_observations.c
+            now = datetime.now(UTC)
+            start, end = spec.dates(now)
             scopes = ("all", "direct", "connecting")
             query = select(price_observations).where(
                 p.task_id == task_id, runs.c.task_id == task_id, p.mode == "detail",
                 p.origin == spec.origin, p.destination == spec.destination,
                 p.source.in_(spec.sources), p.currency == "TWD", p.scope.in_(scopes),
+                p.departure_date.between(start.isoformat(), end.isoformat()),
             )
-            if spec.start_date:
-                query = query.where(
-                    p.departure_date.between(spec.start_date.isoformat(), spec.end_date.isoformat())
-                )
+            from .reports import pending_end_report
+
+            report_pending = pending_end_report(self, conn, task_id, spec, now)
             rows = {row["scope"]: dict(row) for row in conn.execute(scope_counts(query)).mappings()}
             return dict(
-                current=spec.fare_scope,
+                current=spec.fare_scope, start_date=start, end_date=end,
                 retained_history=retained_history(conn, task_id, spec),
-                pending=pending_scope_change(conn, task_id),
+                report_pending=report_pending,
+                pending=report_pending or pending_scope_change(conn, task_id),
                 scopes=[
                     rows.get(scope, dict(scope=scope, first_at=None, total=0, complete=0, comparable=0))
                     for scope in scopes
@@ -356,7 +359,7 @@ class MonitorService(Store):
         return result
 
     def reliability(
-        self, task_id, start, end, departure_date, source, retry_timeouts, *, version=None
+        self, task_id, start, end, departure_date, source, retry_timeouts, *, version=None, scope=None
     ):
         with self.engine.connect() as conn:
             # A deferred read snapshot keeps the two indexed lookups consistent.
@@ -364,7 +367,7 @@ class MonitorService(Store):
             task = _get(conn, tasks, task_id)
             if version is not None and task["version"] != version:
                 raise Conflict("stale task version")
-            return summarize(conn, task_id, start, end, departure_date, source, retry_timeouts)
+            return summarize(conn, task_id, start, end, departure_date, source, retry_timeouts, scope=scope)
 
     def prices(
         self,
