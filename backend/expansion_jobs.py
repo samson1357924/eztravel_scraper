@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 import state_util
 from .contracts import FareOffer, iso_date
 from .database import Conflict, utc
+from .dto import MoneyMinor
 from .enrichment_jobs import Job as ManualJob
 
 _LIMIT = 192
@@ -31,6 +32,8 @@ class _Strict(BaseModel):
 
 
 class CandidateOffer(FareOffer):
+    price_minor: MoneyMinor
+    change_fee_minor: MoneyMinor | None = None
     flight: None = None
     itinerary: None = None
 

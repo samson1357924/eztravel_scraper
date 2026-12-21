@@ -1126,7 +1126,7 @@ test("compare three offers across complete, partial and legacy runs", async ({pa
   await page.getByRole("button", {name:"取消", exact:true}).click();
 
   const runs = page.getByLabel("比較輪次");
-  const offers = page.getByRole("list", {name:"票價方案"}).getByRole("listitem");
+  const offers = page.getByRole("list", {name:"票價方案"}).locator(":scope > li");
   await expect(offers).toHaveCount(3);
   await expect(offers).toHaveText([/4,200/, /4,500/, /4,800/]);
   for (const offer of await offers.all()) await expect(offer).toContainText("XA121");
@@ -1136,7 +1136,7 @@ test("compare three offers across complete, partial and legacy runs", async ({pa
     await expect(offers.nth(1)).toContainText(label);
   await expect(offers.nth(1)).toContainText("改票費未知");
   await expect(offers.last()).toContainText("託運 20 kg");
-  await offers.last().getByText("行李與退改明細").click();
+  await offers.last().getByText("行李與退改明細").press("Enter");
   for (const label of ["航段 1 · 成人", "託運 20KG", "手提 1件", "個人物品 未知",
     "手提與個人物品合計上限 7 kg", "起飛前24小時或之前", "改票 TWD1234/人",
     "改票服務費 TWD500", "不可退票及退稅"])
@@ -1152,11 +1152,64 @@ test("compare three offers across complete, partial and legacy runs", async ({pa
   await expect(offers).toHaveText([/4,200/, /4,800/]);
   await runs.selectOption({index:2});
   await expect(page.getByText(/無可用方案明細/)).toBeVisible();
+  const legacy = page.getByRole("table", {name:"票價歷史"}).locator("td.history-fare").filter({hasText:"行李與退改條件未知"});
+  await expect(legacy).toHaveCount(2);
+  await expect(legacy.first().getByText(/XA121/)).toBeVisible();
   await expect(offers).toHaveCount(0);
   await runs.selectOption({index:0});
   await expect(offers).toHaveCount(3);
   await expect(page.getByText(/來源資料不完整/)).toHaveCount(0);
   expect(external).toEqual([]);
+});
+
+test("mobile comparison keeps equally priced rules and actual airports distinct", async ({page,baseURL}) => {
+  const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "offers"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  await page.setViewportSize({width:320, height:640});
+  await page.route("**/*", route => new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+  await page.route("**/api/v1/tasks/*/offers?*", async route => {
+    const response = await route.fetch();
+    const comparison = await response.json();
+    const [basic, other, flex] = comparison.offers;
+    flex.price_minor = basic.price_minor;
+    other.condition_status = null;
+    comparison.offers = [basic, flex, other];
+    for (const offer of comparison.offers) {
+      offer.itinerary = {kind:"direct", legs:[{...offer.flight, departure_city:"TPE",
+        departure_airport:offer === other ? "TPE" : "TSA", arrival_city:"OSA", arrival_airport:"KIX", stop_count:0}]};
+    }
+    await route.fulfill({response, json:comparison});
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/"+task);
+  const cards = page.getByRole("list", {name:"票價方案"}).locator(":scope > li");
+  await expect(cards).toHaveText([/4,200/, /4,200/, /4,500/]);
+  const [basic, flex, other] = await cards.all();
+  for (const card of [basic, flex]) {
+    await expect(card.getByText(/TSA.*09:00/)).toBeVisible();
+    await expect(card.getByText(/KIX.*12:30/)).toBeVisible();
+  }
+  await expect(other.getByText(/TPE.*09:00/)).toBeVisible();
+  await expect(other).not.toContainText("TSA");
+  await expect(basic.getByText("不含免費託運", {exact:false})).toBeVisible();
+  await expect(flex.getByText("託運 20 kg", {exact:false})).toBeVisible();
+  await expect(other.getByText("託運未知", {exact:false})).toBeVisible();
+  await expect(other.getByText(/尚未補查/)).toBeVisible();
+  const diagnostics = basic.getByText("來源與查價資訊");
+  const source = basic.getByText(/來源 · Ct/);
+  await expect(source).toBeHidden();
+  await diagnostics.press("Enter");
+  await expect(source).toBeVisible();
+  await diagnostics.press("Space");
+  await expect(source).toBeHidden();
+  await flex.getByText("行李與退改明細").press("Enter");
+  await expect(flex.getByText(/改票服務費 TWD500/)).toBeVisible();
+  for (const card of [basic, flex, other])
+    expect(await card.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
 test("source diagnostics distinguish cached errors, legacy rows and stopped runs", async ({page,baseURL}) => {
@@ -1188,6 +1241,8 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
   const http = ez.filter({hasText:"HTTP 502"});
   await expect(http).toHaveCount(2);
   const hit = http.filter({hasText:"快取命中"});
+  await hit.getByText("來源與輪次").press("Enter");
+  await expect(hit.locator("small[title]")).toBeVisible();
   await expect(http.filter({hasNotText:"快取命中"})).toContainText("本輪重試 1 次");
   await expect(hit).not.toContainText("本輪重試");
   for (const fact of ["原查詢重試 1 次", "HTTP 錯誤", "耗時 215 ms", "原始時間", "快取到期", "不可比較"])
@@ -1426,7 +1481,9 @@ test("retained itinerary browsing is read-only and notification changes are reve
   await history.selectOption("connecting");
   await expect(offers).toHaveText([/3,834/]);
   const legs = offers.getByLabel("航段明細");
-  await expect(page.getByText("無單段航班摘要").first()).toBeVisible();
+  const historyFare = page.getByRole("table", {name:"票價歷史"}).locator("td.history-fare").first();
+  await expect(historyFare).not.toContainText("無單段航班摘要");
+  for (const fact of ["XA201", "KUL", "150 分鐘", "XA202"]) await expect(historyFare).toContainText(fact);
   for (const fact of ["XA201","KUL","150 分鐘","XA202"]) await expect(legs).toContainText(fact);
   await expect(booking).toHaveAttribute("href", /direct=false/);
   await fits();
@@ -1587,6 +1644,7 @@ test("partial fares stay unranked and scope evidence identifies affected routes"
   await expect(candidates).toContainText("TPE（TSA）");
   await expect(candidates).not.toContainText("#1");
   await expect(ranking).toHaveCount(0);
+  await page.getByText("來源涵蓋與診斷").press("Enter");
   await expect(page.getByText(/收到回應 · Ct/)).toBeVisible();
   const coverage = page.locator("details.coverage").first();
   await coverage.locator("summary").focus();
@@ -1971,4 +2029,56 @@ test("catalog browsing is passive and each expanded page requires a click", asyn
   await expect(section).toContainText("5,999");
   expect(reads.slice(beforePaging)).toEqual([0,1]);
   expect(posts).toEqual([0,1]);
+});
+
+test("manual enrichment refreshes both the selected offer and its history summary", async ({page,baseURL}) => {
+  const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "manual"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  let requestedRun: string | null = null;
+  let completed = false;
+  const terms = {condition_status:"matched", checked_baggage:true, baggage_kg:23};
+  await page.route("**/*", route => new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+  await page.route("**/api/v1/tasks/*/enrichment?*", route => {
+    const request = route.request();
+    const params = Object.fromEntries(new URL(request.url()).searchParams);
+    const job = {...params, task_id:task, version:Number(params.version)};
+    if (request.method() === "POST") {
+      requestedRun = params.run_id;
+      return route.fulfill({json:{...job, status:"queued", requests:0}});
+    }
+    if (params.run_id !== requestedRun) return route.fulfill({contentType:"application/json", body:"null"});
+    completed = true;
+    return route.fulfill({json:{...job, status:"complete", requests:1}});
+  });
+  await page.route("**/api/v1/tasks/*/offers?*", async route => {
+    const response = await route.fetch();
+    const comparison = await response.json();
+    if (completed) Object.assign(comparison.offers[0], terms);
+    await route.fulfill({response, json:comparison});
+  });
+  await page.route("**/api/v1/tasks/*/prices?*", async route => {
+    const response = await route.fetch();
+    const rows = await response.json();
+    for (const row of rows) {
+      if (completed && row.run_id === requestedRun && row.source === "Ct")
+        Object.assign(row.summary_offer, terms);
+    }
+    await route.fulfill({response, json:rows});
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/"+task);
+  const first = page.getByRole("list", {name:"票價方案"}).locator(":scope > li").first();
+  const history = page.getByRole("table", {name:"票價歷史"});
+  await expect(first).toContainText("不含免費託運");
+  await expect(history).toContainText("不含免費託運");
+  await page.getByRole("button", {name:"手動補查前三筆"}).click();
+  await expect(page.getByText(/補查完成.*請求 1 筆/)).toBeVisible();
+  for (const view of [first, history]) {
+    await expect(view.getByText(/託運 23 kg/)).toBeVisible();
+    await expect(view.getByText("已核對購票條件")).toBeVisible();
+  }
+  await expect(history).toContainText("不含免費託運");
 });

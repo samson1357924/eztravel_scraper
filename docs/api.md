@@ -212,6 +212,12 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 結果包括驗證、SQLite 查詢和 API 序列化，不含網路、其他頁面查詢或 Worker 同時寫入的影響。四個分頁各每 15 秒輪詢一次，平均每秒約 0.27 次健康查詢。此樣本支持保留現有刷新間隔，實際負載仍取決於任務數、歷史量及磁碟速度。
 
+## 歷史票價摘要
+
+`GET /tasks/{id}/prices` 的 `summary_offer` 提供同一筆觀測、同一來源排名第一的方案。航段的 `departure_airport` 與 `arrival_airport` 才是實際機場。請勿用城市碼代替。僅在 `overseas=true` 時標示海外供應商。
+
+是否可比較仍依 `comparison_eligible` 判斷。部分資料的方案只供查閱。舊紀錄缺少方案、查詢範圍不相容或無法驗證時，摘要為 null，不能借用同價方案的條件。查閱摘要不會發起查價或補查。
+
 ## 單輪明細方案
 
 登入後以 `GET /api/v1/tasks/{id}/offers?run_id=…&departure_date=2030-03-31&version=1` 讀取[同日最低三筆](detail.md#同日最低三筆方案)。請沿用票價列的任務、執行 ID 和出發日。建議帶目前任務的 `version` 避免切換任務或編輯時錯配資料。此查詢只讀取本機資料庫。

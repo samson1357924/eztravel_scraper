@@ -662,7 +662,7 @@ class FareView:
 
     @property
     def price(self):
-        return f"{self.source_mode}　{self.amount}"
+        return f"{self.amount}　{self.source_mode}"
 
     def plain_text(self):
         return "\n".join((self.route_date, self.price, "", *self.details, "", self.disclaimer, self.url))
@@ -714,7 +714,7 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
         route_date = f"{airports[0]} → {airports[1]}　{day.isoformat()} 出發"
     elif taipei_detail:
         route_date = "城市搜尋 " + route_date
-    source_mode = f"{payload['source']} {mode}"
+    source_mode = mode
     labels = _LABELS | {"relative_drop": "達降價門檻"} if configurable else _LABELS
     lines = ["、".join(labels[r] for r in reasons)]
     if payload.get("summary_count"):
@@ -745,7 +745,7 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
         lines.append(
             f"{label} {_money(baseline)}，{direction} {_money(delta)}（{Decimal(delta * 100) / baseline:.2f}%）"
         )
-    lines.append(f"觀測時間 {payload['observed_at']}")
+    lines.append(f"來源 {payload['source']} · 觀測時間 {payload['observed_at']}")
     disclaimer = (
         "票價未保證可下單，請以訂購頁為準。"
         if payload["verified"]
@@ -931,43 +931,49 @@ def _winner_view(store, event, current, view, *, legacy=False, detailed=False):
             lines.extend(details[:8])
             if len(details) > 8:
                 lines.append("其餘購票條件請至 WebUI 查看。")
-        return replace(view, details=(*view.details, *lines))
+        return replace(view, details=(*_flight_lines(winner), _supplier(winner), *lines, *view.details))
     except (NotFound, ValueError, TypeError, LookupError, OverflowError, RecursionError,
             OSError, sqlite3.OperationalError, OperationalError):
         return unknown()
 
 
+def _supplier(item):
+    return "海外供應商" if item.get("overseas") is True else "供應商未知"
+
+
+def _flight_lines(item):
+    legs = (item.get("itinerary") or {}).get("legs") or []
+    for index, flight in enumerate(legs or [item.get("flight") or {}]):
+        number = flight.get("flight_number") or ""
+        if not re.fullmatch(r"[A-Z0-9]{1,8}", number):
+            number = "班號未知"
+        airline = flight.get("airline") or ""
+        if re.fullmatch(r"[A-Z0-9]{2,3}", airline) and not number.startswith(airline):
+            number = f"{airline} {number}"
+
+        def endpoint(key):
+            value = flight.get(key)
+            try:
+                stamp = datetime.fromisoformat(value).isoformat(" ", timespec="minutes")
+            except (TypeError, ValueError):
+                stamp = "時間未知"
+            return stamp
+
+        label = "航段與機場未知"
+        if legs:
+            label = "直飛" if len(legs) == 1 else f"轉機 第 {index + 1} 段"
+            if index:
+                label += f"（轉機 {flight['transfer_minutes']} 分鐘）"
+            if flight["stop_count"]:
+                label = (label + " · " if len(legs) > 1 else "") + f"經停 {flight['stop_count']} 次"
+            label += f" · {flight['departure_airport']} → {flight['arrival_airport']}"
+        yield f"{number} · {label} · {endpoint('departure')} → {endpoint('arrival')}"
+
+
 def _offer_line(rank, item, detailed=False):
-    flight = item.get("flight") or {}
-    number = flight.get("flight_number", "")
-    if not re.fullmatch(r"[A-Z0-9]{1,8}", number):
-        number = "班號未知"
-    airline = flight.get("airline", "")
-    if re.fullmatch(r"[A-Z0-9]{2,3}", airline) and not number.startswith(airline):
-        number = f"{airline} {number}"
-
-    def stamp(key):
-        value = flight.get(key)
-        if not value:
-            return "未知"
-        try:
-            return datetime.fromisoformat(value).isoformat(" ", timespec="minutes")
-        except ValueError:
-            return "未知"
-
-    route = f"{number} {stamp('departure')} → {stamp('arrival')}"
-    itinerary = item.get("itinerary")
-    if itinerary and itinerary["kind"] == "connecting":
-        legs = itinerary["legs"]
-        route = "轉機 " + " → ".join([legs[0]["departure_airport"], *(leg["arrival_airport"] for leg in legs)])
-        route += " · " + " / ".join(leg.get("flight_number") or "班號未知" for leg in legs)
-    elif itinerary and itinerary["kind"] == "direct":
-        leg = itinerary["legs"][0]
-        route += f" · {leg['departure_airport']} → {leg['arrival_airport']}"
-    elif itinerary and itinerary["kind"] == "stopover":
-        route += " · 經停"
+    route = "\n".join(_flight_lines(item))
     tax = {True: "含稅", False: "未稅"}.get(item.get("tax_included"), "稅費未知")
-    supplier = "海外供應商" if item.get("overseas") else "供應商未知"
+    supplier = _supplier(item)
     baggage, rules, status = _condition_summary(item, detailed)
     minutes = item.get("ticketing_minutes")
     issue = "出票時間未知"
@@ -976,9 +982,9 @@ def _offer_line(rank, item, detailed=False):
         issue = f"付款後 {delay}出票"
     observed = datetime.fromisoformat(item["observed_at"]).isoformat(" ", timespec="minutes")
     return (
-        f"#{rank} {_money(item['price_minor'])} · {item['source']} · {supplier} · {tax}\n"
+        f"#{rank} {_money(item['price_minor'])} · {supplier} · {tax}\n"
         f"{route}\n"
-        f"{baggage} · {rules} · {issue}\n{status}查價 {observed}"
+        f"{baggage} · {rules} · {issue}\n{status}查價 {observed} · 來源 {item['source']}"
     )
 
 
@@ -1000,6 +1006,10 @@ def _telegram_variants(store, event, current, text, notify_baggage=False, *, win
     if winner_text and not any(item["source"] == payload["source"] for item in rows):
         text = winner_text
     body, link = text.rsplit("\n", 1)
+    if winner_text and text != winner_text:
+        # Show the ranked fares before observation metadata and the disclaimer.
+        body, footer = body.split("\n\n", 1)
+        link = footer + "\n" + link
     detailed = [
         "\n".join([summary, *_condition_lines(item, notify_baggage)])
         for summary, item in zip(lines, rows)

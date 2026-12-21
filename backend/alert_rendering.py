@@ -46,10 +46,10 @@ def _email(view):
         '<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;color:#17233b">'
         '<h2 style="margin:0 0 12px">' + escape(view.route_date) + "</h2>"
         '<div style="background:#eff6ff;padding:16px;border-radius:12px">'
-        '<p style="margin:0">' + escape(view.source_mode) + "</p>"
-        '<p style="font-size:24px;font-weight:bold;color:#2563eb;margin:8px 0 0">'
+        '<p style="font-size:24px;font-weight:bold;color:#2563eb;margin:0 0 8px">'
         + escape(view.amount)
-        + "</p></div>"
+        + "</p>"
+        + '<p style="margin:0">' + escape(view.source_mode) + "</p></div>"
         + details
         + '<p style="color:#64748b;font-size:13px">'
         + escape(view.disclaimer)
@@ -79,19 +79,19 @@ def _line(view):
             "contents": [
                 {
                     "type": "text",
-                    "text": view.source_mode,
-                    "wrap": True,
-                    "size": "sm",
-                    "flex": 1,
-                },
-                {
-                    "type": "text",
                     "text": view.amount,
                     "weight": "bold",
                     "color": "#2563EB",
                     "wrap": True,
                     "size": "md",
                     "flex": 2,
+                },
+                {
+                    "type": "text",
+                    "text": view.source_mode,
+                    "wrap": True,
+                    "size": "sm",
+                    "flex": 1,
                 },
             ],
         },

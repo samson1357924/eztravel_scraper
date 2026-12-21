@@ -71,7 +71,7 @@ def test_telegram_only_same_flight_distinct_conditions_and_booking_link(tmp_path
     assert text.count("XA234") == 2 and text.count("查價") == 3
     for part in (
         "#1 TWD 410.00", "#2 TWD 510.00", "#3 TWD 550.00", "直飛", "direct=true",
-        "Ct · 海外供應商 · 含稅", "EzTravel · 供應商未知", "行李資訊未知", "退票未知",
+        "來源 Ct", "海外供應商 · 含稅", "來源 EzTravel", "供應商未知", "行李資訊未知", "退票未知",
         "不可退票", "含免費託運行李", "不含免費託運行李", "改票 TWD 123.00 起",
         "付款後 1 小時出票", "06:00", "10:30", "未保證可下單",
     ):
@@ -329,7 +329,7 @@ def test_only_link_label_counts_towards_rich_comparison(tmp_path, monkeypatch, f
     channels.update("telegram", True, dict(TELEGRAM_BOT_TOKEN="123456:fixture_token", TELEGRAM_CHAT_ID="123"))
     store = collect(tmp_path, channels=channels.enabled_revisions())
     # Three sets of terms cross 4000 characters only with the full booking URL.
-    monkeypatch.setattr("backend.alerts._condition_lines", lambda *_: ["費" * 1130])
+    monkeypatch.setattr("backend.alerts._condition_lines", lambda *_: ["費" * 1110])
     if fallback:
         monkeypatch.setattr("backend.alerts.render_alert", Mock(side_effect=ValueError))
     post = Mock(return_value=SimpleNamespace(status_code=200, json=lambda: {"ok": True}))
@@ -346,7 +346,7 @@ def test_only_link_label_counts_towards_rich_comparison(tmp_path, monkeypatch, f
     else:
         link, = [entity for entity in payload["entities"] if entity["type"] == "text_link"]
         assert len(text) - link["length"] + len(link["url"]) > 4000
-        assert "費" * 1130 in text and "明細過長" not in text
+        assert "費" * 1110 in text and "明細過長" not in text
 
 
 @pytest.mark.parametrize("reason", ["expired", "recipient_changed"])

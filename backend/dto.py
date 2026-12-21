@@ -407,6 +407,7 @@ class PriceObservation(Observation):
 
 
 class Price(PriceObservation):
+    summary_offer: RankedOffer | None = None
     catalog_status: Literal["available", "pruned", "summary_only"] | None = None
     offer_comparison_available: bool = False
     run_status: RunStatus

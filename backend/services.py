@@ -1,6 +1,6 @@
 """Application queries shared by local adapters. No scheduler or provider imports."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 import json
 import stat
@@ -22,7 +22,7 @@ from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
 from .database import _get
 from .history import calendar_rows, scope_counts
-from .offers import comparison
+from .offers import _checked_offers, comparison
 from .reliability import summarize
 from .schema import (
     deliveries,
@@ -41,6 +41,20 @@ def _history_scope(spec, scope):
     if scope is not None and spec.mode != "detail":
         raise ValueError("scopes require detail searches")
     return scope or spec.fare_scope
+
+
+def _summary_offer(row, original, scope):
+    if original is None or row["status"] != "price" or not row.get("offers"):
+        return None
+    try:
+        valid = _checked_offers(row, original, scope, date.fromisoformat(row["departure_date"]))
+        # Partial legacy rows may lose unstructured quotes during validation.
+        # Never promote a sibling, even if it has the same price.
+        if valid and valid[0] == row["offers"][0]:
+            return dict(valid[0], observed_at=row["observed_at"])
+    except (ValueError, TypeError, RecursionError, OverflowError):
+        return None
+    return None
 
 
 def _same_offer_search(current, original, scope):
@@ -520,9 +534,10 @@ class MonitorService(Store):
                 for run_id, snapshot in snapshots:
                     try:
                         original = TaskSpec.model_validate_json(snapshot)
-                        compatible[run_id] = _same_offer_search(current, original, scope)
+                        if _same_offer_search(current, original, scope):
+                            compatible[run_id] = original
                     except (ValueError, TypeError, RecursionError):
-                        compatible[run_id] = False
+                        continue
         catalogs = {}
         if current.mode == "detail" and run_ids:
             with self.engine.connect() as conn:
@@ -552,6 +567,8 @@ class MonitorService(Store):
                 elif owner.status in ("price", "sold_out", "scope_gap"):
                     status = "summary_only"
             row["catalog_status"] = status
-            row["offer_comparison_available"] = compatible.get(row["run_id"], False)
+            original = compatible.get(row["run_id"])
+            row["offer_comparison_available"] = original is not None
+            row["summary_offer"] = _summary_offer(row, original, scope)
         self.get_task(task_id, version=task["version"])
         return rows

@@ -717,7 +717,7 @@ export interface components {
             /** Change Currency */
             change_currency?: "TWD" | null;
             /** Change Fee Minor */
-            change_fee_minor?: number | null;
+            change_fee_minor?: number | string | null;
             /** Change Tag */
             change_tag?: string | "不可改票" | null;
             /** Checked Baggage */
@@ -735,7 +735,7 @@ export interface components {
             /** Penalties Status */
             penalties_status?: ("provided" | "unavailable" | "skipped" | "failed") | null;
             /** Price Minor */
-            price_minor: number;
+            price_minor: number | string;
             /** Refund Tag */
             refund_tag?: string | null;
             /** Refundable */
@@ -1464,6 +1464,7 @@ export interface components {
              * @enum {string}
              */
             status: "price" | "sold_out" | "scope_gap" | "blank" | "not_loaded" | "missing" | "error" | "stale" | "unknown";
+            summary_offer?: components["schemas"]["RankedOffer"] | null;
             /** Task Id */
             task_id: string;
             /** Verified */
@@ -1491,7 +1492,7 @@ export interface components {
             /** Change Currency */
             change_currency?: "TWD" | null;
             /** Change Fee Minor */
-            change_fee_minor?: number | null;
+            change_fee_minor?: number | string | null;
             /** Change Tag */
             change_tag?: string | "不可改票" | null;
             /** Checked Baggage */
@@ -1509,7 +1510,7 @@ export interface components {
             /** Penalties Status */
             penalties_status?: ("provided" | "unavailable" | "skipped" | "failed") | null;
             /** Price Minor */
-            price_minor: number;
+            price_minor: number | string;
             /** Refund Tag */
             refund_tag?: string | null;
             /** Refundable */
