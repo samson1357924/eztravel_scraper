@@ -1803,38 +1803,49 @@ def _scope_coverage(body, count):
                 return 'invalid'
 
     page, pages = facts.get('page'), facts.get('pages')
-    if page and pages and page > pages:
-        return 'invalid'
-    previous = {facts['previous']} if 'previous' in facts else set()
+    offset = facts.get('offset')
+    omitted = facts['total'] - count if 'total' in facts else None
+    previous, following = facts.get('previous'), facts.get('next')
+    if offset is not None:
+        if previous is not None and previous != (offset > 0):
+            return 'invalid'
+        previous = offset > 0
+        if omitted is not None:
+            if omitted < offset or (following is not None and following != (omitted > offset)):
+                return 'invalid'
+            following = omitted > offset
+
+    # Bound the possible page number without enumerating untrusted totals.
+    # Each other page needs at least one record. A known offset fixes
+    # the number of records before this page, not the size of every page.
+    lower = 2 if previous else 1
+    upper = 1 if previous is False else math.inf
     if page:
-        previous.add(page > 1)
-    if 'offset' in facts:
-        previous.add(facts['offset'] > 0)
-    following = {facts['next']} if 'next' in facts else set()
-    if pages and (page or pages == 1):
-        following.add((page or 1) < pages)
-    if len(previous) > 1 or len(following) > 1:
+        lower, upper = max(lower, page), min(upper, page)
+    if offset is not None:
+        upper = min(upper, offset + 1)
+    if pages:
+        upper = min(upper, pages - int(following is True))
+        if following is False:
+            lower = max(lower, pages)
+    if omitted is not None:
+        upper = min(upper, omitted + 1 - int(following is True))
+        if pages:
+            if omitted < pages - 1:
+                return 'invalid'
+            if offset is not None:
+                lower = max(lower, pages - (omitted - offset))
+    if lower > upper:
         return 'invalid'
+
     partial = {facts['partial']} if 'partial' in facts else set()
-    # Each omitted page needs at least one route. An explicit offset
-    # fixes the number before this page, even when the page size varies.
-    before = (page - 1) if page else int(True in previous)
-    after = (pages - page) if pages and page else int(True in following)
-    offset = facts.get('offset', before)
-    if offset < before:
-        return 'invalid'
-    if 'total' in facts:
-        omitted = facts['total'] - count
-        if omitted < max(offset + after, (pages or 1) - 1):
-            return 'invalid'
-        if 'offset' in facts and False in following and omitted != offset:
-            return 'invalid'
+    if omitted is not None:
         partial.add(omitted > 0)
     if pages:
         partial.add(pages > 1)
-    if True in previous or True in following:
+    if lower > 1 or following:
         partial.add(True)
-    elif False in following:
+    elif following is False:
         partial.add(False)
     if len(partial) > 1:
         return 'invalid'
