@@ -95,6 +95,9 @@ function Rules({ spec, best, custom, observing }: {
         defaultValue={options?.summary_time ?? "00:00"}/></label>
       <label><input name="dedupe" type="checkbox" checked={dedupe} onChange={e => setDedupe(e.target.checked)}/>同價去重</label>
       <p className="muted col-span-full">首次有價可獨立觸發。歷史新低固定比較歷史最低價，降價金額與降幅才使用所選基準。缺少基準的條件不成立。上次通知價採已建立的即時通知，含投遞失敗。每日摘要在指定時間後首個符合資格的完整輪次另行判定。</p>
+      {options && !low && !!options.low_drop_minor && <p className="warning">儲存時會移除新低最低降價金額。</p>}
+      {options && !daily && options.summary_time !== "00:00" && <p className="warning">儲存時會將摘要時間重設為 00:00。</p>}
+      {!dedupe && !!spec?.rearm_pct && <p className="warning">儲存時會移除回升後再提醒的設定。</p>}
       <fieldset disabled={!observing} style={{display:observing ? "contents" : "none"}}>
         <legend className="sr-only">觀察期嚴格例外</legend>
         <label>觀察期最少樣本<input name="sampleCount" type="number" min={2} max={2147483647} required defaultValue={options?.observation_min_samples ?? 8}/></label>
@@ -163,9 +166,10 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   })
   const [custom,setCustom] = useState(!!spec?.rules)
   const [best, setBest] = useState(spec?.best_fare ?? false)
-  const needsNotification = custom && triggers.baseline === "notified" && (triggers.drop || triggers.percent) &&
-    (triggers.logic === "and" || !(triggers.target || triggers.history || triggers.first || (!best && triggers.lowest)))
   const [observe, setObserve] = useState(spec?.observe ?? false)
+  const reliesOnNotified = custom && triggers.baseline === "notified" && (triggers.drop || triggers.percent) &&
+    (triggers.logic === "and" || !(triggers.target || triggers.history || (!best && triggers.lowest)))
+  const needsNotification = reliesOnNotified && (triggers.logic === "and" || !triggers.first)
   const [until, setUntil] = useState(localMinute(spec?.observe_until))
   const [pair, setPair] = useState(spec?.pair_with ?? "")
   const [created] = useState(() => task ? new Date(task.created_at) : new Date())
@@ -505,8 +509,15 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       {custom && spec?.rules && !(best && observe) && (spec.rules.observation_target_minor ||
         spec.rules.observation_min_samples !== 8 || spec.rules.observation_drop_pct !== 20) &&
         <p className="warning">未啟用觀察期，儲存時會移除自訂觀察期例外。</p>}
+      {custom && triggers.baseline === "observation_mean" && <p role="status" className="warning">
+        {best && observe ? "若觀察期為零天或期內沒有完整有效樣本，降價條件會一直缺少平均價基準。" :
+          "使用觀察期平均價須啟用跨來源最低價和觀察期，或請改選降價基準。"}
+      </p>}
+      {reliesOnNotified && !needsNotification && ((best && observe) || !!task) && <p role="status" className="warning">
+        若首次有價已在觀察期內靜音，或已有票價紀錄卻沒有即時通知，後續降價仍缺少上次通知價。可改用上次有效查價，或另加目標價或歷史新低。
+      </p>}
       {needsNotification && <p className="warning" role="status">
-        {task ? "若此比價序列尚無即時通知，" : "新任務沒有上次通知價，"}這組條件無法建立第一筆即時通知。每日摘要也無法提供基準。請改用上次有效查價，或使用任一符合（OR）搭配首次有價或目標價。
+        {task ? "若此比價序列尚無即時通知，" : "新任務沒有上次通知價，"}這組條件無法建立第一筆即時通知。每日摘要也無法提供基準。請改用上次有效查價，或使用任一符合（OR）搭配首次有價或目標價。{best && observe && "觀察期可能使首次有價靜音，建議搭配目標價或歷史新低。"}
       </p>}
       <details className="conditions" onChange={event => {
         const input = event.target

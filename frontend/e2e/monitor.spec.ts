@@ -1527,6 +1527,12 @@ test("custom minimum across sources survives editing and copying", async ({page,
   await expect(field("自訂通知規則")).toBeChecked();
   await openRules();
   await expect(field("新低至少降價（元）")).toHaveValue("100");
+  await field("歷史新低").uncheck();
+  await expect(page.getByText("儲存時會移除新低最低降價金額。")).toBeVisible();
+  await field("歷史新低").check();
+  await field("每日摘要").uncheck();
+  await expect(page.getByText("儲存時會將摘要時間重設為 00:00。")).toBeVisible();
+  await field("每日摘要").check();
   await field("任務名稱").fill("新低通知");
   await click("儲存變更");
   await expect(page.getByRole("dialog")).toHaveCount(0);

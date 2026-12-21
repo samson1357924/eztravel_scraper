@@ -578,3 +578,15 @@ it("keeps the historical source lock after custom rules are disabled", () => {
   expect(html).toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
   expect(renderEditor({task})).not.toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
 })
+
+it("explains missing notification and observation baselines during learning", () => {
+  const spec = {...editorTask.spec, best_fare:true, observe:true, notify_first:true,
+    rolling_days:null, start_date:"2099-01-01", end_date:"2099-01-01",
+    min_drop_minor:10000, history_low:false, target_price_minor:null,
+    rules:{...customOptions, mode:"or" as const, low_drop_minor:null, summary_time:"00:00"}}
+  expect(renderEditor({initialSpec:spec})).toContain("首次有價已在觀察期內靜音")
+  expect(renderEditor({initialSpec:{...spec,observe:false}})).not.toContain("首次有價已在觀察期內靜音")
+  const mean = {...spec,rules:{...spec.rules,baseline:"observation_mean" as const}}
+  expect(renderEditor({initialSpec:mean})).toContain("若觀察期為零天")
+  expect(renderEditor({initialSpec:{...mean,observe:false}})).toContain("須啟用跨來源最低價和觀察期")
+})
