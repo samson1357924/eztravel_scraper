@@ -19,6 +19,7 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
 from . import dto, enrichment_jobs
+from .catalog_read import StaleCatalog
 import request_ledger
 from .auth import Auth, AuthError, validate_bind
 from .contracts import FareScope, TaskSpec, iso_date
@@ -380,13 +381,16 @@ def create_app(
         kind: dto.CatalogKind | None = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
         offset: Offset = 0,
+        snapshot: Annotated[str | None, Query(pattern="^[0-9a-f]{64}$")] = None,
     ):
         """Browse stored list candidates by price, source and ordinal. No comparison or enrichment."""
         try:
             return service.fare_catalog(
                 id, run_id, departure_date, version=version, source=source,
-                kind=kind, limit=limit, offset=offset,
+                kind=kind, limit=limit, offset=offset, snapshot=snapshot,
             )
+        except StaleCatalog:
+            return _error(409, "catalog_snapshot_changed", "報價清單已變更，請重新讀取。")
         except OSError:
             return _error(503, "catalog_unavailable", "無法驗證已保存的報價清單。")
 

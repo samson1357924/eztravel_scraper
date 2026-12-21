@@ -262,6 +262,7 @@ class FareCatalogPage(BaseModel):
     limit: int = Field(ge=1, le=100)
     offset: int = Field(ge=0)
     offers: list[CatalogOffer] = Field(max_length=100)
+    snapshot: str
 
 
 class ScopeSummary(BaseModel):

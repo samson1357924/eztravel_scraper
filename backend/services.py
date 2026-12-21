@@ -393,11 +393,11 @@ class MonitorService(Store):
         return task, run, original, scope
 
     def fare_catalog(
-        self, task_id, run_id, departure_date, *, version=None, source=None, kind=None, limit=50, offset=0
+        self, task_id, run_id, departure_date, *, version=None, source=None, kind=None, limit=50, offset=0, snapshot=None
     ):
         task, run, original, _ = self._offer_search(task_id, run_id, version, None)
         result = catalog_page(
-            self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset,
+            self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset, snapshot=snapshot,
         )
         self.get_task(task_id, version=task["version"])
         return result

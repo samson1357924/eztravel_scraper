@@ -2,12 +2,14 @@
 
 from datetime import date, datetime
 import json
+import hashlib
 
 from sqlalchemy import Text, and_, case, func, literal, select, union_all
 
 from .catalog import MAX_CATALOG_OFFERS, MAX_OFFER_BYTES, catalog_rows, validate_catalog
 from .contracts import iso_date
 from .database import NotFound
+from .history import utc_stamp
 from .schema import fare_catalog_entries as entries, fare_catalogs as headers, price_observations as prices
 
 
@@ -32,7 +34,7 @@ def _observations(conn, run, spec, day):
             p.task_id == run["task_id"], p.run_id == run["id"], p.mode == "detail",
             p.origin == spec.origin, p.destination == spec.destination, p.currency == "TWD",
             p.departure_date == day.isoformat(), p.source.in_(spec.sources),
-            p.observed_at <= run["finished_at"],
+            (utc_stamp(p.observed_at) <= utc_stamp(literal(run["finished_at"]))).is_(True),
         )
     )
     return {(row.source, row.scope): row for row in conn.execute(query)}
@@ -58,7 +60,22 @@ def _index_matches(source):
     return case((func.json_valid(payload) == 0, 0), (matches, 1), else_=0)
 
 
-def _source(conn, rows, spec, source):
+def validate_stored_entries(payloads, owner_id, truncated, source, spec, spec_day):
+    """Validate canonical payloads and their ordering without silently deduplicating."""
+    catalog = validate_catalog(
+        {"offers": [json.loads(row["payload"]) for row in payloads], "truncated": bool(truncated)},
+        source, spec, spec_day,
+    )
+    _, expected = catalog_rows(owner_id, catalog)
+    if len(expected) != len(payloads) or any(
+        any(row[key] != encoded[key] for key in ("ordinal", "price_minor", "kind", "payload"))
+        for row, encoded in zip(payloads, expected)
+    ):
+        raise ValueError("inconsistent catalog sequence")
+    return catalog
+
+
+def _source(conn, rows, spec, source, spec_day):
     owner = rows.get((source, spec.fare_scope))
     info = dict(source=source, status="missing", observed_at=None, offer_count=None, truncated=False)
     if not owner or not owner.selected:
@@ -82,7 +99,7 @@ def _source(conn, rows, spec, source):
     # For a shared request the selected ranking may be complete while the
     # combined list has damaged quotes, or empty while another scope has fares.
     overall = rows.get((source, "all")) if spec.retain_connecting else owner
-    if not overall or overall.observed_at != owner.observed_at:
+    if not overall or datetime.fromisoformat(overall.observed_at) != stamp:
         raise ValueError("missing catalog projection")
     e = entries.c
     size = func.length(e.payload)
@@ -99,9 +116,15 @@ def _source(conn, rows, spec, source):
         or (overall.status in ("sold_out", "scope_gap") and count)
     ):
         raise ValueError("inconsistent catalog")
+    # Validate the whole stored sequence, including payloads outside this page.
+    payloads = conn.execute(select(entries).where(e.observation_id == owner.id).order_by(e.ordinal)).mappings().all()
+    validate_stored_entries(payloads, owner.id, owner.truncated, source, spec, spec_day)
+    has_unknown = any(row["kind"] == "unknown" for row in payloads)
     if owner.truncated:
         info["status"] = "truncated"
-    elif overall.complete and overall.status in ("price", "sold_out"):
+    elif not has_unknown and ((overall.complete and overall.status in ("price", "sold_out")) or (
+        overall.status == "scope_gap" and not count and not owner.truncated
+    )):
         info["status"] = "full"
     else:
         info["status"] = "partial"
@@ -109,7 +132,7 @@ def _source(conn, rows, spec, source):
 
 
 def _page(conn, sources, kind, limit, offset):
-    """Merge narrow index keys first. Only fetch payloads for the requested page."""
+    """Merge narrow index keys first and fetch the requested page."""
     e = entries.c
     queries = []
     total = 0
@@ -150,7 +173,11 @@ def _offer(row, spec, day, stamp):
     return dict(catalog["offers"][0], ordinal=row["ordinal"], kind=row["kind"], observed_at=stamp)
 
 
-def catalog_page(store, run, spec, departure_date, *, source, kind, limit, offset):
+class StaleCatalog(Exception):
+    """The requested catalog snapshot no longer exists."""
+
+
+def catalog_page(store, run, spec, departure_date, *, source, kind, limit, offset, snapshot=None):
     if spec.mode != "detail":
         raise NotFound("no detail search")
     day = iso_date(departure_date)
@@ -164,18 +191,24 @@ def catalog_page(store, run, spec, departure_date, *, source, kind, limit, offse
             # Pin counts, owners and payloads to one snapshot during cleanup.
             conn.exec_driver_sql("BEGIN")
             rows = _observations(conn, run, spec, day)
-            sources = [_source(conn, rows, spec, name) for name in spec.sources]
+            sources = [_source(conn, rows, spec, name, day.isoformat()) for name in spec.sources]
             owners = {
                 item["source"]: rows[item["source"], spec.fare_scope]
                 for item in sources
                 if item["status"] in ("full", "partial", "truncated")
                 and source in (None, item["source"])
             }
+            identity = [(item["source"], item["status"], item["offer_count"],
+                         rows[(item["source"], spec.fare_scope)].id
+                         if (item["source"], spec.fare_scope) in rows else None) for item in sources]
+            token = hashlib.sha256(json.dumps([identity, source, kind], separators=(",", ":")).encode()).hexdigest()
+            if snapshot is not None and snapshot != token:
+                raise StaleCatalog("catalog snapshot changed")
             total, page = _page(conn, owners, kind, limit, offset)
         offers = [_offer(row, spec, day, owners[row["source"]].observed_at) for row in page]
     except (ValueError, TypeError, OverflowError, RecursionError) as exc:
         raise OSError("invalid stored fare catalog") from exc
     return dict(
         task_id=run["task_id"], run_id=run["id"], departure_date=day,
-        sources=sources, total=total, limit=limit, offset=offset, offers=offers,
+        sources=sources, total=total, limit=limit, offset=offset, offers=offers, snapshot=token,
     )

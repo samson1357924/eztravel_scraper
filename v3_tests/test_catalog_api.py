@@ -1,7 +1,7 @@
 """Read-only, bounded list pages over temporary synthetic monitor histories."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 import pytest
 from sqlalchemy import event, select
@@ -61,12 +61,12 @@ def test_indexed_pages_preserve_large_ties_money_and_source_identity(client, mon
     monkeypatch.setattr(catalog_read, "validate_catalog", checked)
     args = params(run, limit=100)
     first = read(client, path(key), **args)
-    assert len(calls) == 100
+    assert len(calls) == 1100
     assert first["total"] == 1000 and first["offset"] == 0 and first["limit"] == 100
-    assert [item["status"] for item in first["sources"]] == ["full", "full"]
+    assert [item["status"] for item in first["sources"]] == ["partial", "partial"]
     assert first["offers"][0]["price_minor"] == first["offers"][0]["change_fee_minor"] == str(amount)
     assert read(client, path(key), offset=1000, **args)["offers"] == []
-    assert len(calls) == 100
+    assert len(calls) == 2100
     assert read(client, path(key), offset=498, **args)["offers"][1]["observed_at"] == "2029-12-31T23:59:59Z"
     with ThreadPoolExecutor(max_workers=4) as pool:
         pages = list(pool.map(lambda n: read(client, path(key), **args, offset=n), range(0, 1000, 100)))
@@ -169,7 +169,7 @@ def test_truncated_candidates_and_pruned_counts_never_fall_back_to_summary(clien
 
 
 @pytest.mark.parametrize("damage", [
-    "missing", "kind", "price", "route", "private", "malformed", "real", "source", "itinerary",
+    "missing", "kind", "price", "route", "private", "malformed", "real", "source", "itinerary", "duplicate",
 ])
 def test_damage_cannot_expose_invalid_payload_or_claim_clean_page(client, damage):
     store, key, run = start(client, sources=("Ct",))
@@ -179,6 +179,12 @@ def test_damage_cannot_expose_invalid_payload_or_claim_clean_page(client, damage
     with store.write() as conn:
         if damage == "missing":
             conn.execute(entries.delete().where(entries.c.ordinal == 1))
+        elif damage == "duplicate":
+            first = conn.execute(select(entries).where(entries.c.ordinal == 0)).mappings().one()
+            conn.execute(entries.update().where(entries.c.ordinal == 1).values(
+                payload=first["payload"], price_minor=first["price_minor"], kind=first["kind"]))
+            size = sum(len(row) for row in conn.scalars(select(entries.c.payload)))
+            conn.execute(headers.update().values(detail_bytes=size))
         elif damage in ("kind", "price"):
             changes = dict(kind="connecting") if damage == "kind" else dict(price_minor=401)
             conn.execute(entries.update().where(entries.c.ordinal == 1).values(**changes))
@@ -200,7 +206,7 @@ def test_damage_cannot_expose_invalid_payload_or_claim_clean_page(client, damage
     if damage == "price":
         # Raising the second price moves the damaged row onto the next page.
         error(client.get(path(key), params=params(run, limit=1, offset=1)), 503)
-    if damage in ("malformed", "real", "source", "itinerary"):
+    if damage in ("malformed", "real", "source", "itinerary", "route", "duplicate"):
         error(client.get(path(key), params=params(run, limit=1)), 503)
     response = client.get(path(key), params=params(run))
     error(response, 503)
@@ -217,8 +223,42 @@ def test_selected_gap_keeps_other_routes_without_manufacturing_direct_offers(cli
     args = params(run)
     assert read(client, path(key), **args)["total"] == 0
     store.finish(run, "scope_gap", NOW, completed=1)
+    # Equal instants with different offsets must identify the same projection.
+    from backend.schema import price_observations
+    with store.write() as conn:
+        conn.execute(price_observations.update().where(
+            price_observations.c.run_id == run, price_observations.c.scope == "all"
+        ).values(observed_at=NOW.astimezone(timezone(timedelta(hours=8))).isoformat()))
     result = read(client, path(key), **args)
     assert result["sources"][0]["status"] == "full"
     assert result["total"] == 1 and result["offers"][0]["kind"] == "connecting"
     assert read(client, path(key), **args, kind="direct")["total"] == 0
     assert not read(client, path(key).replace("fare-catalog", "offers"), **args)["offers"]
+
+
+def test_snapshot_rejects_cleanup_between_pages(client):
+    store, key, run = start(client, sources=("Ct", "EzTravel"))
+    row = store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[offer(100)], catalog=catalog(offer(100)))
+    item = dict(source="EzTravel", price_minor=200)
+    store.record_price(run, DAY, "EzTravel", NOW, "price", 200, offers=[item], catalog=catalog(item))
+    store.finish(run, "succeeded", NOW, completed=2)
+    first = read(client, path(key), **params(run, limit=1))
+    with store.write() as conn:
+        conn.execute(entries.delete().where(entries.c.observation_id == row["id"]))
+        conn.execute(headers.update().where(headers.c.observation_id == row["id"]).values(pruned=True))
+    error(client.get(path(key), params=params(run, limit=1, offset=1, snapshot=first["snapshot"])), 409)
+
+
+def test_catalog_observation_uses_utc_instants(client):
+    from backend.schema import price_observations
+    store, key, run = start(client, sources=("Ct",))
+    row = store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[offer(100)], catalog=catalog(offer(100)))
+    store.finish(run, "succeeded", NOW, completed=1)
+    with store.write() as conn:
+        conn.execute(price_observations.update().where(price_observations.c.id == row["id"]).values(
+            observed_at=NOW.astimezone(timezone(timedelta(hours=8))).isoformat()))
+    assert read(client, path(key), **params(run))["total"] == 1
+    with store.write() as conn:
+        conn.execute(price_observations.update().where(price_observations.c.id == row["id"]).values(
+            observed_at=(NOW + timedelta(seconds=1)).isoformat()))
+    assert read(client, path(key), **params(run))["total"] == 0
