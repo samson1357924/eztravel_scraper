@@ -9,13 +9,12 @@ from backend.database import Database, utc
 from backend.schema import monitor_tasks, price_observations, runs
 
 
-def stable_observation():
-    """Complete prices and sold-out results both advance observation time."""
+def complete_observation():
+    """Eligible run and row, before checking the observation timestamp."""
     p, r = price_observations.c, runs.c
     return and_(
         p.complete,
         r.finished_at.is_not(None),
-        p.observed_at <= r.finished_at,
         (
             (p.status == "price")
             & (p.price_minor > 0)
@@ -30,6 +29,11 @@ def stable_observation():
         | ((p.status == "sold_out") & r.status.in_(("succeeded", "partial", "empty"))),
         ~r.cancel_requested,
     )
+
+
+def stable_observation():
+    """Complete prices and sold-out results both advance observation time."""
+    return and_(complete_observation(), price_observations.c.observed_at <= runs.c.finished_at)
 
 
 def stable_price():

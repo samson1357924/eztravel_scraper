@@ -439,3 +439,51 @@ def test_damaged_time_cannot_block_next_target_if_nothing_missing(store, tmp_pat
     worker.evaluate(second)
     assert not store.unfinished_evaluations(task_id=key)
     assert any(e["payload"]["price_minor"] == 600000 for e in store.list_events(key))
+
+
+@pytest.mark.parametrize("coverage_rule", ["daily_summary", "range_lowest"])
+@pytest.mark.parametrize("sold_out", [True, False])
+def test_damaged_coverage_time_recovers_complete_event_intent(store, tmp_path, coverage_rule, sold_out):
+    from unittest.mock import Mock
+    from zoneinfo import ZoneInfo
+
+    from backend.schema import price_observations as prices
+    from backend.worker import Worker
+
+    key = task(store, days=2, sources=["EzTravel"], rules={}, alert_ttl_minutes=60,
+               notify_first=not sold_out, **{coverage_rule: True})
+    enqueue_only(store, key, 0, 650000, "sold_out" if sold_out else 660000)
+    rid, = store.unfinished_evaluations()
+    second = next(row for row in store.list_prices(key, run_id=rid) if row["departure_date"] != DAY.isoformat())
+    with store.write() as conn:
+        conn.execute(prices.update().where(prices.c.id == second["id"]).values(observed_at="broken"))
+    worker = Worker(tmp_path, now=lambda: NOW + HOUR / 60, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(rid)
+    assert store.unfinished_evaluations(task_id=key) == [rid]
+    assert not store.list_events(key)
+    with store.write() as conn:
+        conn.execute(prices.update().where(prices.c.id == second["id"]).values(observed_at=second["observed_at"]))
+    evaluate_run(store, rid, NOW + HOUR / 60, ["line"])
+    assert store.unfinished_evaluations(task_id=key) == [rid]
+    persisted_ids = {event["id"] for event in store.list_events(key)}
+    worker.evaluate(rid)
+    assert not store.unfinished_evaluations(task_id=key)
+    events = store.list_events(key)
+    assert len(events) == (1 if sold_out else 2)
+    assert {event["id"] for event in events} == persisted_ids
+    lowest = next(event for event in events if event["payload"]["price_minor"] == 650000)
+    expected = {"summary" if coverage_rule == "daily_summary" else "range_lowest"}
+    if not sold_out:
+        expected.add("first")
+        other = next(event for event in events if event["id"] != lowest["id"])
+        assert other["payload"]["reasons"] == ["first"]
+    assert lowest["payload"]["reasons"] == sorted(expected)
+    if coverage_rule == "daily_summary":
+        assert lowest["payload"]["summary_date"] == NOW.astimezone(ZoneInfo("Asia/Taipei")).date().isoformat()
+        assert lowest["payload"]["summary_count"] == (1 if sold_out else 2)
+    else:
+        assert "summary_date" not in lowest["payload"]
+        assert "summary_count" not in lowest["payload"]
+    worker.evaluate(rid)
+    assert {event["id"] for event in store.list_events(key)} == {event["id"] for event in events}
