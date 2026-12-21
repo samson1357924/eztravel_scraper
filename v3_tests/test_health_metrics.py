@@ -309,3 +309,43 @@ def test_health_reads_usage_and_policy_under_one_lock(tmp_path, monkeypatch):
     after = _request_status(tmp_path, NOW)
     assert (before["daily_used"], before["daily_warning_percent"], before["blocked"]) == (1, 80, False)
     assert (after["daily_used"], after["daily_warning_percent"], after["blocked"]) == (2, 100, True)
+
+
+def test_selected_demand_uses_same_snapshot_and_counts_unknown_separately(service):
+    fixed = TaskSpec(name="fixed", origin="TPE", destination="KIX", sources=["Ct", "EzTravel"],
+                     rolling_days=None, start_date="2031-04-01", end_date="2031-04-01",
+                     timezone="Factory", interval_minutes=60)
+    task = service.create_task(fixed, NOW)
+    health = service.health(task["id"])
+    assert health["daily_demand_at"] == NOW
+    assert health["daily_demand"] == health["task_daily_demand"] == 48
+    assert health["demand_task_version"] == task["version"]
+    missing = service.health("not-a-task")
+    assert missing["task_daily_demand"] is missing["demand_task_version"] is None
+
+    from backend.services import _task_metrics
+    with service.engine.connect() as conn:
+        after = _task_metrics(conn, NOW + timedelta(days=1), task["id"])
+    assert after["daily_demand"] == after["task_daily_demand"] == 0
+    assert after["demand_task_version"] == task["version"]
+
+
+def test_selected_disabled_and_calendar_tasks_have_zero_demand(service):
+    for spec in (SPEC.model_copy(update={"enabled": False}),
+                 SPEC.model_copy(update={"mode": "calendar", "sources": ["EzTravel"]})):
+        task = service.create_task(spec, NOW)
+        health = service.health(task["id"])
+        assert health["task_daily_demand"] == 0
+        assert health["demand_task_version"] == task["version"]
+
+
+def test_selected_invalid_spec_does_not_claim_zero_cost(service):
+    from sqlalchemy import update
+    from backend.schema import monitor_tasks
+
+    task = service.create_task(SPEC, NOW)
+    with service.engine.begin() as conn:
+        conn.execute(update(monitor_tasks).where(monitor_tasks.c.id == task["id"]).values(spec="{}"))
+    health = service.health(task["id"])
+    assert health["daily_demand"] is health["task_daily_demand"] is None
+    assert health["demand_task_version"] == task["version"]
