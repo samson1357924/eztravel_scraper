@@ -1816,10 +1816,20 @@ def _scope_coverage(body, count):
     if len(previous) > 1 or len(following) > 1:
         return 'invalid'
     partial = {facts['partial']} if 'partial' in facts else set()
+    # Each omitted page needs at least one route. An explicit offset
+    # fixes the number before this page, even when the page size varies.
+    before = (page - 1) if page else int(True in previous)
+    after = (pages - page) if pages and page else int(True in following)
+    offset = facts.get('offset', before)
+    if offset < before:
+        return 'invalid'
     if 'total' in facts:
-        if facts['total'] < count + facts.get('offset', 0) + (True in following):
+        omitted = facts['total'] - count
+        if omitted < max(offset + after, (pages or 1) - 1):
             return 'invalid'
-        partial.add(facts['total'] > count)
+        if 'offset' in facts and False in following and omitted != offset:
+            return 'invalid'
+        partial.add(omitted > 0)
     if pages:
         partial.add(pages > 1)
     if True in previous or True in following:
