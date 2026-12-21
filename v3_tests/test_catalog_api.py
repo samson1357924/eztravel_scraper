@@ -249,15 +249,19 @@ def test_snapshot_rejects_cleanup_between_pages(client):
     error(client.get(path(key), params=params(run, limit=1, offset=1, snapshot=first["snapshot"])), 409)
 
 
-def test_catalog_observation_uses_utc_instants(client):
+@pytest.mark.parametrize("compact", [False, True])
+def test_catalog_observation_uses_utc_instants(client, compact):
     from backend.schema import price_observations
     store, key, run = start(client, sources=("Ct",))
     row = store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[offer(100)], catalog=catalog(offer(100)))
     store.finish(run, "succeeded", NOW, completed=1)
+    local = NOW.astimezone(timezone(timedelta(hours=8)))
     with store.write() as conn:
         conn.execute(price_observations.update().where(price_observations.c.id == row["id"]).values(
-            observed_at=NOW.astimezone(timezone(timedelta(hours=8))).isoformat()))
-    assert read(client, path(key), **params(run))["total"] == 1
+            observed_at=local.strftime("%Y%m%dT%H%M%S%z") if compact else local.isoformat()))
+    page = read(client, path(key), **params(run))
+    assert page["total"] == 1
+    assert page["sources"][0]["observed_at"] == page["offers"][0]["observed_at"] == "2030-01-01T00:00:00Z"
     with store.write() as conn:
         conn.execute(price_observations.update().where(price_observations.c.id == row["id"]).values(
             observed_at=(NOW + timedelta(seconds=1)).isoformat()))

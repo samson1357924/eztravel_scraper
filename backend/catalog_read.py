@@ -27,7 +27,8 @@ def _observations(conn, run, spec, day):
         return {}
     p, h = prices.c, headers.c
     query = (
-        select(p.id, p.source, p.scope, p.selected, p.observed_at, p.status, p.complete,
+        select(p.id, p.source, p.scope, p.selected, utc_stamp(p.observed_at).label("observed_at"),
+               p.status, p.complete,
                p.price_minor, h.offer_count, h.truncated, h.pruned, h.detail_bytes)
         .select_from(prices.outerjoin(headers, h.observation_id == p.id))
         .where(
