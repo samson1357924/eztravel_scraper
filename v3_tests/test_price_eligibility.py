@@ -509,3 +509,23 @@ def test_missing_calendar_source_uses_readable_completion_time(history, finished
     if finished != b"\xff":
         missing, = [row for row in rows if row["status"] == "missing"]
         assert missing["observed_at"].replace("Z", "+00:00") == (NOW + timedelta(hours=3)).isoformat()
+
+
+@pytest.mark.parametrize("clock", ["created_at", "started_at"])
+@pytest.mark.parametrize("rolling", [False, True])
+def test_incomplete_calendar_run_with_unreadable_clock_masks_old_fare(history, clock, rolling):
+    client, path, record, _, store = history
+    if rolling:
+        task = client.get(path).json()
+        spec = task["spec"] | {"start_date": None, "end_date": None, "rolling_days": 1}
+        assert client.put(path, json=dict(version=task["version"], spec=spec)).status_code == 200
+    stamp = NOW.replace(year=DAY.year)
+    record(stamp, 100)
+    latest = record(stamp + timedelta(hours=1), 120, source="EzTravel")
+    with store.write() as conn:
+        conn.exec_driver_sql(f"UPDATE runs SET {clock}=CAST(x'ff' AS TEXT) WHERE id=?", (latest,))
+    response = client.get(path + "/calendar", params={"start": DAY, "end": DAY})
+    assert response.status_code == 200
+    rows = {row["source"]: row for row in response.json()}
+    assert rows["Ct"]["status"] == "missing" and rows["Ct"]["price_minor"] is None
+    assert rows["EzTravel"]["run_id"] == latest and rows["EzTravel"]["price_minor"] == 120

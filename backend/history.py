@@ -216,8 +216,8 @@ def _mask_uncollected(conn, task_id, rows):
             r.id,
             r.status,
             r.error,
-            r.created_at,
-            r.started_at,
+            utc_stamp(r.created_at).label("created_at"),
+            utc_stamp(func.coalesce(r.started_at, r.created_at)).label("started_at"),
             func.coalesce(
                 utc_stamp(r.finished_at), func.audit_timestamp(r.finished_at.cast(LargeBinary))
             ).label("finished_at"),
@@ -234,14 +234,20 @@ def _mask_uncollected(conn, task_id, rows):
     for run in conn.execute(incomplete):
         try:
             spec = TaskSpec.model_validate_json(run.snapshot)
-            start, end = spec.run_dates(
-                datetime.fromisoformat(run.created_at),
-                datetime.fromisoformat(run.started_at or run.created_at),
-            )
         except (ValueError, TypeError, OverflowError):
             continue  # A corrupt legacy snapshot cannot identify a window.
         if spec.mode == "detail" and run.status == "partial" and run.error == "timeout":
             continue
+        try:
+            created = datetime.fromisoformat(run.created_at)
+            if run.started_at is None:
+                start, end = spec.dates(created)
+            else:
+                start, end = spec.run_dates(created, datetime.fromisoformat(run.started_at))
+        except (ValueError, TypeError, OverflowError):
+            # Without an enqueue time a rolling window is unknown. Mask
+            # matching older fares, respecting any fixed snapshot bounds.
+            start, end = spec.start_date or date.min, spec.end_date or date.max
         for key, row in list(remaining.items()):
             if sequence[key] >= run.sequence:
                 del remaining[key]
