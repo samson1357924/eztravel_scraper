@@ -150,9 +150,9 @@ def _all_prices_reserved(conn, run, spec, rows):
         for row in rows if row["status"] == "price"
         and (not target_only or row["price_minor"] <= spec.target_price_minor)
     }
-    count = conn.scalar(select(func.count()).select_from(events).where(
-        events.c.run_id == run["id"], events.c.task_id == run["task_id"],
-    ))
+    # As in _history, the linked run owns the event even if its redundant
+    # task key is damaged. The current run was already loaded by its ID.
+    count = conn.scalar(select(func.count()).select_from(events).where(events.c.run_id == run["id"]))
     return count == len(slots)
 
 

@@ -179,7 +179,8 @@ def test_partial_replay_finishes_only_the_missing_day(store):
     assert len(store.list_events(key)) == 2
 
 
-def test_damaged_complete_replay_does_not_block_fifo_lower_price(store, tmp_path):
+@pytest.mark.parametrize("damage_task_key", [False, True])
+def test_damaged_complete_replay_does_not_block_fifo_lower_price(store, tmp_path, damage_task_key):
     from unittest.mock import Mock
 
     from backend.worker import Worker
@@ -190,6 +191,13 @@ def test_damaged_complete_replay_does_not_block_fifo_lower_price(store, tmp_path
     first, = store.unfinished_evaluations()
     event, = evaluate_run(store, first, NOW, ["line"])
     damage_payload(store, event, "utf8")
+    if damage_task_key:
+        other = task(store, rules={}, notify_first=True)
+        with store.write() as conn:
+            conn.exec_driver_sql(
+                "UPDATE notification_events SET task_id=? WHERE id=?",
+                (other, event["id"]),
+            )
     enqueue_only(store, key, 1 / 60, 600000)
     _, second = store.unfinished_evaluations()
     now = NOW + 2 * HOUR / 60
@@ -199,9 +207,10 @@ def test_damaged_complete_replay_does_not_block_fifo_lower_price(store, tmp_path
     assert store.unfinished_evaluations(task_id=key) == [second]
     worker.evaluate(second)
     assert not store.unfinished_evaluations(task_id=key)
-    events = store.list_events(key)
-    assert len(events) == 2
-    assert next(e for e in events if e["id"] != event["id"])["rule"] == "history_low"
+    with store.engine.connect() as conn:
+        assert conn.exec_driver_sql("SELECT count(*) FROM notification_events").scalar_one() == 2
+    lower, = [e for e in store.list_events(key) if e["id"] != event["id"]]
+    assert lower["rule"] == "history_low"
 
 
 @pytest.mark.parametrize("all_written", [True, False])
