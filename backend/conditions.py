@@ -335,6 +335,7 @@ def merge_conditions(offer, prices_terms, penalties_terms, *, penalties_status=N
             rules.pop("change_currency", None)  # Currency alone confirms no fee.
             if not (any(result.get(k) == v for k, v in rules.items())
                     or any(row.items() <= saved.items() for row in details
+                           if "fee" in row or "allowed" in row
                            for saved in result.get("penalties", ()))):
                 penalties_status = "unavailable"
         if evidence == "conflict":
