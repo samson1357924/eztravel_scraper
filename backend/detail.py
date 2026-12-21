@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, DecimalException
+from hashlib import sha256
 import json
 import os
 import math
@@ -17,15 +18,18 @@ import request_ledger
 import scraper
 import state_util
 
+from .catalog import validate_observation_catalog
 from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .maintenance import legacy_price_minor
 
 CACHE_TTL = timedelta(minutes=15)
+MIN_FRESH_TTL = timedelta(minutes=1)
 INCOMPLETE_CACHE_TTL = timedelta(minutes=2)
 TIMEOUT_CACHE_TTL = timedelta(seconds=60)
 MIN_DELAY_SECONDS = 1.0
 RETRY_DELAY_SECONDS = 2.0
 MAX_CONDITION_BYTES = 2_000_000
+MAX_CATALOG_CACHE_BYTES = 4 * 1024 * 1024
 _IN_FLIGHT = "detail_in_flight"
 
 
@@ -125,7 +129,7 @@ def _stop_response(response):
 
 
 def _cache_policy(row):
-    # Only original, validated request evidence can shorten the lifetime.
+    # Only original, validated evidence can shorten the error/partial backoff.
     # Stored expiry is display metadata, never the authority for cache reuse.
     facts = row.get("diagnostic")
     if not isinstance(facts, dict):
@@ -173,8 +177,29 @@ def _list_timeout(row, info):
     )
 
 
-def _diagnostic(row, observed_at, *, cached):
+def _fresh_ttl(row, observed_at, interval):
+    # Only usable results follow the reader's cadence. A scoped gap is a
+    # successful list with no selected fare. Errors and partials keep backoff.
+    if interval > CACHE_TTL or not (
+        (row["status"] in ("price", "sold_out") and row["complete"] is True)
+        or row["status"] == "scope_gap"
+    ):
+        return CACHE_TTL
+    # enqueue_due advances from enqueue time. Later sources and retries may
+    # have much newer observations. Still deduplicate a newly arrived result
+    # when the queue or a long round consumed almost the whole interval.
+    delay = timedelta(0)
+    if "scheduled_at" in row:
+        try:
+            delay = max(delay, observed_at - datetime.fromisoformat(row["scheduled_at"]))
+        except (ValueError, TypeError, OverflowError):
+            pass  # Optional metadata cannot invalidate a usable observation.
+    return max(MIN_FRESH_TTL, interval - delay)
+
+
+def _diagnostic(row, observed_at, *, cached, interval):
     ttl, info = _cache_policy(row)
+    ttl = min(ttl, _fresh_ttl(row, observed_at, interval))
     try:
         expires = observed_at + ttl
     except OverflowError:
@@ -185,7 +210,7 @@ def _diagnostic(row, observed_at, *, cached):
     )
 
 
-def _cache_hit(row, source, *, scoped=False):
+def _cache_hit(row, source, *, scoped=False, interval=CACHE_TTL):
     status, price, complete = row["status"], row["price_minor"], row["complete"]
     if (
         type(complete) is not bool
@@ -230,15 +255,15 @@ def _cache_hit(row, source, *, scoped=False):
         complete=complete,
         verified=False,
         observed_at=observed_at,
-        diagnostic=_diagnostic(row, observed_at, cached=True),
+        diagnostic=_diagnostic(row, observed_at, cached=True, interval=interval),
         requests=0,
         **({"flight": flight} if flight else {}),
         **({"offers": offers} if offers else {}),
     )
 
 
-def _scoped_cache_hit(row, spec, day, source):
-    hit = _cache_hit(row, source, scoped=True)
+def _scoped_cache_hit(row, spec, day, source, interval):
+    hit = _cache_hit(row, source, scoped=True, interval=interval)
     others = row.get("other_scopes")
     if others is None and hit["status"] == "error":
         return hit
@@ -258,6 +283,66 @@ def _scoped_cache_hit(row, spec, day, source):
             key: value for key, value in checked.items() if key == "price_minor" or value is not None
         }
     return hit
+
+
+def _catalog_digest(key, entry, catalog):
+    # Bind the payload to this particular request and summary, including its
+    # timestamp. A stale file after an interrupted write is a summary-only hit.
+    summary = {k: v for k, v in entry.items() if k != "catalog_digest"}
+    return sha256(json.dumps([key, summary, catalog], sort_keys=True).encode()).hexdigest()
+
+
+def _read_catalogs(path):
+    try:
+        return state_util._read_dict_strict(path, max_bytes=MAX_CATALOG_CACHE_BYTES)
+    except (OSError, ValueError):
+        return {}
+
+
+def _restore_catalog(path, key, entry, hit, spec, day, source):
+    digest = entry.get("catalog_digest")
+    if not isinstance(digest, str) or len(digest) != 64:
+        return
+    catalog = _read_catalogs(path).get(digest)
+    if catalog is None or _catalog_digest(key, entry, catalog) != digest:
+        return
+    try:
+        hit["catalog"] = validate_observation_catalog(
+            catalog, source, spec, day.isoformat(),
+            {spec.fare_scope: hit, **hit.get("other_scopes", {})},
+            coverage=hit["diagnostic"].get("coverage"),
+        )
+    except (TypeError, ValueError, LookupError, OverflowError):
+        # A missing or inconsistent optional payload never prompts a refresh.
+        pass
+
+
+def _save_catalog(path, entries, key, catalog):
+    # Independently replace the optional file *after* committing pacing and
+    # summaries. Keep newer catalogs first, evicting only whole payloads.
+    try:
+        if path.is_symlink():
+            return
+        previous = _read_catalogs(path)
+        current = entries[key]["catalog_digest"]
+        previous.pop(current, None)
+        previous[current] = catalog
+        active = {row["catalog_digest"] for row in entries.values()
+                  if isinstance(row.get("catalog_digest"), str)}
+        remaining = MAX_CATALOG_CACHE_BYTES
+        retained = {}
+        for digest, payload in reversed(previous.items()):
+            if digest not in active:
+                continue
+            # One pair's braces cost the same two bytes as the ", " between
+            # pairs in state_util.atomic_write_json's unindented JSON.
+            size = len(json.dumps({digest: payload}, ensure_ascii=False).encode())
+            if size <= remaining:
+                retained[digest] = payload
+                remaining -= size
+        state_util.atomic_write_json(path, dict(reversed(retained.items())))
+    except (OSError, ValueError):
+        pass  # Summary reuse and fresh catalog storage remain available.
 
 
 def _observation(result, now):
@@ -280,7 +365,6 @@ def _observation(result, now):
     facts = getattr(result, "diagnostic", None)
     if isinstance(facts, dict):
         row["diagnostic"] = dict(facts, cached=False)
-    row["diagnostic"] = _diagnostic(row, now, cached=False)
     return row
 
 
@@ -291,10 +375,13 @@ class DetailProvider:
             raise StopQuery("config")
         self._ledger = request_ledger.ledger_path_for_state_file(self._state)
         self._cache = self._state.with_name(".scraper_state.json.detail")
+        self._catalog_cache = self._cache.with_suffix(".detail.catalog")
+        self.collect_catalog = False
         self._live = allow_live is True
         self._notification = False
         self.deadline: float | None = None
         self.cancelled = None
+        self.scheduled_at: datetime | None = None
         self.now = None
         self.remaining_pairs = 0
         self._fd = None
@@ -592,18 +679,29 @@ class DetailProvider:
                     backoff[k] = v["observed_at"]
         if not self._remaining():
             raise StopQuery("timeout")
+        # Apply the reader's interval only to this lookup, never to retention
+        # or to other keys (including a slower task's last valid observation).
+        interval = timedelta(minutes=spec.interval_minutes)
+        if key in entries:
+            entry = entries[key]
+            if spec.retain_connecting:
+                hit = _scoped_cache_hit(entry, spec, day, source, interval)
+            else:
+                hit = _cache_hit(entry, source, interval=interval)
+                checked_itineraries(hit.get("offers", []), source, spec, day.isoformat())
+            observed_at = hit["observed_at"]
+            if now - observed_at < _fresh_ttl(entry, observed_at, interval):
+                if self.collect_catalog:
+                    _restore_catalog(self._catalog_cache, key, entry, hit, spec, day, source)
+                    if not self._remaining():
+                        raise StopQuery("timeout")
+                return hit
         # Previous dedicated searches could miss truncation. Never reuse their
         # prices or sold-out results, but respect original error backoff.
-        if not spec.retain_connecting and key not in entries and legacy_key in entries:
+        elif not spec.retain_connecting and legacy_key in entries:
             legacy = entries[legacy_key]
             if legacy.get("status") == "error":
                 return _cache_hit(legacy, source)
-        if key in entries:
-            if spec.retain_connecting:
-                return _scoped_cache_hit(entries[key], spec, day, source)
-            hit = _cache_hit(entries[key], source)
-            checked_itineraries(hit.get("offers", []), source, spec, day.isoformat())
-            return hit
 
         cache = {"entries": entries, "last_response_at": cache.get("last_response_at", 0)}
         if backoff:
@@ -633,6 +731,7 @@ class DetailProvider:
                     direct_only=spec.direct_only and not spec.retain_connecting,
                     **({"fare_scope": spec.fare_scope} if spec.retain_connecting else {}),
                     **({"matching": matching} if matching is not None else {}),
+                    **({"collect_catalog": True} if self.collect_catalog else {}),
                     to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
                     get_timeout=self._retry_timeout if retry else self._request_timeout,
                     deadline=self.deadline,
@@ -646,7 +745,9 @@ class DetailProvider:
                     and _recoverable(row, _cache_policy(row)[1])
                 ):
                     row["short_incomplete"] = True
-                    row["diagnostic"] = _diagnostic(row, observed_at, cached=False)
+                if self.scheduled_at is not None:
+                    row["scheduled_at"] = self.scheduled_at.isoformat()
+                row["diagnostic"] = _diagnostic(row, observed_at, cached=False, interval=interval)
                 if retry:
                     row["diagnostic"]["retry_count"] = 1
                 pending = retry_enabled and not retry and _list_timeout(
@@ -654,9 +755,17 @@ class DetailProvider:
                 )
                 if not pending:
                     save_result(row, observed_at)
+                    if self.collect_catalog and getattr(result, "catalog", None) is not None:
+                        row["catalog"] = result.catalog
+                        entries[key]["catalog_digest"] = _catalog_digest(key, entries[key], result.catalog)
                     row.pop("short_incomplete", None)
+                row.pop("scheduled_at", None)
             if not self._remaining():
                 raise StopQuery("timeout")
+            if "catalog" in row:
+                _save_catalog(self._catalog_cache, entries, key, row["catalog"])
+                if not self._remaining():
+                    raise StopQuery("timeout")
             return row, pending
 
         row, pending = attempt(now)

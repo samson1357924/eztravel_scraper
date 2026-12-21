@@ -1,0 +1,224 @@
+"""Read-only, bounded list pages over temporary synthetic monitor histories."""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
+
+import pytest
+from sqlalchemy import event, select
+
+from backend import catalog_read
+from backend.schema import fare_catalog_entries as entries, fare_catalogs as headers
+from v3_tests import test_api
+from v3_tests.test_api import API, browser, error
+from v3_tests.test_catalog_store import catalog, offer
+from v3_tests.test_coverage_contract import evidence
+from v3_tests.test_fare_scope_api import read
+from v3_tests.test_itinerary import classify, nonstop
+from v3_tests.test_scope_record import DAY, NOW, others, record
+from v3_tests.test_scoped_round import task_spec
+
+data = test_api.data
+client = test_api.client
+
+
+def start(client, **options):
+    store = client.app.state.monitor
+    key = store.create_task(task_spec(**options), NOW)["id"]
+    store.enqueue(key, NOW)
+    run = store.claim(NOW)["id"]
+    return store, key, run
+
+
+def path(key):
+    return f"{API}/tasks/{key}/fare-catalog"
+
+
+def params(run, **kwargs):
+    return dict(run_id=run, departure_date=DAY, version=1, **kwargs)
+
+
+def test_indexed_pages_preserve_large_ties_money_and_source_identity(client, monkeypatch):
+    store, key, run = start(client, sources=("EzTravel", "Ct"))
+    amount = 2**54 + 1
+    for i, name in enumerate(("Ct", "EzTravel")):
+        items = [
+            dict(source=name, price_minor=amount, ticketing_minutes=n,
+                 change_currency="TWD", change_fee_minor=amount)
+            for n in range(1, 500)
+        ] + [dict(source=name, price_minor=amount + 1)]
+        store.record_price(
+            run, DAY, name, NOW - timedelta(seconds=i), "price", amount, offers=items[:3],
+            catalog=catalog(*reversed(items)),
+        )
+    store.finish(run, "succeeded", NOW, completed=2)
+    calls = []
+    validate = catalog_read.validate_catalog
+
+    def checked(*args):
+        calls.extend(args[0]["offers"])
+        return validate(*args)
+
+    monkeypatch.setattr(catalog_read, "validate_catalog", checked)
+    args = params(run, limit=100)
+    first = read(client, path(key), **args)
+    assert len(calls) == 100
+    assert first["total"] == 1000 and first["offset"] == 0 and first["limit"] == 100
+    assert [item["status"] for item in first["sources"]] == ["full", "full"]
+    assert first["offers"][0]["price_minor"] == first["offers"][0]["change_fee_minor"] == str(amount)
+    assert read(client, path(key), offset=1000, **args)["offers"] == []
+    assert len(calls) == 100
+    assert read(client, path(key), offset=498, **args)["offers"][1]["observed_at"] == "2029-12-31T23:59:59Z"
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        pages = list(pool.map(lambda n: read(client, path(key), **args, offset=n), range(0, 1000, 100)))
+    assert pages[0] == first
+    result = [(item["source"], item["ordinal"]) for page in pages for item in page["offers"]]
+    assert result == [(name, n) for name in ("Ct", "EzTravel") for n in range(499)] + [
+        ("Ct", 499), ("EzTravel", 499),
+    ]
+    filtered = read(client, path(key), **args, source="EzTravel", kind="unknown", offset=499)
+    assert filtered["total"] == 500 and filtered["sources"] == first["sources"]
+    last, = filtered["offers"]
+    assert last["kind"] == "unknown" and last["checked_baggage"] is None
+    assert last["price_minor"] == str(amount + 1) and last["ordinal"] == 499
+    assert len(read(client, path(key).replace("fare-catalog", "offers"), **params(run))["offers"]) == 3
+
+
+def test_auth_search_version_and_validated_parameters(client, data):
+    store, key, run = start(client)
+    store.finish(run, "failed", NOW)
+    _, other, _ = start(client)
+    args = params(run)
+    with browser(data) as anon:
+        error(anon.get(path(key), params=args), 401)
+    error(client.get(path(other), params=args), 404)
+    error(client.get(path(key), params=args | {"version": 2}), 409)
+    for bad in (
+        dict(source="unknown"), dict(kind="all"), dict(limit=0), dict(limit=101),
+        dict(offset=-1), dict(offset=2**63), dict(departure_date="123"), dict(run_id=""),
+    ):
+        error(client.get(path(key), params=args | bad), 422)
+    store.update_task(key, task_spec(sources=("Ct",)), 1, NOW)
+    error(client.get(path(key), params=args | {"version": 2}), 404)
+
+
+def test_partial_overall_despite_full_selected_summary_and_no_writes(client):
+    store, key, run = start(client, direct_only=True, retain_connecting=True, sources=("Ct",))
+    siblings = others(383400)
+    for item in siblings.values():
+        item["complete"] = False
+    record(
+        (store, key, run), other_scopes=siblings, diagnostic=dict(cached=True, coverage=evidence()),
+        catalog=catalog(*siblings["all"]["offers"]),
+    )
+    store.finish(run, "succeeded", NOW, completed=1)
+
+    def guard(conn, cursor, sql, *args):
+        assert sql.split()[0].upper() in {"BEGIN", "SELECT", "WITH", "PRAGMA"}
+
+    event.listen(store.engine, "before_cursor_execute", guard)
+    try:
+        args = params(run)
+        result = read(client, path(key), **args)
+        assert result["total"] == 2 and "complete" not in result
+        assert result["sources"] == [dict(source="Ct", status="partial", observed_at="2030-01-01T00:00:00Z",
+                                         offer_count=2, truncated=False)]
+        for kind, ordinal in (("direct", 1), ("connecting", 0)):
+            filtered = read(client, path(key), kind=kind, **args)
+            assert filtered["total"] == 1 and filtered["sources"] == result["sources"]
+            item, = filtered["offers"]
+            assert item["kind"] == kind and item["ordinal"] == ordinal
+            assert len(item["itinerary"]["legs"]) == (1 if kind == "direct" else 2)
+        assert read(client, path(key), kind="stopover", **args)["total"] == 0
+        summary = read(client, path(key).replace("fare-catalog", "offers"), **args)
+        assert summary["complete"] and summary["offers"][0]["price_minor"] == 408200
+    finally:
+        event.remove(store.engine, "before_cursor_execute", guard)
+
+
+def test_legacy_unavailable_and_outside_window_do_not_infer_full_lists(client):
+    store, key, run = start(client)
+    store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[offer(100)])
+    store.record_price(run, DAY, "EzTravel", NOW, "error", complete=False)
+    store.finish(run, "partial", NOW, completed=2)
+    args = params(run)
+    result = read(client, path(key), **args)
+    assert result["offers"] == [] and result["total"] == 0
+    assert [s["status"] for s in result["sources"]] == ["summary_only", "missing"]
+    assert all(s["offer_count"] is None for s in result["sources"])
+    outside = read(client, path(key), **(args | {"departure_date": DAY + timedelta(days=1)}))
+    assert all(s["status"] == "missing" for s in outside["sources"])
+
+
+def test_truncated_candidates_and_pruned_counts_never_fall_back_to_summary(client):
+    store, key, run = start(client)
+    stop = offer(120, itinerary=classify([dict(nonstop(), stopList=[{}])]))
+    row = store.record_price(run, DAY, "Ct", NOW, "error", complete=False, catalog=catalog(stop, truncated=True))
+    store.record_price(run, DAY, "EzTravel", NOW, "sold_out", catalog=catalog())
+    store.finish(run, "partial", NOW, completed=2)
+    args = params(run, kind="stopover")
+    result = read(client, path(key), **args)
+    assert [s["status"] for s in result["sources"]] == ["truncated", "full"]
+    assert result["total"] == 1 and result["offers"][0]["kind"] == "stopover"
+    with store.write() as conn:
+        conn.execute(entries.delete().where(entries.c.observation_id == row["id"]))
+        conn.execute(headers.update().where(headers.c.observation_id == row["id"]).values(pruned=True))
+    result = read(client, path(key), **args)
+    item = result["sources"][0]
+    assert item["status"] == "pruned" and item["truncated"] and item["offer_count"] == 1
+    assert result["total"] == 0 and result["offers"] == []
+
+
+@pytest.mark.parametrize("damage", [
+    "missing", "kind", "price", "route", "private", "malformed", "real", "source", "itinerary",
+])
+def test_damage_cannot_expose_invalid_payload_or_claim_clean_page(client, damage):
+    store, key, run = start(client, sources=("Ct",))
+    items = [offer(100), offer(200, itinerary=classify([nonstop()])), offer(300)]
+    store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=items, catalog=catalog(*items))
+    store.finish(run, "succeeded", NOW, completed=1)
+    with store.write() as conn:
+        if damage == "missing":
+            conn.execute(entries.delete().where(entries.c.ordinal == 1))
+        elif damage in ("kind", "price"):
+            changes = dict(kind="connecting") if damage == "kind" else dict(price_minor=401)
+            conn.execute(entries.update().where(entries.c.ordinal == 1).values(**changes))
+        else:
+            old, new = {
+                "route": (b"BKI", b"KUL"),
+                "private": (b"arrival_airport", b"private_secret_"),
+                "malformed": (b'"source":', b'"source"!'),
+                "real": (b'"price_minor":200', b'"price_minor":2e2'),
+                "source": (b'"Ct"', b'"XX"'),
+                "itinerary": (b'"kind"', b'"type"'),
+            }[damage]
+            payload = conn.scalar(select(entries.c.payload).where(entries.c.ordinal == 1))
+            assert old in payload and len(old) == len(new)
+            conn.execute(entries.update().where(entries.c.ordinal == 1).values(payload=payload.replace(old, new)))
+    if damage == "kind":
+        # The sole direct offer would otherwise disappear from this filter.
+        error(client.get(path(key), params=params(run, kind="direct")), 503)
+    if damage == "price":
+        # Raising the second price moves the damaged row onto the next page.
+        error(client.get(path(key), params=params(run, limit=1, offset=1)), 503)
+    if damage in ("malformed", "real", "source", "itinerary"):
+        error(client.get(path(key), params=params(run, limit=1)), 503)
+    response = client.get(path(key), params=params(run))
+    error(response, 503)
+    assert "private" not in response.text
+
+
+def test_selected_gap_keeps_other_routes_without_manufacturing_direct_offers(client):
+    store, key, run = start(client, direct_only=True, retain_connecting=True, sources=("Ct",))
+    other = others(383400)["connecting"]
+    store.record_price(
+        run, DAY, "Ct", NOW, "scope_gap", complete=False,
+        other_scopes={"all": other, "connecting": other}, catalog=catalog(*other["offers"]),
+    )
+    args = params(run)
+    assert read(client, path(key), **args)["total"] == 0
+    store.finish(run, "scope_gap", NOW, completed=1)
+    result = read(client, path(key), **args)
+    assert result["sources"][0]["status"] == "full"
+    assert result["total"] == 1 and result["offers"][0]["kind"] == "connecting"
+    assert read(client, path(key), **args, kind="direct")["total"] == 0
+    assert not read(client, path(key).replace("fare-catalog", "offers"), **args)["offers"]

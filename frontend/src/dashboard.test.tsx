@@ -405,6 +405,22 @@ function renderEditor(props: {task?: Task, initialSpec?: Task["spec"]}) {
   }
 }
 
+it.each([
+  ["detail", 4, false], ["detail", 5, true], ["detail", 15, true], ["detail", 60, true],
+  ["calendar", 5, false], ["calendar", 59, false], ["calendar", 60, true],
+] as const)("validates %s editor and copy previews at %i minutes", (mode, interval_minutes, valid) => {
+  const spec = {...editorTask.spec, mode, interval_minutes}
+  const minimum = mode === "detail" ? 5 : 60
+  for (const props of [{task:{...editorTask,spec}}, {initialSpec:copyTaskSpec(spec)}]) {
+    const html = renderEditor(props)
+    expect(html).toContain(`${mode === "detail" ? "明細" : "日曆"}間隔至少 ${minimum} 分鐘`)
+    expect(html).toMatch(new RegExp(`間隔（分鐘）<input [^>]*min="${minimum}"[^>]*value="${interval_minutes}"`))
+    expect(html.includes("排程預覽")).toBe(valid)
+    expect(html.includes("每日基礎")).toBe(valid && mode === "detail")
+    expect(/<button class="primary" disabled="">(?:建立任務|儲存變更)/.test(html)).toBe(!valid)
+  }
+})
+
 function filterCheckboxes(html: string) {
   return [...html.matchAll(/<input ([^>]+)\/>(?:僅限直飛|跨來源最低價提醒)/g)].map(match => match[1])
 }

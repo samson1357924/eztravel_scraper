@@ -190,6 +190,10 @@ export const api = {
     request<Reliability>(query("/tasks/" + key(id) + "/reliability", params)),
   calendarStatus: (id: string, version: number) =>
     request<CalendarStatus>(query("/tasks/" + key(id) + "/calendar-status", { version })),
+  retention: () => request<Models["CatalogRetention"]>("/catalog-retention"),
+  updateRetention: (body: Models["CatalogPolicy"]) => request<Models["CatalogPolicy"]>("/catalog-retention", "PUT", body),
+  previewRetention: () => request<Models["CatalogPreview"]>("/catalog-retention/preview", "POST"),
+  pruneCatalogs: (body: Models["CatalogPrune"]) => request<Models["CatalogPruned"]>("/catalog-retention/prune", "POST", body),
   budget: () => request<Models["BudgetPolicy"]>("/budget"),
   updateBudget: (body: Models["BudgetUpdate"]) => request<Models["BudgetPolicy"]>("/budget", "PUT", body),
   fareScopes: (id: string, version: number) =>

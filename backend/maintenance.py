@@ -62,6 +62,10 @@ def _validate_snapshot(db: sqlite3.Connection) -> None:
     }
     if actual != expected:
         raise ValueError("application schema does not match revision")
+    if "catalog_policy" in required and db.execute(
+        "SELECT COUNT(*) FROM catalog_policy WHERE id = 1"
+    ).fetchone() != (1,):
+        raise ValueError("missing catalog policy")
 
 
 def _check_destination(path: Path) -> None:
@@ -274,19 +278,33 @@ def _cutoff(before):
 def _check_retention_schema(conn):
     # SQLite changes() omits side effects of triggers and cascading foreign keys.
     # Refuse schemas where a preview cannot account for all writes.
+    if conn.exec_driver_sql("PRAGMA foreign_keys").scalar_one() != 1:
+        raise ValueError("retention requires foreign keys")
     trigger = conn.exec_driver_sql(
-        "SELECT name FROM sqlite_master WHERE type='trigger' "
-        "AND lower(tbl_name) IN ('runs','price_observations') LIMIT 1"
+        "SELECT name FROM (SELECT * FROM sqlite_master UNION ALL SELECT * FROM sqlite_temp_master) "
+        "WHERE type='trigger' AND lower(tbl_name) IN "
+        "('runs','price_observations','fare_catalogs','fare_catalog_entries') LIMIT 1"
     ).first()
     if trigger:
         raise ValueError(f"unexpected retention trigger: {trigger[0]}")
-    dependent = conn.exec_driver_sql(
-        "SELECT t.name FROM sqlite_master AS t, pragma_foreign_key_list(t.name) AS fk "
-        "WHERE t.type='table' AND lower(fk.[table]) IN ('runs','price_observations') "
-        "AND fk.on_delete NOT IN ('NO ACTION','RESTRICT') LIMIT 1"
-    ).first()
-    if dependent:
-        raise ValueError(f"dependent table prevents retention: {dependent[0]}")
+    expected = {
+        ("fare_catalogs", "observation_id", "price_observations", "id", "CASCADE"),
+        ("fare_catalog_entries", "observation_id", "fare_catalogs", "observation_id", "CASCADE"),
+    }
+    for edge in conn.exec_driver_sql(
+        "SELECT t.name, fk.[from], fk.[table], fk.[to], fk.on_delete "
+        "FROM sqlite_master AS t, pragma_foreign_key_list(t.name) AS fk "
+        "WHERE t.type='table' AND ("
+        "lower(fk.[table]) IN ('fare_catalogs','fare_catalog_entries') OR "
+        "lower(t.name) IN ('fare_catalogs','fare_catalog_entries') OR "
+        "(lower(fk.[table]) IN ('runs','price_observations') "
+        "AND fk.on_delete NOT IN ('NO ACTION','RESTRICT')))"
+    ):
+        if tuple(edge) not in expected:
+            raise ValueError(f"dependent table prevents retention: {edge[0]}")
+        expected.remove(tuple(edge))
+    if expected:
+        raise ValueError("missing fare catalog cascade")
 
 
 def _protected_tasks(conn):
@@ -558,7 +576,7 @@ def _expired_runs(cutoff, expired=None):
 def _retention(conn, cutoff, runs_cutoff=None, *, dry_run=False):
     from sqlalchemy import func, select
 
-    from backend.schema import price_observations, runs
+    from backend.schema import fare_catalog_entries, fare_catalogs, price_observations, runs
 
     _check_retention_schema(conn)
     conn.connection.driver_connection.create_function(
@@ -572,7 +590,26 @@ def _retention(conn, cutoff, runs_cutoff=None, *, dry_run=False):
         conn.execute(table.delete().where(table.c.id.in_(ids)))
         return conn.exec_driver_sql("SELECT changes()").scalar_one()
 
+    # Count actual children, including pruned headers with no remaining entries.
+    # Avoid a second expiration query for databases without catalog history.
+    catalogs = entries = 0
+    owner = fare_catalogs.c.observation_id
+    if conn.scalar(select(owner).limit(1)) is not None:
+        children = (
+            select(func.count())
+            .where(fare_catalog_entries.c.observation_id == owner)
+            .scalar_subquery()
+        )
+        catalogs, entries = conn.execute(
+            select(func.count(), func.coalesce(func.sum(children), 0))
+            .select_from(fare_catalogs)
+            .where(owner.in_(expired))
+        ).one()
+    db = conn.connection.driver_connection
+    initial_changes = db.total_changes
     observations = prune(price_observations, expired)
+    if not dry_run and db.total_changes - initial_changes != observations + catalogs + entries:
+        raise ValueError("unexpected observation retention changes")
     removed_runs = 0
     if runs_cutoff:
         # After deleting observations, protect every remaining price. A
@@ -582,6 +619,8 @@ def _retention(conn, cutoff, runs_cutoff=None, *, dry_run=False):
         )
     return dict(
         observations=observations,
+        fare_catalogs=catalogs,
+        fare_catalog_entries=entries,
         runs=removed_runs,
         before=cutoff,
         runs_before=runs_cutoff,
@@ -653,6 +692,13 @@ def main(argv=None):
     for flag in ("task-id", "origin", "destination", "source"):
         legacy.add_argument("--" + flag, required=True)
     sub.add_parser("status").add_argument("database", type=Path)
+    sub.add_parser("catalog-preview", allow_abbrev=False).add_argument("database", type=Path)
+    catalog_prune = sub.add_parser("catalog-prune", allow_abbrev=False)
+    catalog_prune.add_argument("database", type=Path)
+    catalog_prune.add_argument("--version", type=int, required=True)
+    catalog_prune.add_argument("--cutoff", required=True)
+    catalog_prune.add_argument("--batch-token", required=True)
+    catalog_prune.add_argument("--confirm", action="store_true", required=True)
     retention = sub.add_parser("retain", allow_abbrev=False)
     retention.add_argument("--runs-before", help="optional timezone-aware run cutoff")
     mode = retention.add_mutually_exclusive_group()
@@ -679,10 +725,34 @@ def main(argv=None):
         parser.error("database does not exist")
     store = Database(args.database)
     try:
-        if args.command in ("status", "retain") and not store.schema_ready():
+        if args.command in ("status", "retain", "catalog-preview", "catalog-prune") and not store.schema_ready():
             parser.error(
-                "status and retain require the current schema; back up and migrate first"
+                "maintenance requires the current schema; back up and migrate first"
             )
+        if args.command in ("catalog-preview", "catalog-prune"):
+            from datetime import timezone
+            from backend.database import Conflict
+            from backend.catalog_policy import capacity
+            from backend.catalog_retention import preview, prune
+
+            now = datetime.now(timezone.utc)
+            if args.command == "catalog-preview":
+                result = preview(store, now)
+                print(json.dumps({
+                    "policy": {"version": result["version"], "days": result["days"]},
+                    "capacity": capacity(store, now),
+                    "preview": result,
+                }))
+            else:
+                try:
+                    result = prune(
+                        store, now, version=args.version, cutoff=args.cutoff,
+                        batch_token=args.batch_token,
+                    )
+                except (Conflict, ValueError) as exc:
+                    parser.error(str(exc))
+                print(json.dumps(result))
+            return
         if args.command == "import-legacy":
             from datetime import timezone
 

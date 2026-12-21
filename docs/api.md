@@ -61,7 +61,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 | GET /health | Worker 心跳、排隊數、下次排程、最近成功與失敗、每日用量與冷卻狀態。用量無法讀取時可能為 null，詳情見[明細查詢](detail.md)。 |
 | GET /tasks、GET /tasks/{id} | 取得任務清單或指定任務，含設定 spec、版本 version 及下次執行時間。清單另有 latest_status，表示每個任務最近一次執行的狀態，尚未入隊為 null。 |
 | GET /tasks/{id}/reliability | [查價可靠性](reliability.md)。依輪次入隊時間與設定快照統計明細來源。省略 `scope` 包含所有提醒範圍，指定 `all` 則只計選擇全部航程的輪次。同一任務可能包含不同航線，`version` 僅核對目前版本。`retry_recovery` 以有觀測紀錄的重試為分母，已送出但在寫入前中止的重試不計入，可能高估恢復率。 |
-| POST /tasks | 直接送出 TaskSpec。固定日期使用 start_date 和 end_date，滾動日期使用 rolling_days。明細最多 62 天，日曆最多 366 天。間隔至少 60 分鐘。 |
+| POST /tasks | 直接送出 TaskSpec。固定日期使用 start_date 和 end_date，滾動日期使用 rolling_days。明細最多 62 天，日曆最多 366 天。明細間隔為 5 至 525600 分鐘；日曆至少 60 分鐘，省略時為 60 分鐘。 |
 | PUT /tasks/{id} | 以 `{"spec":{…},"version":1}` 取代完整設定。停用時將 spec.enabled 設為 false。已入隊的工作沿用原本的設定快照。 |
 | DELETE /tasks/{id}?version=1 | 以目前版本刪除任務。若仍在排隊或執行，須先取消並等待結束。歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。 |
 | POST /tasks/{id}/runs | 手動入隊。若同一任務正在排隊或執行，回傳現有工作。停用排程也可手動入隊。若沒有既有工作且任務時區的最後出發日已過，回傳 409，請先修改日期。 |
@@ -255,7 +255,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | `duration_ms` | 原始清單請求以單調時鐘量測的毫秒數。 |
 | `retry_count` | 原查詢的重試次數，最多 1 次。若有重試，原因、HTTP 狀態及耗時描述最後一次清單請求。舊資料可能缺少此欄位。 |
 | `cached` | 為真表示使用快取。觀測時間、狀態與耗時屬於原始查詢，本輪未因此發出 HTTP 請求。 |
-| `cache_expires_at` | 原請求的快取到期時間，其他航程範圍的獨立查詢另計。明確連線或讀取逾時的失敗結果為原始觀測時間加 60 秒。符合可恢復條件的首次不完整結果為 2 分鐘。若同鍵的先前短期快取仍在原始觀測後 15 分鐘內，再次不完整時為 15 分鐘。其他結果為 15 分鐘。到期後仍受全域冷卻、停查、額度與排程限制。 |
+| `cache_expires_at` | 依本次讀取任務計算的快取到期時間，其他航程範圍的獨立查詢另計。明確連線或讀取逾時的失敗結果為原始觀測時間加 60 秒。符合可恢復條件的首次不完整結果為 2 分鐘。若同鍵的先前短期快取仍在原始觀測後 15 分鐘內，再次不完整時為 15 分鐘。完整票價、售罄及已驗證的 `scope_gap` 由讀取任務依自己的間隔判斷，超過 15 分鐘時固定採 15 分鐘；排程結果以產生該結果的排程建立時間計算，即使由手動執行讀取也一樣，延遲完成至少保留 60 秒。手動產生的結果以觀測時間計算。其他結果為 15 分鐘。中途逾時不重置不完整結果的退避期限。到期後仍受全域冷卻、停查、額度與排程限制。 |
 
 `coverage` 的每個範圍以 `routes`、`offers` 記錄取前三筆之前檢查的航程數和方案數，含未通過驗證的項目。`affected_routes`、`affected_offers` 分別計算其中有問題的航程與方案。例如同一航程有兩筆幣別異常，會計入一個受影響航程、兩筆受影響方案。無法分類的航程會計入三個範圍，不可把三組數字相加。分頁或截斷時，未收到的項目數未知。
 
@@ -286,3 +286,15 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 ### 請求額度設定
 
 `GET /api/v1/budget` 讀取版本、每日總額度（1 至 100,000）、警告百分比（1 至 100）和通知補查保留百分比（0 至 99）。四個欄位均須為整數，寫入需要登入與 CSRF 驗證。`PUT /api/v1/budget` 需帶目前 `version` 和三個設定值，成功後版本加一。版本過期回傳 409 `budget_conflict`。設定檔無法驗證或寫入結果不明時回傳 503 `budget_unavailable`。寫入失敗可能發生在替換檔案之前或之後，請重新讀取設定及用量，勿假定查價已停止或新設定已生效。健康資訊會同時顯示總額度、一般查價可用量、通知補查可用量、警告門檻和保留比例。
+
+## 票價目錄
+
+登入後以 `GET /api/v1/tasks/{id}/fare-catalog` 查詢已保存目錄，必填 `run_id` 與 `departure_date`；可帶任務 `version`、`source`、`kind`、`limit`（1–100，預設 50）及 `offset`。結果按價格、來源及序號排序；序號從零開始，於標準排序與去重後產生，並非供應商順序。`kind` 可為 `direct`、`connecting`、`stopover` 或 `unknown`。`sources` 不受篩選條件影響，`total` 則是篩選後的筆數；完整也僅指供應商實際回傳清單的涵蓋。此唯讀分頁不執行比較或補查。目錄是否完整須參考覆蓋與截斷資訊，舊紀錄可能只有摘要。啟用方式和限制見[票價目錄](detail.md#選用票價目錄)。
+
+篩選與分頁前會核對各來源的報價筆數、來源、價格與航程分類。若索引與已保存的內容不符，或當頁報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。
+
+## 票價目錄留存 API
+
+`GET /api/v1/catalog-retention` 回傳政策及容量；`PUT /api/v1/catalog-retention` 接受 `version` 與 `days`（1–3650，`null` 停用），版本不符回傳 409 `retention_conflict`。`POST /api/v1/catalog-retention/preview` 回傳截止時間、符合及受保護數量與單批 token；`POST /api/v1/catalog-retention/prune` 須提交預覽的 `version`、`cutoff`、`batch_token` 和 `confirm: true`。衝突時重新預覽。清理不會自動執行，資格與備份程序見[維護說明](maintenance.md#票價目錄保留與清理)。
+
+歷史價格的 `catalog_status` 為 `available`、`pruned` 或 `summary_only`，分別表示可查目錄、明細已清理或只有摘要。無法對應目錄狀態時為 `null`。

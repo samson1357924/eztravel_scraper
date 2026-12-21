@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
-from . import dto, enrichment_jobs
+from . import catalog_policy, catalog_retention, dto, enrichment_jobs
 import request_ledger
 from .auth import Auth, AuthError, validate_bind
 from .contracts import FareScope, TaskSpec, iso_date
@@ -254,6 +254,32 @@ def create_app(
     def health(service: Service):
         return service.health()
 
+    @routes.get("/catalog-retention", response_model=dto.CatalogRetention)
+    def retention_status(service: Service):
+        with service.engine.connect() as conn:
+            policy = catalog_policy.read_policy(conn)
+        return {"policy": policy, "capacity": catalog_policy.capacity(service, datetime.now(UTC))}
+
+    @routes.put("/catalog-retention", response_model=dto.CatalogPolicy)
+    def update_retention(body: dto.CatalogPolicy, service: Service):
+        try:
+            return catalog_policy.update_policy(service, **body.model_dump())
+        except Conflict:
+            return _error(409, "retention_conflict", "保留設定已變更，請重新讀取。")
+
+    @routes.post("/catalog-retention/preview", response_model=dto.CatalogPreview)
+    def preview_retention(service: Service):
+        return catalog_retention.preview(service, datetime.now(UTC))
+
+    @routes.post("/catalog-retention/prune", response_model=dto.CatalogPruned)
+    def prune_catalogs(body: dto.CatalogPrune, service: Service):
+        try:
+            return catalog_retention.prune(
+                service, datetime.now(UTC), **body.model_dump(exclude={"confirm"})
+            )
+        except Conflict:
+            return _error(409, "retention_conflict", "設定或清理範圍已變更，請重新預覽。")
+
     @routes.get("/budget", response_model=dto.BudgetPolicy)
     def budget(service: Service):
         try:
@@ -368,6 +394,27 @@ def create_app(
         scope: FareScope | None = None,
     ):
         return service.offers(id, run_id, departure_date, version=version, scope=scope)
+
+    @routes.get("/tasks/{id}/fare-catalog", response_model=dto.FareCatalogPage)
+    def fare_catalog(
+        id: str,
+        service: Service,
+        run_id: Annotated[str, Query(min_length=1, max_length=64)],
+        departure_date: Day,
+        version: Version = None,
+        source: dto.Source | None = None,
+        kind: dto.CatalogKind | None = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        offset: Offset = 0,
+    ):
+        """Browse stored list candidates by price, source and ordinal. No comparison or enrichment."""
+        try:
+            return service.fare_catalog(
+                id, run_id, departure_date, version=version, source=source,
+                kind=kind, limit=limit, offset=offset,
+            )
+        except OSError:
+            return _error(503, "catalog_unavailable", "無法驗證已保存的報價清單。")
 
     @routes.get("/tasks/{id}/enrichment", response_model=dto.EnrichmentJob | None)
     def enrichment_status(

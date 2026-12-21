@@ -1698,3 +1698,175 @@ test("budget edits preserve drafts and recover from concurrent updates", async (
   await expect(otherLimit).toHaveValue("710");
   await expect(other.getByRole("button", {name:"儲存額度設定"})).toBeDisabled();
 });
+
+test("detail interval boundaries, budget preview and disabled copy", async ({page, baseURL}) => {
+  const click = (name:string) => page.getByRole("button", {name, exact:true}).click();
+  const field = (name:string) => page.getByLabel(name, {exact:true});
+  const external: string[] = [];
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin === baseURL) return route.continue();
+    external.push(url.origin);
+    return route.abort();
+  });
+  await page.goto("/");
+  await field("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  await field("任務名稱").fill("五分鐘測試");
+  await field("出發地").fill("TPE");
+  await field("目的地").fill("KIX");
+  const interval = field("間隔（分鐘）");
+  const save = page.getByRole("button", {name:"建立任務", exact:true});
+  await expect(interval).toHaveValue("60");
+  await page.getByLabel("查詢模式").selectOption("detail");
+  await field("天數").fill("1");
+  await interval.fill("4");
+  await expect(save).toBeDisabled();
+  await expect(page.getByText(/明細間隔至少 5 分鐘/)).toBeVisible();
+  await interval.fill("5");
+  await expect(save).toBeEnabled();
+  await expect(page.getByText(/每日基礎 576 筆/)).toBeVisible();
+  await field("天數").fill("2");
+  await expect(page.getByText(/一般查價額度不足/)).toBeVisible();
+  await field("天數").fill("1");
+  await expect(page.getByText(/排程預覽/)).toBeVisible();
+  await page.getByLabel("查詢模式").selectOption("calendar");
+  await expect(interval).toHaveValue("5");
+  await expect(save).toBeDisabled();
+  await expect(page.getByText(/日曆間隔至少 60 分鐘/)).toBeVisible();
+  await interval.fill("60");
+  await expect(save).toBeEnabled();
+  await page.getByLabel("查詢模式").selectOption("detail");
+  await interval.fill("5");
+  await field("啟用排程").uncheck();
+  await expect(page.getByText(/停用期間每日排程需求為 0 筆/)).toBeVisible();
+  await click("建立任務");
+  await expect(page).toHaveURL(/\/tasks\//);
+  const taskPath = "/api/v1" + new URL(page.url()).pathname;
+  const spec = (await (await page.request.get(taskPath)).json()).spec;
+  expect(spec).toMatchObject({enabled:false, interval_minutes:5});
+  await click("複製為新任務");
+  await expect(interval).toHaveValue("5");
+  await expect(field("啟用排程")).not.toBeChecked();
+  await expect(page.getByText(/停用期間每日排程需求為 0 筆/)).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await click("取消");
+  expect(external).toEqual([]);
+});
+
+test("catalog retention requires a preview and explicit confirmation", async ({page, baseURL}) => {
+  let policy = {days: null as number | null, version: 1};
+  let prunes = 0;
+  const capacity = {active_bytes:4096, active_catalogs:4, active_offers:20, db_bytes:8192,
+    forecast_30d_bytes:6000, free_bytes:100000, growth_basis_days:7, growth_bytes_per_day:100,
+    pruned_catalogs:1, summary_only_observations:2, wal_bytes:0};
+  const preview = {batch_bytes:1024, batch_catalogs:2, batch_offers:10, batch_token:"a".repeat(64),
+    cutoff:"2026-01-01T00:00:00+00:00", days:30, eligible_bytes:1024, eligible_catalogs:2,
+    eligible_offers:10, protected_catalogs:1, version:2};
+  await page.route("**/api/v1/catalog-retention**", async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/preview')) return route.fulfill({json:preview});
+    if (path.endsWith('/prune')) {
+      prunes++;
+      expect(request.postDataJSON()).toMatchObject({confirm:true, batch_token:'a'.repeat(64), cutoff:'2026-01-01T00:00:00+00:00', version:2});
+      return route.fulfill({json:{pruned_bytes:1024, pruned_catalogs:2, pruned_offers:10}});
+    }
+    if (request.method() === 'PUT') {
+      expect(request.postDataJSON()).toMatchObject({days:30, version:1});
+      policy = {days:30, version:2};
+      return route.fulfill({json:policy});
+    }
+    return route.fulfill({json:{policy, capacity}});
+  });
+  await page.route('**/*', route => new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+  await page.goto('/');
+  await page.getByLabel('管理密碼').fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole('button', {name:'登入', exact:true}).click();
+  await page.getByRole('link', {name:'清單容量'}).click();
+  const days = page.getByLabel('保留天數');
+  await expect(days).toHaveValue('');
+  expect(prunes).toBe(0);
+  await days.fill('30');
+  await page.getByRole('button', {name:'儲存保留設定'}).click();
+  await page.getByRole('button', {name:'預覽清理'}).click();
+  const confirm = page.getByRole('button', {name:'確認清理本批'});
+  await expect(confirm).toBeDisabled();
+  expect(prunes).toBe(0);
+  await page.getByLabel('我已完成備份並了解清理無法復原').check();
+  await confirm.click();
+  await expect(page.getByText(/已清理 2 份清單/)).toBeVisible();
+  expect(prunes).toBe(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("catalog retention conflicts and unknown outcomes require a fresh read", async ({page, baseURL}) => {
+  const policy = {days:30, version:2};
+  const capacity = {active_bytes:4096, active_catalogs:4, active_offers:20, db_bytes:8192,
+    forecast_30d_bytes:6000, free_bytes:100000, growth_basis_days:7, growth_bytes_per_day:100,
+    pruned_catalogs:1, summary_only_observations:2, wal_bytes:0};
+  const preview = {batch_bytes:1024, batch_catalogs:2, batch_offers:10, batch_token:'a'.repeat(64),
+    cutoff:'2026-01-01T00:00:00+00:00', days:30, eligible_bytes:1024, eligible_catalogs:2,
+    eligible_offers:10, protected_catalogs:1, version:2};
+  let posts = 0;
+  await page.route('**/api/v1/catalog-retention**', route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/preview')) return route.fulfill({json:preview});
+    if (path.endsWith('/prune')) {
+      posts++;
+      expect(request.postDataJSON()).toMatchObject({confirm:true, version:2,
+        cutoff:preview.cutoff, batch_token:preview.batch_token});
+      return posts === 1 ? route.fulfill({status:409, json:{detail:'conflict'}}) : route.abort();
+    }
+    return route.fulfill({json:{policy, capacity}});
+  });
+  await page.route('**/*', route => new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+  await page.goto('/');
+  await page.getByLabel('管理密碼').fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole('button', {name:'登入', exact:true}).click();
+  await page.getByRole('link', {name:'清單容量'}).click();
+  const previewButton = page.getByRole('button', {name:'預覽清理'});
+  for (const [index, message] of ['設定或清單已變更，請重新讀取後再操作。', '無法確認操作結果，請重新讀取並核對設定與用量。'].entries()) {
+    await previewButton.click();
+    await page.getByLabel('我已完成備份並了解清理無法復原').check();
+    await page.getByRole('button', {name:'確認清理本批'}).click();
+    await expect(page.getByRole('alert')).toContainText(message);
+    await expect(previewButton).toBeDisabled();
+    expect(posts).toBe(index + 1);
+    await page.getByRole('button', {name:'重新讀取'}).click();
+    await expect(previewButton).toBeEnabled();
+    await expect(page.getByRole('button', {name:'確認清理本批'})).toHaveCount(0);
+  }
+});
+
+test("history distinguishes pruned catalogs from summary-only observations", async ({page, baseURL}) => {
+  await page.route('**/api/v1/tasks/*/prices?*', async route => {
+    const response = await route.fetch();
+    const rows = await response.json();
+    if (rows.length < 2) return route.fulfill({response, json:rows});
+    rows[0].catalog_status = 'pruned';
+    rows[1].catalog_status = 'summary_only';
+    await route.fulfill({response, json:rows});
+  });
+  await page.route('**/*', route => new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+  await page.goto('/');
+  await page.getByLabel('管理密碼').fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole('button', {name:'登入', exact:true}).click();
+  await page.getByRole('button', {name:'新增任務', exact:true}).click();
+  await page.getByLabel('任務名稱').fill('歷史摘要測試');
+  await page.getByLabel('出發地').fill('TPE');
+  await page.getByLabel('目的地').fill('KIX');
+  await page.getByLabel('查詢模式').selectOption('detail');
+  await page.getByRole('button', {name:'建立任務', exact:true}).click();
+  await page.getByRole('button', {name:'立即執行', exact:true}).click();
+  await expect(page.getByRole('button', {name:'取消執行'})).toBeVisible();
+  tick(baseURL!);
+  await expect(page.locator('article')).toContainText('成功');
+  await page.reload();
+  const history = page.getByRole('table', {name:'票價歷史'});
+  await expect(history).toContainText('清單已清理');
+  await expect(history).toContainText('僅有票價摘要');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});

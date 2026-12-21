@@ -1,17 +1,23 @@
 import { type FormEvent, useState } from "react"
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
-import { api, ApiError, type Health, type Task, type TaskListItem, type TaskSpec } from "./api"
+import { api, ApiError, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { parseFareLink } from "./fare-import"
 import { baselineLabels, rules, stamp } from "./format"
-import { localMinute, observationEstimate, expired, schedulePreview } from "./schedule"
+import { localMinute, observationEstimate, expired, schedulePreview, minInterval, maxInterval, validInterval } from "./schedule"
 import { Modal, Feedback } from "./ui"
+import { DetailEstimate } from "./DetailEstimate"
 import { useHealth } from "./useHealth"
 
 type Props = { task?: Task, close: () => void }
 
 export function ScopeHistoryTime({ firstAt, total }: { firstAt: string | null, total: number }) {
   return <>{total === 0 ? "尚無紀錄" : firstAt ? stamp(firstAt, true) + " 起" : "觀測時間不明"}</>
+}
+
+function EnableEstimate({spec}: {spec: TaskSpec}) {
+  const {current, now} = useHealth()
+  return <DetailEstimate spec={{...spec, enabled:true}} health={current} now={new Date(now)}/>
 }
 
 export function TaskAction({ task, close, remove = false, done, blocked }: Required<Props> & {
@@ -35,6 +41,7 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
         // Removing an observed query would refetch the deleted task.
         client.setQueryData(["tasks",task.id], null)
       }
+      void client.invalidateQueries({queryKey:["health"]})
       void client.invalidateQueries({queryKey: remove ? ["tasks","list"] : ["tasks"]})
     },
   })
@@ -44,6 +51,7 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
       ? "請先取消或完成執行。刪除後無法復原任務，歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。"
       : enabled ? "停止後續排程，已排隊或執行中的工作仍會繼續，待送通知仍可能送出。"
         : schedulePreview({...task.spec, enabled:true},task)}</p>
+    {!remove && !enabled && !cannotEnable && task.spec.mode === "detail" && <EnableEstimate spec={task.spec}/>}
     {blocked ? <p role="alert">{blocked}</p> : <Feedback error={mutation.error}/>}
     <div className="actions">
       <button onClick={close}>返回</button>
@@ -112,40 +120,6 @@ function Rules({ spec, best, custom, observing }: {
       </fieldset>
     </fieldset>
   </fieldset>
-}
-
-export function DetailEstimate({pairs, interval, health}: {
-  pairs: number, interval: number, health?: Pick<Health, "daily_used" | "daily_limit" | "blocked"> & Partial<Pick<Health,"pause_reasons" | "general_limit" | "general_remaining" | "daily_demand" | "live_enabled" | "worker_status">>
-}) {
-  const mins = Number.isFinite(interval) ? Math.max(60, interval) : 60
-  const daily = pairs * Math.ceil(1440 / mins)
-  const remaining = health?.daily_used == null || health.daily_limit == null ? null : Math.max(0, health.daily_limit - health.daily_used)
-  const responseSeconds = 2
-  const spacingSeconds = 1
-  const capacity = Math.floor((300 + spacingSeconds) / (responseSeconds + spacingSeconds))
-  return <>
-    <p>明細查價須先獲准並在 Worker 啟用。未命中快取時，每輪最多 {pairs} 筆請求，每日約 {daily} 筆。
-      {health && <>
-        <span className={health.daily_limit == null || daily > health.daily_limit ? "warning" : ""}>全站每日上限 {health.daily_limit ?? "—"} 筆。</span>
-        <span className={remaining == null || pairs > remaining ? "warning" : ""}>
-          今日共享額度{remaining == null ? "未知" : `剩餘 ${remaining} 筆`}。
-        </span>
-        {health.general_limit != null && <span className={daily > health.general_limit || pairs > (health.general_remaining ?? 0) ? "warning" : ""}>
-          一般查價每日上限 {health.general_limit} 筆，今日剩餘 {health.general_remaining ?? "—"} 筆。
-        </span>}
-      </>}
-      {health?.daily_demand != null && <span>目前已儲存的啟用任務合計每日約 {health.daily_demand} 筆。</span>}
-      {health?.worker_status === "offline" ? <span className="warning">背景服務離線。</span>
-        : health?.live_enabled === false && <span className="warning">背景服務未啟用明細查價。</span>}
-      {health?.blocked && <span className="warning">{health.pause_reasons?.length === 1 && health.pause_reasons[0] === "general_budget"
-        ? "一般查價額度耗盡，剩餘額度僅供通知補查。" : "目前暫停對外查詢。"}</span>}
-    </p>
-    <p className={pairs > capacity ? "warning" : ""}>
-      假設每筆回應 {responseSeconds} 秒、間隔 {spacingSeconds} 秒，300 秒約可查 {capacity} 筆。
-      {pairs > capacity && "此區間可能無法在一輪內查完，跨多輪輪替時不會觸發「區間最低」提醒。"}
-      同版本下輪依進度輪替日期與來源，不額外補跑。慢回應或額度不足時無法保證完整覆蓋。
-    </p>
-  </>
 }
 
 const scopeNames = { all:"全部", direct:"直飛", connecting:"轉機" }
@@ -236,11 +210,13 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   ) ?? []
   const missingPair = best && !!pair && !outbound.some(o => o.id === pair)
   const changedPairedFilter = missingPair && pair === task?.spec.pair_with && scopeChanged
-  const { current: health } = useHealth()
+  const {current: health, now} = useHealth()
+  const mode = calendar ? "calendar" : "detail"
+  const intervalOK = validInterval(mode, interval)
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
-  const valid = length >= 1 && length <= limit && (calendar || sources.length > 0)
-  const preview = valid && Number.isInteger(interval) && interval >= 60 && interval <= 525600
+  const valid = Number.isInteger(length) && length >= 1 && length <= limit && (calendar || sources.length > 0)
+  const preview = valid && intervalOK
     ? schedulePreview({timezone:timezone.trim(), enabled, interval_minutes:interval, end_date:rolling ? null : end}, task)
     : null
   const navigate = useNavigate()
@@ -282,6 +258,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     },
     onSuccess: async result => {
       if (!task) client.setQueryData(["tasks", result.id], result)
+      void client.invalidateQueries({queryKey:["health"]})
       await client.invalidateQueries({queryKey: ["tasks"]})
     },
   })
@@ -321,7 +298,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     save.reset()
   }
 
-  const cannotSave = !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
+  const cannotSave = !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (cannotSave) return
@@ -365,7 +342,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       ...(custom || spec?.rules ? {rules: options} : {}),
       observe:best && observe, observe_until:expiry ?? null, pair_with:best && pair || null,
       name: field("name"), origin, destination, timezone: field("timezone"),
-      mode: calendar ? "calendar" : "detail", sources: selectedSources,
+      mode, sources: selectedSources,
       retain_connecting: !calendar && retain,
       connecting_only: !calendar && connecting,
       retry_timeouts: !calendar && retry,
@@ -490,17 +467,22 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             <label>結束日期<input type="date" required readOnly={best || frozenSeries} min={start} value={end} onChange={e => setEnd(e.target.value)}/></label>
           </>}
         <label>時區<input required name="timezone" readOnly={frozenSeries} value={timezone} onChange={e => setTimezone(e.target.value)}/></label>
-        <label>間隔（分鐘）<input required type="number" min="60" max="525600" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
+        <label>間隔（分鐘）<input required type="number" min={minInterval[mode]} max={maxInterval}
+          aria-invalid={!intervalOK} aria-describedby="interval-help" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
         {!task && <label><input type="checkbox" name="enabled" checked={enabled} onChange={e => setEnabled(e.target.checked)}/>啟用排程</label>}
         <div className="muted col-span-full">
+          <p id="interval-help" className={intervalOK ? "" : "warning"} aria-live="polite">
+            {calendar ? "日曆" : "明細"}間隔至少 {minInterval[mode]} 分鐘，請輸入不超過 {maxInterval} 的整數。
+          </p>
           {preview && <p aria-live="polite">排程預覽 · {preview}
             {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
           </p>}
-          最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid &&
-            <>
-              {(enrichment === "notify" || enrichment === "manual") && <p>以下估算不含{enrichment === "notify" ? "通知" : "手動"}補查。若所有出發日均補查，每輪另計最多 {length * 6} 筆。</p>}
-              <DetailEstimate pairs={length * (sources.length + (enrichment === "always" ? 6 : 0)) + (retry ? 1 : 0)} interval={interval} health={health}/>
-            </>}
+          最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
+            <DetailEstimate health={health} now={new Date(now)} previous={task?.spec} spec={{
+              interval_minutes:interval, timezone:timezone.trim(), enabled, sources, retry_timeouts:retry,
+              enrichment, enrich_conditions:enrichment === "always",
+              rolling_days:rolling ? days : null, start_date:rolling ? null : start, end_date:rolling ? null : end,
+            }}/>}
         </div>
       </div>
       {best && <fieldset className="fields">

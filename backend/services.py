@@ -2,11 +2,12 @@
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+import json
 import stat
 from threading import Lock
 import time
 
-from sqlalchemy import LargeBinary, func, select
+from sqlalchemy import LargeBinary, func, select, text
 
 import cli_policy
 import request_ledger
@@ -14,6 +15,7 @@ import state_util
 
 from . import enrichment_jobs
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
+from .catalog_read import catalog_page
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
 from .database import _get
@@ -364,7 +366,7 @@ class MonitorService(Store):
         self.get_task(task_id, version=task["version"])
         return rows
 
-    def offers(self, task_id, run_id, departure_date, *, version=None, scope=None):
+    def _offer_search(self, task_id, run_id, version, scope):
         task = self.get_task(task_id, version=version)
         current = TaskSpec.model_validate(task["spec"])
         run = self.get_run(run_id)
@@ -374,6 +376,20 @@ class MonitorService(Store):
         scope = _history_scope(current, scope)
         if not _same_offer_search(current, original, scope):
             raise NotFound("different search")
+        return task, run, original, scope
+
+    def fare_catalog(
+        self, task_id, run_id, departure_date, *, version=None, source=None, kind=None, limit=50, offset=0
+    ):
+        task, run, original, _ = self._offer_search(task_id, run_id, version, None)
+        result = catalog_page(
+            self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset,
+        )
+        self.get_task(task_id, version=task["version"])
+        return result
+
+    def offers(self, task_id, run_id, departure_date, *, version=None, scope=None):
+        task, _, _, scope = self._offer_search(task_id, run_id, version, scope)
         result = comparison(self, task_id, run_id, departure_date, scope=scope)
         self.get_task(task_id, version=task["version"])
         return result
@@ -480,7 +496,35 @@ class MonitorService(Store):
                         compatible[run_id] = _same_offer_search(current, original, scope)
                     except (ValueError, TypeError, RecursionError):
                         compatible[run_id] = False
+        catalogs = {}
+        if current.mode == "detail" and run_ids:
+            with self.engine.connect() as conn:
+                keys = [[row["run_id"], row["source"], row["departure_date"]] for row in rows]
+                owners = conn.execute(text("""
+                    SELECT p.run_id, p.source, p.departure_date, p.observed_at,
+                           p.status, h.observation_id, h.pruned
+                    FROM json_each(:keys) AS k
+                    CROSS JOIN price_observations AS p
+                    LEFT JOIN fare_catalogs AS h ON h.observation_id = p.id
+                    WHERE p.run_id = json_extract(k.value, '$[0]')
+                      AND p.source = json_extract(k.value, '$[1]')
+                      AND p.departure_date = json_extract(k.value, '$[2]')
+                      AND p.selected = 1 AND p.task_id = :task_id
+                      AND p.mode = 'detail' AND p.origin = :origin
+                      AND p.destination = :destination
+                """), dict(keys=json.dumps(keys), task_id=task_id,
+                           origin=spec["origin"], destination=spec["destination"]))
+                for owner in owners:
+                    catalogs[(owner.run_id, owner.source, owner.departure_date)] = owner
         for row in rows:
+            owner = catalogs.get((row["run_id"], row["source"], row["departure_date"]))
+            status = None
+            if owner and owner.observed_at == row["observed_at"]:
+                if owner.observation_id is not None:
+                    status = "pruned" if owner.pruned else "available"
+                elif owner.status in ("price", "sold_out", "scope_gap"):
+                    status = "summary_only"
+            row["catalog_status"] = status
             row["offer_comparison_available"] = compatible.get(row["run_id"], False)
         self.get_task(task_id, version=task["version"])
         return rows

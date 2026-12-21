@@ -383,7 +383,10 @@ class TaskSpec(BaseModel):
     end_date: date | None = None
     rolling_days: int | None = Field(default=None, ge=1, le=366, strict=True)
     timezone: str = "Asia/Taipei"
-    interval_minutes: int = Field(default=60, ge=60, le=525600, strict=True)
+    interval_minutes: int = Field(
+        default=60, ge=5, le=525600, strict=True,
+        description="Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.",
+    )
     sources: tuple[Literal["Ct", "EzTravel"], ...] = ("Ct", "EzTravel")
     target_price_minor: int | None = Field(
         default=None, gt=0, le=2147483647, strict=True
@@ -450,6 +453,8 @@ class TaskSpec(BaseModel):
 
     @model_validator(mode="after")
     def validate_task(self):
+        if self.mode == "calendar" and self.interval_minutes < 60:
+            raise ValueError("calendar interval must be at least 60 minutes")
         if self.retain_connecting and self.mode != "detail":
             raise ValueError("retaining connections requires detail mode")
         if self.connecting_only and (not self.retain_connecting or self.direct_only):
