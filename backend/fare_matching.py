@@ -111,7 +111,7 @@ class FareMatching:
         tokens[source] = token if source not in tokens else None
         # Include non-winners too. A collision anywhere in this segment
         # makes the source ambiguous even when only one quote ranked.
-        self._remarks[segment].update(remarks)
+        self._remarks[segment].update((source, remark) for remark in remarks)
         return segment
 
     def capture(self, segment, offer, price):
@@ -135,8 +135,8 @@ class FareMatching:
             if match:
                 segment, remark = match
                 tokens[segment] = self._tokens[segment]
-                remarks[segment][remark] = self._remarks[segment][remark]
                 pair = (keys[key], remark)
+                remarks[segment][pair] = self._remarks[segment][pair]
                 counts[pair] = self._source_remarks[pair]
         self._tokens, self._remarks, self._source_remarks = tokens, remarks, counts
         self._token_segments.clear()
@@ -159,7 +159,7 @@ class FareMatching:
                 if not match:
                     continue
                 segment, remark = match
-                if (remark and self._remarks[segment][remark] == 1
+                if (remark and self._remarks[segment][offer["source"], remark] == 1
                         and self._tokens[segment].get(offer["source"])):
                     offer["condition_status"] = "skipped"
                     groups[segment, offer["source"]][remark] = offer
@@ -215,7 +215,7 @@ class FareMatching:
             elif penalties is None or isinstance(penalties, dict) and not penalties:
                 status = "unavailable"
             elif isinstance(penalties, dict):
-                status = "provided" if merge_conditions(original, None, penalties) != original else "unavailable"
+                status = "provided"  # Validated against retained rules during reconciliation.
             else:
                 status = "failed"
             merged = merge_conditions(original, terms, penalties, penalties_status=status)

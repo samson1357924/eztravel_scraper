@@ -377,7 +377,7 @@ it("keeps unverified codes, conflicting evidence and missing penalties separate"
     ],
   }}))
   for (const label of ["無法配對相同報價", "清單代碼 0 不代表重量或權益", "託運未知 · 證據衝突",
-    "手提 1件", "合計上限 7 kg", "退改明細 · 供應商未提供", "不含免費託運 · 航段明細",
-    "退改明細 · 補查失敗", "不可退票", "改票費未知"]) expect(html).toContain(label)
+    "手提 1件", "合計上限 7 kg", "退改條件 · 供應商未提供", "不含免費託運 · 航段明細",
+    "退改條件 · 補查失敗", "不可退票", "改票費未知"]) expect(html).toContain(label)
   expect(html).not.toContain("託運 30 kg")
 })
