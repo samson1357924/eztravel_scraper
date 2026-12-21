@@ -158,7 +158,9 @@ def test_partial_candidates_back_off_across_restart(tmp_path, http, scoped):
 
     spec = task_spec(retain_connecting=scoped, direct_only=scoped, retry_timeouts=True)
     shared = spec.model_copy(update={"name": "other"})
-    http.side_effect = [listing("direct"), listing("connecting"), listing("direct"), listing(None)]
+    partial = listing("direct")
+    partial.json.return_value["data"]["routings"][0]["prices"][-1]["price"] = None
+    http.side_effect = [partial, listing("connecting"), partial, listing(None)]
     expiry = NOW + timedelta(minutes=2)
     with DetailProvider(tmp_path, allow_live=True) as provider:
         first = provider.fetch(spec, DAY, "Ct", NOW)
@@ -206,3 +208,70 @@ def test_legacy_partial_entry_keeps_normal_expiry(tmp_path, http):
         assert hit["requests"] == 0
         assert datetime.fromisoformat(hit["diagnostic"]["cache_expires_at"]) == NOW + timedelta(minutes=15)
     assert http.call_count == used(tmp_path) == 1
+
+
+@pytest.mark.parametrize("second,ttl", [(180, 900), (900, 120)])
+def test_partial_backoff_survives_timeout(tmp_path, http, second, ttl):
+    partial = response([{"prices": [{"price": 80}]}])
+    partial.json.return_value["data"]["hasMore"] = True
+    http.side_effect = [partial, requests.ReadTimeout(), partial]
+    for elapsed, duration in [(0, 120), (120, 60), (second, ttl)]:
+        with DetailProvider(tmp_path, allow_live=True) as provider:
+            at = NOW + timedelta(seconds=elapsed)
+            row = provider.fetch(TASK, DAY, "Ct", at)
+            assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == at + timedelta(seconds=duration)
+    assert http.call_count == used(tmp_path) == 3
+
+
+def test_retry_checks_partial_window_at_retry_time(tmp_path, http, monkeypatch):
+    today = request_ledger.local_today_str(NOW.timestamp())
+    monkeypatch.setattr(request_ledger, "local_today_str", lambda now_ts=None: today)
+    partial = response([{"prices": [{"price": 80}]}])
+    partial.json.return_value["data"]["hasMore"] = True
+    http.side_effect = [partial, requests.ReadTimeout(), partial]
+    spec = TASK.model_copy(update={"retry_timeouts": True})
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.fetch(spec, DAY, "Ct", NOW)
+        provider.now = lambda: NOW + timedelta(seconds=901)
+        row = provider.fetch(spec, DAY, "Ct", NOW + timedelta(seconds=899))
+        assert row["diagnostic"]["retry_count"] == 1
+        assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == NOW + timedelta(seconds=1021)
+
+
+@pytest.mark.parametrize("scoped", [True, False])
+@pytest.mark.parametrize("prices", [
+    {"price": 88}, [{"price": 80}, None], [{"price": 80}, {"price": "USD 200"}],
+    [{"price": "broken"}], [{"price": 80}, {"price": {}}],
+    [{"price": 80}, {"price": "broken"}], [{"price": 80}, {"price": -1}],
+    [{"price": 80}, {"price": "USD " + "1" * 130}],
+])
+def test_partial_requires_valid_offer_and_structure(tmp_path, http, scoped, prices):
+    from v3_tests.test_coverage_integration import listing
+    from v3_tests.test_scoped_round import task_spec
+
+    spec = task_spec(retain_connecting=scoped, direct_only=scoped)
+    http.return_value = listing(None)
+    routes = http.return_value.json.return_value["data"]["routings"]
+    routes[0]["prices"] = prices
+    if not scoped:
+        routes.pop()
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(spec, DAY, "Ct", NOW)
+        assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == NOW + timedelta(minutes=15)
+
+
+@pytest.mark.parametrize("broken", [None, "direct"])
+def test_unselected_malformed_prices_do_not_affect_ttl(tmp_path, http, broken):
+    from v3_tests.test_coverage_integration import listing
+    from v3_tests.test_scoped_round import task_spec
+
+    spec = task_spec(retain_connecting=True, direct_only=True)
+    http.return_value = listing(broken)
+    if broken:
+        http.return_value.json.return_value["data"]["routings"][0]["prices"][-1]["price"] = None
+    http.return_value.json.return_value["data"]["routings"][1]["prices"] = {"price": 88}
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(spec, DAY, "Ct", NOW)
+        assert row["complete"] is (broken is None)
+        expected = NOW + timedelta(minutes=2 if broken else 15)
+        assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == expected

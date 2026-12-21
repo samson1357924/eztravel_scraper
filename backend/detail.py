@@ -143,14 +143,12 @@ def _recoverable(row, info):
     if (
         info is None or info.cached or info.http_status != 200
         or info.reason != "invalid_response"
-        or row.get("complete") is not False or row.get("status") not in ("price", "error")
+        or row.get("complete") is not False or row.get("status") != "price" or not row.get("offers")
+        or type(row.get("price_minor")) is not int or row["price_minor"] <= 0
     ):
         return False
     if not info.coverage:
-        return (
-            others is None and row["status"] == "price" and bool(row.get("offers"))
-            and type(row.get("price_minor")) is int and row["price_minor"] > 0
-        )
+        return others is None
     if (
         not isinstance(others, dict) or len(others) != 2
         or not others.keys() < info.coverage.keys()
@@ -550,34 +548,40 @@ class DetailProvider:
             legacy_key = key + ("|direct" if spec.direct_only else "")
             key = legacy_key + "|dedicated-v2"
         cache = _read(self._cache)
-        # Keep expired partials for repeat backoff across restarts. An expired
-        # timeout must leave the first partial eligible for its short TTL.
+        # A timeout can replace the cached response without restarting the
+        # partial-response window. Keep only timestamps for expired responses.
+        backoff = {
+            k: stamp for k, stamp in cache.get("partial_since", {}).items()
+            if timedelta(0) <= now - datetime.fromisoformat(stamp) < CACHE_TTL
+        }
         entries = {}
-        active = {}
         for k, v in cache.get("entries", {}).items():
             age = now - datetime.fromisoformat(v["observed_at"])
             if timedelta(0) <= age < CACHE_TTL:
                 ttl, _ = _cache_policy(v)
                 if age < ttl:
-                    active[k] = entries[k] = v
-                elif ttl == INCOMPLETE_CACHE_TTL:
                     entries[k] = v
+                if ttl == INCOMPLETE_CACHE_TTL:
+                    backoff[k] = v["observed_at"]
         if not self._remaining():
             raise StopQuery("timeout")
         # Previous dedicated searches could miss truncation. Never reuse their
         # prices or sold-out results, but respect original error backoff.
-        if not spec.retain_connecting and key not in active and legacy_key in active:
-            legacy = active[legacy_key]
+        if not spec.retain_connecting and key not in entries and legacy_key in entries:
+            legacy = entries[legacy_key]
             if legacy.get("status") == "error":
                 return _cache_hit(legacy, source)
-        if key in active:
+        if key in entries:
             if spec.retain_connecting:
-                return _scoped_cache_hit(active[key], spec, day, source)
-            hit = _cache_hit(active[key], source)
+                return _scoped_cache_hit(entries[key], spec, day, source)
+            hit = _cache_hit(entries[key], source)
             checked_itineraries(hit.get("offers", []), source, spec, day.isoformat())
             return hit
 
         cache = {"entries": entries, "last_response_at": cache.get("last_response_at", 0)}
+        if backoff:
+            cache["partial_since"] = backoff
+        previous = datetime.fromisoformat(backoff[key]) if key in backoff else None
         retry_enabled = spec.retry_timeouts and not self._retried
         started = time.monotonic() if retry_enabled and self.now is None else None
 
@@ -602,8 +606,8 @@ class DetailProvider:
                     raise StopQuery("timeout")
                 row = _observation(result, observed_at)
                 if (
-                    key not in entries
-                    and (spec.retain_connecting or getattr(result, "partial_candidates", False) is True)
+                    (previous is None or observed_at - previous >= CACHE_TTL)
+                    and getattr(result, "partial_candidates", False) is True
                     and _recoverable(row, _cache_policy(row)[1])
                 ):
                     row["short_incomplete"] = True
