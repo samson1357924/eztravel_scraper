@@ -179,6 +179,81 @@ def test_partial_replay_finishes_only_the_missing_day(store):
     assert len(store.list_events(key)) == 2
 
 
+def test_damaged_complete_replay_does_not_block_fifo_lower_price(store, tmp_path):
+    from unittest.mock import Mock
+
+    from backend.worker import Worker
+    from v3_tests.test_alert_history_isolation import damage_payload
+
+    key = task(store, rules={}, notify_first=True, history_low=True, alert_ttl_minutes=10)
+    enqueue_only(store, key, 0, 650000)
+    first, = store.unfinished_evaluations()
+    event, = evaluate_run(store, first, NOW, ["line"])
+    damage_payload(store, event, "utf8")
+    enqueue_only(store, key, 1 / 60, 600000)
+    _, second = store.unfinished_evaluations()
+    now = NOW + 2 * HOUR / 60
+    worker = Worker(tmp_path, now=lambda: now, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [second]
+    worker.evaluate(second)
+    assert not store.unfinished_evaluations(task_id=key)
+    events = store.list_events(key)
+    assert len(events) == 2
+    assert next(e for e in events if e["id"] != event["id"])["rule"] == "history_low"
+
+
+@pytest.mark.parametrize("all_written", [True, False])
+def test_damaged_multiday_replay_counts_expired_original_slots(store, tmp_path, all_written):
+    from unittest.mock import Mock
+
+    from backend.schema import price_observations
+    from backend.worker import Worker
+    from v3_tests.test_alert_history_isolation import damage_payload
+
+    key = task(store, days=2, rules={}, notify_first=True, alert_ttl_minutes=60)
+    enqueue_only(store, key, 1, 650000, 660000, observed=NOW + HOUR / 6)
+    rid, = store.unfinished_evaluations()
+    rows = sorted(store.list_prices(key, run_id=rid), key=lambda r: r["price_minor"])
+    with store.write() as conn:
+        conn.execute(price_observations.update().where(
+            price_observations.c.id == rows[1]["id"]
+        ).values(observed_at=(NOW + HOUR).isoformat()))
+    event = store.queue_event(rows[0]["id"], {"first"}, ["line"], NOW + HOUR)
+    damage_payload(store, event, "utf8")
+    if all_written:
+        store.queue_event(rows[1]["id"], {"first"}, ["line"], NOW + HOUR)
+    worker = Worker(tmp_path, now=lambda: NOW + HOUR + 11 * HOUR / 60, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(rid)
+    assert store.unfinished_evaluations(task_id=key) == ([] if all_written else [rid])
+    assert len(store.list_events(key)) == (2 if all_written else 1)
+
+
+@pytest.mark.parametrize(("settings", "reason"), [
+    ({"daily_summary": True}, "summary"),
+    ({"target_price_minor": 650000}, "target"),
+])
+def test_damaged_only_possible_event_completes_multiday_run(store, tmp_path, settings, reason):
+    from unittest.mock import Mock
+
+    from backend.worker import Worker
+    from v3_tests.test_alert_history_isolation import damage_payload
+
+    key = task(store, days=2, rules={}, alert_ttl_minutes=60, **settings)
+    enqueue_only(store, key, 0, 650000, 660000)
+    rid, = store.unfinished_evaluations()
+    event, = evaluate_run(store, rid, NOW, ["line"])
+    assert event["rule"] == reason
+    damage_payload(store, event, "utf8")
+    worker = Worker(tmp_path, now=lambda: NOW, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(rid)
+    assert not store.unfinished_evaluations(task_id=key)
+    assert len(store.list_events(key)) == 1
+
+
 @pytest.mark.parametrize("repair", [True, False])
 def test_damaged_partial_replay_waits_for_repair_or_expiry(store, tmp_path, repair):
     from unittest.mock import Mock

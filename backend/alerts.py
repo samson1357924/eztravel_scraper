@@ -135,7 +135,28 @@ def _possible_summary_sources(conn, raw, today, sources):
     return {known[key] for key in keys}
 
 
-def _history(conn, run, criteria, spec, today):
+def _all_prices_reserved(conn, run, spec, rows):
+    """Bound same-run intents without trusting a damaged event payload."""
+    # Count the entire original set. An expired quote may own the unreadable
+    # event, leaving the only still-fresh quote without a notification.
+    other_daily_rules = any((
+        spec.notify_first, spec.history_low, spec.min_drop_minor, spec.relative_drop_pct,
+    ))
+    per_day = other_daily_rules or spec.target_price_minor is not None
+    target_only = per_day and not (other_daily_rules or spec.range_lowest or spec.daily_summary)
+    # Range minimum and summary both attach to the same lowest day per source.
+    slots = {
+        (row["source"], row["departure_date"] if per_day else None)
+        for row in rows if row["status"] == "price"
+        and (not target_only or row["price_minor"] <= spec.target_price_minor)
+    }
+    count = conn.scalar(select(func.count()).select_from(events).where(
+        events.c.run_id == run["id"], events.c.task_id == run["task_id"],
+    ))
+    return count == len(slots)
+
+
+def _history(conn, run, criteria, spec, today, candidates):
     """Only the low, latest and post-alert high are needed per series."""
     task_id = run["task_id"]
     start, end = criteria.start_date.isoformat(), criteria.end_date.isoformat()
@@ -175,7 +196,7 @@ def _history(conn, run, criteria, spec, today):
             # A manually replayed older run must not overtake later events.
             # Neither may supply a baseline or a cooldown timestamp.
             if payload is None:
-                if raw["run_rowid"] == current_order:
+                if raw["run_rowid"] == current_order and not _all_prices_reserved(conn, run, spec, candidates):
                     raise UnreadableIntent("cannot verify partially queued fare notifications")
                 return None
             series[payload["source"], payload["departure_date"]].replay = True
@@ -398,7 +419,7 @@ def evaluate_run(store, run_id, now, channels):
     cutoff = min(utc(now), run["finished_at"])
     # A damaged same-run event must not consume the pending evaluation
     # while a still-fresh price may be missing its notification.
-    rows = [
+    candidates = [
         row for row in rows
         if row["source"] in spec.sources
         and row["scope"] == spec.fare_scope
@@ -406,12 +427,12 @@ def evaluate_run(store, run_id, now, channels):
         and row["status"] in ("price", "sold_out")
         and row["currency"] == "TWD"
         and row["observed_at"] <= cutoff
-        and spec.alert_fresh(row, now)
     ]
+    rows = [row for row in candidates if spec.alert_fresh(row, now)]
     if not any(row["status"] == "price" for row in rows):
         return []
     with store.engine.connect() as conn:
-        history = _history(conn, run, criteria, spec, today.isoformat())
+        history = _history(conn, run, criteria, spec, today.isoformat(), candidates)
         if history is None:
             return []
         series, summarized = history
