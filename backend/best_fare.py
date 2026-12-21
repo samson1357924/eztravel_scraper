@@ -179,15 +179,14 @@ def _configured(store, run, spec, now, channels):
     with store.engine.connect() as conn:
         # A sold-out companion also limits coverage. Check this run before a
         # damaged historical snapshot can block an already expired evaluation.
-        oldest = conn.scalar(select(func.min(p.observed_at)).where(
+        observations = conn.execute(select(p.departure_date, p.observed_at).where(
             p.run_id == run["id"], p.task_id == task_id, p.selected,
             p.scope == spec.fare_scope, p.departure_date == day, p.source.in_(spec.sources),
-        ))
-        if oldest is not None:
-            probe = dict(departure_date=day, observed_at=oldest)
-            spec.alert_times(probe, None)
-            if not spec.alert_fresh(probe, now):
-                return []
+        )).mappings()
+        # A SQL text minimum could hide a malformed companion timestamp.
+        oldest = min(observations, key=lambda row: spec.alert_times(row, None)[1], default=None)
+        if oldest is not None and not spec.alert_fresh(oldest, now):
+            return []
         rows = list(samples(store, task_id, spec, conn=conn, through=run["id"]))
     if not rows or rows[-1]["run_id"] != run["id"]:
         return []

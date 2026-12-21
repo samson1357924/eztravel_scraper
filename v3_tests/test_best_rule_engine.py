@@ -305,3 +305,26 @@ def test_damaged_historical_sample_cannot_block_expired_winner(series, offset, p
     worker.evaluate(second)
     assert not store.unfinished_evaluations(task_id=key)
     assert not store.list_events(key)
+
+
+@pytest.mark.parametrize("bad_time", ["broken", "2099-01-01T00:00:00"])
+def test_damaged_companion_timestamp_waits_for_repair(series, bad_time):
+    from backend.schema import price_observations as prices
+
+    store, key, (first, second) = backlog(series)
+    companion = prices.c.run_id == first
+    companion &= prices.c.price_minor == 660000
+    with store.write() as conn:
+        original = conn.execute(prices.select().where(companion)).mappings().one()
+        conn.execute(prices.update().where(companion).values(observed_at=bad_time))
+    worker = Worker(store.path.parent, now=lambda: NOW + timedelta(hours=1), channels=Mock())
+    worker.channels.enabled.return_value = ["telegram"]
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [first]
+    assert not store.list_events(key)
+    with store.write() as conn:
+        conn.execute(prices.update().where(companion).values(observed_at=original["observed_at"]))
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [second]
+    event, = store.list_events(key)
+    assert event["payload"]["price_minor"] == 650000
