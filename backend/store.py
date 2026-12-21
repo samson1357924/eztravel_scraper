@@ -590,6 +590,7 @@ class Store(Observations):
                     raise Conflict("create a new task for this flight filter") from None
                 previous = None
             else:
+                spec = spec.preserve_enrichment(previous)
                 _check_filter_change(self, conn, task_id, previous, spec, now)
                 if previous.best_fare and spec.best_fare and (
                     previous.origin != spec.origin

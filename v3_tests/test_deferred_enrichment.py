@@ -1,0 +1,128 @@
+"""Only synthetic, isolated worker requests, never the live service."""
+
+from datetime import timedelta
+import sqlite3
+
+import pytest
+
+from backend import enrichment_jobs
+from backend.contracts import TaskSpec
+from backend.worker import Worker
+from v3_tests.test_worker_conditions import (
+    DAY, NOW, Channels, check_count, listings, offer, prices, ranked, result, setup,
+)
+
+
+def collected(tmp_path, monkeypatch, mode="notify"):
+    worker, http, _ = setup(tmp_path, monkeypatch, enabled=False)
+    spec = TaskSpec(name="deferred", origin="AAA", destination="BBB", direct_only=True,
+                    start_date=DAY, end_date=DAY, enrichment=mode, enabled=False)
+    task = worker.store.create_task(spec, NOW)
+    rows = [offer(n) for n in (100, 150, 170, 200)]
+    http.side_effect = [
+        *listings(rows), prices(rows), result({"rebookTag": "TWD30起"}),
+        result({"rebookTag": "TWD20起"}), prices(rows), result(None),
+    ]
+    worker.store.enqueue(task["id"], NOW)
+    done = worker.run_one(worker.store.claim(NOW))
+    assert done["status"] == "succeeded"
+    check_count(tmp_path, http, done, 7 if mode == "always" else 2)
+    return worker, http, done
+
+
+def test_notify_once_across_replay(tmp_path, monkeypatch):
+    worker, http, done = collected(tmp_path, monkeypatch)
+    args = done["task_id"], done["id"], DAY
+    assert worker.supplement(*args, guard=lambda: False) == ("unavailable", 0)
+    assert worker.supplement(*args, guard=lambda: True) == ("partial", 5)
+    assert worker.supplement(*args, guard=lambda: True) == ("unavailable", 0)
+    assert [o["condition_status"] for o in ranked(worker, done)] == ["matched", "partial", "matched"]
+    check_count(tmp_path, http, worker.store.get_run(done["id"]), 7)
+    assert not worker.store.list_events(done["task_id"])
+
+
+@pytest.mark.parametrize("case", ["cache", "restart", "expired", "disabled", "always"])
+def test_deferred_no_repeat(tmp_path, monkeypatch, case):
+    worker, http, done = collected(tmp_path, monkeypatch, "always" if case == "always" else "notify")
+    if case == "cache":
+        worker.store.enqueue(done["task_id"], NOW)
+        done = worker.run_one(worker.store.claim(NOW))
+    elif case == "restart":
+        worker = Worker(tmp_path, channels=Channels(), now=lambda: NOW)
+    elif case == "expired":
+        worker.now = lambda: NOW + timedelta(days=1)
+    elif case == "disabled":
+        worker.live_enabled = False
+    assert worker.supplement(done["task_id"], done["id"], DAY, guard=lambda: True)[1] == 0
+    assert http.call_count == (7 if case == "always" else 2)
+    if case in ("cache", "restart"):
+        assert all(o["condition_status"] == "skipped" for o in ranked(worker, done))
+
+
+def test_manual_does_not_re_evaluate(tmp_path, monkeypatch):
+    worker, http, done = collected(tmp_path, monkeypatch, "manual")
+    args = done["task_id"], done["id"], DAY
+    assert worker.supplement(*args, guard=lambda: True) == ("unavailable", 0)
+    job = enrichment_jobs.enqueue(tmp_path, *args, 1, NOW)
+    worker._manual_job()
+    worker._manual_job()
+    saved = enrichment_jobs.lookup(tmp_path, *args, NOW)
+    assert saved == dict(job, status="partial", requests=5)
+    check_count(tmp_path, http, worker.store.get_run(done["id"]), 7)
+    assert not worker.store.list_events(done["task_id"])
+    assert len(worker.store.list_prices(done["task_id"])) == 2
+
+
+def test_manual_version_and_deadline(tmp_path, monkeypatch):
+    worker, http, done = collected(tmp_path, monkeypatch, "manual")
+    args = done["task_id"], done["id"], DAY
+    old = worker.store.get_task(done["task_id"])
+    changed = TaskSpec.model_validate(dict(old["spec"], name="renamed"))
+    worker.store.update_task(done["task_id"], changed, 1, NOW)
+    assert worker.supplement(*args, version=2) == ("unavailable", 0)
+    assert worker.supplement(*args, version=1) == ("failed", 0)
+    assert http.call_count == 2
+
+
+def test_almost_expired_notify_has_no_supplement(tmp_path, monkeypatch):
+    worker, http, done = collected(tmp_path, monkeypatch)
+    args = done["task_id"], done["id"], DAY
+    worker.now = lambda: NOW + timedelta(days=1, seconds=-5)
+    assert worker.supplement(*args, guard=lambda: True) == ("unavailable", 0)
+    assert http.call_count == 2
+
+
+@pytest.mark.parametrize("case", ["rollback", "stop", "version"])
+def test_notify_preflight_after_collection(tmp_path, monkeypatch, case):
+    worker, http, done = collected(tmp_path, monkeypatch)
+    if case == "rollback":
+        worker.now = lambda: NOW - timedelta(seconds=1)
+    elif case == "stop":
+        worker.stop.set()
+    else:
+        old = worker.store.get_task(done["task_id"])
+        changed = TaskSpec.model_validate(dict(old["spec"], name="renamed"))
+        worker.store.update_task(done["task_id"], changed, 1, NOW)
+    assert worker.supplement(
+        done["task_id"], done["id"], DAY, guard=lambda: True,
+    ) == ("unavailable", 0)
+    assert http.call_count == 2
+
+
+def test_deferred_network_releases_db_and_checks_stop_between_posts(tmp_path, monkeypatch):
+    worker, http, done = collected(tmp_path, monkeypatch)
+    checks = []
+    replies = http.side_effect
+
+    def first_request(*args, **kwargs):
+        with sqlite3.connect(worker.store.path, timeout=0) as db:
+            db.execute("BEGIN IMMEDIATE")
+            checks.append(True)
+        worker.stop.set()
+        return next(replies)
+
+    http.side_effect = first_request
+    args = done["task_id"], done["id"], DAY
+    assert worker.supplement(*args, guard=lambda: True)[1] == 1
+    assert checks == [True]
+    check_count(tmp_path, http, worker.store.get_run(done["id"]), 3)

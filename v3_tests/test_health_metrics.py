@@ -248,3 +248,10 @@ def test_retry_demand_is_per_run_not_per_day_or_source(service, enrich):
     service.create_task(spec, NOW)
     per_day = 2 + (6 if enrich else 0)
     assert service.health()["daily_demand"] == (2 * per_day + 1) * 15
+
+
+@pytest.mark.parametrize("policy", ["never", "manual", "notify", "always"])
+def test_scheduled_demand_counts_unconditional_supplements_only(service, policy):
+    spec = SPEC.model_copy(update={"enrichment": policy, "interval_minutes": 100})
+    service.create_task(spec, NOW)
+    assert service.health()["daily_demand"] == 2 * (2 + (6 if policy == "always" else 0)) * 15

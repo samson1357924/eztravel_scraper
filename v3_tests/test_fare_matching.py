@@ -48,17 +48,21 @@ def test_selected_fares_same_segment_joined_by_identity_only(monkeypatch):
         "EzTravel": collect(monkeypatch, match, "EzTravel", route("AB1", second)),
     }
     post = Mock(side_effect=[
-        [expanded(other, "成人20KG"), expanded(second), expanded(first)],
-        {"rebookTag": "TWD20起"}, None, None,
+        [expanded(other, "成人20KG"), expanded(first)],
+        {"rebookTag": "TWD20起"}, None, [expanded(second)], None,
     ])
     match.enrich(rows, post)
-    assert post.call_count == 4
+    assert post.call_count == 5
     endpoint, data = post.call_args_list[0].args
     assert endpoint == "prices" and data["outboundDate"] == "12/10/2030"
     assert data["ctripToken"] == first["routeSearchToken"]
+    assert "eztravelToken" not in data
+    endpoint, data = post.call_args_list[3].args
+    assert endpoint == "prices" and "ctripToken" not in data
     assert data["eztravelToken"] == second["routeSearchToken"]
     assert "resourceType" not in data and data["isDirectFlight"]
-    for call, item, source in zip(post.call_args_list[1:], [first, second, other], ["Ct", "EzTravel", "Ct"]):
+    for call, item, source in zip(post.call_args_list[1:3] + post.call_args_list[4:],
+                                  [first, other, second], ["Ct", "Ct", "EzTravel"]):
         assert call.args == ("penalties", dict(remarkid=item["remarkId"], engineType="Example",
                                                resourceType=source, scroll=True))
     a, b, c = rows["Ct"]["offers"]
@@ -67,7 +71,7 @@ def test_selected_fares_same_segment_joined_by_identity_only(monkeypatch):
     assert ez["refundable"] is False and "change_fee_minor" not in ez
     assert all(name not in json.dumps(rows) for name in ("remarkId", "Token", "engineType"))
     match.enrich(rows, post)
-    assert post.call_count == 4
+    assert post.call_count == 5
 
 
 @pytest.mark.parametrize("case", ["list_duplicate", "duplicate", "missing", "changed",
@@ -187,3 +191,13 @@ def test_penalties_reconcile_with_original_quote_not_provisional_summary(monkeyp
     match.enrich(rows, post)
     quote, = rows["Ct"]["offers"]
     assert not quote.keys() & {"checked_baggage", "baggage_kg", "refundable"}
+
+
+def test_wrong_source_same_id_and_amount_is_unmatched(monkeypatch):
+    match = FareMatching()
+    a = offer(100)
+    rows = {"Ct": collect(monkeypatch, match, "Ct", route("AB1", a))}
+    post = Mock(return_value=[dict(expanded(a), resourceType="EzTravel")])
+    match.enrich(rows, post)
+    assert post.call_count == 1
+    assert rows["Ct"]["offers"][0]["condition_status"] == "unmatched"

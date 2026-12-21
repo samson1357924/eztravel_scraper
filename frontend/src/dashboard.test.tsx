@@ -610,3 +610,27 @@ it.each<{issues: Record<string, number>, label:string}>([
   }})
   expect(renderToStaticMarkup(<Diagnostic row={row}/>)).toContain("直飛 · " + label)
 })
+
+it("preserves legacy enrichment on edit and copy without adding it to calendar imports", () => {
+  for (const enrich_conditions of [true, false]) {
+    const spec = {...editorTask.spec, enrich_conditions}
+    const option = enrich_conditions ? "always" : "never"
+    for (const props of [{task:{...editorTask,spec}}, {initialSpec:copyTaskSpec(spec)}]) {
+      const html = renderEditor(props)
+      expect(html).toContain(`value="${option}" selected=""`)
+      expect(html).toContain(enrich_conditions ? "每輪最多 50 筆請求" : "每輪最多 8 筆請求")
+    }
+  }
+  expect(renderEditor({initialSpec:{...editorTask.spec,mode:"calendar"}})).not.toContain("補查購票條件")
+})
+
+it("separates conditional and scheduled request estimates for the selected source set", () => {
+  for (const enrichment of ["notify", "manual"] as const) {
+    const spec: Task["spec"] = {...editorTask.spec, enrichment, enrich_conditions:false, sources:["Ct","EzTravel"]}
+    const html = renderEditor({initialSpec:copyTaskSpec(spec)})
+    expect(html).toContain(`value="${enrichment}" selected=""`)
+    expect(html).toContain("每輪最多 15 筆請求")
+    expect(html).toContain("每輪另計最多 42 筆")
+    expect(html).toContain(enrichment === "manual" ? "以下估算不含手動補查" : "以下估算不含通知補查")
+  }
+})

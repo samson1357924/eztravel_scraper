@@ -25,6 +25,8 @@
 !backend/contracts.py
 !backend/conditions.py
 !backend/fare_matching.py
+!backend/enrichment_jobs.py
+!backend/pending_fares.py
 !backend/database.py
 !backend/detail.py
 !backend/dto.py
@@ -54,6 +56,7 @@
 !migrations/versions/0010_fare_offers.py
 !migrations/versions/0011_detail_diagnostic.py
 !migrations/versions/0012_scoped_fares.py
+!migrations/versions/0013_enrichment.py
 !deploy/worker_health.py
 !frontend/.node-version
 !frontend/package.json

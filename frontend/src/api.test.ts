@@ -275,3 +275,17 @@ test("a current task conflict stays a real HTTP 409", async () => {
   await expect(api.updateTask("task", {} as Parameters<typeof api.updateTask>[1], 1))
     .rejects.toMatchObject({ status: 409 });
 });
+
+test("manual supplement lookup is read-only and explicit POST is CSRF-protected", async () => {
+  const fetch = vi.fn(async () => Response.json({ csrf: "manual" }));
+  vi.stubGlobal("fetch", fetch);
+  await api.session();
+  const { signal } = new AbortController();
+  await api.enrichment("a", "r", "2030-01-01", 3, signal);
+  await api.requestEnrichment("a", "r", "2030-01-01", 3);
+  const url = "/api/v1/tasks/a/enrichment?run_id=r&departure_date=2030-01-01&version=3";
+  expect(fetch).toHaveBeenNthCalledWith(2, url, expect.objectContaining({ method:"GET", headers:{}, signal }));
+  expect(fetch).toHaveBeenNthCalledWith(3, url, expect.objectContaining({
+    method:"POST", headers:expect.objectContaining({"X-CSRF-Token":"manual"}),
+  }));
+})

@@ -845,7 +845,7 @@ test("direct-only task retains its filter in the editor and booking link", async
   await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
   await click("登入");
   await click("新增任務");
-  const enrich = page.getByRole("checkbox", { name: "補查購票條件" });
+  const enrich = page.getByRole("combobox", { name: "補查購票條件" });
   const retry = page.getByRole("checkbox", { name: "明細逾時重試" });
   await expect(retry).toHaveCount(0);
   await expect(enrich).toHaveCount(0);
@@ -853,10 +853,10 @@ test("direct-only task retains its filter in the editor and booking link", async
   await page.getByLabel("查詢模式").selectOption("detail");
   await page.getByLabel("僅限直飛").check();
   await page.getByLabel("天數").fill("1");
-  await expect(enrich).not.toBeChecked();
+  await expect(enrich).toHaveValue("notify");
   await expect(page.getByText(/每輪最多 2 筆請求，每日約 48 筆/)).toBeVisible();
   await expect(retry).not.toBeChecked();
-  await enrich.check();
+  await enrich.selectOption("always");
   await expect(page.getByText(/每輪每個出發日最多增加 6 筆請求/)).toBeVisible();
   await expect(page.getByText(/每輪最多 8 筆請求，每日約 192 筆/)).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -876,16 +876,16 @@ test("direct-only task retains its filter in the editor and booking link", async
   await expect(page.getByLabel("僅限直飛")).toBeChecked();
   await expect(page.getByLabel("僅限直飛")).toBeEnabled();
   await expect(page.getByLabel("查詢模式")).toBeDisabled();
-  await expect(enrich).toBeChecked();
+  await expect(enrich).toHaveValue("always");
   await expect(retry).toBeChecked();
   await retry.uncheck();
-  await enrich.uncheck();
+  await enrich.selectOption("never");
   await page.getByLabel("任務名稱").fill("亞庇直飛測試更新");
   await click("儲存變更");
   await expect(page.locator("article .task-name")).toHaveText("亞庇直飛測試更新");
   await page.reload();
   await click("編輯任務");
-  await expect(enrich).not.toBeChecked();
+  await expect(enrich).toHaveValue("never");
   await expect(retry).not.toBeChecked();
 })
 
@@ -1576,4 +1576,60 @@ test("partial fares stay unranked and scope evidence identifies affected routes"
   await page.getByLabel("歷史範圍", {exact:true}).selectOption("connecting");
   await expect(ranking).toContainText("#1 · TWD 3,834");
   await expect(candidates).toHaveCount(0);
+});
+
+test("manual conditions require explicit action and never repeat a list after restart", async ({page,baseURL}) => {
+  const fixture = (action:string) => execFileSync("python", ["-m", "v3_tests.web_fixture",
+    new URL(baseURL!).port, action], {cwd:"..", encoding:"utf8"}).trim();
+  const task = fixture("manual");
+  let posts = 0;
+  page.on("request", request => {
+    if (request.method() === "POST" && request.url().includes("/enrichment?")) posts++;
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入",exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/" + task);
+  const button = page.getByRole("button", {name:"手動補查前三筆"});
+  await expect(button).toBeEnabled();
+  await expect(page.getByText(/最多增加 6 筆請求/)).toBeVisible();
+  expect(posts).toBe(0);
+  await button.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByText(/排隊中/).first()).toBeVisible();
+  fixture("tick");
+  await expect(page.getByText(/無法補查.*請求 0 筆/)).toBeVisible();
+  await page.reload();
+  await expect(page.getByText(/無法補查.*請求 0 筆/)).toBeVisible();
+  expect(posts).toBe(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("manual conditions distinguish a stale run from a full queue without automatic retries", async ({page,baseURL}) => {
+  const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "manual"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  const failures = [
+    [409, "請確認本輪仍有效、任務版本未變且查價時已選手動補查。"],
+    [429, "補查佇列已滿，請稍候再試。"],
+  ] as const;
+  let posts = 0;
+  await page.route("**/api/v1/tasks/*/enrichment?*", route => {
+    if (route.request().method() !== "POST") return route.continue();
+    const status = failures[posts++]?.[0] ?? 500;
+    return route.fulfill({status, json:{detail:"UNTRUSTED_QUEUE_ERROR"}});
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入",exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/" + task);
+  const button = page.getByRole("button", {name:"手動補查前三筆"});
+  for (const [index, [,message]] of failures.entries()) {
+    await button.click();
+    await expect(page.getByRole("alert").filter({hasText:message})).toBeVisible();
+    await expect(page.getByText("UNTRUSTED_QUEUE_ERROR")).toHaveCount(0);
+    await expect(button).toBeEnabled();
+    expect(posts).toBe(index + 1);
+  }
 });

@@ -1,7 +1,7 @@
 """Evaluate persisted prices and drain the outbox under the worker's process lock."""
 
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 import re
@@ -768,6 +768,8 @@ def format_alert(payload, *, direct_only=False):
 
 
 def _condition_lines(item):
+    if not item.get("condition_status"):
+        yield "購票條件 · 尚未補查或無補查紀錄"
     passengers = {"adult": "成人", "child": "兒童", "infant": "嬰兒"}
     if item.get("penalties") and not item.get("baggage"):
         yield "行李明細未知"
@@ -805,6 +807,74 @@ def _condition_lines(item):
         yield f"{usage} · {passenger} · {period} · {status}"
 
 
+def _condition_summary(item):
+    baggage = {True: "含託運，重量未知", False: "無免費託運"}.get(item.get("checked_baggage"), "託運未知")
+    if item.get("baggage_evidence") == "conflict":
+        baggage = "託運未知"
+    elif item.get("baggage_kg"):
+        baggage = f"託運 {item['baggage_kg']} kg"
+    refund = {True: "可退票", False: "不可退票"}.get(item.get("refundable"), "退票未知")
+    if item.get("refund_tag"):
+        refund += f" · 退票費 {item['refund_tag']}"
+    fee = item.get("change_fee_minor")
+    change = f"改票 {_money(fee)} 起" if fee else "改票費未知"
+    if tag := item.get("change_tag"):
+        change = tag if tag == "不可改票" else f"改票費 {tag}"
+    evidence = {
+        "detail": "按旅客與航段", "tag": "供應商摘要",
+        "conflict": "行李證據衝突，請核對", "unavailable": "未取得託運明細",
+    }.get(item.get("baggage_evidence"))
+    if evidence:
+        baggage += f"（{evidence}）"
+    rules = f"{refund} · {change}"
+    detail = {
+        "provided": "已取得補充條件", "unavailable": "供應商未提供可核對的補充條件",
+        "skipped": "已略過退改補查", "failed": "退改補查失敗",
+    }.get(item.get("penalties_status"))
+    if detail:
+        rules += f"（{detail}）"
+    status = {
+        "matched": "已核對方案", "unavailable": "未取得可核對條件",
+        "skipped": "已略過補查（快取或驗證限制）", "unmatched": "無法配對方案",
+        "failed": "補查失敗", "partial": "取得部分條件", "conflict": "條件證據衝突",
+    }.get(item.get("condition_status"))
+    return baggage, rules, f"購票條件 · {status}\n" if status else ""
+
+
+def _winner_view(store, event, current, view, *, legacy=False):
+    """Only describe the alerted source's own winner, never a cheaper companion."""
+    payload = event["payload"]
+
+    def unknown(reason="無法核對本次報價"):
+        if legacy:
+            return view
+        line = f"購票條件 · {reason}，行李與退改條件未知"
+        return replace(view, details=(*view.details, line))
+
+    try:
+        group = comparison(
+            store, payload["task_id"], event["run_id"], payload["departure_date"], fresh_at=current,
+        )
+        winner = next((o for o in group["offers"] if o["source"] == payload["source"]), None)
+        if (not winner and payload["source"] in group["covered_sources"]
+                and len(group["offers"]) == 3
+                and all(o["price_minor"] < payload["price_minor"] for o in group["offers"])):
+            return unknown("本來源報價未列入同輪前三名")
+        if not winner or any(winner[k] != payload[k] for k in ("price_minor", "observed_at")):
+            return unknown()
+        baggage, rules, status = _condition_summary(winner)
+        lines = [status.strip() or "購票條件 · 尚未補查或無補查紀錄", baggage, rules]
+        if status:
+            details = list(_condition_lines(winner))
+            lines.extend(details[:6])
+            if len(details) > 6:
+                lines.append("其餘行李與退改條件請至 WebUI 查看。")
+        return replace(view, details=(*view.details, *lines))
+    except (NotFound, ValueError, TypeError, LookupError, OverflowError, RecursionError,
+            OSError, sqlite3.OperationalError, OperationalError):
+        return unknown()
+
+
 def _offer_line(rank, item):
     flight = item.get("flight") or {}
     number = flight.get("flight_number", "")
@@ -836,16 +906,7 @@ def _offer_line(rank, item):
         route += " · 經停"
     tax = {True: "含稅", False: "未稅"}.get(item.get("tax_included"), "稅費未知")
     supplier = "海外供應商" if item.get("overseas") else "供應商未知"
-    baggage = {True: "含託運，重量未知", False: "無免費託運"}.get(item.get("checked_baggage"), "託運未知")
-    if item.get("baggage_kg"):
-        baggage = f"託運 {item['baggage_kg']} kg"
-    refund = {True: "可退票", False: "不可退票"}.get(item.get("refundable"), "退票未知")
-    if item.get("refund_tag"):
-        refund += f" · 退票費 {item['refund_tag']}"
-    fee = item.get("change_fee_minor")
-    change = f"改票 {_money(fee)} 起" if fee else "改票費未知"
-    if tag := item.get("change_tag"):
-        change = tag if tag == "不可改票" else f"改票費 {tag}"
+    baggage, rules, status = _condition_summary(item)
     minutes = item.get("ticketing_minutes")
     issue = "出票時間未知"
     if minutes:
@@ -855,7 +916,7 @@ def _offer_line(rank, item):
     return (
         f"#{rank} {_money(item['price_minor'])} · {item['source']} · {supplier} · {tax}\n"
         f"{route}\n"
-        f"{baggage} · {refund} · {change} · {issue}\n查價 {observed}"
+        f"{baggage} · {rules} · {issue}\n{status}查價 {observed}"
     )
 
 
@@ -923,6 +984,7 @@ def deliver_due(
     heartbeat=None,
     pending_result=None,
     on_invalid=None,
+    supplement=None,
 ):
     """One bounded batch from the single worker. Never hold a DB lock over I/O."""
     if type(limit) is not int or not 1 <= limit <= 500:
@@ -1023,13 +1085,37 @@ def deliver_due(
             if not fresh():
                 raise AlertExpired
             channel = row["channel"]
+            bound = isinstance(sender, Channels)
+            if supplement is not None and spec.mode == "detail" and spec.enrichment_policy == "notify":
+                def eligible():
+                    if bound:
+                        sender.check_recipient(channel, row["channel_revision"])
+                    return fresh()
+
+                if not eligible():
+                    raise AlertExpired
+                # Only an eligible delivery may trigger optional network I/O.
+                # The worker consumes each run/day match once across channels.
+                try:
+                    supplement(
+                        payload["task_id"], event["run_id"],
+                        date.fromisoformat(payload["departure_date"]), guard=eligible,
+                    )
+                except Exception:
+                    # A failed lookup must not cause a retry of the fare alert.
+                    # Never log exceptions containing upstream data.
+                    pass
+                if not eligible():
+                    raise AlertExpired
             variants, coverage = (), ()
             if channel == "telegram" and spec.mode == "detail":
                 try:
                     variants, coverage = _telegram_variants(store, event, current, text)
                 except (OSError, sqlite3.OperationalError, OperationalError):
                     pass
-            bound = isinstance(sender, Channels)
+            elif spec.mode == "detail":
+                view = _winner_view(store, event, current, view, legacy=spec.enrichment is None)
+                text = view.plain_text()
             body, rich, companions = _prepare_alert(
                 channel, view if bound else None, text, variants, coverage
             )
