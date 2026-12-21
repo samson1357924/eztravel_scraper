@@ -302,3 +302,19 @@ def test_service_fee_conflicts_remain_unknown_by_usage_and_action(reverse):
         dict(kind="service", usage="全程未使用", service_for="refund", fee="TWD300"),
         dict(kind="service", usage="部分使用", service_for="change", fee="TWD400"),
     ]
+
+
+@pytest.mark.parametrize("other_rule", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_service_scope_without_fee_does_not_confirm_penalties(split, other_rule):
+    def terms(fees):
+        return dict(penaltyFormat={"ticketUsagePenalties": [dict(serviceFees=fees)]})
+
+    fees = [dict(title="退票", desc=amount) for amount in ("TWD100", "TWD200")]
+    prices = terms([fees.pop()]) if split else None
+    if other_rule:
+        fees.append(dict(title="改期", desc="免費"))
+    row = merge_conditions(OFFER, prices, terms(fees), penalties_status="provided")
+    assert row["penalties"][0] == dict(kind="service", service_for="refund")
+    assert row["penalties_status"] == ("provided" if other_rule else "unavailable")
+    assert row["condition_status"] == ("matched" if other_rule else "partial")
