@@ -1791,11 +1791,19 @@ def _scope_coverage(data, count):
     return True
 
 
+def _recoverable_missing_price(item):
+    if not isinstance(item, dict):
+        return False
+    value = item.get('price')
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
 def _scoped_projections(body, query, day, selected, to_minor, matching):
     """Rank within each scope before truncating. A missing scope is never sold out."""
     data = body['data']
     routes = data['routings']
     source = query['resourceType']
+    malformed_selected = False
     ranked = {'all': [], 'direct': [], 'connecting': []}
     coverage = {
         scope: dict(routes=0, offers=0, affected_routes=0, affected_offers=0, issues={})
@@ -1822,6 +1830,7 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
         scopes = tuple(ranked) if kind == 'unknown' else ('all', kind) if kind in ranked else ('all',)
         prices = route.get('prices') if isinstance(route, dict) else None
         if not isinstance(prices, list):
+            malformed_selected |= selected in scopes
             prices = []
         for scope in scopes:
             coverage[scope]['routes'] += 1
@@ -1850,6 +1859,8 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
                     except Exception:
                         pass
             if not amount or amount <= 0:
+                if selected in scopes and not _recoverable_missing_price(item):
+                    malformed_selected = True
                 issue(scopes, invalid)
                 damaged += 1
                 continue
@@ -1880,7 +1891,7 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
         return dict(status='price', price_minor=top['price_minor'], complete=complete, offers=offers,
                     **({'flight': top['flight']} if 'flight' in top else {}))
 
-    return {scope: projection(scope, offers) for scope, offers in ranked.items()}, coverage
+    return {scope: projection(scope, offers) for scope, offers in ranked.items()}, coverage, not malformed_selected
 
 
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
@@ -2148,7 +2159,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return result(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
 
     if fare_scope is not None:
-        projections, coverage = _scoped_projections(
+        projections, coverage, recoverable = _scoped_projections(
             body, payload['data'], date_obj.isoformat(), fare_scope, to_minor, matching
         )
         diagnostic['coverage'] = coverage
@@ -2158,6 +2169,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             frozenset() if chosen['complete'] or chosen['status'] == 'scope_gap' else {_CAUSE_STRUCT},
             flight=chosen.get('flight'), offers=chosen.get('offers'),
         )
+        outcome.partial_candidates = recoverable
         outcome.other_scopes = projections
         return outcome
 
@@ -2172,6 +2184,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     currency_excluded = 0
     unknown_currency = 0
     parse_failed = 0
+    malformed_prices = False
     for routing in routings:
         if not isinstance(routing, dict):
             malformed_routings += 1
@@ -2215,6 +2228,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             had_routings = True
         for price_info in price_list:
             if not isinstance(price_info, dict):
+                malformed_prices = True
                 parse_failed += 1
                 continue
             currency_status = _price_entry_currency_status(price_info)
@@ -2227,6 +2241,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 raw_price = price_info.get('price')
                 price = parse_price(raw_price, to_minor=to_minor)
             except Exception:
+                malformed_prices = True
                 parse_failed += 1
                 continue
             if price is not None and price > 0:
@@ -2262,6 +2277,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                         unknown_currency += 1
                     currency_excluded += 1
                     continue
+            if not _recoverable_missing_price(price_info):
+                malformed_prices = True
             parse_failed += 1
 
     if min_price is not None:
@@ -2279,7 +2296,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if parse_failed:
             degraded.add(_CAUSE_PARSE)
         flight = offers[0].get('flight') if offers else None
-        return result(True, min_price, None, degraded, flight=flight, offers=offers or None)
+        outcome = result(True, min_price, None, degraded, flight=flight, offers=offers or None)
+        outcome.partial_candidates = bool(
+            offers and (parse_failed or truncated) and not malformed_routings and not currency_excluded
+            and not malformed_prices
+        )
+        return outcome
 
     if truncated:
         return result(False, None, "回應清單不完整", {_CAUSE_STRUCT})
