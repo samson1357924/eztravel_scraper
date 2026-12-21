@@ -1,6 +1,13 @@
 import type { Task, TaskSpec } from "./api"
 import { stamp, taskToday } from "./format"
 
+export const minInterval = {calendar:60, detail:5}
+export const maxInterval = 525600
+
+export function validInterval(mode: TaskSpec["mode"], minutes: number) {
+  return Number.isInteger(minutes) && minutes >= minInterval[mode] && minutes <= maxInterval
+}
+
 type Schedule = Pick<TaskSpec, "timezone" | "end_date" | "enabled" | "interval_minutes">
 
 export function expired(spec: Schedule, at = new Date()) {

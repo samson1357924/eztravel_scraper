@@ -1045,3 +1045,11 @@ def test_budget_write_error_requires_reread(client, monkeypatch, replaced):
     assert response.status_code == 503
     assert response.json()["error"]["message"] == "無法確認請求額度是否已更新，請重新讀取設定與用量。"
     assert client.get(url).json()["daily_limit"] == (600 if replaced else policy["daily_limit"])
+
+
+@pytest.mark.parametrize("minutes,status", [(4, 422), (5, 200)])
+def test_detail_interval_api_boundary(client, minutes, status):
+    response = client.post(API + "/tasks", json={**SPEC, "interval_minutes": minutes})
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.json()["spec"]["interval_minutes"] == minutes

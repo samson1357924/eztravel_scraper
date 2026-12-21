@@ -1,8 +1,16 @@
 import { expect, it } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
-import { DetailEstimate, ScopeHistoryTime } from "./TaskEditor"
+import { DetailEstimate } from "./DetailEstimate"
+import { ScopeHistoryTime } from "./TaskEditor"
 import { RunStatus } from "./Runs"
-import type { Run } from "./api"
+import type { Run, TaskSpec } from "./api"
+
+const spec = {
+  mode:"detail", enabled:true, rolling_days:1, start_date:null, end_date:null, timezone:"Asia/Taipei",
+  sources:["Ct","EzTravel"], interval_minutes:5, retry_timeouts:false, enrich_conditions:false,
+} as TaskSpec
+const budget = {daily_limit:800, general_limit:720, daily_used:0, general_remaining:720, daily_demand:0, blocked:false}
+
 
 it("distinguishes an empty scope from records with unknown observation times", () => {
   expect(renderToStaticMarkup(<ScopeHistoryTime firstAt={null} total={0}/>)).toBe("尚無紀錄")
@@ -12,7 +20,7 @@ it("distinguishes an empty scope from records with unknown observation times", (
 
 it("flags both deadline and shared budget pressure for two sources over 62 days", () => {
   const health = {daily_limit:800, daily_used:760, blocked:false}
-  const html = renderToStaticMarkup(<DetailEstimate pairs={124} interval={60} health={health}/>)
+  const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, rolling_days:62, interval_minutes:60}} health={health}/>)
   expect(html).toContain("每日約 2976 筆")
   expect(html).toContain("剩餘 40 筆")
   expect(html).toContain("300 秒約可查 100 筆")
@@ -21,22 +29,64 @@ it("flags both deadline and shared budget pressure for two sources over 62 days"
 })
 
 it("distinguishes loading health from unavailable ledger and respects blocked state", () => {
-  const loadingHtml = renderToStaticMarkup(<DetailEstimate pairs={10} interval={1440} health={undefined}/>)
+  const loadingHtml = renderToStaticMarkup(<DetailEstimate spec={{...spec, rolling_days:5, interval_minutes:1440}} health={undefined}/>)
   expect(loadingHtml).not.toContain("warning")
   expect(loadingHtml).not.toContain("額度未知")
 
   const health = {daily_limit:800, daily_used:null, blocked:true}
-  const html = renderToStaticMarkup(<DetailEstimate pairs={100} interval={1440} health={health}/>)
+  const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, rolling_days:50, interval_minutes:1440}} health={health}/>)
   expect(html).toContain("今日共享額度未知")
   expect(html).toContain('class="warning"')
   expect(html).toContain("暫停對外查詢")
   expect(html).not.toContain("可能無法在一輪內查完")
 })
 
-it("handles NaN interval safely without rendering NaN", () => {
-  const html = renderToStaticMarkup(<DetailEstimate pairs={10} interval={Number.NaN} health={{daily_limit:800, daily_used:0, blocked:false}}/>)
-  expect(html).not.toContain("NaN")
-  expect(html).toContain("每日約 240 筆")
+it.each([NaN, 0, 4, 5.5, 525601])("omits the estimate for invalid interval %s", interval_minutes => {
+  expect(renderToStaticMarkup(<DetailEstimate spec={{...spec, interval_minutes}}/>)).toBe("")
+})
+
+it.each([[5,576], [15,192], [60,48], [61,48], [525600,2]])("estimates two sources every %i minutes", (interval_minutes, base) => {
+  const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, interval_minutes}} health={budget}/>)
+  expect(html).toContain(`每日基礎 ${base} 筆`)
+  expect(html).toContain(`儲存後啟用任務合計每日約 ${base} 筆`)
+  expect(html).not.toContain("一般查價額度不足")
+})
+
+it("separates one retry per round and a shared six-request enrichment allowance", () => {
+  for (const enrichment of ["notify","manual","always"] as const) {
+    const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, retry_timeouts:true, enrichment}} health={budget}/>)
+    expect(html).toContain("每日基礎 576 筆，重試最多 288 筆")
+    expect(html).toContain(enrichment === "always" ? "「每輪補查」最多 1728 筆" : "每日另計最多 1728 筆")
+    expect(html).toContain(`儲存後啟用任務合計每日約 ${enrichment === "always" ? 2592 : 864} 筆`)
+    expect(html).toContain("一般查價額度不足")
+  }
+})
+
+it("replaces only the saved, unexpired detail cost, including legacy enrichment and retry", () => {
+  const now = new Date("2030-04-02T16:00:00Z")
+  const previous = {...spec, interval_minutes:60, rolling_days:null, start_date:"2030-04-01", end_date:"2030-04-03",
+    enrich_conditions:true, retry_timeouts:true}
+  // One departure left in Taipei. 24 rounds of (2 + 6 + 1) and 144 other requests.
+  const health = {...budget, daily_demand:360}
+  const editor = (old:TaskSpec) => renderToStaticMarkup(<DetailEstimate spec={spec} previous={old} now={now} health={health}/>)
+  expect(editor(previous)).toContain("儲存後啟用任務合計每日約 720 筆")
+  expect(editor(previous)).not.toContain("一般查價額度不足")
+  for (const old of [{...previous, enabled:false}, {...previous, end_date:"2030-04-02"}, {...previous, mode:"calendar" as const}]) {
+    expect(editor(old)).toContain("儲存後啟用任務合計每日約 936 筆")
+    expect(editor(old)).toContain("一般查價額度不足")
+  }
+})
+
+it("compares the aggregate against remaining general budget without using reserved requests", () => {
+  const health = {...budget, daily_used:200, general_remaining:520, daily_demand:10}
+  const html = renderToStaticMarkup(<DetailEstimate spec={spec} health={health}/>)
+  expect(html).toContain("今日共享額度剩餘 600 筆")
+  expect(html).toContain("一般查價每日上限 720 筆，今日剩餘 520 筆")
+  expect(html).toContain("一般查價額度不足以涵蓋全天需求")
+  const copy = renderToStaticMarkup(<DetailEstimate spec={{...spec,enabled:false}} health={health}/>)
+  expect(copy).toContain("停用期間每日排程需求為 0 筆")
+  expect(copy).toContain("儲存後啟用任務合計每日約 10 筆")
+  expect(copy).not.toContain("一般查價額度不足")
 })
 
 it("only shows unfinished detail pairs when a timeout interrupted collection", () => {
@@ -65,7 +115,7 @@ it("separates run-level stops from source failures without displaying raw errors
 })
 
 it("distinguishes the general budget pause from a full stop", () => {
-  const html = renderToStaticMarkup(<DetailEstimate pairs={5} interval={60} health={{
+  const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, interval_minutes:60}} health={{
     daily_limit:800, daily_used:720, blocked:true, pause_reasons:["general_budget"],
   }}/>)
   expect(html).toContain("剩餘額度僅供通知補查")

@@ -3235,8 +3235,9 @@
           },
           "interval_minutes": {
             "default": 60,
+            "description": "Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.",
             "maximum": 525600.0,
-            "minimum": 60.0,
+            "minimum": 5.0,
             "title": "Interval Minutes",
             "type": "integer"
           },
@@ -3541,8 +3542,9 @@
           },
           "interval_minutes": {
             "default": 60,
+            "description": "Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.",
             "maximum": 525600.0,
-            "minimum": 60.0,
+            "minimum": 5.0,
             "title": "Interval Minutes",
             "type": "integer"
           },

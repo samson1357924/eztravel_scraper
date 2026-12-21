@@ -399,3 +399,30 @@ def test_future_sweep_is_bounded_and_advances(store):
     assert store.enqueue_due(NOW) == []
     assert len(queries) == 2
     assert all(t["next_run_at"] is None for t in store.list_tasks(limit=200))
+
+
+def test_short_interval_late_restart_does_not_overlap_or_catch_up(store):
+    fast = ROLLING.model_copy(update={"interval_minutes": 5})
+    key = store.create_task(fast, NOW)["id"]
+    first = store.enqueue_due(NOW)[0]
+    late = NOW + timedelta(minutes=23)
+    restarted = Store(store.path)
+    assert restarted.enqueue_due(late)[0]["id"] == first["id"]
+    assert restarted.get_task(key)["next_run_at"] == utc(late + timedelta(minutes=5))
+    assert len(restarted.list_runs(key)) == 1
+    assert restarted.enqueue_due(late) == []
+    restarted.cancel(first["id"], late)
+    assert restarted.enqueue_due(late + timedelta(minutes=5))[0]["id"] != first["id"]
+
+
+def test_due_batch_gives_older_slow_task_a_turn(store):
+    fast = ROLLING.model_copy(update={"interval_minutes": 5})
+    for _ in range(100):
+        store.create_task(fast, NOW)
+    sweep = NOW + timedelta(seconds=1)
+    slow = store.create_task(ROLLING, sweep)["id"]
+    first = store.enqueue_due(sweep)
+    assert len(first) == 100
+    assert slow not in {run["task_id"] for run in first}
+    second = store.enqueue_due(sweep + timedelta(minutes=5))
+    assert slow in {run["task_id"] for run in second}

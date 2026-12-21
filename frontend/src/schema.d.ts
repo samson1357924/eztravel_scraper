@@ -1460,6 +1460,7 @@ export interface components {
             history_low: boolean;
             /**
              * Interval Minutes
+             * @description Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.
              * @default 60
              */
             interval_minutes: number;
@@ -1587,6 +1588,7 @@ export interface components {
             history_low: boolean;
             /**
              * Interval Minutes
+             * @description Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.
              * @default 60
              */
             interval_minutes: number;

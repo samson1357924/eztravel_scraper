@@ -29,6 +29,8 @@ it("previews interval changes, final-day clipping, extensions and disabled sched
   const active = {...task,spec:later,next_run_at:"2028-02-29T16:30:00Z"}
   expect(schedulePreview(later,active,now)).toContain("保留原排程")
   expect(schedulePreview(spec,active,now)).toContain("無後續排程")
+  expect(schedulePreview({...later,interval_minutes:5},active,now))
+    .toContain("儲存後 5 分鐘，約 " + stamp("2028-02-29T15:35:00Z",true))
   expect(schedulePreview({...later,interval_minutes:180},active,now))
     .toContain(stamp("2028-02-29T18:30:00Z",true))
 })

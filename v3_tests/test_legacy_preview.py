@@ -173,3 +173,19 @@ def test_legacy_without_target_price_notes(tmp_path, legacy, capsys, notify_firs
         assert "目前尚無有效門檻" in notes_text
     else:
         assert "notify_first=true" not in notes_text
+
+
+@pytest.mark.parametrize("minutes,valid", [(4, False), (5, True), (15, True), (60, True)])
+def test_legacy_import_interval_boundaries(tmp_path, minutes, valid):
+    from backend.cli import legacy_spec
+
+    path = tmp_path / "legacy.py"
+    path.write_text(
+        "FROM_CITY='TPE'\nTO_CITY='NRT'\nSTART_DATE='2030-03-04'\n"
+        f"END_DATE='2030-03-04'\nSCHEDULE_INTERVAL_MINUTES={minutes}\n"
+    )
+    if valid:
+        assert legacy_spec(path).interval_minutes == minutes
+    else:
+        with pytest.raises(ValueError):
+            legacy_spec(path)

@@ -1,7 +1,7 @@
 import { expect, it } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
 import { WorkerReport } from "./App"
-import { DetailEstimate } from "./TaskEditor"
+import { DetailEstimate } from "./DetailEstimate"
 import type { Health } from "./api"
 
 const now = Date.parse("2030-01-01T12:00:00Z")
@@ -33,7 +33,10 @@ it("marks offline settings as historical and distinguishes unknown usage from ze
   const html = renderToStaticMarkup(<WorkerReport data={offline} now={now}/>)
   for (const label of ["服務離線","最後回報","— / 800","帳本無法驗證","明細查價未啟用","已關閉"])
     expect(html).toContain(label)
-  const editor = renderToStaticMarkup(<DetailEstimate pairs={8} interval={120} health={offline}/>)
+  const editor = renderToStaticMarkup(<DetailEstimate spec={{
+    enabled:true, rolling_days:4, start_date:null, end_date:null, timezone:"UTC", sources:["Ct","EzTravel"],
+    interval_minutes:120, retry_timeouts:false, enrich_conditions:false,
+  }} health={offline}/>)
   expect(editor).toContain("合計每日約 1200 筆")
   expect(editor).toContain("背景服務離線")
 })

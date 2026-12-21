@@ -261,3 +261,13 @@ def test_scheduled_demand_counts_unconditional_supplements_only(service, policy)
     assert health["daily_retry_demand"] == 0
     for mode in ("always", "notify", "manual"):
         assert health[f"daily_{mode}_demand"] == (180 if mode == policy else 0)
+
+
+def test_five_minute_two_source_daily_base_excludes_disabled(service):
+    fast = TaskSpec(name="fast", origin="TPE", destination="KIX", rolling_days=1,
+                    interval_minutes=5, enrichment="never")
+    service.create_task(fast, NOW)
+    service.create_task(fast.model_copy(update={"enabled": False}), NOW)
+    health = service.health()
+    assert health["daily_base_demand"] == 576
+    assert health["daily_demand"] == 576

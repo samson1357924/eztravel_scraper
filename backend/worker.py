@@ -93,7 +93,9 @@ class Worker:
         self.provider_factory, self.channels = provider_factory, channels
 
     @contextmanager
-    def _provider(self, spec, start, end, run_id, deadline) -> Iterator[Provider]:
+    def _provider(
+        self, spec, start, end, run_id, deadline, *, scheduled_at=None
+    ) -> Iterator[Provider]:
         if spec.mode == "detail":
             from .detail import DetailProvider
 
@@ -103,6 +105,7 @@ class Worker:
             ) as provider:
                 if isinstance(provider, DetailProvider):
                     provider.deadline = deadline
+                    provider.scheduled_at = scheduled_at
                     provider.now = lambda: self._heartbeat("collecting")
                     provider.cancelled = lambda: (
                         self.stop.is_set() or self.store.get_run(run_id)["cancel_requested"]
@@ -215,10 +218,8 @@ class Worker:
 
         try:
             spec = TaskSpec.model_validate(run["snapshot"])
-            start, end = spec.run_dates(
-                datetime.fromisoformat(run["created_at"]),
-                datetime.fromisoformat(run["started_at"]),
-            )
+            created_at = datetime.fromisoformat(run["created_at"])
+            start, end = spec.run_dates(created_at, datetime.fromisoformat(run["started_at"]))
             if end < start:
                 # The entire frozen window elapsed while waiting in the queue.
                 _log("run_window_expired", run_id=run_id)
@@ -229,7 +230,10 @@ class Worker:
                     completed=0,
                     requests=0,
                 )
-            with self._provider(spec, start, end, run_id, deadline) as provider:
+            with self._provider(
+                spec, start, end, run_id, deadline,
+                scheduled_at=created_at if run["trigger"] == "scheduled" else None,
+            ) as provider:
                 # Offline providers without a matching hook can still collect.
                 collect_matches = spec.enrichment_policy != "never" and any(
                     p.name == "matching" or p.kind == p.VAR_KEYWORD
