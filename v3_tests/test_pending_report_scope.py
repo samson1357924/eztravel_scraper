@@ -156,3 +156,29 @@ def test_legacy_unscoped_retry_stays_with_original_scope(observed):
     assert send_reports(Store(store.path), telegram, due) == 1
     switch(store, key, "connecting", minute=10)
     assert not send_reports(store, telegram, due + MINUTE)
+
+
+@pytest.mark.parametrize("corrupt", [
+    {"revision": 42},
+    {"attempt": True},
+    {"attempt": 3},
+    {"retry": "not-a-timestamp"},
+    {"retry": END.replace(tzinfo=None).isoformat()},
+])
+def test_corrupt_retry_is_not_authorization_to_send_or_switch(observed, corrupt):
+    store, key, telegram = observed
+    values = {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"}
+    store.channels.update("telegram", True, values)
+    telegram.revision = store.channels.enabled_revisions()["telegram"]
+    telegram.success = False
+    assert not send_reports(store, telegram, END)
+    path = store.path.with_name("reports.json")
+    state = json.loads(path.read_text())
+    slot, = state["slots"].values()
+    slot.update(corrupt)
+    path.write_text(json.dumps(state))
+    telegram.success = True
+    assert not send_reports(Store(store.path), telegram, END + 6 * MINUTE)
+    assert len(telegram.messages) == 1
+    assert json.loads(path.read_text()) == state
+    blocked(Store(store.path), key, 10)

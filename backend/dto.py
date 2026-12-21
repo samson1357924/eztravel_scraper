@@ -394,5 +394,8 @@ class Reliability(BaseModel):
     start: AwareDatetime
     end: AwareDatetime
     runs: ReliabilityRuns
-    scopes: list[FareScope] = Field(description="Distinct run snapshot scopes before source and departure filters.")
+    scopes: list[FareScope] = Field(description=(
+        "Distinct run snapshot scopes after the time, retry_timeouts and scope filters, "
+        "before the source and departure_date filters."
+    ))
     sources: list[SourceReliability]

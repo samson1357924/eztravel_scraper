@@ -1021,7 +1021,7 @@ export interface components {
             runs: components["schemas"]["ReliabilityRuns"];
             /**
              * Scopes
-             * @description Distinct run snapshot scopes before source and departure filters.
+             * @description Distinct run snapshot scopes after the time, retry_timeouts and scope filters, before the source and departure_date filters.
              */
             scopes: ("all" | "direct" | "connecting")[];
             /** Sources */
