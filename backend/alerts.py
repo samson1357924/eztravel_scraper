@@ -19,7 +19,7 @@ from .alert_rendering import fits_telegram, render_alert
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec
 from .database import NotFound, normalized_due, utc
-from .history import HISTORY_COLUMNS, RUN_SEQUENCE, complete_observation
+from .history import RUN_SEQUENCE, complete_observation, decoded_times, timed_prices
 from .observations import (
     CHANNELS,
     EVALUATION_RETRY_SECONDS,
@@ -183,21 +183,6 @@ def _all_prices_reserved(conn, run, spec, rows):
     return count == len(slots)
 
 
-def _timed_prices():
-    p = prices.c
-    columns = [c for c in HISTORY_COLUMNS if c.name != "observed_at"]
-    return select(*columns, p.observed_at.cast(LargeBinary).label("observed_at"))
-
-
-def _decoded_times(conn, query):
-    for row in conn.execute(query).mappings():
-        try:
-            stamp = row["observed_at"].decode()
-        except UnicodeDecodeError:
-            stamp = ""
-        yield dict(row, observed_at=stamp)
-
-
 def _history(conn, run, criteria, spec, today, candidates):
     """Only the low, latest and post-alert high are needed per series."""
     task_id = run["task_id"]
@@ -288,7 +273,7 @@ def _history(conn, run, criteria, spec, today, candidates):
     # so recovery must use insertion order alone to identify earlier runs.
     query = (
         # Only the observed minimum participates in alert history.
-        _timed_prices().add_columns(r.finished_at.cast(LargeBinary).label("finished_at"))
+        timed_prices().add_columns(r.finished_at.cast(LargeBinary).label("finished_at"))
         .join(runs, p.run_id == r.id)
         .where(
             p.task_id == task_id,
@@ -304,19 +289,14 @@ def _history(conn, run, criteria, spec, today, candidates):
         )
         .order_by(RUN_SEQUENCE)
     )
-    for row in _decoded_times(conn, query):
+    for row in decoded_times(conn, query):
         state = series[row["source"], row["departure_date"]]
         damaged = row["status"] == "price" and row["run_id"].encode() in damaged_runs
         if damaged:
             # An unreadable timestamp cannot invalidate a possible prior send.
             state.uncertain.add(row["price_minor"])
-        try:
-            # ISO strings with different offsets do not sort chronologically.
-            _, observed, completed = spec.alert_times(row, row["finished_at"].decode())
-            if observed > completed:
-                continue
-            row["observed_at"] = utc(observed)
-        except (ValueError, TypeError, OverflowError):
+        completed = normalized_due(row["finished_at"])
+        if not row["observed_at"] or not completed or row["observed_at"] > completed:
             continue  # No reliable watermark, cooldown or comparison baseline.
         if damaged:
             if not state.alert or row["observed_at"] > state.alert["observed_at"]:
@@ -445,13 +425,13 @@ def _run_prices(store, run, start, end):
     # prices or prevent checking whether this run has any missing intents.
     p = prices.c
     query = (
-        _timed_prices()
+        timed_prices()
         .where(p.task_id == run["task_id"], p.run_id == run["id"], p.selected,
                p.departure_date.between(start.isoformat(), end.isoformat()))
         .order_by(p.observed_at.desc(), p.id)
     )
     with store.engine.connect() as conn:
-        return list(_decoded_times(conn, query))
+        return list(decoded_times(conn, query))
 
 
 def _pending_dates(spec, rows, missing, day_count, summary):
@@ -512,7 +492,7 @@ def evaluate_run(store, run_id, now, channels):
     summary = summary_due(spec, finished)
     # A run has at most 366 calendar or 124 detail rows.
     rows = _run_prices(store, run, start, end)
-    cutoff = min(utc(now), run["finished_at"])
+    cutoff = min(utc(now), utc(finished))
     # A damaged same-run event must not consume the pending evaluation
     # while a still-fresh price may be missing its notification.
     candidates = [

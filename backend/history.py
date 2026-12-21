@@ -5,7 +5,7 @@ from datetime import date, datetime
 from sqlalchemy import Integer, LargeBinary, and_, case, func, literal_column, select
 
 from backend.contracts import TaskSpec
-from backend.database import Database, utc
+from backend.database import Database, normalized_due, utc
 from backend.schema import monitor_tasks, price_observations, runs
 
 
@@ -67,6 +67,19 @@ _DISPLAY_COLUMNS = (price_observations.c.offers, price_observations.c.diagnostic
 HISTORY_COLUMNS = tuple(
     c for c in price_observations.c if c.name not in {col.name for col in _DISPLAY_COLUMNS}
 )
+
+
+def timed_prices():
+    """Read raw timestamp bytes so a corrupt row cannot abort an alert scan."""
+    p = price_observations.c
+    columns = [c for c in HISTORY_COLUMNS if c.name != "observed_at"]
+    return select(*columns, p.observed_at.cast(LargeBinary).label("observed_at"))
+
+
+def decoded_times(conn, query):
+    """Compare instants in UTC, retaining invalid rows for recovery and dedup."""
+    for row in conn.execute(query).mappings():
+        yield dict(row, observed_at=normalized_due(row["observed_at"]) or "")
 
 
 def _ranked_history(query, columns):

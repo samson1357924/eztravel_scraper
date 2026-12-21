@@ -524,11 +524,15 @@ class Observations(Database):
             if row["status"] != "price" or not row["complete"]:
                 raise Conflict("expected complete price")
             run = _get(conn, runs, row["run_id"])
+            try:
+                observed = utc(datetime.fromisoformat(row["observed_at"]))
+                finished = utc(datetime.fromisoformat(run["finished_at"]))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise Conflict("run not eligible for notification") from exc
             if (
                 run["cancel_requested"]
                 or run["status"] not in ("succeeded", "partial", "scope_gap")
-                or not run["finished_at"]
-                or row["observed_at"] > min(stamp, run["finished_at"])
+                or observed > min(stamp, finished)
             ):
                 raise Conflict("run not eligible for notification")
             spec = TaskSpec.model_validate(run["snapshot"])
@@ -576,7 +580,7 @@ class Observations(Database):
                 **dimensions,
                 **summary,
                 reasons=sorted(rules),
-                observed_at=row["observed_at"],
+                observed_at=observed,
                 verified=row["verified"],
                 baseline_minor=baseline_minor,
                 task_version=run["task_version"],

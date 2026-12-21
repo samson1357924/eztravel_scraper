@@ -3,6 +3,7 @@
 from pydantic import ConfigDict, Field, model_validator
 
 from .contracts import TaskSpec
+from .database import utc
 from .dto import EventPayload
 
 
@@ -36,7 +37,8 @@ class _StoredAlert(EventPayload):
 def parse_alert_payload(raw: bytes | str) -> dict:
     event = _StoredAlert.model_validate_json(raw)
     payload = event.model_dump(exclude_unset=True)
-    for field in ("observed_at", "departure_date", "summary_date"):
+    payload["observed_at"] = utc(event.observed_at)
+    for field in ("departure_date", "summary_date"):
         if payload.get(field) is not None:
             payload[field] = payload[field].isoformat()
     return payload
