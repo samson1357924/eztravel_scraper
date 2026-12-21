@@ -14,7 +14,12 @@ def test_missing_policy_defaults_and_general_reserve(tmp_path):
         "reserve_percent": 10,
     }
     assert request_ledger.general_limit(policy) == 720
+    assert request_ledger.general_limit({**policy, "daily_limit": 9}) == 9
     request_ledger.record_attempt(ledger)
+    # A readable legacy ledger may have ignored fields right up to the read limit.
+    legacy = {**json.loads(ledger.read_text()), "extra": ""}
+    legacy["extra"] = "x" * (request_ledger.MAX_LEDGER_BYTES - len(json.dumps(legacy)))
+    ledger.write_text(json.dumps(legacy))
     request_ledger.update_policy(
         ledger, version=0, daily_limit=1000, warning_percent=75, reserve_percent=15
     )

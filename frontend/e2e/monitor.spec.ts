@@ -1672,8 +1672,10 @@ test("budget edits preserve drafts and recover from concurrent updates", async (
   await expect(other.getByText("額度設定已更新。")).toBeVisible();
   const save = page.getByRole("button", {name:"儲存額度設定"});
   const conflict = page.waitForResponse(r => r.url().endsWith("/budget") && r.status() === 409);
+  const refreshed = page.waitForResponse(r => r.url().endsWith("/budget") && r.request().method() === "GET" && r.ok());
   await save.click();
   await conflict;
+  await refreshed;
   await expect(limit).toHaveValue("700");
   await expect(save).toBeDisabled();
   await page.getByRole("button", {name:"捨棄草稿並重新讀取"}).click();

@@ -46,5 +46,6 @@ it("distinguishes total, reserved, ordinary demand and actual threshold warnings
   for (const label of ["已達警告門檻 80%", "80 / 720", "僅供通知補查<span>80", "通知補查可用）<span>160",
     "超出一般查價上限", "基礎 540", "重試最多 10", "每輪補查最多 200", "通知 90", "手動 60"])
     expect(html).toContain(label)
+  expect(report(639)).toContain("用量警告門檻<span>80%")
   expect(report(639)).not.toContain("已達警告門檻")
 })
