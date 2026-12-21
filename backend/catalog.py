@@ -65,7 +65,8 @@ def _check_ranking(row, candidates, cutoff, *, legacy):
     # Dedicated all-flight summaries can collapse several routes to the same
     # public offer. The catalog additionally distinguishes their verified legs.
     summary = row.get('offers') or []
-    if legacy and not any('itinerary' in item for item in summary):
+    collapsed = legacy and not any('itinerary' in item for item in summary)
+    if collapsed:
         distinct = {}
         for offer in candidates:
             label = {k: v for k, v in offer.items() if k != 'itinerary'}
@@ -76,14 +77,17 @@ def _check_ranking(row, candidates, cutoff, *, legacy):
     for index, amount in enumerate(amounts):
         # At the global cap, an entire narrower ranking may be displaced.
         # Ties use different orderings in summaries and catalog entries.
-        if index >= len(candidates):
-            if cutoff is not None and amount >= cutoff:
-                continue
+        if index < len(candidates):
+            if amount != candidates[index]['price_minor']:
+                raise ValueError('inconsistent catalog price')
+        elif cutoff is None or amount < cutoff['price_minor']:
             raise ValueError('missing catalog price')
-        if amount != candidates[index]['price_minor']:
-            raise ValueError('inconsistent catalog price')
-        if amount == cutoff:
-            continue
+        if cutoff is not None and amount >= cutoff['price_minor']:
+            # A displaced tied row must sort after the final retained key.
+            # Legacy summaries without legs cannot reconstruct that key.
+            if (amount > cutoff['price_minor'] or collapsed or not summary
+                    or _json(summary[index]) > _json(cutoff)):
+                continue
         if summary and summary[index] not in candidates:
             raise ValueError('missing catalog offer')
         if not summary and row.get('flight') and not any(
@@ -97,9 +101,16 @@ def validate_observation_catalog(value, source, spec, day, projections, *, cover
     """Check a catalog against the validated projections from its one list request."""
     catalog = validate_catalog(value, source, spec, day)
     offers, truncated = catalog['offers'], catalog['truncated']
-    cutoff = offers[-1]['price_minor'] if truncated and len(offers) == MAX_CATALOG_OFFERS else None
+    cutoff = offers[-1] if truncated and len(offers) == MAX_CATALOG_OFFERS else None
     if coverage is not None:
         valid = {scope: facts['offers'] - facts['affected_offers'] for scope, facts in coverage.items()}
+        # A missing supplier page blocks all projections. The independent
+        # storage cap only limits history after every price was ranked.
+        if valid['all'] <= MAX_CATALOG_OFFERS:
+            cutoff = None
+        paginated = 'truncated' in coverage['all']['issues']
+        if truncated != (paginated or cutoff is not None):
+            raise ValueError('inconsistent catalog coverage')
         # Stopovers have no separate ranking. Only valid classified quotes
         # contribute, since unknown routes affect all three scope counts.
         stopovers = valid['all'] - valid['direct'] - valid['connecting']
@@ -110,11 +121,10 @@ def validate_observation_catalog(value, source, spec, day, projections, *, cover
         candidates = offers
         if spec.retain_connecting and scope != 'all':
             candidates = [item for item in offers if item['itinerary']['kind'] == scope]
-        if coverage is not None:
-            if truncated != ('truncated' in coverage[scope]['issues']) or len(candidates) > valid[scope]:
-                raise ValueError('inconsistent catalog coverage')
+        if coverage is not None and len(candidates) > valid[scope]:
+            raise ValueError('inconsistent catalog coverage')
         status = row['status']
-        if truncated and (row['complete'] or status == 'scope_gap'):
+        if truncated and cutoff is None and (row['complete'] or status == 'scope_gap'):
             raise ValueError('truncated catalog cannot prove coverage')
         if status == 'price':
             _check_ranking(row, candidates, cutoff, legacy=not spec.retain_connecting and scope == 'all')
