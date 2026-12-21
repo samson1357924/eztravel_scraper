@@ -160,6 +160,9 @@ def test_legacy_unscoped_retry_stays_with_original_scope(observed):
 
 @pytest.mark.parametrize("corrupt", [
     {"revision": 42},
+    {"revision": ""},
+    {"revision": "v1:" + "a" * 63},
+    {"revision": "a" * 31},
     {"attempt": True},
     {"attempt": 3},
     {"retry": "not-a-timestamp"},

@@ -12,7 +12,7 @@ from state_util import _open_regular_state_file, _read_dict_strict, atomic_write
 
 from .alerts import _money
 from .best_fare import samples
-from .channels import Channels, AlertExpired, ConfigUnavailable, RecipientChanged
+from .channels import Channels, AlertExpired, ConfigUnavailable, RecipientChanged, recognized_revision
 from .contracts import TaskSpec
 from .history import RUN_SEQUENCE
 from .observation_window import deadline
@@ -182,7 +182,7 @@ def pending_end_report(store, conn, task_id, spec, now):
         slot = state.get(key)
         if slot == "closed":
             return not _closed(path, key)
-        if isinstance(slot, dict) and isinstance(slot.get("revision"), str):
+        if isinstance(slot, dict) and recognized_revision(slot.get("revision")):
             # An explicitly revoked recipient cannot receive a bound retry.
             # Missing settings, however, may be restored.
             try:
