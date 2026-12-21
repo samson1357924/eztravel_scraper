@@ -173,3 +173,17 @@ def test_same_currency_is_not_confirmation_of_an_existing_fee():
     quote = dict(OFFER, change_fee_minor=1000, change_currency="TWD")
     row = merge_conditions(quote, None, {"rebookTag": "TWD20起"}, penalties_status="provided")
     assert row["penalties_status"] == "unavailable"
+
+
+@pytest.mark.parametrize("limit, conflict", [("2件每件7KG", True), ("2件每件10KG", False),
+                                              ("2件每件12KG", False), ("2件", False)])
+def test_piece_cap_is_only_a_consistency_check(limit, conflict):
+    terms = {"baggageFormats": [dict(segmentNo=1, passengerType="成人", checkIn={"text": limit})]}
+    for tag in (None, {"baggageTag": "成人20KG"}):
+        row = merge_conditions(OFFER, tag, terms, penalties_status="unavailable")
+        assert (row["condition_status"] == "conflict") == (bool(tag) and conflict)
+        assert row["baggage"][0]["check_in"] == limit
+        assert "baggage_kg" not in row
+    row = merge_conditions(dict(OFFER, checked_baggage=True, baggage_kg=20), None, terms,
+                           penalties_status="unavailable")
+    assert (row["condition_status"] == "conflict") == conflict

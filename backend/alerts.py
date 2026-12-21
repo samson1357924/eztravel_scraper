@@ -18,7 +18,7 @@ from . import best_fare
 from .alert_rendering import fits_telegram, render_alert
 from .channels import AlertExpired, Channels, ConfigUnavailable, RecipientChanged
 from .contracts import TaskSpec, validate_scope
-from .database import NotFound, normalized_due, utc
+from .database import Conflict, NotFound, normalized_due, utc
 from .history import RUN_SEQUENCE, complete_observation, decoded_times, timed_prices
 from .observations import (
     CHANNELS,
@@ -972,6 +972,10 @@ class ComparisonExpired(ConfigUnavailable):
 _RETRIES = (timedelta(minutes=1), timedelta(minutes=5))
 
 
+class DeliveryDeferError(Exception):
+    """Only the delivery queue failed to persist a postponement."""
+
+
 class DeliveryReadError(Exception):
     """No send has started. The worker can safely retry on its next tick."""
 
@@ -1141,7 +1145,10 @@ def deliver_due(
                     current = max(now, clock())
                 except Exception:
                     current = now
-            store.defer_delivery(row["id"], current, current + _RETRIES[0])
+            try:
+                store.defer_delivery(row["id"], current, current + _RETRIES[0])
+            except (OSError, sqlite3.OperationalError, OperationalError, Conflict, NotFound) as exc:
+                raise DeliveryDeferError from exc
             if heartbeat:
                 heartbeat()
             continue
