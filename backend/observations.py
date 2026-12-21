@@ -329,7 +329,9 @@ class Observations(Database):
             records = [values]
             if spec.retain_connecting:
                 inactive = {"all", "direct", "connecting"} - {scope}
-                if other_scopes is None and status == "error":
+                # A failure before projection belongs to the single shared request.
+                shared_failure = other_scopes is None and status == "error"
+                if shared_failure:
                     other_scopes = {key: dict(status="error", complete=False) for key in inactive}
                 if not isinstance(other_scopes, dict) or other_scopes.keys() != inactive:
                     raise ValueError("incomplete scope set")
@@ -341,7 +343,7 @@ class Observations(Database):
                     other_scopes | {scope: primary}, source, spec, day, coverage=coverage
                 )
                 for key in other_scopes:
-                    sibling = None
+                    sibling = diagnostic if shared_failure else None
                     if coverage is not None:
                         sibling = dict(diagnostic)
                         sibling.pop("reason", None)

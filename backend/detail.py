@@ -181,13 +181,23 @@ def _cache_hit(row, source, *, scoped=False):
             pass
     offers = None
     if status == "price" and "offers" in row:
+        raw = row["offers"]
         try:
-            checked = validate_offers(row["offers"], source, price)
+            checked = validate_offers(raw, source, price)
             if checked and checked[0].get("flight") == flight:
                 offers = checked
         except (TypeError, ValueError):
             # Legacy or damaged optional details cannot replace the winner.
             pass
+        # Dedicated summaries may omit legs. Supplied route evidence must
+        # survive validation so checked_itineraries can verify the search.
+        if not scoped and raw is not None:
+            if not isinstance(raw, list) or any(
+                isinstance(item, dict) and "itinerary" in item
+                and (offers is None or item["itinerary"] is None)
+                for item in raw
+            ):
+                raise StopQuery("provider")
     observed_at = datetime.fromisoformat(row["observed_at"])
     return dict(
         status=status,

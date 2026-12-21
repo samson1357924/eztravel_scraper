@@ -28,8 +28,9 @@ function Coverage({row}: {row: Price}) {
       const item = counts[key]
       if (!item) return <p key={key}>{name} · 未知</p>
       const issues = Object.entries(item.issues)
+      const gapOnly = issues.length === 1 && item.issues.scope_gap
       return <div key={key}>
-        <b>{name} · {issues.length ? item.issues.scope_gap ? "缺價" : "不完整" : "完整"}</b>
+        <b>{name} · {gapOnly ? "缺價" : issues.length ? "不完整" : "完整"}</b>
         <p>受影響航程 {item.affected_routes}/{item.routes} · 報價 {item.affected_offers}/{item.offers}</p>
         {issues.map(([code,count]) => <p key={code} className="warning">
           {Object.hasOwn(coverageLabels,code) ? coverageLabels[code] : "未知原因"} × {count}

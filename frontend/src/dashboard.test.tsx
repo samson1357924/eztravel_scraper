@@ -595,3 +595,16 @@ it("explains Taipei city coverage before saving a dedicated direct search", () =
   const html = renderEditor({initialSpec:{...editorTask.spec,direct_only:true,retain_connecting:false}})
   expect(html).toContain("台北城市搜尋涵蓋桃園（TPE）與松山（TSA）")
 })
+
+it.each(["empty", "truncated"])("shows incomplete coverage for %s alongside a scope gap", issue => {
+  const counts = {routes:0, offers:0, affected_routes:0, affected_offers:0}
+  const render = (issues: Record<string, number>) => {
+    const item = {...counts, issues}
+    const row = makePrice({status:"scope_gap", complete:false, price_minor:null, diagnostic:{
+      cached:false, coverage:{all:item, direct:item, connecting:item},
+    }})
+    return renderToStaticMarkup(<Diagnostic row={row}/>)
+  }
+  expect(render({scope_gap:1, [issue]:1})).toContain("直飛 · 不完整")
+  expect(render({scope_gap:1})).toContain("直飛 · 缺價")
+})

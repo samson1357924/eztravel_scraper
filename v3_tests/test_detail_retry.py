@@ -357,3 +357,28 @@ def test_reliability_counts_only_recorded_retries_when_second_run_hits_429(trial
     assert ct.observations == 1 and ct.attempts == 2
     assert ct.first_timeout.numerator == ct.first_timeout.denominator == 1
     assert ct.retry_recovery.numerator == ct.retry_recovery.denominator == 1
+
+
+def test_shared_timeout_and_cache_are_visible_in_every_scope(trial, tmp_path):
+    from backend.offers import comparison
+    from backend.services import MonitorService
+
+    worker, post, setup = trial
+    run = setup(retain_connecting=True, direct_only=True)
+    first, rows = run(requests.ConnectTimeout(), requests.ReadTimeout())
+    facts = rows["Ct"]["diagnostic"]
+    assert facts["reason"] == "read_timeout" and facts["retry_count"] == 1
+    assert facts["cache_expires_at"] and not facts["cached"]
+    cached, _ = run()
+    assert cached["requests"] == 0 and post.call_count == 2
+    key = first["task_id"]
+    for result, hit in ((first, False), (cached, True)):
+        for scope in ("all", "direct", "connecting"):
+            row, = worker.store.list_prices(key, run_id=result["id"], scope=scope)
+            assert row["diagnostic"] == dict(facts, cached=hit)
+            detail = comparison(worker.store, key, result["id"], DAY, scope=scope)
+            assert detail["source_status"] == {"Ct": "unavailable"}
+    report = MonitorService(tmp_path).reliability(key, NOW, NOW + timedelta(minutes=1), None, None, None)
+    source, = (item for item in report.sources if item.source == "Ct")
+    assert source.fresh == source.cached == source.errors == 1
+    assert source.attempts == 2

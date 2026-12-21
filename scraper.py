@@ -2187,9 +2187,13 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             )
             day = date_obj.strftime('%Y-%m-%d')
             direct = _direct_status(routing, origin, destination, day, scoped=taipei_city)
-            if direct and taipei_city:
-                itinerary = classify_itinerary(routing, origin, destination, day)
-                if itinerary['kind'] != 'direct':
+            if direct and to_minor is not None:
+                # Retain verified legs for incomplete direct-search candidates.
+                # Only the city expansion requires more than legacy direct proof.
+                route = classify_itinerary(routing, origin, destination, day)
+                if route['kind'] == 'direct':
+                    itinerary = route
+                elif taipei_city:
                     direct = _unverified_direct("itinerary")
             if direct is None:
                 return result(False, None, "無法驗證直飛條件", {_CAUSE_STRUCT})
