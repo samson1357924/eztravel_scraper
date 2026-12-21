@@ -163,6 +163,27 @@ def test_equal_timestamp_runs_ordered_by_rowid_desc_regardless_of_uuids(history)
     assert [r["comparison_eligible"] for r in rows] == [False, False, True]
 
 
+@pytest.mark.parametrize("stamp", [
+    "2030-01-01T08:00:00+08", "20300101T080000+0800", "2030-01-01T08:00:00+08:00",
+])
+@pytest.mark.parametrize("view", ["prices", "calendar", "price-trend"])
+def test_offset_timestamps_serialize_to_utc_across_views(history, stamp, view):
+    client, path, record, _, store = history
+    rid = record(NOW, 120)
+    with store.write() as conn:
+        conn.execute(update(price_observations).where(price_observations.c.run_id == rid)
+                     .values(observed_at=stamp))
+    params = {"start": DAY, "end": DAY} if view == "calendar" else (
+        {"departure_date": DAY} if view == "price-trend" else {}
+    )
+    response = client.get(path + "/" + view, params=params)
+    assert response.status_code == 200
+    row, = response.json()
+    assert row["run_id"] == rid
+    assert row["price_minor"] == 120
+    assert row["observed_at"].replace("Z", "+00:00") == NOW.isoformat()
+
+
 @pytest.mark.parametrize("view", ["ordering", "since", "trend"])
 def test_history_and_monthly_trend_use_utc_for_offset_observations(history, view):
     client, path, record, _, store = history

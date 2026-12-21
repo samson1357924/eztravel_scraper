@@ -430,14 +430,14 @@ def evaluation_intent(run, channels):
     return spec, rule
 
 
-def _run_prices(store, run, start, end):
+def _run_prices(store, run, criteria):
     # Read times independently so an invalid UTF-8 value cannot hide other
     # prices or prevent checking whether this run has any missing intents.
     p = prices.c
     query = (
         timed_prices()
         .where(p.task_id == run["task_id"], p.run_id == run["id"], p.selected,
-               p.departure_date.between(start.isoformat(), end.isoformat()))
+               p.departure_date.in_(_departure_days(criteria)))
         .order_by(p.observed_at.desc(), p.id)
     )
     with store.engine.connect() as conn:
@@ -501,7 +501,7 @@ def evaluate_run(store, run_id, now, channels):
     today = finished.astimezone(ZoneInfo(spec.timezone)).date()
     summary = summary_due(spec, finished)
     # A run has at most 366 calendar or 124 detail rows.
-    rows = _run_prices(store, run, start, end)
+    rows = _run_prices(store, run, criteria)
     cutoff = min(utc(now), utc(finished))
     # A damaged same-run event must not consume the pending evaluation
     # while a still-fresh price may be missing its notification.

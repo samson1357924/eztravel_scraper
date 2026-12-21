@@ -265,3 +265,26 @@ def test_unrepaired_coverage_preserves_only_independent_reasons_before_expiry(
     worker.evaluate(rid)
     assert not store.unfinished_evaluations(task_id=key)
     assert store.list_events(key) == events
+
+
+@pytest.mark.parametrize("bad_date", [b"2027-03-01x", b"2027-03-01\xff"])
+def test_invalid_current_day_does_not_hide_other_prices_or_complete_coverage(store, bad_date):
+    from v3_tests.test_source_rule_engine import enqueue_only
+
+    key = task(store, days=2, sources=["EzTravel"], rules={}, target_price_minor=650000,
+               daily_summary=True, range_lowest=True)
+    enqueue_only(store, key, 0, 640000, 650000)
+    rid, = store.unfinished_evaluations()
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET departure_date=CAST(? AS TEXT) "
+            "WHERE run_id=? AND departure_date=?", (bad_date, rid, DAY.isoformat()),
+        )
+    worker = worker_at(store, NOW + MINUTE)
+    worker.evaluate(rid)
+    event, = store.list_events(key)
+    assert event["payload"]["departure_date"] == (DAY + timedelta(days=1)).isoformat()
+    assert event["payload"]["reasons"] == ["target"]
+    assert "summary_count" not in event["payload"]
+    worker.evaluate(rid)
+    assert store.list_events(key) == [event]

@@ -119,13 +119,20 @@ def scope_counts(query):
     ).group_by(c.scope)
 
 
+def _price_columns(c):
+    # The response model accepts RFC 3339, while repaired SQLite timestamps
+    # may use compact offsets. Emit the same instant used for comparisons.
+    stamp = func.coalesce(c.observed_utc, c.observed_at).label("observed_at")
+    return [stamp if col.name == "observed_at" else c[col.name] for col in HISTORY_COLUMNS]
+
+
 def history_query(query, *, observed_since=None, trend=False):
     """Derive eligibility in collection order before filtering by time or page."""
     p = price_observations.c
     rows = _ranked_history(query, HISTORY_COLUMNS)
     c = rows.c
     history = select(
-        *(c[col.name] for col in HISTORY_COLUMNS),
+        *_price_columns(c),
         c.run_status,
         _eligible(c).label("comparison_eligible"),
     )
@@ -310,7 +317,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date, *, scope=N
         partition_by=(c.departure_date, c.source, c.currency)
     )
     ranked = select(
-        *(c[col.name] for col in HISTORY_COLUMNS),
+        *_price_columns(c),
         c.sequence,
         c.position,
         (c.stable & (advancing | repeated)).label("current"),
