@@ -135,30 +135,39 @@ def _possible_summary_sources(conn, raw, today, sources):
     return {known[key] for key in keys}
 
 
+def _invalid_price_time(spec, row, finished):
+    try:
+        _, observed, _ = spec.alert_times(row, None)
+    except (TypeError, ValueError):
+        return True
+    return observed > finished
+
+
+def _daily_rules(spec):
+    return any((spec.notify_first, spec.history_low, spec.min_drop_minor, spec.relative_drop_pct))
+
+
+def _potential_price(spec, row):
+    if row["status"] != "price":
+        return False
+    return (
+        not spec.target_price_minor or row["price_minor"] <= spec.target_price_minor
+        or _daily_rules(spec) or spec.range_lowest or spec.daily_summary
+    )
+
+
 def _all_prices_reserved(conn, run, spec, rows):
     """Bound same-run intents without trusting a damaged event payload."""
-    # Include quotes fresh at completion even if they have since expired:
-    # one may own the unreadable event while a fresh quote is still missing.
+    # Count even unreadable times and quotes that expired after completion:
+    # one may own the damaged event while a fresh quote is still missing.
     finished = datetime.fromisoformat(run["finished_at"])
-    other_daily_rules = any((
-        spec.notify_first, spec.history_low, spec.min_drop_minor, spec.relative_drop_pct,
-    ))
-    per_day = other_daily_rules or spec.target_price_minor is not None
-    target_only = per_day and not (other_daily_rules or spec.range_lowest or spec.daily_summary)
+    per_day = _daily_rules(spec) or spec.target_price_minor is not None
     # Range minimum and summary both attach to the same lowest day per source.
-    slots = set()
-    for row in rows:
-        if row["status"] != "price" or (target_only and row["price_minor"] > spec.target_price_minor):
-            continue
-        # An unreadable time cannot prove the damaged event belonged elsewhere.
-        try:
-            _, observed, _ = spec.alert_times(row, None)
-        except (TypeError, ValueError):
-            return False
-        if observed > finished:
-            return False
-        if spec.alert_fresh(row, finished):
-            slots.add((row["source"], row["departure_date"] if per_day else None))
+    slots = {
+        (row["source"], row["departure_date"] if per_day else None)
+        for row in rows if _potential_price(spec, row)
+        and (_invalid_price_time(spec, row, finished) or spec.alert_fresh(row, finished))
+    }
     # As in _history, the linked run owns the event even if its redundant
     # task key is damaged. The current run was already loaded by its ID.
     count = conn.scalar(select(func.count()).select_from(events).where(events.c.run_id == run["id"]))
@@ -398,6 +407,28 @@ def evaluation_intent(run, channels):
     return spec, rule
 
 
+def _run_prices(store, run, start, end):
+    # Read times independently so an invalid UTF-8 value cannot hide other
+    # prices or prevent checking whether this run has any missing intents.
+    p = prices.c
+    columns = [c for c in HISTORY_COLUMNS if c.name != "observed_at"]
+    query = (
+        select(*columns, p.observed_at.cast(LargeBinary).label("observed_at"))
+        .where(p.task_id == run["task_id"], p.run_id == run["id"], p.selected,
+               p.departure_date.between(start.isoformat(), end.isoformat()))
+        .order_by(p.observed_at.desc(), p.id)
+    )
+    rows = []
+    with store.engine.connect() as conn:
+        for row in conn.execute(query).mappings():
+            try:
+                stamp = row["observed_at"].decode()
+            except UnicodeDecodeError:
+                stamp = ""
+            rows.append(dict(row, observed_at=stamp))
+    return rows
+
+
 def evaluate_run(store, run_id, now, channels):
     """Queue a complete price once across matching rules. No notification I/O."""
     channels = channels if isinstance(channels, dict) else set(channels)
@@ -419,12 +450,17 @@ def evaluate_run(store, run_id, now, channels):
         return []
     criteria = SearchCriteria(spec.origin, spec.destination, start, end, cabin="Any")
     finished = datetime.fromisoformat(run["finished_at"])
-    if spec.rules is not None and finished > now:
-        return []
+    if spec.rules is not None:
+        # Even an unreadable SQLite price row cannot outlive the last
+        # departure or the TTL measured from the end of collection.
+        latest = dict(departure_date=end.isoformat(), observed_at=run["finished_at"])
+        spec.alert_times(latest, None)
+        if not spec.alert_fresh(latest, now):
+            return []
     today = finished.astimezone(ZoneInfo(spec.timezone)).date()
     summary = summary_due(spec, finished)
     # A run has at most 366 calendar or 124 detail rows.
-    rows = store.list_prices(run["task_id"], start, end, run_id=run_id, limit=500)
+    rows = _run_prices(store, run, start, end)
     cutoff = min(utc(now), run["finished_at"])
     # A damaged same-run event must not consume the pending evaluation
     # while a still-fresh price may be missing its notification.
@@ -440,7 +476,15 @@ def evaluate_run(store, run_id, now, channels):
         row for row in candidates
         if row["observed_at"] <= cutoff and spec.alert_fresh(row, now)
     ]
-    if not any(row["status"] == "price" for row in rows):
+    # Completion is the latest possible observation. An unreadable time
+    # cannot prove expiry while a missing price could still be recovered.
+    uncertain = [
+        row for row in candidates
+        if spec.rules is not None and _potential_price(spec, row)
+        and _invalid_price_time(spec, row, finished)
+        and spec.alert_fresh(dict(row, observed_at=run["finished_at"]), now)
+    ]
+    if not uncertain and not any(row["status"] == "price" for row in rows):
         return []
     with store.engine.connect() as conn:
         history = _history(conn, run, criteria, spec, today.isoformat(), candidates)
@@ -499,6 +543,8 @@ def evaluate_run(store, run_id, now, channels):
                     continue
                 if event["run_id"] == run_id:
                     queued.append(event)
+    if any(not series[row["source"], row["departure_date"]].replay for row in uncertain):
+        raise UnreadableIntent("cannot verify fare observation time")
     return queued
 
 

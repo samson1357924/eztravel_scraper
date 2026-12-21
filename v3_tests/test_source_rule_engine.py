@@ -372,3 +372,70 @@ def test_cached_quote_cannot_open_summary_before_run_finishes(store):
     assert not evaluate_run(store, rid, NOW, ["line"])
     event, = evaluate_run(store, rid, NOW + HOUR, ["line"])
     assert event["rule"] == "summary"
+
+
+@pytest.mark.parametrize("repair", [True, False])
+@pytest.mark.parametrize("damage", [b"broken", b"\xff"])
+def test_missing_price_with_damaged_time_waits_until_completion_ttl(store, tmp_path, repair, damage):
+    from unittest.mock import Mock
+
+    from backend.schema import notification_events, price_observations as prices
+    from backend.worker import Worker
+    from v3_tests.test_alert_history_isolation import damage_payload
+
+    key = task(store, days=2, rules={}, notify_first=True, alert_ttl_minutes=60)
+    enqueue_only(store, key, 1, 650000, 660000, observed=NOW + HOUR / 6)
+    rid, = store.unfinished_evaluations()
+    first, missing = sorted(store.list_prices(key, run_id=rid), key=lambda r: r["price_minor"])
+    missing_row = prices.c.id == missing["id"]
+    with store.write() as conn:
+        conn.execute(prices.update().where(missing_row).values(observed_at=(NOW + HOUR).isoformat()))
+    event = store.queue_event(first["id"], {"first"}, ["line"], NOW + HOUR)
+    damage_payload(store, event, "utf8")
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at=CAST(? AS TEXT) WHERE id=?",
+            (damage, missing["id"]),
+        )
+    now = NOW + 2 * HOUR - HOUR / 60
+    worker = Worker(tmp_path, now=lambda: now, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(rid)
+    assert store.unfinished_evaluations(task_id=key) == [rid]
+    if repair:
+        with store.write() as conn:
+            conn.execute(prices.update().where(missing_row).values(observed_at=(NOW + HOUR).isoformat()))
+            conn.execute(notification_events.update().where(
+                notification_events.c.id == event["id"]
+            ).values(payload=event["payload"]))
+    else:
+        now += HOUR / 60
+    worker.evaluate(rid)
+    assert not store.unfinished_evaluations(task_id=key)
+    assert len(store.list_events(key)) == (2 if repair else 1)
+
+
+@pytest.mark.parametrize("amount", [650000, 660000])
+@pytest.mark.parametrize("damage", [b"broken", b"\xff"])
+def test_damaged_time_cannot_block_next_target_if_nothing_missing(store, tmp_path, amount, damage):
+    from unittest.mock import Mock
+
+    from backend.worker import Worker
+
+    key = task(store, rules={}, target_price_minor=650000, alert_ttl_minutes=10)
+    enqueue_only(store, key, 0, amount)
+    first, = store.unfinished_evaluations()
+    assert len(evaluate_run(store, first, NOW, ["line"])) == int(amount == 650000)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at=CAST(? AS TEXT) WHERE run_id=?",
+            (damage, first),
+        )
+    enqueue_only(store, key, 1 / 60, 600000)
+    _, second = store.unfinished_evaluations()
+    worker = Worker(tmp_path, now=lambda: NOW + 2 * HOUR / 60, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(first)
+    worker.evaluate(second)
+    assert not store.unfinished_evaluations(task_id=key)
+    assert any(e["payload"]["price_minor"] == 600000 for e in store.list_events(key))
