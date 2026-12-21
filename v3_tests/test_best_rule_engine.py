@@ -344,3 +344,71 @@ def test_damaged_companion_timestamp_waits_for_repair(series, bad_time):
     assert store.unfinished_evaluations(task_id=key) == [second]
     event, = store.list_events(key)
     assert event["payload"]["price_minor"] == 650000
+
+
+def test_expired_run_with_invalid_utf8_cannot_block_next_best_fare(series):
+    store, key, (first, second) = backlog(series)
+    with store.write() as conn:
+        # A leading zero sorts before the completion time in a SQLite TEXT filter.
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at=CAST(X'30FF' AS TEXT) "
+            "WHERE run_id=? AND source='Ct'", (first,),
+        )
+    now = NOW + timedelta(hours=3) - timedelta(seconds=1)
+    worker = Worker(store.path.parent, now=lambda: now, channels=Mock())
+    worker.channels.enabled.return_value = ["telegram"]
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [first]
+    now += timedelta(seconds=1)
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [second]
+    worker.evaluate(second)
+    assert not store.unfinished_evaluations(task_id=key)
+    event, = store.list_events(key)
+    assert event["run_id"] == second
+    assert event["rule"] == "first"
+    assert event["payload"]["price_minor"] == 650100
+
+
+@pytest.mark.parametrize("observed, finished, qualified", [
+    ("2020-01-01T08:00:00+08:00", "2020-01-01T00:00:00+00:00", True),
+    ("2020-01-01T00:00:00+00:00", "2019-12-31T16:00:00-08:00", True),
+    ("2019-12-31T20:00:00-08:00", "2020-01-01T00:00:00+00:00", False),
+    ("2020-01-01T00:00:00+00:00", "2020-01-01T00:00:00", False),
+])
+def test_best_history_uses_absolute_time_before_advancing_source_clocks(
+    series, observed, finished, qualified,
+):
+    from backend.best_fare import samples
+
+    store, key, (first, second) = backlog(series)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at=? WHERE run_id=? AND source='Ct'",
+            (observed, first),
+        )
+        conn.execute(runs.update().where(runs.c.id == first).values(finished_at=finished))
+    history = list(samples(store, key, SPEC))
+    assert [row["run_id"] for row in history] == ([first, second] if qualified else [second])
+    if qualified:
+        assert history[0]["observed_at"] == history[0]["oldest_at"] == NOW.isoformat()
+        assert history[0]["finished_at"] == NOW.isoformat()
+
+
+def test_repaired_winner_and_cached_companion_share_absolute_clock(series):
+    from backend.best_fare import samples
+
+    store, key, (first, second) = backlog(series)
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at='2020-01-01T08:00:00+08:00' "
+            "WHERE run_id=? AND source='Ct'", (first,),
+        )
+        # The second run reuses EzTravel's first quote, expressed in another zone.
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at='2020-01-01T01:00:00+01:00' "
+            "WHERE run_id=? AND source='EzTravel'", (second,),
+        )
+    event, = evaluate_run(store, first, NOW, ["telegram"])
+    assert event["payload"]["observed_at"] == NOW.isoformat()
+    assert [row["run_id"] for row in samples(store, key, SPEC)] == [first]
