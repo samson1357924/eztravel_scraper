@@ -184,7 +184,7 @@ class Worker:
         from .detail import StopQuery
 
         run_id = run["id"]
-        completed = requests = good = errors = prices = 0
+        completed = requests = good = errors = prices = gaps = 0
         error = None
         deadline = time.monotonic() + self.timeout
         pending = {}
@@ -262,6 +262,8 @@ class Worker:
                         errors += not value["complete"]
                     elif value["status"] == "sold_out" and value["complete"]:
                         good += 1
+                    elif value["status"] == "scope_gap":
+                        gaps += 1
                     else:
                         errors += 1
                     self.store.progress(run_id, completed=completed, requests=requests)
@@ -306,7 +308,7 @@ class Worker:
         status = (
             ("partial" if good else "config_error" if error == "config" else "failed")
             if errors
-            else ("succeeded" if prices else "empty")
+            else ("scope_gap" if gaps else "succeeded" if prices else "empty")
         )
         finished = self.store.finish(
             run_id,
@@ -316,7 +318,7 @@ class Worker:
             requests=requests,
             error=error,
         )
-        if finished["status"] in ("succeeded", "partial"):
+        if finished["status"] in ("succeeded", "partial", "scope_gap"):
             self._heartbeat("evaluating")
             self.evaluate(run_id)
         return finished

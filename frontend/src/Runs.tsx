@@ -26,6 +26,7 @@ export function RunStatus({ run }: { run: Run }) {
     {runLabel(run)}{reason && (run.snapshot.mode === "detail" ? " · 本輪停止 · " : " · ") + reason}
     {run.snapshot.mode === "detail" && run.completed > 0 && (run.status === "failed" || run.status === "partial") &&
       <small className="block">各來源結果請見票價歷史 · {run.id.slice(0,8)}。請選對應出發日及全部來源核對輪次；舊設定或已移出目前範圍的資料可能無法顯示。</small>}
+    {run.status === "scope_gap" && <small className="block">部分來源或日期沒有符合提醒範圍的報價，無法判定售罄。</small>}
     {run.error === "timeout" && run.completed < run.planned && run.snapshot.mode === "detail" &&
       <small className="block">尚有 {run.planned - run.completed} 筆未完成。同版本下輪依進度輪替。</small>}
   </span>

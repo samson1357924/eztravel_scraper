@@ -4,6 +4,7 @@ import { ChartNoAxesCombined, ChevronDown, ChevronUp } from "lucide-react"
 import { api, ApiError, type Reliability, type Task } from "./api"
 import { Feedback } from "./ui"
 
+const scopeNames = { all:"全部航程", direct:"直飛", connecting:"轉機" }
 const day = 86_400_000
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone
 type Source = Reliability["sources"][number]
@@ -46,7 +47,7 @@ function SourceCard({ row }: { row: Source }) {
     </dl>
     <p>觀測 {row.observations} · 快取命中 {row.cached} · 無法辨識 {row.unknown}</p>
     <p>可確認嘗試 {row.attempts} 次，含重試 {row.retry_recovery.denominator} 次</p>
-    <p>實站有效票價 {row.price} · 合法無票 {row.sold_out} · 資料不完整 {row.incomplete} · 查詢錯誤 {row.errors}</p>
+    <p>實站有效票價 {row.price} · 合法無票 {row.sold_out} · 航程缺價 {row.scope_gaps} · 資料不完整 {row.incomplete} · 查詢錯誤 {row.errors}</p>
   </section>
 }
 
@@ -54,20 +55,22 @@ function Report({ data }: { data: Reliability }) {
   const r = data.runs
   return <>
     <p>已套用時段 {appliedTime(data.start)} 至 {appliedTime(data.end)}</p>
+    {data.scopes.length > 0 && <p>輪次通知範圍 · {data.scopes.map(scope => scopeNames[scope]).join("、")}</p>}
+    {data.scopes.length > 1 && <p className="warning">此時段混合不同通知範圍。各範圍的報價涵蓋可能不同，建議選取相同範圍再比較成功率。</p>}
     <p>明細共 {r.total} 輪 · 進行中或排隊 {r.active} · 取消 {r.cancelled} · 額度不足 {r.budget} · 來源停查 {r.rate_limited} · 整輪逾時 {r.timeout} · 其他中止 {r.other_stops}
       {r.unknown > 0 && " · 另有 " + r.unknown + " 輪資料不明"}</p>
     <p className="muted">出發日與來源只篩選觀測，不影響整輪統計。</p>
     <div className="source-cards">
       {data.sources.map(row => <SourceCard key={row.source} row={row}/>)}
     </div>
-    <p className="muted">每輪、每出發日、每來源各算一筆。只計已記錄的明細查價，排除快取與無法辨識的觀測。完整票價和合法無票都算成功。恢復率以有觀測紀錄的重試為分母。已送出但在寫入觀測前中止的重試不計入，可能高估恢復率。</p>
+    <p className="muted">每輪、每出發日、每來源各算一筆。只計已記錄的明細查價，排除快取與無法辨識的觀測。完整票價和合法無票都算成功。航程缺價不計入該次成功率，重試前的逾時仍計入首次失敗。恢復率以有觀測紀錄的重試為分母。已送出但在寫入觀測前中止的重試不計入，可能高估恢復率。</p>
     <p className="muted">逾時率只計可判定樣本。重試代表首次逾時，首次類型與耗時未保存。平均耗時只計有紀錄的最後一次 list 嘗試，不含等待或補查。</p>
   </>
 }
 
 function Filters({ task }: { task: Task }) {
   const [range,setRange] = useState(() => recent(1))
-  const [fields,setFields] = useState({ departure_date: "", source: "", retry_timeouts: "" })
+  const [fields,setFields] = useState({ departure_date: "", source: "", scope: "", retry_timeouts: "" })
   const [appliedFields,setAppliedFields] = useState(fields)
   const [revision,setRevision] = useState(0)
   const [editing,setEditing] = useState(false)
@@ -136,6 +139,10 @@ function Filters({ task }: { task: Task }) {
       <label>出發日<input type="date" value={fields.departure_date} onChange={e => setFields({...fields,departure_date:e.target.value})}/></label>
       <label>查價來源<select value={fields.source} onChange={e => setFields({...fields,source:e.target.value})}>
         <option value="">全部來源</option><option>Ct</option><option>EzTravel</option>
+      </select></label>
+      <label>執行時通知範圍<select value={fields.scope} onChange={e => setFields({...fields,scope:e.target.value})}>
+        <option value="">不限範圍</option>
+        {Object.entries(scopeNames).map(([key,label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
       <label>執行時重試<select value={fields.retry_timeouts} onChange={e => setFields({...fields,retry_timeouts:e.target.value})}>
         <option value="">全部設定</option><option value="true">開啟</option><option value="false">關閉</option>

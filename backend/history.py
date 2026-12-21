@@ -20,7 +20,7 @@ def stable_observation():
             (p.status == "price")
             & (p.price_minor > 0)
             & (
-                r.status.in_(("succeeded", "partial"))
+                r.status.in_(("succeeded", "partial", "scope_gap"))
                 # The chosen scope can be absent even though every request
                 # completed and another scope has an independently valid fare.
                 | (~p.selected & (r.status == "failed") & r.error.is_(None)

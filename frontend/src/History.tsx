@@ -20,7 +20,7 @@ export function Diagnostic({row}: {row: Price}) {
   if (row.mode !== "detail") return <>—</>
   const info = row.diagnostic
   const code = info?.reason
-  const needsReason = row.status === "error" || (!row.complete && row.status !== "missing")
+  const needsReason = row.status === "error" || (!row.complete && row.status !== "missing" && row.status !== "scope_gap")
   const reason = code && Object.hasOwn(reasons,code) ? reasons[code] : "原因未記錄"
   if (!info) return <>{needsReason ? reason : "—"}</>
   const http = info.http_status

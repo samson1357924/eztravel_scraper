@@ -1817,7 +1817,7 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
 
     def projection(offers):
         if not offers:
-            return dict(status='error', price_minor=None, complete=False)
+            return dict(status='scope_gap' if complete else 'error', price_minor=None, complete=False)
         top = offers[0]
         return dict(status='price', price_minor=top['price_minor'], complete=complete, offers=offers,
                     **({'flight': top['flight']} if 'flight' in top else {}))
@@ -2066,8 +2066,14 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     data = body.get('data', _missing)
     if data is _missing:
         return result(False, None, "回應結構異常：缺少 data 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
-    if fare_scope is not None and (not isinstance(data, dict) or not isinstance(data.get('routings'), list)):
-        return result(False, None, None, {_CAUSE_STRUCT})
+    # Normalize only documented null responses, retaining pagination signals
+    # for coverage checks. Missing keys and malformed values remain errors.
+    if fare_scope is not None:
+        if data is None:
+            data = {'routings': []}
+        elif isinstance(data, dict) and data.get('routings', _missing) is None:
+            data = {**data, 'routings': []}
+        body = {**body, 'data': data}
     if data is None:
         # 過去日期 / 無航班時 ezTravel 回 code:0 且 data:null，屬「當日無票」而非錯誤
         return result(True, None, None, frozenset())
@@ -2089,8 +2095,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         )
         chosen = projections.pop(fare_scope)
         outcome = result(
-            chosen['status'] == 'price', chosen['price_minor'], None,
-            frozenset() if chosen['complete'] else {_CAUSE_STRUCT},
+            chosen['status'] != 'error', chosen['price_minor'], None,
+            frozenset() if chosen['complete'] or chosen['status'] == 'scope_gap' else {_CAUSE_STRUCT},
             flight=chosen.get('flight'), offers=chosen.get('offers'),
         )
         outcome.other_scopes = projections

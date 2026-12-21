@@ -1,6 +1,7 @@
 """Authenticated scope selection over synthetic, local, single-list history."""
 
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 from sqlalchemy import event
 
@@ -64,6 +65,7 @@ def test_scope_filters_read_only_and_session_bound(client, data):
         summary = read(client, stats, version=1)
         assert summary["retained_history"] and summary["pending"]
         assert summary["current"] == "direct"
+        assert summary["start_date"] == summary["end_date"] == DAY.isoformat()
         assert {row["scope"] for row in summary["scopes"]} == {"all", "connecting", "direct"}
         for item in summary["scopes"]:
             assert datetime.fromisoformat(item["first_at"]) == NOW
@@ -143,7 +145,6 @@ def test_no_fabricated_legacy_scopes_or_calendar_filter(client):
 
 
 def test_scope_counts_only_advancing_observations(client):
-    from datetime import timedelta
     from v3_tests.test_scope_record import nonstop, others
 
     path, key, _ = seed(client)
@@ -161,3 +162,32 @@ def test_scope_counts_only_advancing_observations(client):
         history = read(client, path + "/prices", scope=item["scope"])
         assert item["total"] == item["complete"] == 4
         assert item["comparable"] == sum(row["comparison_eligible"] for row in history) == 2
+
+
+def test_rolling_scope_counts_follow_task_midnight_without_losing_switch_rights(client):
+    store = client.app.state.monitor
+    spec = TaskSpec(
+        name="Rolling", origin="BKI", destination="TPE", rolling_days=1, timezone="Asia/Taipei",
+        direct_only=True, retain_connecting=True, sources=("Ct",),
+    )
+    key = store.create_task(spec, NOW)["id"]
+    run = store.enqueue(key, NOW)["id"]
+    assert store.claim(NOW)["id"] == run
+    record((store, key, run))
+    store.finish(run, "succeeded", NOW, completed=1, requests=1)
+    store.evaluation_complete(run)
+    path = f"{API}/tasks/{key}"
+    midnight = datetime(2030, 1, 1, 16, tzinfo=UTC)
+    with patch("backend.services.datetime", wraps=datetime) as clock:
+        clock.now.return_value = midnight - timedelta(microseconds=1)
+        before = read(client, path + "/fare-scopes")
+        clock.now.return_value = midnight
+        after = read(client, path + "/fare-scopes")
+    assert before["start_date"] == before["end_date"] == DAY.isoformat()
+    assert all(row["comparable"] == 1 for row in before["scopes"])
+    assert after["start_date"] == after["end_date"] == (DAY + timedelta(days=1)).isoformat()
+    assert after["retained_history"] and not after["pending"]
+    for row in after["scopes"]:
+        assert row["total"] == row["complete"] == row["comparable"] == 0
+        assert row["first_at"] is None
+    edit(client, path, direct_only=False, connecting_only=True).raise_for_status()

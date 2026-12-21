@@ -51,12 +51,50 @@ def test_scoped_rank_and_cache(tmp_path, post):
     assert "private" not in provider._cache.read_text() and "private" not in str(row)
 
 
-@pytest.mark.parametrize("route", [None, [], [connecting(1)], [{"prices": [{"price": 1}]}]])
-def test_missing_is_not_sold_out(tmp_path, post, route):
-    post.return_value = response(route)
+@pytest.mark.parametrize("data", [None, {"routings": None}, {"routings": []}, {"routings": [connecting(1)]}])
+def test_missing_is_not_sold_out(tmp_path, post, data):
+    post.return_value.json.return_value["data"] = data
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(TASK, DAY, "Ct", NOW)
+        assert provider.fetch(TASK, DAY, "Ct", NOW) == test_detail.cached(row)
+    assert row["status"] == "scope_gap" and not row["complete"]
+    assert row["price_minor"] is None and "flight" not in row and "offers" not in row
+    assert "reason" not in row["diagnostic"] and row["diagnostic"]["http_status"] == 200
+    assert row["diagnostic"]["duration_ms"] >= 0 and post.call_count == 1
+    for other in row["other_scopes"].values():
+        if data and data["routings"]:
+            assert other["complete"] and other["price_minor"] == 383400
+        else:
+            assert other["status"] == "scope_gap" and not other["complete"]
+
+
+@pytest.mark.parametrize("data", [
+    {}, False, {"routings": False}, {"routings": [{"prices": [{"price": 1}]}]},
+    {"routings": None, "hasMore": True}, {"routings": [connecting(1)], "totalCount": 2},
+])
+def test_malformed_or_partial_not_gap(tmp_path, post, data):
+    post.return_value.json.return_value["data"] = data
     with DetailProvider(tmp_path, allow_live=True) as provider:
         row = provider.fetch(TASK, DAY, "Ct", NOW)
     assert row["status"] == "error" and not row["complete"]
+    assert row["diagnostic"]["reason"] == "invalid_response"
+
+
+def test_retry_to_gap_and_inconsistent_cache(tmp_path, post):
+    post.side_effect = [requests.ReadTimeout(), response([connecting(1)])]
+    task = TASK.model_copy(update={"retry_timeouts": True})
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        row = provider.fetch(task, DAY, "Ct", NOW)
+        assert row["status"] == "scope_gap" and row["requests"] == 2
+        assert row["diagnostic"]["retry_count"] == 1 and "reason" not in row["diagnostic"]
+        assert provider.fetch(task, DAY, "Ct", row["observed_at"]) == test_detail.cached(row)
+        cache = json.loads(provider._cache.read_text())
+        for other in next(iter(cache["entries"].values()))["other_scopes"].values():
+            other["complete"] = False
+        provider._cache.write_text(json.dumps(cache))
+        with pytest.raises(StopQuery, match="provider"):
+            provider.fetch(task, DAY, "Ct", row["observed_at"])
+    assert post.call_count == 2
 
 
 @pytest.mark.parametrize("metadata", [

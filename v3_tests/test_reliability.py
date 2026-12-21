@@ -151,7 +151,7 @@ def test_api_authorization_and_limits(client, data, monkeypatch):
     for invalid in [
         dict(start="2031-04-01T00:00:00"), dict(start=WINDOW["end"]),
         dict(end="2031-05-02T00:00:01Z"), dict(source="private-fixture"),
-        dict(departure_date="2031-02-30"), dict(retry_timeouts="sometimes"),
+        dict(departure_date="2031-02-30"), dict(retry_timeouts="sometimes"), dict(scope="mixed"),
     ]:
         response = client.get(path(key), params=WINDOW | invalid)
         error(response, 422)
@@ -306,3 +306,55 @@ def test_offset_storage_cannot_move_samples_to_an_adjacent_window(client):
     assert first["runs"]["unknown"] == 1 and first["sources"][0]["observations"] == 0
     second = get(client, key, start=WINDOW["end"], end="2031-04-03T00:00:00Z")
     assert second["runs"]["total"] == second["sources"][0]["observations"] == 1
+
+
+def test_scope_gaps_keep_real_attempts_and_first_timeouts(client):
+    store = client.app.state.monitor
+    scoped = SPEC.model_copy(update={"retain_connecting": True, "retry_timeouts": True})
+    key = store.create_task(scoped, NOW)["id"]
+    with store.write() as conn:
+        conn.execute(runs.insert(), [
+            run(key, rid, spec=scoped, status="scope_gap") for rid in ("gap", "retry", "cache")
+        ])
+        conn.execute(price_observations.insert(), [
+            row(key, "gap", "scope_gap", dict(cached=False, duration_ms=10), complete=False),
+            row(key, "gap", "price", dict(cached=False, duration_ms=20), day=NEXT),
+            row(key, "retry", "scope_gap", dict(cached=False, retry_count=1, duration_ms=30), complete=False),
+            row(key, "cache", "scope_gap", dict(cached=True), complete=False),
+        ])
+    ct = get(client, key)["sources"][0]
+    assert ct["fresh"] == 3 and ct["attempts"] == 4 and ct["cached"] == 1
+    assert ct["scope_gaps"] == 2 and ct["errors"] == ct["incomplete"] == 0
+    assert ct["first_success"] == ratio(1, 2)
+    assert ct["final_success"] == ratio(1, 1)
+    assert ct["first_timeout"] == ratio(1, 3)
+    assert ct["retry_recovery"] == ratio(0, 1)
+    assert ct["average_duration_ms"] == 20
+
+
+def test_scope_filter_uses_run_snapshots_not_current_spec_or_departure_filters(client):
+    store = client.app.state.monitor
+    direct = SPEC.model_copy(update={"direct_only": True})
+    connecting = SPEC.model_copy(update={
+        "connecting_only": True, "retain_connecting": True, "retry_timeouts": True,
+    })
+    key = store.create_task(direct, NOW)["id"]
+    with store.write() as conn:
+        conn.execute(runs.insert(), [
+            run(key, "any"), run(key, "direct", spec=direct), run(key, "transfer", spec=connecting),
+        ])
+        conn.execute(price_observations.insert(), [
+            dict(row(key, "any", "price", dict(cached=False)), scope="all"),
+            dict(row(key, "direct", "error", dict(cached=False), complete=False), scope="direct"),
+            dict(row(key, "transfer", "price", dict(cached=False), day=NEXT), scope="connecting"),
+        ])
+    mixed = get(client, key, departure_date=DAY, source="Ct")
+    assert mixed["scopes"] == ["all", "connecting", "direct"]
+    assert mixed["runs"]["total"] == 3
+    assert mixed["sources"][0]["final_success"] == ratio(1, 2)
+    unrestricted = get(client, key, scope="all")
+    assert unrestricted["scopes"] == ["all"] and unrestricted["runs"]["total"] == 1
+    assert unrestricted["sources"][0]["final_success"] == ratio(1, 1)
+    assert get(client, key, scope="direct")["sources"][0]["final_success"] == ratio(0, 1)
+    assert get(client, key, retry_timeouts=True)["scopes"] == ["connecting"]
+    assert get(client, key, scope="connecting", retry_timeouts=False)["scopes"] == []

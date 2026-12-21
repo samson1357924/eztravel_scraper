@@ -26,11 +26,15 @@ def _record(counts, row, spec):
     counts["observations"] += 1
     if (
         row.diagnostic is None or row.complete is None or row.source not in spec.sources
-        or row.status not in ("price", "sold_out", "error")
+        or (row.status == "scope_gap" and (not spec.retain_connecting or row.complete))
+        or row.status not in ("price", "sold_out", "error", "scope_gap")
     ):
         counts["unknown"] += 1
         return
     facts = DetailDiagnostic.model_validate(row.diagnostic)
+    if row.status == "scope_gap" and facts.reason is not None:
+        counts["unknown"] += 1
+        return
     if facts.cached:
         # A cached record can carry retry_count from the original run.
         counts["cached"] += 1
@@ -45,6 +49,10 @@ def _record(counts, row, spec):
     counts["fresh"] += 1
     if row.status == "error":
         counts["errors"] += 1
+    elif row.status == "scope_gap":
+        counts["scope_gaps"] += 1
+        # A timeout followed by a gap still has a known first failure.
+        counts["first_gaps"] += not facts.retry_count
     elif not row.complete:
         counts["incomplete"] += 1
     else:
@@ -76,9 +84,10 @@ def _source(source, counts):
         source=source, observations=counts["observations"], fresh=n,
         cached=counts["cached"], unknown=counts["unknown"], attempts=n + retries,
         price=counts["price"], sold_out=counts["sold_out"],
+        scope_gaps=counts["scope_gaps"],
         incomplete=counts["incomplete"], errors=counts["errors"],
-        first_success=_rate(success - counts["recovered"], n),
-        final_success=_rate(success, n),
+        first_success=_rate(success - counts["recovered"], n - counts["first_gaps"]),
+        final_success=_rate(success, n - counts["scope_gaps"]),
         first_timeout=_rate(retries + counts["single_timeout"], n - counts["unclassified_first"]),
         first_timeout_unknown_type=retries,
         connect_timeout=_rate(counts["connect_timeout"], final_known),
@@ -89,7 +98,7 @@ def _source(source, counts):
     )
 
 
-def _runs(conn, task_id, start, end, retry_timeouts):
+def _runs(conn, task_id, start, end, retry_timeouts, scope):
     r = runs.c
     # Use the same byte-safe projection and validation as the run list.
     # SQLite may otherwise fail decoding TEXT before we can isolate the row.
@@ -117,6 +126,8 @@ def _runs(conn, task_id, start, end, retry_timeouts):
             retry_timeouts is not None and spec.retry_timeouts != retry_timeouts
         ):
             continue
+        if scope is not None and spec.fare_scope != scope:
+            continue
         specs[key] = spec
         counts["total"] += 1
         if status in ACTIVE:
@@ -132,14 +143,14 @@ def _runs(conn, task_id, start, end, retry_timeouts):
     })
 
 
-def summarize(conn, task_id, start, end, departure_date, source, retry_timeouts):
+def summarize(conn, task_id, start, end, departure_date, source, retry_timeouts, *, scope=None):
     try:
         start, end = start.astimezone(UTC), end.astimezone(UTC)
     except OverflowError:
         raise ValueError("invalid time range") from None
     if not start < end or end - start > timedelta(days=31):
         raise ValueError("invalid time range")
-    specs, totals = _runs(conn, task_id, start, end, retry_timeouts)
+    specs, totals = _runs(conn, task_id, start, end, retry_timeouts, scope)
     counts = {key: Counter() for key in ([source] if source else ("Ct", "EzTravel"))}
     day = departure_date.isoformat() if departure_date else None
     # Use the unique (run_id, source, departure_date) index in small batches.
@@ -154,7 +165,7 @@ def summarize(conn, task_id, start, end, departure_date, source, retry_timeouts)
     projection = select(
         p.run_id,
         case((matches, p.source)).label("source"),
-        case((p.status.in_(("price", "sold_out", "error")), p.status)).label("status"),
+        case((p.status.in_(("price", "sold_out", "error", "scope_gap")), p.status)).label("status"),
         case((p.complete.in_((False, True)), p.complete)).label("complete"),
         case((func.typeof(p.diagnostic) == "blob", p.diagnostic)).label("diagnostic"),
     )
@@ -169,5 +180,6 @@ def summarize(conn, task_id, start, end, departure_date, source, retry_timeouts)
                 _record(counts[row.source], row, specs[row.run_id])
     return dto.Reliability(
         start=start, end=end, runs=totals,
+        scopes=sorted({spec.fare_scope for spec in specs.values()}),
         sources=[_source(key, values) for key, values in counts.items()],
     )

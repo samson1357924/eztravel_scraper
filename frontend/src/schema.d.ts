@@ -489,7 +489,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "price" | "sold_out" | "blank" | "not_loaded" | "missing" | "error" | "stale" | "unknown";
+            status: "price" | "sold_out" | "scope_gap" | "blank" | "not_loaded" | "missing" | "error" | "stale" | "unknown";
             /** Task Id */
             task_id: string;
             /** Verified */
@@ -708,12 +708,24 @@ export interface components {
              * @enum {string}
              */
             current: "all" | "direct" | "connecting";
+            /**
+             * End Date
+             * Format: date
+             */
+            end_date: string;
             /** Pending */
             pending: boolean;
+            /** Report Pending */
+            report_pending: boolean;
             /** Retained History */
             retained_history: boolean;
             /** Scopes */
             scopes: components["schemas"]["ScopeSummary"][];
+            /**
+             * Start Date
+             * Format: date
+             */
+            start_date: string;
         };
         /**
          * FlightInfo
@@ -935,7 +947,7 @@ export interface components {
              * Run Status
              * @enum {string}
              */
-            run_status: "queued" | "running" | "succeeded" | "empty" | "partial" | "failed" | "cancelled" | "interrupted" | "config_error";
+            run_status: "queued" | "running" | "succeeded" | "empty" | "partial" | "scope_gap" | "failed" | "cancelled" | "interrupted" | "config_error";
             /**
              * Source
              * @enum {string}
@@ -945,7 +957,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "price" | "sold_out" | "blank" | "not_loaded" | "missing" | "error" | "stale" | "unknown";
+            status: "price" | "sold_out" | "scope_gap" | "blank" | "not_loaded" | "missing" | "error" | "stale" | "unknown";
             /** Task Id */
             task_id: string;
             /** Verified */
@@ -1007,6 +1019,11 @@ export interface components {
              */
             end: string;
             runs: components["schemas"]["ReliabilityRuns"];
+            /**
+             * Scopes
+             * @description Distinct run snapshot scopes after the time, retry_timeouts and scope filters, before the source and departure_date filters.
+             */
+            scopes: ("all" | "direct" | "connecting")[];
             /** Sources */
             sources: components["schemas"]["SourceReliability"][];
             /**
@@ -1074,7 +1091,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "queued" | "running" | "succeeded" | "empty" | "partial" | "failed" | "cancelled" | "interrupted" | "config_error";
+            status: "queued" | "running" | "succeeded" | "empty" | "partial" | "scope_gap" | "failed" | "cancelled" | "interrupted" | "config_error";
             /** Task Id */
             task_id: string;
             /** Task Version */
@@ -1135,6 +1152,8 @@ export interface components {
             read_timeout: components["schemas"]["ReliabilityRate"];
             /** @description Successful retries divided by retries with a recorded observation. Retries stopped before persistence are excluded and may inflate this rate. */
             retry_recovery: components["schemas"]["ReliabilityRate"];
+            /** Scope Gaps */
+            scope_gaps: number;
             /** Sold Out */
             sold_out: number;
             /**
@@ -1183,7 +1202,7 @@ export interface components {
             /** Id */
             id: string;
             /** Latest Status */
-            latest_status: ("queued" | "running" | "succeeded" | "empty" | "partial" | "failed" | "cancelled" | "interrupted" | "config_error") | null;
+            latest_status: ("queued" | "running" | "succeeded" | "empty" | "partial" | "scope_gap" | "failed" | "cancelled" | "interrupted" | "config_error") | null;
             /** Next Run At */
             next_run_at: string | null;
             spec: components["schemas"]["TaskSnapshot"];
@@ -4718,6 +4737,7 @@ export interface operations {
                 departure_date?: string | null;
                 source?: ("Ct" | "EzTravel") | null;
                 retry_timeouts?: boolean | null;
+                scope?: ("all" | "direct" | "connecting") | null;
                 version?: number | null;
             };
             header?: never;

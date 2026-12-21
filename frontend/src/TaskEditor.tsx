@@ -138,14 +138,15 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const [retain, setRetain] = useState(spec?.retain_connecting ?? false)
   const [connecting, setConnecting] = useState(spec?.connecting_only ?? false)
   const scope = connecting ? "connecting" : directOnly ? "direct" : "all"
+  const checkScope = task?.spec.mode === "detail" && (lock === "history" || (!lock && task.spec.observe))
   const summary = useQuery({
     queryKey:["fare-scopes", task?.id, task?.version],
-    enabled:task?.spec.mode === "detail" && lock === "history",
+    enabled:checkScope,
     queryFn:() => api.fareScopes(task!.id, task!.version),
     refetchInterval:false, refetchOnWindowFocus:false, refetchOnMount:"always",
   })
-  const info = lock === "history" && !summary.error ? summary.data : undefined
-  const canSwitch = !lock || (info?.retained_history && !info.pending)
+  const info = checkScope && !summary.error ? summary.data : undefined
+  const canSwitch = (!lock || info?.retained_history) && (!checkScope || (info && !info.pending))
   const scopeChanged = !!task && (directOnly !== task.spec.direct_only || connecting !== task.spec.connecting_only)
   const canStop = !scopeChanged && !connecting && !!task?.spec.retain_connecting && !!info && !info.pending
   const [sources, setSources] = useState<TaskSpec["sources"]>(spec?.sources ?? ["Ct", "EzTravel"])
@@ -157,8 +158,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const rolling = !best && rollingDraft
   const end = best ? start : endDraft
   const frozenSeries = !!task?.spec.best_fare
-  const staleFilters = task && lock && (best !== task.spec.best_fare ||
-    (scopeChanged && (!retain || !canSwitch)) ||
+  const staleFilters = task && ((lock && best !== task.spec.best_fare) ||
+    (scopeChanged && ((lock && !retain) || !canSwitch)) ||
     (retain !== task.spec.retain_connecting && !canSwitch && !canStop))
   const [timezone, setTimezone] = useState(spec?.timezone ?? "Asia/Taipei")
   const [enabled, setEnabled] = useState(spec?.enabled ?? true)
@@ -202,13 +203,13 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             setMessage("任務設定已變更，請重新整理後再編輯。")
           } else if (latest.next_run_at !== task.next_run_at) {
             setMessage("排程已變更，請確認更新後的預覽，再次儲存。")
-          } else if (latest.flight_filter_lock === "history" && (
+          } else if ((latest.flight_filter_lock === "history" || (!latest.flight_filter_lock && task.spec.observe)) && (
             submitted.retain_connecting !== task.spec.retain_connecting ||
             submitted.connecting_only !== task.spec.connecting_only ||
-            (submitted.retain_connecting && submitted.direct_only !== task.spec.direct_only)
+            ((submitted.retain_connecting || task.spec.observe) && submitted.direct_only !== task.spec.direct_only)
           )) {
             void summary.refetch()
-            setMessage("切換範圍時請保留原航線、日期、來源與時區，先解除不相容的配對並等候通知送完。")
+            setMessage("切換範圍時請保留原航線、日期、來源與時區，先解除不相容的配對並等候通知和報表處理完成。")
           } else if (latest.flight_filter_lock &&
             (submitted.direct_only !== task.spec.direct_only || submitted.best_fare !== task.spec.best_fare)) {
             setMessage(filterReasons[latest.flight_filter_lock])
@@ -340,7 +341,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           {!calendar && <p className="muted">Ct 和 EzTravel 是查價來源代碼。抽樣中 Ct 報價有「由海外供應商提供」標示，仍須逐筆核對。未標示時供應商身分未知。</p>}
         </fieldset>
         {!calendar && <div className="col-span-full">
-          <label><input type="checkbox" checked={directOnly} disabled={!!lock || retain}
+          <label><input type="checkbox" checked={directOnly} disabled={!!lock || retain || !canSwitch}
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
           <label><input type="checkbox" checked={retain}
             disabled={(!canSwitch && !canStop) || connecting || (!!lock && scopeChanged)}
@@ -353,20 +354,22 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             <option value="direct">直飛</option><option value="all">全部</option><option value="connecting">轉機</option>
           </select></label>}
           {retain && <p className="muted">{directOnly ? "只提醒直飛，轉機降價不通知。" : connecting ? "只提醒轉機。若要停止額外保存，請先改為直飛或全部並儲存。" : "全部航程都參與提醒，包含轉機及經停。"}</p>}
-          {task && lock === "history" && task.spec.mode === "detail" && <>
+          {task && checkScope && <>
             <Feedback pending={summary.isPending} error={summary.error}/>
             {(info?.pending || summary.error) && <button type="button" disabled={summary.isFetching}
               onClick={() => void summary.refetch()}>重新檢查範圍</button>}
-            {info?.pending && <p className="warning">仍有待評估或待送通知，暫時無法切換範圍。</p>}
-            {info && (info.retained_history || task.spec.retain_connecting) && <>
-              <p>歷史涵蓋（含快取，依瀏覽器時間）</p>
+            {info?.report_pending ? <p className="warning">觀察期結束報表待送或重試中，暫時無法切換範圍。請確認任務和 Telegram 已啟用，待報表處理完再重新檢查。</p>
+              : info?.pending && <p className="warning">仍有待評估或待送通知，暫時無法切換範圍。</p>}
+            {lock === "history" && info && (info.retained_history || task.spec.retain_connecting) && <>
+              <p>歷史涵蓋（含快取，觀測時間依瀏覽器時區）</p>
+              <p>出發日 {info.start_date} 至 {info.end_date}（任務時區 {task.spec.timezone}）</p>
               {info.scopes.map(row => <p key={row.scope}>{scopeNames[row.scope]} · {row.first_at ? stamp(row.first_at,true) + " 起" : "尚無紀錄"} · 完整 {row.complete}/{row.total} · 可比有價 {row.comparable} 筆</p>)}
               <p className="muted">按所選範圍沿用各日期與來源的可比歷史，缺少基準時從下一次有效票價開始。跨來源最低價需同輪涵蓋全部來源。更改範圍請勿同時變更航線、日期、來源或時區。</p>
               <p className="muted">關閉額外保存只停止新增其他範圍，保留既有紀錄。跨來源最低價設定仍須複製為新任務才能變更。</p>
               {!info.retained_history && <p className="warning">尚未保存其他範圍。現在關閉後須複製任務才能重新開啟。</p>}
             </>}
           </>}
-          {task && !staleFilters && (lock !== "history" || (!info?.retained_history && !task.spec.retain_connecting)) && <p className="muted">{lock ? filterReasons[lock] : "尚無歷史，可調整直飛與跨來源最低價設定。"}</p>}
+          {task && !staleFilters && (!checkScope || ((lock || info) && !info?.pending)) && (lock !== "history" || (!info?.retained_history && !task.spec.retain_connecting)) && <p className="muted">{lock ? filterReasons[lock] : "尚無歷史，可調整直飛與跨來源最低價設定。"}</p>}
           {best && pair && canSwitch && (changedPairedFilter
             ? <p role="alert">直飛條件與原配對不同，請改選相同通知範圍的去程或選擇「不配對」。</p>
             : <p className="muted">去回程的通知範圍須相同。如需變更，請一併改選去程或選擇「不配對」。</p>)}
@@ -437,7 +440,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <Rules spec={spec} best={best}/>
       </details>
       {staleFilters ? <>
-        <p role="alert">{info?.pending ? "請等候待送通知完成。" : filterReasons[lock]}還原後可保留其他修改。</p>
+        <p role="alert">{info?.pending ? "請等候待送通知或報表完成。" : lock ? filterReasons[lock] : "目前無法確認通知範圍。"}還原後可保留其他修改。</p>
         <button type="button" disabled={save.isPending} onClick={restoreFilters}>還原直飛與最低價設定</button>
       </>
         : blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}

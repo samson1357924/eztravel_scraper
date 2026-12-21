@@ -1,20 +1,22 @@
 """Telegram reports owned by the single worker, independent of live collection."""
 
+from contextlib import nullcontext
+import fcntl
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import LargeBinary, select
 from sqlalchemy.exc import OperationalError
 
-from state_util import _read_dict_strict, atomic_write_json
+from state_util import _open_regular_state_file, _read_dict_strict, atomic_write_json, state_lock
 
 from .alerts import _money
 from .best_fare import samples
-from .channels import AlertExpired, ConfigUnavailable, RecipientChanged
+from .channels import Channels, AlertExpired, ConfigUnavailable, RecipientChanged, recognized_revision
 from .contracts import TaskSpec
 from .history import RUN_SEQUENCE
 from .observation_window import deadline
-from .schema import runs
+from .schema import monitor_tasks, runs
 
 
 def _route(spec):
@@ -122,16 +124,88 @@ def _slot(state, key, task, spec):
     return f"{key}:{spec.fare_scope}"
 
 
-def _end_slot(state, task, spec, end):
-    return _slot(state, f"end:{task['id']}:{end.astimezone(UTC).isoformat()}", task, spec)
+def _end_slot(state, task, spec, end, changed_at):
+    key = _slot(state, f"end:{task['id']}:{end.astimezone(UTC).isoformat()}", task, spec)
+    # A late switch cannot start a report. Restoring the exact scope and
+    # deadline can resume a suspended retry under its original delivery rules.
+    if changed_at is not None and changed_at >= end and key not in state:
+        return None
+    return key
+
+
+def _changed_at(task):
+    initial, changed = task["raw_initial_scope"], task["raw_scope_changed_at"]
+    if initial not in (None, b"direct", b"all", b"connecting") or (initial is None) != (changed is None):
+        raise ValueError("invalid report scope")
+    return datetime.fromisoformat(changed.decode()) if changed is not None else None
+
+
+def _report_state(path):
+    try:
+        saved = _read_dict_strict(path)
+    except FileNotFoundError:
+        saved = {"version": 1, "slots": {}}
+    if saved.get("version") != 1 or not isinstance(saved.get("slots"), dict):
+        raise ValueError("invalid report state")
+    return saved
+
+
+def _closed(path, key):
+    # Read-only, nonblocking probe. Re-read after taking the lock because
+    # the sender may already have replaced its reservation with a retry.
+    try:
+        stream = _open_regular_state_file(str(path) + ".lock")
+    except FileNotFoundError:
+        return True  # Legacy closed slot or restored backup.
+    with stream:
+        fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return _report_state(path)["slots"].get(key) == "closed"
+
+
+def pending_end_report(store, conn, task_id, spec, now):
+    """A disabled task or missing Telegram configuration defers a due report."""
+    if not spec.observe:
+        return False
+    t = monitor_tasks.c
+    task = conn.execute(select(
+        t.id, t.created_at,
+        t.initial_scope.cast(LargeBinary).label("raw_initial_scope"),
+        t.scope_changed_at.cast(LargeBinary).label("raw_scope_changed_at"),
+    ).where(t.id == task_id)).mappings().one()
+    path = store.path.with_name("reports.json")
+    try:
+        changed = _changed_at(task)
+        state = _report_state(path)["slots"]
+        if spec.observe_until is None:
+            key = state.get(_slot(state, f"auto:{task_id}", task, spec))
+            if isinstance(key, str) and state.get(key) == "closed":
+                return not _closed(path, key)
+        end = deadline(task, spec, samples(store, task_id, spec, conn=conn))
+        if not end or now < end:
+            return False
+        key = _end_slot(state, task, spec, end, changed)
+        if key is None:
+            return False
+        slot = state.get(key)
+        if slot == "closed":
+            return not _closed(path, key)
+        if isinstance(slot, dict) and recognized_revision(slot.get("revision")):
+            # An explicitly revoked recipient cannot receive a bound retry.
+            # Missing settings, however, may be restored.
+            try:
+                Channels(path.parent)._recipient("telegram", slot["revision"])
+            except RecipientChanged:
+                return False
+            except ConfigUnavailable:
+                pass
+        return True
+    except (OSError, ValueError, TypeError, LookupError, OverflowError, RecursionError):
+        return True
 
 
 def _task_reports(store, active, key, now, state):
     task, spec = active[key]
-    initial, changed = task["raw_initial_scope"], task["raw_scope_changed_at"]
-    if initial not in (None, b"direct", b"all", b"connecting") or (initial is None) != (changed is None):
-        raise ValueError("invalid report scope")
-    changed_at = datetime.fromisoformat(changed.decode()) if changed is not None else None
+    changed_at = _changed_at(task)
     local = now.astimezone(ZoneInfo(spec.timezone))
     daily_key = _slot(state, f"daily:{key}:{local.date()}", task, spec)
     daily = (
@@ -146,7 +220,7 @@ def _task_reports(store, active, key, now, state):
         if not spec.observe:
             return
         slot = (
-            _end_slot(state, task, spec, spec.observe_until)
+            _end_slot(state, task, spec, spec.observe_until, changed_at)
             if spec.observe_until is not None
             else state.get(_slot(state, f"auto:{key}", task, spec))
         )
@@ -158,8 +232,8 @@ def _task_reports(store, active, key, now, state):
     if end and now < end:
         return
     if end:
-        summary_key = _end_slot(state, task, spec, end)
-        if state.get(summary_key) != "closed" and (changed_at is None or changed_at < end):
+        summary_key = _end_slot(state, task, spec, end, changed_at)
+        if summary_key is not None and state.get(summary_key) != "closed":
             yield summary_key, _summary(spec, rows, end), [task]
     if not daily:
         return
@@ -199,12 +273,7 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
     if not any(spec.observe or spec.pair_with for _, spec in active.values()):
         return 0
     path = store.path.with_name("reports.json")
-    try:
-        saved = _read_dict_strict(path)
-    except FileNotFoundError:
-        saved = {"version": 1, "slots": {}}
-    if saved.get("version") != 1 or not isinstance(saved.get("slots"), dict):
-        raise ValueError("invalid report state")
+    saved = _report_state(path)
     state = saved["slots"]
     sent = 0
     for key, text, tasks in _due(store, active, now, state, on_invalid):
@@ -215,10 +284,13 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
         revision = channels.enabled_revisions().get("telegram")
         if not revision:
             break
+        # A local abort before the first POST still binds this report to
+        # its recipient. Only this exact marker permits an unspent first try.
+        unsent = {"status": "unsent", "revision": revision}
+        slot = state.get(key, unsent)
         attempt = 0
-        if key in state:
-            slot = state[key]
-            if not isinstance(slot, dict) or revision != slot.get("revision"):
+        if slot != unsent:
+            if not isinstance(slot, dict) or "status" in slot or revision != slot.get("revision"):
                 continue
             attempt = slot.get("attempt")
             if type(attempt) is not int or attempt not in (1, 2):
@@ -251,24 +323,32 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
 
         if heartbeat:
             heartbeat()
-        if key.startswith("end:") and tasks[0]["spec"].get("observe_until") is None:
-            task = tasks[0]
-            state[_slot(state, f"auto:{task['id']}", task, TaskSpec.model_validate(task["spec"]))] = key
-        state[key] = "closed"
-        atomic_write_json(path, saved, require_dir_sync=True)
-        try:
-            ok = channels.send_bound("telegram", text, revision=revision, fresh=fresh)
-        except RecipientChanged:
-            continue
-        except (AlertExpired, ConfigUnavailable):
-            ok = False
-        if ok is True:
-            sent += 1
-        elif attempt < 2:
-            state[key] = {
-                "revision": revision,
-                "attempt": attempt + 1,
-                "retry": (now + timedelta(minutes=(5, 30)[attempt])).isoformat(),
-            }
+        # "closed" precedes Telegram I/O for crash safety. Scope changes must
+        # distinguish a live reservation from a terminal slot until any retry
+        # is durable. Never hold a SQLite transaction over network I/O.
+        with state_lock(path) if key.startswith("end:") else nullcontext():
+            if key.startswith("end:") and tasks[0]["spec"].get("observe_until") is None:
+                task = tasks[0]
+                state[_slot(state, f"auto:{task['id']}", task, TaskSpec.model_validate(task["spec"]))] = key
+            state[key] = "closed"
             atomic_write_json(path, saved, require_dir_sync=True)
+            try:
+                ok = channels.send_bound("telegram", text, revision=revision, fresh=fresh)
+            except RecipientChanged:
+                continue
+            except (AlertExpired, ConfigUnavailable):
+                # Both are local checks before the Telegram POST. Restore the
+                # bound first send or retry without spending an attempt.
+                state[key] = slot
+                atomic_write_json(path, saved, require_dir_sync=True)
+                continue
+            if ok is True:
+                sent += 1
+            elif attempt < 2:
+                state[key] = {
+                    "revision": revision,
+                    "attempt": attempt + 1,
+                    "retry": (now + timedelta(minutes=(5, 30)[attempt])).isoformat(),
+                }
+                atomic_write_json(path, saved, require_dir_sync=True)
     return sent

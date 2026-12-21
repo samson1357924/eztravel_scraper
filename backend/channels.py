@@ -47,6 +47,11 @@ def _legacy_revision(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{32}", value) is not None
 
 
+def recognized_revision(value):
+    """Recognize saved recipient IDs, without authorizing delivery."""
+    return _bound(value) or _legacy_revision(value)
+
+
 def _binding(channel, row):
     # Only the tag leaves the private file. Older revisions were copied into
     # SQLite, so they must never serve as keys for new deliveries.

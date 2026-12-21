@@ -6,6 +6,7 @@ import json
 import pytest
 
 from backend.alerts import deliver_due, evaluate_run
+from backend.channels import AlertExpired, ConfigUnavailable, RecipientChanged
 from backend.contracts import TaskSpec
 from backend.reports import send_reports
 from backend.store import Store, migrate
@@ -182,6 +183,44 @@ def test_bound_retry_and_empty_end_report(store, rotate):
     assert len(channel.messages) == (1 if rotate else 3)
 
 
+@pytest.mark.parametrize("reason", [AlertExpired, ConfigUnavailable])
+def test_daily_local_abort_preserves_all_three_attempts(store, reason):
+    create(store, create(store))
+
+    class Unavailable(Telegram):
+        def send_bound(self, channel, message, *, revision, fresh):
+            raise reason
+
+    telegram = Telegram()
+    telegram.success = False
+    minute = timedelta(minutes=1)
+    for offset in (0, 6, 37):
+        due = NOW + offset * minute
+        assert not send_reports(store, Unavailable(), due)
+        assert not send_reports(Store(store.path), telegram, due + minute)
+    assert len(telegram.messages) == 3
+    assert not send_reports(Store(store.path), telegram, NOW + HOUR)
+    assert len(telegram.messages) == 3
+
+
+@pytest.mark.parametrize("reason", [RecipientChanged, RuntimeError])
+def test_revoked_or_ambiguous_report_stays_closed(store, reason):
+    create(store, observe=True, observe_until=NOW)
+
+    class Interrupted(Telegram):
+        def send_bound(self, channel, message, *, revision, fresh):
+            raise reason
+
+    if reason is RecipientChanged:
+        assert not send_reports(store, Interrupted(), NOW)
+    else:
+        with pytest.raises(RuntimeError):
+            send_reports(store, Interrupted(), NOW)
+    assert not send_reports(Store(store.path), Telegram(), NOW + HOUR)
+    slots = json.loads(store.path.with_name("reports.json").read_text())["slots"]
+    assert list(slots.values()) == ["closed"]
+
+
 def test_corrupt_state_stops_reports(store):
     create(store, observe=True, observe_until=NOW)
     store.path.with_name("reports.json").write_text("{}")
@@ -226,8 +265,6 @@ def test_manual_extension_gets_distinct_report_but_timezone_change_does_not(stor
 
 
 def test_slow_batch_leaves_unattempted_reports_for_next_poll(store):
-    from backend.channels import AlertExpired
-
     current = NOW
 
     class SlowTelegram(Telegram):

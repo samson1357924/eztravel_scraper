@@ -320,7 +320,7 @@ def evaluation_intent(run, channels):
     if (
         not channels
         or run["cancel_requested"]
-        or run["status"] not in ("succeeded", "partial")
+        or run["status"] not in ("succeeded", "partial", "scope_gap")
     ):
         return None
     spec = TaskSpec.model_validate(run["snapshot"])

@@ -38,6 +38,7 @@ FINAL = (
     "succeeded",
     "empty",
     "partial",
+    "scope_gap",
     "failed",
     "cancelled",
     "interrupted",
@@ -205,19 +206,27 @@ def _validate_result(conn, run, values):
         values.update(status="failed", error="provider")
         return
     has_price = any(row.status == "price" for row in rows)
-    complete = (
+    gaps = any(row.status == "scope_gap" for row in rows)
+    if gaps and not TaskSpec.model_validate(run["snapshot"]).retain_connecting:
+        raise ValueError("unexpected scope gap")
+    accounted = (
         values["error"] is None
         and len(rows) == run["planned"]
-        and all(row.complete and row.status in ("price", "sold_out") for row in rows)
+        and all(
+            (row.complete and row.status in ("price", "sold_out"))
+            or (not row.complete and row.status == "scope_gap")
+            for row in rows
+        )
     )
-    if complete:
-        expected = "succeeded" if has_price else "empty"
+    if accounted:
+        expected = "scope_gap" if gaps else "succeeded" if has_price else "empty"
     elif has_price or any(row.complete and row.status == "sold_out" for row in rows):
         expected = "partial"
     else:
         raise ValueError("no usable observations")
     if values["status"] != expected:
         raise ValueError("status inconsistent with observation coverage")
+    return has_price
 
 
 def _editable_task(conn, task_id, version):
@@ -306,7 +315,7 @@ def pending_scope_change(conn, task_id):
     return conn.scalar(select(or_(pending.exists(), waiting.exists())))
 
 
-def _check_filter_change(conn, task_id, previous, spec):
+def _check_filter_change(store, conn, task_id, previous, spec, now):
     flags = ("direct_only", "best_fare", "retain_connecting", "connecting_only")
     if all(getattr(previous, field) == getattr(spec, field) for field in flags):
         return
@@ -330,6 +339,11 @@ def _check_filter_change(conn, task_id, previous, spec):
             reason = None
     if reason:
         raise FlightFilterConflict(reason)
+    if previous.fare_scope != spec.fare_scope and previous.observe:
+        from .reports import pending_end_report
+
+        if pending_end_report(store, conn, task_id, previous, now):
+            raise FlightFilterConflict("pending")
     # Legacy clients omit these fields, which default to false.
     if any(getattr(previous, field) and not getattr(spec, field)
            and field not in spec.model_fields_set for field in flags):
@@ -553,7 +567,7 @@ class Store(Observations):
                     raise Conflict("create a new task for this flight filter") from None
                 previous = None
             else:
-                _check_filter_change(conn, task_id, previous, spec)
+                _check_filter_change(self, conn, task_id, previous, spec, now)
                 if previous.best_fare and spec.best_fare and (
                     previous.origin != spec.origin
                     or previous.destination != spec.destination
@@ -994,12 +1008,15 @@ class Store(Observations):
                     ):
                         raise ValueError("invalid progress")
                     values[k] = n
+            has_price = False
             if "status" in values and run["cancel_requested"]:
                 values["status"] = "cancelled"
-            elif values.get("status") in ("succeeded", "empty", "partial"):
-                _validate_result(conn, run, values)
+            elif values.get("status") in ("succeeded", "empty", "partial", "scope_gap"):
+                has_price = _validate_result(conn, run, values)
             conn.execute(runs.update().where(runs.c.id == run_id).values(**values))
-            if values.get("status") in ("succeeded", "partial"):
+            if values.get("status") in ("succeeded", "partial") or (
+                values.get("status") == "scope_gap" and has_price
+            ):
                 conn.execute(pending_evaluations.insert().values(run_id=run_id))
             return _get(conn, runs, run_id)
 

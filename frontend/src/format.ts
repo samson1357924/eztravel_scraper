@@ -57,7 +57,7 @@ export function addDays(day: string, delta: number) {
 
 export const status: Record<string, string> = {
   queued: "排隊中", running: "執行中", succeeded: "成功", empty: "無票",
-  partial: "部分完成", failed: "失敗", cancelled: "已取消", interrupted: "中斷",
+  partial: "部分完成", scope_gap: "航程缺價", failed: "失敗", cancelled: "已取消", interrupted: "中斷",
   config_error: "設定錯誤", pending: "待傳送", sending: "傳送中", sent: "已送達",
   retry: "等待重試", sold_out: "售完", blank: "空白", not_loaded: "未載入",
   missing: "缺漏", error: "錯誤", stale: "過期", unknown: "未知",

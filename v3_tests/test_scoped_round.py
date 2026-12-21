@@ -104,7 +104,7 @@ def test_missing_direct_does_not_erase_complete_connecting_history(tmp_path, mon
     done = worker.run_one(store.claim(NOW))
     assert done["requests"] == 1
     direct, = calendar_rows(store, key, DAY, DAY)
-    assert direct["status"] == "error" and not direct["complete"] and not direct["low_minor"]
+    assert direct["status"] == "scope_gap" and not direct["complete"] and not direct["low_minor"]
     transfer, = calendar_rows(store, key, DAY, DAY, scope="connecting")
     assert transfer["complete"] and transfer["low_minor"] == 350000
 
