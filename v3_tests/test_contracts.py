@@ -60,3 +60,22 @@ def test_alert_fresh_validates_now_and_stored_timestamps():
         {**row, "observed_at": "2025-01-02T11:00:00"}, now
     )
     assert not spec.alert_fresh(row, now, created_at="2025-01-02T11:30:00")
+
+
+@pytest.mark.parametrize("mode,interval,valid", [
+    ("detail", 4, False), ("detail", 5, True), ("detail", 15, True),
+    ("detail", 60, True), ("calendar", 5, False),
+    ("calendar", 15, False), ("calendar", 60, True),
+])
+def test_interval_boundaries(mode, interval, valid):
+    values = dict(name="test", origin="TPE", destination="NRT",
+                  rolling_days=2, mode=mode, interval_minutes=interval)
+    if valid:
+        assert TaskSpec(**values).interval_minutes == interval
+    else:
+        with pytest.raises(ValidationError):
+            TaskSpec(**values)
+
+
+def test_interval_default_remains_60():
+    assert TaskSpec(name="test", origin="TPE", destination="NRT", rolling_days=2).interval_minutes == 60

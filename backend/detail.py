@@ -21,6 +21,7 @@ from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSp
 from .maintenance import legacy_price_minor
 
 CACHE_TTL = timedelta(minutes=15)
+MIN_FRESH_TTL = timedelta(minutes=1)
 INCOMPLETE_CACHE_TTL = timedelta(minutes=2)
 TIMEOUT_CACHE_TTL = timedelta(seconds=60)
 MIN_DELAY_SECONDS = 1.0
@@ -125,7 +126,7 @@ def _stop_response(response):
 
 
 def _cache_policy(row):
-    # Only original, validated request evidence can shorten the lifetime.
+    # Only original, validated evidence can shorten the error/partial backoff.
     # Stored expiry is display metadata, never the authority for cache reuse.
     facts = row.get("diagnostic")
     if not isinstance(facts, dict):
@@ -173,8 +174,37 @@ def _list_timeout(row, info):
     )
 
 
-def _diagnostic(row, observed_at, *, cached):
+def _fresh_ttl(row, observed_at, interval, now):
+    # Only usable results follow the reader's cadence. A scoped gap is a
+    # successful list with no selected fare. Errors and partials keep backoff.
+    if interval > CACHE_TTL or not (
+        (row["status"] in ("price", "sold_out") and row["complete"] is True)
+        or row["status"] == "scope_gap"
+    ):
+        return CACHE_TTL
+    # enqueue_due advances from enqueue time. Later sources and retries may
+    # have much newer observations. Still deduplicate a newly arrived result
+    # when the queue or a long round consumed almost the whole interval.
+    delay = timedelta(0)
+    if "scheduled_at" in row:
+        try:
+            delay = max(delay, observed_at - datetime.fromisoformat(row["scheduled_at"]))
+        except (ValueError, TypeError, OverflowError):
+            pass  # Optional metadata cannot invalidate a usable observation.
+    elapsed = timedelta(0)
+    if "completed_at" in row:
+        try:
+            completed_at = datetime.fromisoformat(row["completed_at"])
+            if observed_at <= completed_at <= now:
+                elapsed = completed_at - observed_at
+        except (ValueError, TypeError, OverflowError):
+            pass  # Older or damaged entries fall back to observation time.
+    return min(CACHE_TTL, max(elapsed + MIN_FRESH_TTL, interval - delay))
+
+
+def _diagnostic(row, observed_at, *, cached, fresh_ttl):
     ttl, info = _cache_policy(row)
+    ttl = min(ttl, fresh_ttl)
     try:
         expires = observed_at + ttl
     except OverflowError:
@@ -185,7 +215,7 @@ def _diagnostic(row, observed_at, *, cached):
     )
 
 
-def _cache_hit(row, source, *, scoped=False):
+def _cache_hit(row, source, *, scoped=False, fresh_ttl=CACHE_TTL):
     status, price, complete = row["status"], row["price_minor"], row["complete"]
     if (
         type(complete) is not bool
@@ -230,15 +260,15 @@ def _cache_hit(row, source, *, scoped=False):
         complete=complete,
         verified=False,
         observed_at=observed_at,
-        diagnostic=_diagnostic(row, observed_at, cached=True),
+        diagnostic=_diagnostic(row, observed_at, cached=True, fresh_ttl=fresh_ttl),
         requests=0,
         **({"flight": flight} if flight else {}),
         **({"offers": offers} if offers else {}),
     )
 
 
-def _scoped_cache_hit(row, spec, day, source):
-    hit = _cache_hit(row, source, scoped=True)
+def _scoped_cache_hit(row, spec, day, source, fresh_ttl):
+    hit = _cache_hit(row, source, scoped=True, fresh_ttl=fresh_ttl)
     others = row.get("other_scopes")
     if others is None and hit["status"] == "error":
         return hit
@@ -280,7 +310,6 @@ def _observation(result, now):
     facts = getattr(result, "diagnostic", None)
     if isinstance(facts, dict):
         row["diagnostic"] = dict(facts, cached=False)
-    row["diagnostic"] = _diagnostic(row, now, cached=False)
     return row
 
 
@@ -295,7 +324,9 @@ class DetailProvider:
         self._notification = False
         self.deadline: float | None = None
         self.cancelled = None
+        self.scheduled_at: datetime | None = None
         self.now = None
+        self.retry_now = None
         self.remaining_pairs = 0
         self._fd = None
 
@@ -592,25 +623,38 @@ class DetailProvider:
                     backoff[k] = v["observed_at"]
         if not self._remaining():
             raise StopQuery("timeout")
+        # Apply the reader's interval only to this lookup, never to retention
+        # or to other keys (including a slower task's last valid observation).
+        interval = timedelta(minutes=spec.interval_minutes)
+        if key in entries:
+            entry = entries[key]
+            observed_at = datetime.fromisoformat(entry["observed_at"])
+            fresh_ttl = _fresh_ttl(entry, observed_at, interval, now)
+            if spec.retain_connecting:
+                hit = _scoped_cache_hit(entry, spec, day, source, fresh_ttl)
+            else:
+                hit = _cache_hit(entry, source, fresh_ttl=fresh_ttl)
+                checked_itineraries(hit.get("offers", []), source, spec, day.isoformat())
+            if now - observed_at < fresh_ttl:
+                return hit
         # Previous dedicated searches could miss truncation. Never reuse their
         # prices or sold-out results, but respect original error backoff.
-        if not spec.retain_connecting and key not in entries and legacy_key in entries:
+        elif not spec.retain_connecting and legacy_key in entries:
             legacy = entries[legacy_key]
             if legacy.get("status") == "error":
                 return _cache_hit(legacy, source)
-        if key in entries:
-            if spec.retain_connecting:
-                return _scoped_cache_hit(entries[key], spec, day, source)
-            hit = _cache_hit(entries[key], source)
-            checked_itineraries(hit.get("offers", []), source, spec, day.isoformat())
-            return hit
 
         cache = {"entries": entries, "last_response_at": cache.get("last_response_at", 0)}
         if backoff:
             cache["partial_since"] = backoff
         previous = datetime.fromisoformat(backoff[key]) if key in backoff else None
         retry_enabled = spec.retry_timeouts and not self._retried
-        started = time.monotonic() if retry_enabled and self.now is None else None
+        started = time.monotonic() if self.now is None else None
+
+        def current_time():
+            if self.now is not None:
+                return self.now().astimezone(timezone.utc)
+            return now + timedelta(seconds=time.monotonic() - started)
 
         def save_result(row, observed_at):
             # Prune this key only once the final attempt's clock is known.
@@ -646,7 +690,13 @@ class DetailProvider:
                     and _recoverable(row, _cache_policy(row)[1])
                 ):
                     row["short_incomplete"] = True
-                    row["diagnostic"] = _diagnostic(row, observed_at, cached=False)
+                if self.scheduled_at is not None:
+                    row["scheduled_at"] = self.scheduled_at.isoformat()
+                completed_at = current_time()
+                if row["complete"] or row["status"] == "scope_gap":
+                    row["completed_at"] = completed_at.isoformat()
+                fresh_ttl = _fresh_ttl(row, observed_at, interval, completed_at)
+                row["diagnostic"] = _diagnostic(row, observed_at, cached=False, fresh_ttl=fresh_ttl)
                 if retry:
                     row["diagnostic"]["retry_count"] = 1
                 pending = retry_enabled and not retry and _list_timeout(
@@ -655,6 +705,8 @@ class DetailProvider:
                 if not pending:
                     save_result(row, observed_at)
                     row.pop("short_incomplete", None)
+                row.pop("scheduled_at", None)
+                row.pop("completed_at", None)
             if not self._remaining():
                 raise StopQuery("timeout")
             return row, pending
@@ -671,8 +723,8 @@ class DetailProvider:
                 self._retried = True
                 self._prior_attempts = self._attempted
                 self._attempted = 0
-                retry_at = (self.now().astimezone(timezone.utc) if self.now is not None
-                            else now + timedelta(seconds=time.monotonic() - started))
+                retry_at = (self.retry_now().astimezone(timezone.utc) if self.retry_now is not None
+                            else current_time())
                 try:
                     final, _ = attempt(retry_at, retry=True)
                 except _SkipOptionalRequest:

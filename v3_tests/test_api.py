@@ -1051,6 +1051,14 @@ def test_budget_write_error_requires_reread(client, monkeypatch, replaced):
     assert client.get(url).json()["daily_limit"] == (600 if replaced else policy["daily_limit"])
 
 
+@pytest.mark.parametrize("minutes,status", [(4, 422), (5, 200)])
+def test_detail_interval_api_boundary(client, minutes, status):
+    response = client.post(API + "/tasks", json={**SPEC, "interval_minutes": minutes})
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.json()["spec"]["interval_minutes"] == minutes
+
+
 def test_interrupted_first_budget_write_needs_offline_repair(client, data, monkeypatch):
     import subprocess
     from pathlib import Path
@@ -1125,3 +1133,11 @@ def test_budget_rejects_policy_paired_with_preconfiguration_ledger(client, data)
 
     path.write_bytes(current)
     assert ledger.read_budget_snapshot(path) == (2, policy)
+
+
+def test_health_selected_task_demand_is_exposed(client):
+    task = client.post(API + "/tasks", json=SPEC).json()
+    health = client.get(API + "/health", params={"task_id": task["id"]}).json()
+    assert health["task_daily_demand"] == health["daily_demand"] == 96
+    assert health["demand_task_version"] == task["version"]
+    assert datetime.fromisoformat(health["daily_demand_at"]).utcoffset() == UTC.utcoffset(None)

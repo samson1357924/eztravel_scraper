@@ -848,6 +848,11 @@ export interface components {
             daily_base_demand: number | null;
             /** Daily Demand */
             daily_demand: number | null;
+            /**
+             * Daily Demand At
+             * Format: date-time
+             */
+            daily_demand_at: string;
             /** Daily Limit */
             daily_limit: number | null;
             /** Daily Manual Demand */
@@ -862,6 +867,8 @@ export interface components {
             daily_used: number | null;
             /** Daily Warning Percent */
             daily_warning_percent: number | null;
+            /** Demand Task Version */
+            demand_task_version: number | null;
             /** Detail In Flight */
             detail_in_flight: boolean;
             /** General Limit */
@@ -914,6 +921,8 @@ export interface components {
             running_id: string | null;
             /** Running Planned */
             running_planned: number | null;
+            /** Task Daily Demand */
+            task_daily_demand: number | null;
             /**
              * Worker Status
              * @enum {string}
@@ -1460,6 +1469,7 @@ export interface components {
             history_low: boolean;
             /**
              * Interval Minutes
+             * @description Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.
              * @default 60
              */
             interval_minutes: number;
@@ -1587,6 +1597,7 @@ export interface components {
             history_low: boolean;
             /**
              * Interval Minutes
+             * @description Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.
              * @default 60
              */
             interval_minutes: number;
@@ -2664,7 +2675,9 @@ export interface operations {
     };
     health_api_v1_health_get: {
         parameters: {
-            query?: never;
+            query?: {
+                task_id?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
