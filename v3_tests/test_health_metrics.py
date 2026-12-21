@@ -261,3 +261,41 @@ def test_scheduled_demand_counts_unconditional_supplements_only(service, policy)
     assert health["daily_retry_demand"] == 0
     for mode in ("always", "notify", "manual"):
         assert health[f"daily_{mode}_demand"] == (180 if mode == policy else 0)
+
+
+def test_health_reads_usage_and_policy_under_one_lock(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import request_ledger as ledger
+    import state_util
+    from backend.services import _request_status
+
+    path = tmp_path / ledger.LEDGER_FILENAME
+    ledger.update_policy(path, version=0, daily_limit=2, warning_percent=80, reserve_percent=0)
+    ledger.record_attempt(path, budget="general")
+    read = ledger._read_ledger
+    sampled, checked = Event(), Event()
+
+    def pause_after_sampling(target):
+        data = read(target)
+        if not sampled.is_set():
+            sampled.set()
+            assert checked.wait(5)
+        return data
+
+    monkeypatch.setattr(ledger, "_read_ledger", pause_after_sampling)
+    with ThreadPoolExecutor() as pool:
+        snapshot = pool.submit(_request_status, tmp_path, NOW)
+        try:
+            assert sampled.wait(5)
+            with open(str(path) + ".lock", "rb") as lock, pytest.raises(BlockingIOError):
+                state_util.fcntl.flock(lock, state_util.fcntl.LOCK_EX | state_util.fcntl.LOCK_NB)
+            writer = pool.submit(ledger.record_attempt, path, budget="general")
+        finally:
+            checked.set()
+        assert writer.result() == 2
+        ledger.update_policy(path, version=1, daily_limit=2, warning_percent=100, reserve_percent=0)
+        before = snapshot.result()
+    after = _request_status(tmp_path, NOW)
+    assert (before["daily_used"], before["daily_warning_percent"], before["blocked"]) == (1, 80, False)
+    assert (after["daily_used"], after["daily_warning_percent"], after["blocked"]) == (2, 100, True)

@@ -113,6 +113,8 @@ __all__ = [
     'BudgetExhausted',
     'PolicyConflict',
     'read_policy',
+    'read_budget_snapshot',
+    'repair_first_policy_offline',
     'update_policy',
     'general_limit',
     'InvalidLedgerError',
@@ -338,6 +340,42 @@ def _read_policy(path, data):
     except ValueError:
         raise OSError('無法驗證請求預算設定，請停機核對') from None
     return policy
+
+
+def read_budget_snapshot(path):
+    """同一把鎖內取得今日用量及其適用的設定。"""
+    path = _normalize_path(path)
+    if state_util.fcntl is None:
+        raise OSError('無法鎖定帳本以核對用量與設定')
+    with state_util.state_lock(path):
+        data = _read_ledger(path)
+        policy = _read_policy(path, data)
+        return _resolve_ledger_state(data, local_today_str())['used'], policy
+
+
+def repair_first_policy_offline(path, *, daily_limit, warning_percent, reserve_percent,
+                                confirmed_first_write):
+    """僅限停機並確認首次設定中斷後使用。無法自動區分既有設定遺失。"""
+    path = _normalize_path(path)
+    if confirmed_first_write is not True:
+        raise ValueError('須先確認首次設定中斷，詳見 docs/recovery.md')
+    policy = dict(version=1, daily_limit=daily_limit, warning_percent=warning_percent,
+                  reserve_percent=reserve_percent)
+    _validate_policy(policy, persisted=True)
+    if state_util.fcntl is None:
+        raise OSError('缺少檔案鎖，無法修復預算設定')
+    with state_util.state_lock(path):
+        data = _read_ledger(path)
+        if not data or not data.get('policy_required'):
+            raise OSError('缺少已標記的帳本，無法修復預算設定')
+        target = path + '.policy.json'
+        try:
+            os.lstat(target)
+        except FileNotFoundError:
+            state_util.atomic_write_json(target, policy, indent=1, require_dir_sync=True)
+        else:
+            raise FileExistsError('設定檔已存在，請先核對')
+        return _read_policy(path, data)
 
 
 def update_policy(path, *, version, daily_limit, warning_percent, reserve_percent):

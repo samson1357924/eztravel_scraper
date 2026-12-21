@@ -51,16 +51,12 @@ def _same_offer_search(current, original, scope):
 
 def _request_status(data_dir: Path, now: datetime):
     try:
-        used = request_ledger.read_used(data_dir / request_ledger.LEDGER_FILENAME)
-    except (OSError, request_ledger.UnverifiableClockRollbackError):
-        used = None
-    try:
-        policy = request_ledger.read_policy(data_dir / request_ledger.LEDGER_FILENAME)
+        used, policy = request_ledger.read_budget_snapshot(data_dir / request_ledger.LEDGER_FILENAME)
         limit = policy["daily_limit"]
         general_limit = request_ledger.general_limit(policy)
     except (OSError, ValueError, request_ledger.UnverifiableClockRollbackError):
         policy = {}
-        limit = general_limit = None
+        used = limit = general_limit = None
     reasons = []
     if used is None or limit is None:
         reasons.append("ledger")
