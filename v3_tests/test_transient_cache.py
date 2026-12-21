@@ -223,7 +223,8 @@ def test_partial_backoff_survives_timeout(tmp_path, http, second, ttl):
     assert http.call_count == used(tmp_path) == 3
 
 
-def test_retry_checks_partial_window_at_retry_time(tmp_path, http, monkeypatch):
+@pytest.mark.parametrize("first,retry,expires", [(899, 901, 1021), (901, 899, 1799)])
+def test_retry_checks_partial_window_at_retry_time(tmp_path, http, monkeypatch, first, retry, expires):
     today = request_ledger.local_today_str(NOW.timestamp())
     monkeypatch.setattr(request_ledger, "local_today_str", lambda now_ts=None: today)
     partial = response([{"prices": [{"price": 80}]}])
@@ -232,10 +233,10 @@ def test_retry_checks_partial_window_at_retry_time(tmp_path, http, monkeypatch):
     spec = TASK.model_copy(update={"retry_timeouts": True})
     with DetailProvider(tmp_path, allow_live=True) as provider:
         provider.fetch(spec, DAY, "Ct", NOW)
-        provider.now = lambda: NOW + timedelta(seconds=901)
-        row = provider.fetch(spec, DAY, "Ct", NOW + timedelta(seconds=899))
+        provider.now = lambda: NOW + timedelta(seconds=retry)
+        row = provider.fetch(spec, DAY, "Ct", NOW + timedelta(seconds=first))
         assert row["diagnostic"]["retry_count"] == 1
-        assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == NOW + timedelta(seconds=1021)
+        assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == NOW + timedelta(seconds=expires)
 
 
 @pytest.mark.parametrize("scoped", [True, False])

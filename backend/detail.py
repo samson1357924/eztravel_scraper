@@ -552,14 +552,14 @@ class DetailProvider:
         # partial-response window. Keep only timestamps for expired responses.
         backoff = {
             k: stamp for k, stamp in cache.get("partial_since", {}).items()
-            if timedelta(0) <= now - datetime.fromisoformat(stamp) < CACHE_TTL
+            if k == key or timedelta(0) <= now - datetime.fromisoformat(stamp) < CACHE_TTL
         }
         entries = {}
         for k, v in cache.get("entries", {}).items():
             age = now - datetime.fromisoformat(v["observed_at"])
-            if timedelta(0) <= age < CACHE_TTL:
+            if k == key or timedelta(0) <= age < CACHE_TTL:
                 ttl, _ = _cache_policy(v)
-                if age < ttl:
+                if timedelta(0) <= age < ttl:
                     entries[k] = v
                 if ttl == INCOMPLETE_CACHE_TTL:
                     backoff[k] = v["observed_at"]
@@ -584,6 +584,14 @@ class DetailProvider:
         previous = datetime.fromisoformat(backoff[key]) if key in backoff else None
         retry_enabled = spec.retry_timeouts and not self._retried
         started = time.monotonic() if retry_enabled and self.now is None else None
+
+        def save_result(row, observed_at):
+            # Prune this key only once the final attempt's clock is known.
+            if previous is not None and observed_at - previous >= CACHE_TTL:
+                del backoff[key]
+                if not backoff:
+                    cache.pop("partial_since", None)
+            entries[key] = dict(row, observed_at=observed_at.isoformat())
 
         def attempt(observed_at, *, retry=False):
             with self._request(cache, retry=retry):
@@ -618,7 +626,7 @@ class DetailProvider:
                     row, DetailDiagnostic.model_validate(row["diagnostic"])
                 )
                 if not pending:
-                    entries[key] = dict(row, observed_at=observed_at.isoformat())
+                    save_result(row, observed_at)
                     row.pop("short_incomplete", None)
             if not self._remaining():
                 raise StopQuery("timeout")
@@ -648,7 +656,7 @@ class DetailProvider:
         # No spare time or budget. The original timeout is now final.
         if not self._remaining():
             raise StopQuery("timeout")
-        entries[key] = dict(row, observed_at=now.isoformat())
+        save_result(row, now)
         state_util.atomic_write_json(self._cache, cache, require_dir_sync=True)
         if not self._remaining():
             raise StopQuery("timeout")
