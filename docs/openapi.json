@@ -4953,6 +4953,13 @@
             ],
             "title": "Target Price Minor"
           },
+          "telegram_offer_count": {
+            "default": 3,
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "title": "Telegram Offer Count",
+            "type": "integer"
+          },
           "timezone": {
             "default": "Asia/Taipei",
             "title": "Timezone",
@@ -4973,6 +4980,7 @@
           "retry_timeouts",
           "enrich_conditions",
           "notify_baggage",
+          "telegram_offer_count",
           "enabled",
           "mode",
           "start_date",
@@ -5265,6 +5273,13 @@
               }
             ],
             "title": "Target Price Minor"
+          },
+          "telegram_offer_count": {
+            "default": 3,
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "title": "Telegram Offer Count",
+            "type": "integer"
           },
           "timezone": {
             "default": "Asia/Taipei",

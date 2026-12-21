@@ -137,3 +137,24 @@ def catalog_rows(observation_id, catalog):
                   detail_bytes=sum(len(entry['payload']) for entry in entries),
                   truncated=catalog['truncated'], pruned=False)
     return header, entries
+
+
+def matches_original(offer, candidate):
+    # Same additive fields as observations._enrich_offers.
+    conditions = {
+        "checked_baggage",
+        "baggage_kg",
+        "refundable",
+        "change_fee_minor",
+        "condition_status",
+        "baggage_evidence",
+        "penalties_status",
+        "change_currency",
+        "baggage",
+        "penalties",
+        "refund_tag",
+        "change_tag",
+    }
+    if offer.keys() - candidate.keys() - conditions:
+        return False
+    return all(offer.get(key) == value for key, value in candidate.items())

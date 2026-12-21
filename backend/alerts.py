@@ -988,12 +988,12 @@ def _offer_line(rank, item, detailed=False):
     )
 
 
-def _telegram_variants(store, event, current, text, notify_baggage=False, *, winner_text=None):
+def _telegram_variants(store, event, current, text, notify_baggage=False, *, winner_text=None, limit=3):
     """Only enrich the existing delivery. Do not refresh or enqueue fares."""
     payload = event["payload"]
     day = payload["departure_date"]
     try:
-        group = comparison(store, payload["task_id"], event["run_id"], day, fresh_at=current)
+        group = comparison(store, payload["task_id"], event["run_id"], day, fresh_at=current, telegram_limit=limit)
     except (NotFound, ValueError, TypeError, OverflowError, RecursionError):
         # Historical observations may have been pruned. The original alert
         # still carries its own validated payload and expiry.
@@ -1003,31 +1003,47 @@ def _telegram_variants(store, event, current, text, notify_baggage=False, *, win
         return (), []
     title = "同輪最低方案" if group["complete"] else "同輪方案（資料不完整）"
     lines = [_offer_line(i, item, notify_baggage) for i, item in enumerate(rows, 1)]
-    if winner_text and not any(item["source"] == payload["source"] for item in rows):
-        text = winner_text
-    body, link = text.rsplit("\n", 1)
-    if winner_text and text != winner_text:
-        # Show the ranked fares before observation metadata and the disclaimer.
-        body, footer = body.split("\n\n", 1)
-        link = footer + "\n" + link
+
+    def compose(blocks, notice=""):
+        # Truncation can displace the triggering source even after ranking.
+        show_winner = winner_text and not any(
+            item["source"] == payload["source"] for item in rows[:len(blocks)]
+        )
+        body, link = (winner_text if show_winner else text).rsplit("\n", 1)
+        if winner_text and not show_winner and text != winner_text:
+            body, footer = body.split("\n\n", 1)
+            link = footer + "\n" + link
+        parts = [body, ""]
+        if blocks:
+            parts.extend([title, "\n\n".join(blocks)])
+        if notice:
+            parts.append(notice)
+        return "\n".join([*parts, "", link])
+
     detailed = [
         "\n".join([summary, *_condition_lines(item, notify_baggage)])
         for summary, item in zip(lines, rows)
     ]
     notice = "購票條件明細過長，請至 WebUI 查看。"
-    full = "\n".join([body, "", title, "\n\n".join(detailed), "", link])
+    full = compose(detailed)
     if notify_baggage:
         # Keep scoped checked allowances when long penalty tables do not fit.
         lines = [
             "\n".join([summary, *_bag_lines(item, compact=True)])
             for summary, item in zip(lines, rows)
         ]
-    compact = "\n".join([body, "", title, "\n\n".join(lines), notice, "", link])
-    return (full, compact), group["coverage"]
+    variants = [full, compose(lines, notice)]
+    for count in range(len(lines) - 1, -1, -1):
+        variants.append(compose(lines[:count], "訊息過長，請至 WebUI 查看全部方案。"))
+    return tuple(variants), group["coverage"]
 
 
 def _prepare_alert(channel, view, text, variants=(), coverage=()):
     """Keep the full URL in the plain fallback, even when only the link label fits."""
+    # The last variant carries only the primary alert and an overflow notice.
+    def companions(body):
+        return coverage if variants and body not in (text, variants[-1]) else ()
+
     plain = next((body for body in variants if fits_telegram(body)), text)
     if view is not None:
         for body in (*variants, text):
@@ -1037,10 +1053,10 @@ def _prepare_alert(channel, view, text, variants=(), coverage=()):
                 # Only optional formatting can fall back. Never retry provider I/O here.
                 break
             if rich is not None:
-                return plain, rich, coverage if body != text else ()
+                return plain, rich, companions(body)
             if body == plain:
                 break
-    return plain, None, coverage if plain != text else ()
+    return plain, None, companions(plain)
 
 
 class ComparisonExpired(ConfigUnavailable):
@@ -1201,6 +1217,7 @@ def deliver_due(
                 try:
                     variants, coverage = _telegram_variants(
                         store, event, current, base_text, spec.notify_baggage, winner_text=text,
+                        limit=spec.telegram_offer_count,
                     )
                 except (OSError, sqlite3.OperationalError, OperationalError):
                     pass

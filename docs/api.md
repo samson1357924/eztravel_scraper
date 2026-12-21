@@ -242,6 +242,8 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 明細任務使用 `enrichment` 選擇[購票條件補查](detail.md#購票條件補查)，可選 `never`、`notify`、`always` 或 `manual`。新建明細任務省略此欄與 `enrich_conditions` 時預設 `notify`。舊快照缺少策略時沿用布林值，true 為每輪，false 或缺欄為不補查。更新請明確指定策略，僅省略欄位不會關閉原設定。舊開關為 true 時不可同時指定非 always 策略。日曆只允許不補查。`planned` 與 `completed` 按日期和來源計算，`requests` 含重試及補查，結算後仍可能增加。
 
+明細任務可用 `telegram_offer_count` 設定 Telegram 通知附加的同輪方案數，接受嚴格整數 1–10，預設 3。建立任務時省略採用預設值，編輯時省略保留原值。每輪使用入隊時的 `TaskSpec` 快照。此欄只影響 Telegram 比較內容，不增加事件或查價，也不影響其他通知管道。若可驗證方案少於要求數量，只顯示實際可用方案。要求超過前三筆時，必須能核對完整方案目錄，否則只回傳前三筆。訊息過長時按完整方案截斷並提示至 WebUI 查看全部。
+
 明細任務的 `notify_baggage` 預設為 false。更新時省略會保留原值。設為 true 時，`never` 只對符合投遞條件的方案查行李，每輪每個出發日最多 3 次，計入 `daily_notify_demand`。`notify` 和 `always` 沿用退改補查的結果。日曆或 `manual` 與 true 不相容，切換前請明確傳入 false，否則回應 422。
 
 `GET /tasks/{id}/enrichment` 讀取手動工作或回傳 null。`POST` 需登入和 CSRF，限目前版本的手動模式與完整、仍有效的所選範圍。兩者均需查詢參數 `version`、`run_id` 和 `departure_date`。重複提交同版本、同輪、同日且仍保留的工作會回傳原工作，即使票價已過期也不重新補查。狀態依序為 queued、running，結束時為 complete、partial、unavailable 或 failed。請求數未知時為 null。版本衝突或不具資格回傳 409。佇列已滿回傳 429 和 `enrichment_queue_full`，請稍候再試。佇列無法使用回傳 503。

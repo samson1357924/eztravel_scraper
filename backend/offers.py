@@ -3,6 +3,10 @@
 from datetime import date, datetime
 from operator import itemgetter
 
+from sqlalchemy.exc import SQLAlchemyError
+
+from .catalog import matches_original
+from .catalog_read import catalog_page
 from .contracts import checked_itineraries, TaskSpec, iso_date, validate_offers, validate_scope
 from .database import NotFound
 
@@ -36,7 +40,62 @@ def _checked_offers(row, spec, scope, day):
     return valid if row["complete"] else structured
 
 
-def comparison(store, task_id, run_id, departure_date, *, fresh_at=None, scope=None):
+def _catalog_tail(store, run, spec, day, summary, limit):
+    source = summary[0]["source"]
+    scope = spec.fare_scope
+    kind = scope if spec.retain_connecting and scope != "all" else None
+    # Leave room for three supplier picks ordered later in a catalog tie.
+    page = catalog_page(store, run, spec, day, source=source, kind=kind, limit=limit + 3, offset=0)
+    if not any(s["source"] == source and s["status"] == "full" for s in page["sources"]):
+        raise ValueError("missing complete catalog")
+
+    # Dedicated all-flight summaries may omit legs. Never guess which of
+    # several identical labels was enriched or selected in a supplier tie.
+    legacy = not spec.retain_connecting and scope == "all" and not any("itinerary" in s for s in summary)
+    candidates = []
+    for row in page["offers"]:
+        if row["observed_at"] != summary[0]["observed_at"]:
+            raise ValueError("catalog time mismatch")
+        candidate = {k: v for k, v in row.items() if k not in ("observed_at", "ordinal", "kind")}
+        if legacy:
+            candidate.pop("itinerary", None)
+        if candidate in candidates:
+            raise ValueError("ambiguous catalog identity")
+        candidates.append(candidate)
+
+    if len(summary) < min(3, len(candidates)):
+        raise ValueError("incomplete source summary")
+    prices = [item["price_minor"] for item in candidates]
+    if prices[:len(summary)] != [item["price_minor"] for item in summary]:
+        raise ValueError("catalog ranking mismatch")
+    used = set()
+    for item in summary:
+        original = {k: v for k, v in item.items() if k != "observed_at"}
+        matches = [i for i, candidate in enumerate(candidates) if matches_original(original, candidate)]
+        if len(matches) != 1 or matches[0] in used:
+            raise ValueError("ambiguous catalog match")
+        used.add(matches[0])
+    return [dict(item, observed_at=summary[0]["observed_at"])
+            for i, item in enumerate(candidates) if i not in used]
+
+
+def _telegram_offers(store, run, spec, day, offers, limit):
+    if limit <= 3:
+        return offers[:limit]
+    ranked = offers.copy()
+    try:
+        for source in spec.sources:
+            summary = [item for item in offers if item["source"] == source]
+            if summary:
+                ranked.extend(_catalog_tail(store, run, spec, day, summary, limit))
+    except (ValueError, OSError, SQLAlchemyError):
+        # Any unknown fourth fare could displace another source's results.
+        return offers[:3]
+    ranked.sort(key=itemgetter("price_minor", "source"))
+    return ranked[:limit]
+
+
+def comparison(store, task_id, run_id, departure_date, *, fresh_at=None, scope=None, telegram_limit=3):
     """Preserve the collection-time coverage, including unavailable legacy details."""
     day = iso_date(departure_date)
     if isinstance(day, str):
@@ -118,6 +177,8 @@ def comparison(store, task_id, run_id, departure_date, *, fresh_at=None, scope=N
         offers=offers[:3],
     )
     if fresh_at is not None:
+        if telegram_limit <= 3 or result["complete"]:
+            result["offers"] = _telegram_offers(store, run, spec, day, offers, telegram_limit)
         # Notification-only lookup, including winners displaced from the top three.
         result["source_winners"] = {}
         for offer in offers:

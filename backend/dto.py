@@ -229,6 +229,7 @@ class TaskSnapshot(TaskSpec):
     retry_timeouts: bool = Field(default=False, strict=True)
     enrich_conditions: bool = Field(default=False, strict=True)
     notify_baggage: bool = Field(default=False, strict=True)
+    telegram_offer_count: int = Field(default=3, strict=True, ge=1, le=10)
 
 
 class Task(BaseModel):

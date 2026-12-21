@@ -1995,6 +1995,11 @@ export interface components {
             /** Target Price Minor */
             target_price_minor: number | null;
             /**
+             * Telegram Offer Count
+             * @default 3
+             */
+            telegram_offer_count: number;
+            /**
              * Timezone
              * @default Asia/Taipei
              */
@@ -2127,6 +2132,11 @@ export interface components {
             start_date?: string | null;
             /** Target Price Minor */
             target_price_minor?: number | null;
+            /**
+             * Telegram Offer Count
+             * @default 3
+             */
+            telegram_offer_count: number;
             /**
              * Timezone
              * @default Asia/Taipei

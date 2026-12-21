@@ -9,7 +9,7 @@ from itertools import islice
 from sqlalchemy import select
 
 from .catalog_policy import read_policy
-from .catalog import validate_observation_catalog
+from .catalog import matches_original, validate_observation_catalog
 from .catalog_read import _observations, _source
 from .contracts import TaskSpec, validate_scope
 from .database import Conflict, utc, _get
@@ -59,27 +59,7 @@ def _original_offer(offer, candidates):
     # Match the original list facts without requiring those additions there.
     if offer in candidates:
         return offer
-    # Same additive fields as observations._enrich_offers.
-    conditions = {
-        "checked_baggage",
-        "baggage_kg",
-        "refundable",
-        "change_fee_minor",
-        "condition_status",
-        "baggage_evidence",
-        "penalties_status",
-        "change_currency",
-        "baggage",
-        "penalties",
-        "refund_tag",
-        "change_tag",
-    }
-    for candidate in candidates:
-        if offer.keys() - candidate.keys() - conditions:
-            continue
-        if all(offer.get(key) == value for key, value in candidate.items()):
-            return candidate
-    return offer
+    return next((item for item in candidates if matches_original(offer, item)), offer)
 
 
 def _validate_batch_item(conn, row):

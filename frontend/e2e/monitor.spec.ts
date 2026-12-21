@@ -2092,3 +2092,47 @@ test("manual enrichment refreshes both the selected offer and its history summar
   }
   await expect(history).toContainText("不含免費託運");
 });
+
+test("mobile Telegram comparison count survives mode changes, reload, edit and copy", async ({page, baseURL}) => {
+  await page.setViewportSize({width: 375, height: 812});
+  await page.route("**/*", route => new URL(route.request().url()).origin === baseURL
+    ? route.continue() : route.abort());
+  const click = (name:string) => page.getByRole("button", {name, exact:true}).click();
+  const field = (name:string) => page.getByLabel(name, {exact:true});
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  const count = field("Telegram 比較方案數");
+  const mode = page.getByLabel("查詢模式");
+  await expect(count).toBeHidden();
+  await mode.selectOption("detail");
+  await expect(count).toHaveValue("3");
+  await expect(count).toHaveAccessibleDescription(/不會額外查價.*訊息過長/);
+  for (const invalid of ["", "0", "1.5", "11"]) {
+    await count.fill(invalid);
+    await expect(count.and(page.locator(":invalid"))).toHaveCount(1);
+  }
+  await count.fill("10");
+  await mode.selectOption("calendar");
+  await expect(count).toBeHidden();
+  await expect(count).toBeDisabled();
+  await mode.selectOption("detail");
+  await expect(count).toHaveValue("10");
+  await field("任務名稱").fill("方案筆數");
+  await field("出發地").fill("TPE");
+  await field("目的地").fill("BKI");
+  await field("啟用排程").uncheck();
+  await click("建立任務");
+  await expect(page).toHaveURL(/\/tasks\//);
+  await page.reload();
+  await click("編輯任務");
+  await expect(count).toHaveValue("10");
+  await count.fill("1");
+  await click("儲存變更");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.reload();
+  await click("複製為新任務");
+  await expect(count).toHaveValue("1");
+  await click("取消");
+});
