@@ -481,6 +481,20 @@ it("reports typed failures and never infers a timeout from duration or echoes un
   expect(http).not.toContain("逾時")
 })
 
+it("shows expiry and reason for a recoverable partial cache", () => {
+  const row = makePrice({status:"price", complete:false, diagnostic:{cached:true, http_status:200, reason:"invalid_response", cache_expires_at:"2028-01-01T00:02:00Z"}})
+  const html = renderToStaticMarkup(<Diagnostic row={row}/>)
+  expect(html).toContain("快取命中")
+  expect(html).toContain("格式或驗證失敗")
+  expect(html).toContain('快取到期 <time dateTime="2028-01-01T00:02:00Z">' + stamp("2028-01-01T00:02:00Z", true) + ":00</time>")
+  expect(html).toContain("重新查詢仍受停查、冷卻與額度限制")
+  expect(html).toContain("HTTP 200")
+  const gap = makePrice({status:"scope_gap", complete:false, diagnostic:{cached:false, cache_expires_at:"2028-01-01T00:02:00Z"}})
+  const gapHtml = renderToStaticMarkup(<Diagnostic row={gap}/>)
+  expect(gapHtml).toContain('快取到期 <time dateTime="2028-01-01T00:02:00Z">')
+  expect(gapHtml).toContain("重新查詢仍受停查、冷卻與額度限制")
+})
+
 it("marks incomplete detail observations without guessing a failure for missing data", () => {
   for (const status of ["sold_out", "unknown", "stale", "blank", "not_loaded", "missing", "scope_gap"] as const) {
     for (const diagnostic of [undefined, {cached:true}]) {

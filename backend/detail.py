@@ -20,6 +20,7 @@ from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSp
 from .maintenance import legacy_price_minor
 
 CACHE_TTL = timedelta(minutes=15)
+INCOMPLETE_CACHE_TTL = timedelta(minutes=2)
 TIMEOUT_CACHE_TTL = timedelta(seconds=60)
 MIN_DELAY_SECONDS = 1.0
 RETRY_DELAY_SECONDS = 2.0
@@ -132,7 +133,32 @@ def _cache_policy(row):
         info = DetailDiagnostic.model_validate(facts | {"cache_expires_at": None})
     except ValueError:
         return CACHE_TTL, None
+    if row.get("short_incomplete") is True and _recoverable(row, info):
+        return INCOMPLETE_CACHE_TTL, info
     return (TIMEOUT_CACHE_TTL if _list_timeout(row, info) else CACHE_TTL), info
+
+
+def _recoverable(row, info):
+    others = row.get("other_scopes")
+    if (
+        info is None or info.cached or info.http_status != 200
+        or info.reason != "invalid_response"
+        or row.get("complete") is not False or row.get("status") not in ("price", "error")
+    ):
+        return False
+    if not info.coverage:
+        return (
+            others is None and row["status"] == "price" and bool(row.get("offers"))
+            and type(row.get("price_minor")) is int and row["price_minor"] > 0
+        )
+    if (
+        not isinstance(others, dict) or len(others) != 2
+        or not others.keys() < info.coverage.keys()
+    ):
+        return False
+    selected, = info.coverage.keys() - others.keys()
+    counts = info.coverage[selected]
+    return counts.routes > 0 and bool(counts.issues) and counts.issues.keys() <= {"price", "truncated"}
 
 
 def _list_timeout(row, info):
@@ -524,25 +550,30 @@ class DetailProvider:
             legacy_key = key + ("|direct" if spec.direct_only else "")
             key = legacy_key + "|dedicated-v2"
         cache = _read(self._cache)
-        entries = {
-            k: v
-            for k, v in cache.get("entries", {}).items()
-            if timedelta(0)
-            <= now - datetime.fromisoformat(v["observed_at"])
-            < _cache_policy(v)[0]
-        }
+        # Keep expired partials for repeat backoff across restarts. An expired
+        # timeout must leave the first partial eligible for its short TTL.
+        entries = {}
+        active = {}
+        for k, v in cache.get("entries", {}).items():
+            age = now - datetime.fromisoformat(v["observed_at"])
+            if timedelta(0) <= age < CACHE_TTL:
+                ttl, _ = _cache_policy(v)
+                if age < ttl:
+                    active[k] = entries[k] = v
+                elif ttl == INCOMPLETE_CACHE_TTL:
+                    entries[k] = v
         if not self._remaining():
             raise StopQuery("timeout")
         # Previous dedicated searches could miss truncation. Never reuse their
         # prices or sold-out results, but respect original error backoff.
-        if not spec.retain_connecting and key not in entries and legacy_key in entries:
-            legacy = entries[legacy_key]
+        if not spec.retain_connecting and key not in active and legacy_key in active:
+            legacy = active[legacy_key]
             if legacy.get("status") == "error":
                 return _cache_hit(legacy, source)
-        if key in entries:
+        if key in active:
             if spec.retain_connecting:
-                return _scoped_cache_hit(entries[key], spec, day, source)
-            hit = _cache_hit(entries[key], source)
+                return _scoped_cache_hit(active[key], spec, day, source)
+            hit = _cache_hit(active[key], source)
             checked_itineraries(hit.get("offers", []), source, spec, day.isoformat())
             return hit
 
@@ -570,6 +601,13 @@ class DetailProvider:
                 if result.deadline_timed_out or not self._remaining():
                     raise StopQuery("timeout")
                 row = _observation(result, observed_at)
+                if (
+                    key not in entries
+                    and (spec.retain_connecting or getattr(result, "partial_candidates", False) is True)
+                    and _recoverable(row, _cache_policy(row)[1])
+                ):
+                    row["short_incomplete"] = True
+                    row["diagnostic"] = _diagnostic(row, observed_at, cached=False)
                 if retry:
                     row["diagnostic"]["retry_count"] = 1
                 pending = retry_enabled and not retry and _list_timeout(
@@ -577,6 +615,7 @@ class DetailProvider:
                 )
                 if not pending:
                     entries[key] = dict(row, observed_at=observed_at.isoformat())
+                    row.pop("short_incomplete", None)
             if not self._remaining():
                 raise StopQuery("timeout")
             return row, pending

@@ -2279,7 +2279,11 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if parse_failed:
             degraded.add(_CAUSE_PARSE)
         flight = offers[0].get('flight') if offers else None
-        return result(True, min_price, None, degraded, flight=flight, offers=offers or None)
+        outcome = result(True, min_price, None, degraded, flight=flight, offers=offers or None)
+        outcome.partial_candidates = bool(
+            offers and (parse_failed or truncated) and not malformed_routings and not currency_excluded
+        )
+        return outcome
 
     if truncated:
         return result(False, None, "回應清單不完整", {_CAUSE_STRUCT})

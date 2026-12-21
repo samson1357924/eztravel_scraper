@@ -149,3 +149,60 @@ def test_short_ttl_requires_original_incomplete_error_without_price(changes):
         diagnostic=dict(cached=False, reason="read_timeout"),
     )
     assert detail._cache_policy(row | changes)[0] == detail.CACHE_TTL
+
+
+@pytest.mark.parametrize("scoped", [False, True])
+def test_partial_candidates_back_off_across_restart(tmp_path, http, scoped):
+    from v3_tests.test_coverage_integration import listing
+    from v3_tests.test_scoped_round import task_spec
+
+    spec = task_spec(retain_connecting=scoped, direct_only=scoped, retry_timeouts=True)
+    shared = spec.model_copy(update={"name": "other"})
+    http.side_effect = [listing("direct"), listing("connecting"), listing("direct"), listing(None)]
+    expiry = NOW + timedelta(minutes=2)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        first = provider.fetch(spec, DAY, "Ct", NOW)
+        assert not first["complete"] and first["requests"] == 1
+        assert datetime.fromisoformat(first["diagnostic"]["cache_expires_at"]) == expiry
+        assert provider.fetch(shared, DAY, "Ct", expiry - timedelta(microseconds=1)) == cached(first)
+        other = provider.fetch(spec, DAY, "EzTravel", expiry)
+        assert other["complete"] is scoped
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        repeat = provider.fetch(shared, DAY, "Ct", expiry)
+        assert repeat["observed_at"] == expiry and repeat["requests"] == 1
+        end = expiry + timedelta(minutes=15)
+        assert datetime.fromisoformat(repeat["diagnostic"]["cache_expires_at"]) == end
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        assert provider.fetch(spec, DAY, "Ct", end - timedelta(microseconds=1)) == cached(repeat)
+        assert provider.fetch(spec, DAY, "Ct", end)["complete"]
+    assert http.call_count == used(tmp_path) == 4
+
+
+def test_expired_timeout_does_not_count_as_first_partial(tmp_path, http):
+    partial = response([{"prices": [{"price": 80}]}])
+    partial.json.return_value["data"]["hasMore"] = True
+    http.side_effect = [requests.ReadTimeout(), partial, partial]
+    for minute, expiry in [(0, 1), (1, 3), (3, 18)]:
+        with DetailProvider(tmp_path, allow_live=True) as provider:
+            row = provider.fetch(TASK, DAY, "Ct", NOW + timedelta(minutes=minute))
+            assert row["requests"] == 1 and not row["complete"]
+            assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == NOW + timedelta(minutes=expiry)
+    assert http.call_count == used(tmp_path) == 3
+
+
+def test_legacy_partial_entry_keeps_normal_expiry(tmp_path, http):
+    http.return_value = response([{"prices": [{"price": 80}]}])
+    http.return_value.json.return_value["data"]["hasMore"] = True
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        first = provider.fetch(TASK, DAY, "Ct", NOW)
+        assert datetime.fromisoformat(first["diagnostic"]["cache_expires_at"]) == NOW + timedelta(minutes=2)
+    path = tmp_path / ".scraper_state.json.detail"
+    cache = json.loads(path.read_text())
+    entry, = cache["entries"].values()
+    del entry["short_incomplete"]
+    path.write_text(json.dumps(cache))
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        hit = provider.fetch(TASK, DAY, "Ct", NOW + timedelta(minutes=14))
+        assert hit["requests"] == 0
+        assert datetime.fromisoformat(hit["diagnostic"]["cache_expires_at"]) == NOW + timedelta(minutes=15)
+    assert http.call_count == used(tmp_path) == 1
