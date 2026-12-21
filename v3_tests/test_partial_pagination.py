@@ -28,6 +28,12 @@ http = mock_http
     ({}, {"pagination": {}}, 15),
     ({}, {"nextPageToken": []}, 15),
     ({}, {"offset": False}, 15),
+    ({}, {"offset": 1, "total": 6, "hasMore": False}, 15),
+    ({}, {"page": 2, "total": 3, "hasMore": True}, 15),
+    ({}, {"page": 3, "offset": 1}, 15),
+    ({}, {"page": 2, "totalPages": 5, "total": 4}, 15),
+    ({}, {"offset": 1, "total": 3, "hasMore": False}, 2),
+    ({}, {"page": 2, "total": 4, "hasMore": True}, 2),
 ])
 def test_partial_pagination_expiry(tmp_path, http, scoped, head, data, minutes):
     spec = task_spec(retain_connecting=scoped, direct_only=scoped)
