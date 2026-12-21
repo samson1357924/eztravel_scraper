@@ -507,17 +507,17 @@ def _parse_retry_after_cooldown_seconds(retry_after, now=None):
 USER_AGENT = ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
               '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36')
 
-# 每日滾動請求預算帳本（#6/D3，與 request_ledger 模組同源，語意詳見該模組 docstring）：
-# 自然日窗口以 time.localtime 本地日期為準、每日上限 800 次實際嘗試。帳本預設與
-# STATE_FILE 同目錄的 .request_ledger.json；REQUEST_LEDGER_FILE 非 None 時改用該
-# 路徑（測試隔離用，生產維持 None）。改上限只改 request_ledger.DAILY_REQUEST_BUDGET，
-# 本處鏡像同一常數供主流程預檢與訊息使用。注意：執行期改
-# request_ledger.DAILY_REQUEST_BUDGET 不會同步至本處鏡像（匯入時綁定一次）；
-# 主流程預檢以本處 scraper.DAILY_REQUEST_BUDGET 為準（呼叫時查全域），
-# 改上限須改 request_ledger 並重新匯入／重啟行程。
+# 每日帳本政策由 request_ledger 在鎖內讀取；單次執行仍限 800 次。
 REQUEST_LEDGER_FILE = None
 DAILY_REQUEST_BUDGET = request_ledger.DAILY_REQUEST_BUDGET
 
+
+def _request_budget_mode(path):
+    """Use an explicit configured policy, while preserving legacy test overrides."""
+    policy_path = os.fspath(path) + ".policy.json"
+    if os.path.exists(policy_path):
+        return "general"
+    return DAILY_REQUEST_BUDGET if DAILY_REQUEST_BUDGET != request_ledger.DAILY_REQUEST_BUDGET else "general"
 
 def _request_ledger_path():
     """本次執行的帳本路徑：REQUEST_LEDGER_FILE 明確設定（非 None，含空字串）
@@ -2584,7 +2584,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
         _ledger_path = _request_ledger_path()
         _today_local = request_ledger.local_today_str()
         _ledger_used, _ledger_fits = request_ledger.check_planned(
-            _ledger_path, n_requests, today=_today_local, budget=DAILY_REQUEST_BUDGET)
+            _ledger_path, n_requests, today=_today_local, budget=_request_budget_mode(_ledger_path))
     except request_ledger.UnverifiableClockRollbackError as e:
         _report(f"警告：每日請求預算帳本偵測到時鐘回撥至無可驗證日期（{_ledger_error_class_name(e)}），fail-closed 本輪整輪拒絕執行不查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE}）")
         _emit_stop_reason(STOP_REASON_CLOCK_ROLLBACK_UNVERIFIABLE)
@@ -2594,7 +2594,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
         _emit_stop_reason(STOP_REASON_LEDGER_READ_FAILED)
         return [], EXIT_RATE_LIMITED_INCOMPLETE
     if not _ledger_fits:
-        _report(f"每日請求預算不足：今日（{_today_local}，time.localtime 本地日期）已實際嘗試 {_ledger_used} 次，本輪計劃 {n_requests} 次，合計超過每日上限 {DAILY_REQUEST_BUDGET} 次，本輪整輪拒絕執行不查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE}；請停止查詢，保留帳本 {one_line(os.path.basename(_ledger_path), 100)} 與鎖檔，確認用量並等到跨日後再試）")
+        _report(f"每日請求預算不足：今日（{_today_local}，time.localtime 本地日期）已實際嘗試 {_ledger_used} 次，本輪計劃 {n_requests} 次，合計超過一般查價可用額度，本輪整輪拒絕執行不查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE}；請停止查詢，保留帳本 {one_line(os.path.basename(_ledger_path), 100)} 與鎖檔，確認用量並等到跨日後再試）")
         _emit_stop_reason(STOP_REASON_DAILY_BUDGET_EXHAUSTED)
         return [], EXIT_RATE_LIMITED_INCOMPLETE
 
@@ -2643,7 +2643,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
             # 終止本輪，fail-open 續行則可能在帳本不可寫時無上限超額查詢，故不採。
             # KeyboardInterrupt 等 BaseException 不在此攔截、照常向上傳播。
             try:
-                request_ledger.record_attempt(_ledger_path, budget=DAILY_REQUEST_BUDGET)
+                request_ledger.record_attempt(_ledger_path, budget=_request_budget_mode(_ledger_path))
             except request_ledger.BudgetExhausted as e:
                 _report(f"每日請求預算不足：鎖內重檢已達每日上限（已用 {e.used} / 上限 {e.budget}），停止本輪後續查詢（exit {EXIT_RATE_LIMITED_INCOMPLETE} 語意；已實際嘗試 {attempted} 次）")
                 if attempted == 0:

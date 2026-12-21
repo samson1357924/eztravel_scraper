@@ -9,7 +9,7 @@ const data: Health = {
   worker_status:"busy", activity:"collecting", live_enabled:true,
   heartbeat_at:"2030-01-01T11:58:00Z", heartbeat_timeout_seconds:300,
   last_failure_at:null, last_success_at:null, next_run_at:null,
-  daily_limit:800, daily_used:790, daily_remaining:10, daily_demand:1200,
+  daily_limit:800, daily_warning_percent:80, reserve_percent:10, general_remaining:0, notification_remaining:10, daily_used:790, daily_remaining:10, daily_demand:1200,
   blocked:false, pause_reasons:[], detail_in_flight:false, cooldown_until:null,
   running_id:"r", running_completed:5, running_planned:40,
   latest_completed:30, latest_planned:55, latest_cache_hits_estimate:3,

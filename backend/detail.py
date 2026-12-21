@@ -268,6 +268,7 @@ class DetailProvider:
         self._ledger = request_ledger.ledger_path_for_state_file(self._state)
         self._cache = self._state.with_name(".scraper_state.json.detail")
         self._live = allow_live is True
+        self._notification = False
         self.deadline: float | None = None
         self.cancelled = None
         self.now = None
@@ -345,7 +346,9 @@ class DetailProvider:
         self._attempted = 1
         return min(scraper.API_TIMEOUT, remaining / 2)
 
-    def prepare_conditions(self, spec):
+    def prepare_conditions(self, spec, *, notification=False):
+        # Only Worker.supplement opts in after checking delivery eligibility.
+        self._notification = notification and spec.enrichment_policy == "notify"
         self._referer = (
             "https://flight.eztravel.com.tw/tickets-oneway-"
             f"{spec.origin.lower()}-{spec.destination.lower()}/"
@@ -498,12 +501,13 @@ class DetailProvider:
             # Enforce the reduced cap under the ledger lock for every optional
             # request, including prices and penalties after a successful retry.
             optional = retry or (supplement and self.remaining_pairs > 0)
-            budget = request_ledger.DAILY_REQUEST_BUDGET
-            if optional:
-                budget = max(0, budget - self.remaining_pairs)
+            notification = supplement and self._notification and self.cancelled is not None
             if retry and self._remaining() <= self._retry_seconds():
                 raise _SkipOptionalRequest()
-            request_ledger.record_attempt(self._ledger, budget=budget)
+            request_ledger.record_attempt(
+                self._ledger, budget="notification" if notification else "general",
+                holdback=self.remaining_pairs if optional else 0,
+            )
         except request_ledger.BudgetExhausted:
             _finish_request(self._state)
             if optional:
@@ -534,7 +538,7 @@ class DetailProvider:
             self._remaining() > delay + self._retry_seconds()
             and request_ledger.planned_fits_budget(
                 self._ledger, 1 + self.remaining_pairs,
-                budget=request_ledger.DAILY_REQUEST_BUDGET,
+                budget="general",
             )
         )
 

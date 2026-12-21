@@ -320,9 +320,14 @@ def test_skipped_retry_cache_sync_crosses_deadline(trial, tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("spare", [0, 1])
-def test_enrichment_leaves_budget_for_next_date_after_retry(trial, monkeypatch, spare):
+def test_enrichment_leaves_budget_for_next_date_after_retry(trial, tmp_path, spare):
     worker, http, setup = trial
-    monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", 3 + spare)
+    ledger = tmp_path / request_ledger.LEDGER_FILENAME
+    # One slot is reserved for notifications, another for the next list request.
+    request_ledger.update_policy(
+        ledger, version=request_ledger.read_policy(ledger)["version"],
+        daily_limit=4 + spare, warning_percent=80, reserve_percent=25,
+    )
     items = [offer(n) for n in (100, 150, 170, 200)]
     run = setup(days=2, direct_only=True, enrich_conditions=True)
     done, _ = run(
@@ -382,3 +387,26 @@ def test_shared_timeout_and_cache_are_visible_in_every_scope(trial, tmp_path):
     source, = (item for item in report.sources if item.source == "Ct")
     assert source.fresh == source.cached == source.errors == 1
     assert source.attempts == 2
+
+
+def test_lower_limit_below_usage_during_collection(trial, tmp_path):
+    worker, http, setup = trial
+    setup(days=3)
+    ledger = tmp_path / request_ledger.LEDGER_FILENAME
+
+    def respond(*args, **kwargs):
+        if http.call_count == 2:
+            request_ledger.update_policy(
+                ledger, version=request_ledger.read_policy(ledger)["version"],
+                daily_limit=1, warning_percent=80, reserve_percent=10,
+            )
+        return fare()
+
+    http.side_effect = respond
+    key = worker.store.list_tasks()[0]["id"]
+    worker.store.enqueue(key, NOW)
+    done = worker.run_one(worker.store.claim(NOW))
+    assert done["status"] == "partial" and done["error"] == "budget"
+    assert done["completed"] == done["requests"] == http.call_count == used(tmp_path) == 2
+    assert len(worker.store.list_prices(key, run_id=done["id"])) == 2
+    assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())

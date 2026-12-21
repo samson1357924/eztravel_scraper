@@ -54,8 +54,20 @@ def _request_status(data_dir: Path, now: datetime):
         used = request_ledger.read_used(data_dir / request_ledger.LEDGER_FILENAME)
     except (OSError, request_ledger.UnverifiableClockRollbackError):
         used = None
-    limit = request_ledger.DAILY_REQUEST_BUDGET
+    policy_valid = True
+    try:
+        policy = request_ledger.read_policy(data_dir / request_ledger.LEDGER_FILENAME)
+        limit = policy["daily_limit"]
+        general_limit = request_ledger.general_limit(policy)
+    except (OSError, ValueError, request_ledger.UnverifiableClockRollbackError):
+        policy_valid = False
+        policy = {"version": 0, "daily_limit": request_ledger.DAILY_REQUEST_BUDGET,
+                  "warning_percent": 80, "reserve_percent": 10}
+        limit = policy["daily_limit"]
+        general_limit = request_ledger.general_limit(policy)
     reasons = []
+    if not policy_valid:
+        reasons.append("ledger")
     if used is None:
         reasons.append("ledger")
     elif used >= limit:
@@ -89,8 +101,12 @@ def _request_status(data_dir: Path, now: datetime):
             reasons.append("state")
     return {
         "daily_limit": limit,
+        "daily_warning_percent": policy["warning_percent"],
+        "reserve_percent": policy["reserve_percent"],
         "daily_used": used,
         "daily_remaining": None if used is None else max(0, limit - used),
+        "general_remaining": None if used is None else max(0, general_limit - used),
+        "notification_remaining": None if used is None else max(0, limit - used),
         "pause_reasons": reasons,
         "blocked": bool(reasons),
         "detail_in_flight": in_flight,
@@ -207,6 +223,12 @@ class MonitorService(Store):
         if result["live_enabled"] is False:
             result["pause_reasons"].append("live_disabled")
         return result
+
+    def budget_policy(self):
+        return request_ledger.read_policy(self.path.parent / request_ledger.LEDGER_FILENAME)
+
+    def update_budget_policy(self, body):
+        return request_ledger.update_policy(self.path.parent / request_ledger.LEDGER_FILENAME, **body)
 
     def channel_summary(self):
         return self.channels.summary()

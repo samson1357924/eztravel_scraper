@@ -187,6 +187,8 @@ export const api = {
     request<Reliability>(query("/tasks/" + key(id) + "/reliability", params)),
   calendarStatus: (id: string, version: number) =>
     request<CalendarStatus>(query("/tasks/" + key(id) + "/calendar-status", { version })),
+  budget: () => request<Models["BudgetPolicy"]>("/budget"),
+  updateBudget: (body: Models["BudgetUpdate"]) => request<Models["BudgetPolicy"]>("/budget", "PUT", body),
   fareScopes: (id: string, version: number) =>
     request<FareScopes>(query("/tasks/" + key(id) + "/fare-scopes", { version })),
   calendar: (id: string, start: string, end: string, version?: number, scope?: FareScope) =>

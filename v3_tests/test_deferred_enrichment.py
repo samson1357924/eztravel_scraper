@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+import request_ledger
 from backend import enrichment_jobs
 from backend.contracts import TaskSpec
 from backend.worker import Worker
@@ -126,3 +127,21 @@ def test_deferred_network_releases_db_and_checks_stop_between_posts(tmp_path, mo
     assert worker.supplement(*args, guard=lambda: True)[1] == 1
     assert checks == [True]
     check_count(tmp_path, http, worker.store.get_run(done["id"]), 3)
+
+
+@pytest.mark.parametrize("mode", ["manual", "notify"])
+def test_only_guarded_notification_can_spend_last_slot(tmp_path, monkeypatch, mode):
+    worker, http, done = collected(tmp_path, monkeypatch, mode)
+    ledger = tmp_path / request_ledger.LEDGER_FILENAME
+    request_ledger.update_policy(
+        ledger, version=request_ledger.read_policy(ledger)["version"],
+        daily_limit=3, warning_percent=80, reserve_percent=34,
+    )
+    args = done["task_id"], done["id"], DAY
+    assert worker.supplement(*args, guard=lambda: False) == ("unavailable", 0)
+    check_count(tmp_path, http, worker.store.get_run(done["id"]), 2)
+    if mode == "manual":
+        assert worker.supplement(*args, version=1)[1] == 0
+    else:
+        assert worker.supplement(*args, guard=lambda: True)[1] == 1
+    check_count(tmp_path, http, worker.store.get_run(done["id"]), 2 + int(mode == "notify"))

@@ -43,6 +43,22 @@ class ErrorResponse(BaseModel):
     error: Error
 
 
+class BudgetPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=0, lt=2**63)
+    daily_limit: int = Field(ge=1, le=100_000)
+    warning_percent: int = Field(ge=1, le=100)
+    reserve_percent: int = Field(ge=0, le=99)
+
+
+class BudgetUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(ge=0, lt=2**63)
+    daily_limit: int = Field(ge=1, le=100_000)
+    warning_percent: int = Field(ge=1, le=100)
+    reserve_percent: int = Field(ge=0, le=99)
+
+
 class Health(BaseModel):
     heartbeat_at: AwareDatetime | None
     live_enabled: bool | None
@@ -84,6 +100,10 @@ class Health(BaseModel):
     last_failure_at: AwareDatetime | None
     daily_used: int | None
     daily_limit: int
+    daily_warning_percent: int
+    reserve_percent: int
+    general_remaining: int | None
+    notification_remaining: int | None
     blocked: bool
     detail_in_flight: bool
     cooldown_until: AwareDatetime | None

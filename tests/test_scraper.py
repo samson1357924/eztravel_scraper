@@ -2023,6 +2023,8 @@ def test_date_range_exactly_400_days_allowed_with_override():
 
     scraper.requests.post = counting_post
     scraper.STATE_FILE = state_tmp
+    import request_ledger
+    request_ledger.update_policy(scraper._request_ledger_path(), version=0, daily_limit=800, warning_percent=80, reserve_percent=0)
     fake_config.REQUEST_DELAY_SECONDS = 0
     try:
         now = datetime.now()
@@ -12999,7 +13001,7 @@ def _ledger_today_str(offset_days=0):
 def _ledger_run_case(*, seed_ledger=None, seed_ledger_raw=None, seed_state=None,
                      query_behavior=None, rounds=1, start=None, end=None,
                      record_stub=None, use_main=False, send_result=True,
-                     save_result=None, check_stub=None):
+                     save_result=None, check_stub=None, policy=None):
     """跑一至多輪 run_scraper（或 main），回傳 (results, outs, sends, queries, ledger_after, ledger_path, tmpdir)。
 
     seed_ledger：dict 時寫入 version/date_local/used/updated_at 帳本種子；
@@ -13029,6 +13031,14 @@ def _ledger_run_case(*, seed_ledger=None, seed_ledger_raw=None, seed_state=None,
         elif seed_ledger is not None:
             with open(ledger_path, 'w', encoding='utf-8') as f:
                 json.dump(seed_ledger, f)
+
+        if policy is None:
+            policy = {'version': 0, 'daily_limit': 800, 'warning_percent': 80, 'reserve_percent': 0}
+        else:
+            policy = dict(policy)
+            policy.setdefault('version', 0)
+        if policy is not None:
+            _ledger_mod.update_policy(ledger_path, **policy)
 
         def fake_query(date, rt):
             queries.append((date, rt))
@@ -13110,8 +13120,20 @@ def test_ledger_over_budget_second_round_zero_queries_rc7():
         assert results[0] == ([], 0), outs
         assert results[1] == ([], 7) == ([], scraper.EXIT_RATE_LIMITED_INCOMPLETE), outs
         assert len(queries) == 2 and sends == []
-        assert '每日請求預算' in outs[1] and '800' in outs[1]
+        assert '每日請求預算' in outs[1]
         assert ledger['used'] == 800
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_cli_honors_configured_general_budget():
+    seed = {'version': 1, 'date_local': _ledger_today_str(), 'used': 8, 'updated_at': 1.0}
+    policy = {'version': 0, 'daily_limit': 10, 'warning_percent': 80, 'reserve_percent': 10}
+    results, outs, sends, queries, ledger, _path, tmpdir = _ledger_run_case(seed_ledger=seed, policy=policy)
+    try:
+        assert results == [([], 7)], outs
+        assert queries == [] and sends == []
+        assert ledger['used'] == 8
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 

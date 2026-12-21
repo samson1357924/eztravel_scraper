@@ -75,6 +75,8 @@ export function WorkerReport({data,now}: {data: Health, now: number}) {
     <strong>全站明細查價</strong>
     <p className="row">查價開關<span>{data.live_enabled == null ? "未知" : data.live_enabled ? "已啟用" : "未啟用"}</span></p>
     <p className="row">今日已用 / 上限<span>{data.daily_used ?? "—"} / {data.daily_limit}</span></p>
+    <p className="row">一般查價可用額度<span>{data.general_remaining ?? "未知"}</span></p>
+    <p className="row">補查保留額度<span>{data.notification_remaining ?? "未知"}（保留 {data.reserve_percent}%）</span></p>
     <p className="row">今日剩餘<span>{data.daily_remaining ?? "未知"}</span></p>
     <p className="row">預估每日需求<span>{data.daily_demand ?? "未知"}</span></p>
     {data.daily_demand != null && data.daily_demand > data.daily_limit && <p className="warning">預估需求超出每日上限</p>}
@@ -96,6 +98,29 @@ export function WorkerReport({data,now}: {data: Health, now: number}) {
   </>
 }
 
+function BudgetEditor() {
+  const client = useQueryClient()
+  const query = useQuery({queryKey:["budget"], queryFn:api.budget})
+  const mutation = useMutation({mutationFn:api.updateBudget, onSuccess:value => client.setQueryData(["budget"], value)})
+  if (!query.data) return query.error ? <p className="warning">額度設定無法讀取，已停止新增查價。</p> : <p>額度設定讀取中…</p>
+  const policy = query.data
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const form = new FormData(event.currentTarget)
+    mutation.mutate({version:policy.version, daily_limit:Number(form.get("daily_limit")), warning_percent:Number(form.get("warning_percent")), reserve_percent:Number(form.get("reserve_percent"))})
+  }
+  return <form onSubmit={submit} className="stack mt-2">
+    <strong>共用每日請求額度</strong>
+    <label>每日總額度<input name="daily_limit" type="number" min="1" max="100000" defaultValue={policy.daily_limit}/></label>
+    <label>用量警告門檻（%）<input name="warning_percent" type="number" min="1" max="100" defaultValue={policy.warning_percent}/></label>
+    <label>通知補查保留（%）<input name="reserve_percent" type="number" min="0" max="99" defaultValue={policy.reserve_percent}/></label>
+    <button disabled={mutation.isPending}>儲存額度設定</button>
+    {mutation.isSuccess && <p role="status">額度設定已更新。</p>}
+    {mutation.error instanceof ApiError && mutation.error.status === 409 && <p role="alert">設定已被其他程序修改，請重新讀取。</p>}
+    {mutation.error && !(mutation.error instanceof ApiError && mutation.error.status === 409) && <Feedback error={mutation.error}/>}
+  </form>
+}
+
 function Worker() {
   const { data, error, stale, current, now } = useHealth()
   const label = error ? "連線異常" : stale ? "資料過期" : !data ? "…"
@@ -108,6 +133,7 @@ function Worker() {
       <Feedback error={error}/>
       {!error && stale && <p>資料已過期，等待更新。</p>}
       {current && <WorkerReport data={current} now={now}/>}
+      {!error && <BudgetEditor/>}
     </div>
   </details>
 }

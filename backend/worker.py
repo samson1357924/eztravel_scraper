@@ -411,7 +411,7 @@ class Worker:
                 try:
                     with self._provider(spec, day, day, run_id, deadline) as provider:
                         if hasattr(provider, "prepare_conditions"):
-                            provider.prepare_conditions(spec)
+                            provider.prepare_conditions(spec, notification=mode == "notify")
                             provider.cancelled = cancelled
 
                         def post(endpoint, data):

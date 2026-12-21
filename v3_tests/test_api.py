@@ -961,3 +961,21 @@ def test_timeout_expiry_matches_original_request_across_api_runs(client, data, m
             assert rows["Ct"]["status"] == "sold_out"
             assert datetime.fromisoformat(ct["cache_expires_at"]) == NOW.replace(minute=16)
     assert post.call_count == 3
+
+
+def test_budget_policy_get_update_conflict_and_health_projection(client):
+    response = client.get(API + "/budget")
+    assert response.status_code == 200
+    policy = response.json()
+    assert policy == {"version": 0, "daily_limit": 800, "warning_percent": 80, "reserve_percent": 10}
+    updated = client.put(API + "/budget", json={**policy, "daily_limit": 1000, "reserve_percent": 15})
+    assert updated.status_code == 200
+    assert updated.json()["version"] == 1
+    assert updated.json()["daily_limit"] == 1000
+    stale = client.put(API + "/budget", json=policy)
+    assert stale.status_code == 409
+    health = client.get(API + "/health").json()
+    assert health["daily_limit"] == 1000
+    assert health["daily_warning_percent"] == 80
+    assert health["reserve_percent"] == 15
+    assert health["general_remaining"] == 850
