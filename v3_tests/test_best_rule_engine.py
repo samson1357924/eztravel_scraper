@@ -8,7 +8,7 @@ import pytest
 from backend.alerts import deliver_due, evaluate_run, fare_view
 from backend.contracts import TaskSpec
 from backend.observations import UnreadableIntent
-from backend.schema import notification_events
+from backend.schema import notification_events, runs
 from backend.worker import Worker
 from backend.store import Store
 from v3_tests import test_best_fare, test_scoped_best
@@ -199,4 +199,49 @@ def test_completed_winner_without_channels_cannot_be_replayed(series):
     rid = store.list_runs(task_id=key)[0]["id"]
     assert not store.unfinished_evaluations(task_id=key)
     assert not evaluate_run(Store(store.path), rid, NOW, ["telegram"])
+    assert not store.list_events(key)
+
+
+@pytest.mark.parametrize("retained", [None, 200000])
+def test_damaged_direct_event_requires_verified_scope_after_switch(store, retained):
+    scoped = test_scoped_best
+    key = store.create_task(scoped.spec(rules={}, alert_ttl_minutes=30), scoped.NOW)["id"]
+    first, at = scoped.record(store, key, 0, retained, pending=True)
+    event, = evaluate_run(store, first, at, ["telegram"])
+    deliver_due(store, at, lambda *_: True)
+    store.evaluation_complete(first)
+    scoped.switch(store, key, "connecting")
+    rid, now = scoped.record(store, key, 2, 190000, pending=True)
+    original = store.get_run(first)["snapshot"]
+    update = runs.update().where(runs.c.id == first)
+    with store.write() as conn:
+        conn.execute(notification_events.update().where(
+            notification_events.c.id == event["id"]
+        ).values(payload={}))
+        conn.execute(update.values(snapshot={"direct_only": True}))
+
+    # A retained price also needs its original snapshot for sample validation.
+    with pytest.raises(ValueError if retained else UnreadableIntent):
+        evaluate_run(store, rid, now, ["telegram"])
+    assert store.unfinished_evaluations(task_id=key) == [rid]
+    with store.write() as conn:
+        conn.execute(update.values(snapshot=original))
+    current, = evaluate_run(store, rid, now, ["telegram"])
+    assert current["rule"] == ("history_low" if retained else "first")
+    assert current["payload"]["baseline_minor"] == retained
+
+
+def test_damaged_historical_sample_cannot_block_expired_winner(series):
+    store, key, (first, second) = backlog(series)
+    store.evaluation_complete(first)
+    with store.write() as conn:
+        conn.execute(runs.update().where(runs.c.id == first).values(snapshot={}))
+    now = NOW + timedelta(hours=4) - timedelta(seconds=1)
+    worker = Worker(store.path.parent, now=lambda: now, channels=Mock())
+    worker.channels.enabled.return_value = ["telegram"]
+    worker.evaluate(second)
+    assert store.unfinished_evaluations(task_id=key) == [second]
+    now += timedelta(seconds=1)
+    worker.evaluate(second)
+    assert not store.unfinished_evaluations(task_id=key)
     assert not store.list_events(key)
