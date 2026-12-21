@@ -187,3 +187,15 @@ def test_city_alert_uses_winner_airports_for_other_scopes(tmp_path, scope, rever
     assert fallback.route_date.startswith(f"城市搜尋 {spec.origin} → {spec.destination}")
     assert "請確認機場" in fallback.disclaimer
     assert fallback.url == view.url
+
+
+def test_taipei_calendar_alert_does_not_claim_detail_airport_coverage():
+    from backend.alerts import format_alert
+
+    text = format_alert(dict(
+        origin="TPE", destination="BKI", departure_date=DAY.isoformat(), source="EzTravel",
+        mode="calendar", reasons=["first"], baseline_minor=None, price_minor=419700, verified=False,
+        observed_at=NOW.isoformat(),
+    ))
+    assert text.startswith("TPE → BKI") and "日曆參考價" in text
+    assert "城市搜尋" not in text and "松山" not in text

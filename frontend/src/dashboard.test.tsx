@@ -596,15 +596,17 @@ it("explains Taipei city coverage before saving a dedicated direct search", () =
   expect(html).toContain("台北城市搜尋涵蓋桃園（TPE）與松山（TSA）")
 })
 
-it.each(["empty", "truncated"])("shows incomplete coverage for %s alongside a scope gap", issue => {
+it.each<{issues: Record<string, number>, label:string}>([
+  {issues:{scope_gap:1}, label:"缺價"},
+  {issues:{scope_gap:1, empty:1}, label:"缺價"},
+  {issues:{scope_gap:1, truncated:1}, label:"不完整"},
+  {issues:{truncated:1}, label:"不完整"},
+  {issues:{empty:1, truncated:1}, label:"不完整"},
+])("shows $label for $issues", ({issues, label}) => {
   const counts = {routes:0, offers:0, affected_routes:0, affected_offers:0}
-  const render = (issues: Record<string, number>) => {
-    const item = {...counts, issues}
-    const row = makePrice({status:"scope_gap", complete:false, price_minor:null, diagnostic:{
-      cached:false, coverage:{all:item, direct:item, connecting:item},
-    }})
-    return renderToStaticMarkup(<Diagnostic row={row}/>)
-  }
-  expect(render({scope_gap:1, [issue]:1})).toContain("直飛 · 不完整")
-  expect(render({scope_gap:1})).toContain("直飛 · 缺價")
+  const item = {...counts, issues}
+  const row = makePrice({status:issues.truncated ? "error" : "scope_gap", complete:false, price_minor:null, diagnostic:{
+    cached:false, coverage:{all:item, direct:item, connecting:item},
+  }})
+  expect(renderToStaticMarkup(<Diagnostic row={row}/>)).toContain("直飛 · " + label)
 })

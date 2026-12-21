@@ -709,9 +709,10 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
     elif connecting_only:
         mode = "轉機明細價"
     route_date = f"{origin} → {destination}　{day.isoformat()} 出發"
+    taipei_detail = payload["mode"] == "detail" and "TPE" in (origin, destination)
     if airports:
         route_date = f"{airports[0]} → {airports[1]}　{day.isoformat()} 出發"
-    elif "TPE" in (origin, destination):
+    elif taipei_detail:
         route_date = "城市搜尋 " + route_date
     source_mode = f"{payload['source']} {mode}"
     labels = _LABELS | {"relative_drop": "達降價門檻"} if configurable else _LABELS
@@ -750,7 +751,7 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
         if payload["verified"]
         else "尚未驗證，票價未保證可下單，請以訂購頁為準。"
     )
-    if "TPE" in (origin, destination):
+    if taipei_detail:
         disclaimer += " 台北城市搜尋可能包含桃園與松山，請確認機場。"
     if connecting_only:
         disclaimer += " 訂購頁含直飛，請核對轉機航段。"
