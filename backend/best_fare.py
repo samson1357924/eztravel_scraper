@@ -179,15 +179,17 @@ def _configured(store, run, spec, now, channels):
     with store.engine.connect() as conn:
         # A sold-out companion also limits coverage. Check this run before a
         # damaged historical snapshot can block an already expired evaluation.
-        observations = conn.execute(select(p.departure_date, p.observed_at).where(
+        # Decode separately so one invalid UTF-8 value cannot abort the scan.
+        observations = conn.scalars(select(p.observed_at.cast(LargeBinary)).where(
             p.run_id == run["id"], p.task_id == task_id, p.selected,
             p.scope == spec.fare_scope, p.departure_date == day, p.source.in_(spec.sources),
-        )).mappings()
+        ))
         # Any required source can prove expiry, even when another timestamp
         # is unreadable. Otherwise retain uncertain coverage for repair.
         damaged = False
-        for row in observations:
+        for raw in observations:
             try:
+                row = dict(departure_date=day, observed_at=raw.decode())
                 _, observed, _ = spec.alert_times(row, None)
             except (ValueError, TypeError):
                 damaged = True
