@@ -284,10 +284,13 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
         revision = channels.enabled_revisions().get("telegram")
         if not revision:
             break
+        # A local abort before the first POST still binds this report to
+        # its recipient. Only this exact marker permits an unspent first try.
+        unsent = {"status": "unsent", "revision": revision}
+        slot = state.get(key, unsent)
         attempt = 0
-        if key in state:
-            slot = state[key]
-            if not isinstance(slot, dict) or revision != slot.get("revision"):
+        if slot != unsent:
+            if not isinstance(slot, dict) or "status" in slot or revision != slot.get("revision"):
                 continue
             attempt = slot.get("attempt")
             if type(attempt) is not int or attempt not in (1, 2):
@@ -333,16 +336,12 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
                 ok = channels.send_bound("telegram", text, revision=revision, fresh=fresh)
             except RecipientChanged:
                 continue
-            except AlertExpired:
-                if attempt and key.startswith("end:"):
-                    # The freshness gate stopped this retry before Telegram
-                    # received a request. Keep the original attempt and binding.
-                    state[key] = slot
-                    atomic_write_json(path, saved, require_dir_sync=True)
-                    continue
-                ok = False
-            except ConfigUnavailable:
-                ok = False
+            except (AlertExpired, ConfigUnavailable):
+                # Both are local checks before the Telegram POST. Restore the
+                # bound first send or retry without spending an attempt.
+                state[key] = slot
+                atomic_write_json(path, saved, require_dir_sync=True)
+                continue
             if ok is True:
                 sent += 1
             elif attempt < 2:

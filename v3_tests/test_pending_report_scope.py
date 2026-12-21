@@ -3,12 +3,15 @@
 from datetime import datetime, timedelta
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
+from backend.channels import ConfigUnavailable
 from backend.reports import send_reports
 from backend.services import MonitorService
 from backend.store import FlightFilterConflict, Store, migrate
+from notification_util import send_notification
 from v3_tests.test_reports import Telegram, _edit
 from v3_tests.test_scoped_best import NOW, record, spec, switch
 
@@ -104,8 +107,9 @@ def test_suspended_retry_requires_original_scope_deadline_and_recipient(observed
     switch(store, key, "connecting", minute=15)
 
 
-@pytest.mark.parametrize("minute", [9, 39])
-def test_reschedule_before_telegram_post_preserves_retry(observed, monkeypatch, minute):
+@pytest.mark.parametrize("minute", [4, 9, 39])
+@pytest.mark.parametrize("reason", ["reschedule", "settings"])
+def test_local_abort_before_telegram_post_preserves_attempt(observed, monkeypatch, minute, reason):
     store, key, _ = observed
     channels = store.channels
     values = {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"}
@@ -118,27 +122,35 @@ def test_reschedule_before_telegram_post_preserves_retry(observed, monkeypatch, 
         return SimpleNamespace(status_code=200, json=lambda: {"ok": success})
 
     monkeypatch.setattr("notification_util._http_post", post)
-    assert not send_reports(store, channels, END)
-    if minute == 39:
-        assert not send_reports(store, channels, NOW + 9 * MINUTE)
+    schedule = (4, 9, 39)
+    attempts = schedule.index(minute)
+    for prior in schedule[:attempts]:
+        assert not send_reports(store, channels, NOW + prior * MINUTE)
     path = store.path.with_name("reports.json")
-    saved = json.loads(path.read_text())
-    attempts = 2 if minute == 39 else 1
+    revision = channels.enabled_revisions()["telegram"]
+    saved = json.loads(path.read_text()) if attempts else None
     assert len(sent) == attempts
     due = NOW + minute * MINUTE
     success = True
-    send_bound = channels.send_bound
 
-    def reschedule(*args, **kwargs):
+    def interrupt(*args, **kwargs):
+        if reason == "settings":
+            with patch.object(channels, "_read", side_effect=PermissionError):
+                return send_notification(*args, **kwargs)
         _edit(Store(store.path), key, due, observe_until=END + 60 * MINUTE)
-        return send_bound(*args, **kwargs)
+        return send_notification(*args, **kwargs)
 
-    with monkeypatch.context() as patch:
-        patch.setattr(channels, "send_bound", reschedule)
+    with patch("backend.channels.send_notification", interrupt):
         assert not send_reports(store, channels, due)
     assert len(sent) == attempts
-    assert json.loads(path.read_text()) == saved
-    _edit(store, key, due + MINUTE, observe_until=END)
+    current = json.loads(path.read_text())
+    if attempts:
+        assert current == saved
+    else:
+        slot, = current["slots"].values()
+        assert slot == {"status": "unsent", "revision": revision}
+    if reason == "reschedule":
+        _edit(store, key, due + MINUTE, observe_until=END)
     blocked(store, key, minute + 1)
     assert send_reports(Store(store.path), channels, due + 2 * MINUTE) == 1
     assert len(sent) == attempts + 1 and sent[-1] == sent[0]
@@ -194,20 +206,25 @@ def test_automatic_deadline_uses_first_leg_time(tmp_path):
     _edit(store, key, end + MINUTE, direct_only=False, connecting_only=True)
 
 
-def test_rotated_recipient_cannot_inherit_retry_or_lock_scope(observed):
+@pytest.mark.parametrize("unsent", [False, True])
+def test_rotated_recipient_cannot_inherit_report_or_lock_scope(observed, unsent):
     store, key, telegram = observed
     values = {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"}
     store.channels.update("telegram", True, values)
     telegram.revision = store.channels.enabled_revisions()["telegram"]
     telegram.success = False
-    assert not send_reports(store, telegram, END)
+    if unsent:
+        with patch.object(telegram, "send_bound", side_effect=ConfigUnavailable):
+            assert not send_reports(store, telegram, END)
+    else:
+        assert not send_reports(store, telegram, END)
     blocked(store, key, 5)
     store.channels.update("telegram", True, values | {"TELEGRAM_CHAT_ID": "5678"})
     telegram.revision = store.channels.enabled_revisions()["telegram"]
     telegram.success = True
-    switch(store, key, "connecting", minute=6)
     assert not send_reports(Store(store.path), telegram, END + 5 * MINUTE)
-    assert len(telegram.messages) == 1
+    assert len(telegram.messages) == (0 if unsent else 1)
+    switch(store, key, "connecting", minute=10)
 
 
 def test_editor_pending_at_deadline_and_after_send(observed, monkeypatch):
@@ -256,6 +273,8 @@ def test_legacy_unscoped_retry_stays_with_original_scope(observed):
     {"revision": "v1:" + "a" * 63},
     {"revision": "a" * 31},
     {"attempt": True},
+    {"attempt": 0},
+    {"status": "unsent"},
     {"attempt": 3},
     {"retry": "not-a-timestamp"},
     {"retry": END.replace(tzinfo=None).isoformat()},
