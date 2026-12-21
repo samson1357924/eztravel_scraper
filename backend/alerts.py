@@ -175,6 +175,8 @@ def _history(conn, run, criteria, spec, today):
             # A manually replayed older run must not overtake later events.
             # Neither may supply a baseline or a cooldown timestamp.
             if payload is None:
+                if raw["run_rowid"] == current_order:
+                    raise UnreadableIntent("cannot verify partially queued fare notifications")
                 return None
             series[payload["source"], payload["departure_date"]].replay = True
             if payload.get("summary_date") == today:
@@ -391,26 +393,34 @@ def evaluate_run(store, run_id, now, channels):
         return []
     today = finished.astimezone(ZoneInfo(spec.timezone)).date()
     summary = summary_due(spec, finished)
+    # A run has at most 366 calendar or 124 detail rows.
+    rows = store.list_prices(run["task_id"], start, end, run_id=run_id, limit=500)
+    cutoff = min(utc(now), run["finished_at"])
+    # A damaged same-run event must not consume the pending evaluation
+    # while a still-fresh price may be missing its notification.
+    rows = [
+        row for row in rows
+        if row["source"] in spec.sources
+        and row["scope"] == spec.fare_scope
+        and row["complete"]
+        and row["status"] in ("price", "sold_out")
+        and row["currency"] == "TWD"
+        and row["observed_at"] <= cutoff
+        and spec.alert_fresh(row, now)
+    ]
+    if not any(row["status"] == "price" for row in rows):
+        return []
     with store.engine.connect() as conn:
         history = _history(conn, run, criteria, spec, today.isoformat())
         if history is None:
             return []
         series, summarized = history
-    # A run has at most 366 calendar or 124 detail rows.
-    rows = store.list_prices(run["task_id"], start, end, run_id=run_id, limit=500)
-    cutoff = min(utc(now), run["finished_at"])
     queued = []
     for source in spec.sources:
         source_rows = [
             row
             for row in rows
             if row["source"] == source
-            and row["scope"] == spec.fare_scope
-            and row["complete"]
-            and row["status"] in ("price", "sold_out")
-            and row["currency"] == "TWD"
-            and row["observed_at"] <= cutoff
-            and spec.alert_fresh(row, now)
             and series[source, row["departure_date"]].accepts(row)
         ]
         valid = [row for row in source_rows if row["status"] == "price"]

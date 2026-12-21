@@ -179,6 +179,44 @@ def test_partial_replay_finishes_only_the_missing_day(store):
     assert len(store.list_events(key)) == 2
 
 
+@pytest.mark.parametrize("repair", [True, False])
+def test_damaged_partial_replay_waits_for_repair_or_expiry(store, tmp_path, repair):
+    from unittest.mock import Mock
+
+    from backend.observations import UnreadableIntent
+    from backend.schema import notification_events
+    from backend.worker import Worker
+    from v3_tests.test_alert_history_isolation import damage_payload
+
+    key = task(store, days=2, rules={}, notify_first=True, alert_ttl_minutes=60)
+    enqueue_only(store, key, 0, 650000, 660000)
+    rid, = store.unfinished_evaluations()
+    first = next(row for row in store.list_prices(key, run_id=rid) if row["price_minor"] == 650000)
+    event = store.queue_event(first["id"], {"first"}, ["line"], NOW)
+    damage_payload(store, event, "utf8")
+    with pytest.raises(UnreadableIntent):
+        evaluate_run(store, rid, NOW, ["line"])
+    now = NOW
+    worker = Worker(tmp_path, now=lambda: now, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(rid)
+    assert store.unfinished_evaluations(task_id=key) == [rid]
+    assert len(store.list_events(key)) == 1
+    if repair:
+        with store.write() as conn:
+            conn.execute(notification_events.update().where(
+                notification_events.c.id == event["id"]
+            ).values(payload=event["payload"]))
+    now += HOUR / 2 if repair else HOUR
+    worker.evaluate(rid)
+    assert not store.unfinished_evaluations(task_id=key)
+    events = store.list_events(key)
+    assert [row["id"] for row in events if row["id"] == event["id"]] == [event["id"]]
+    assert [row["payload"]["price_minor"] for row in events if row["id"] != event["id"]] == (
+        [660000] if repair else []
+    )
+
+
 def test_completed_source_without_channels_cannot_be_replayed(store):
     key = task(store, rules={}, notify_first=True)
     assert not collect(store, key, 0, 650000, channels=())
