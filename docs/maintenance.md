@@ -158,6 +158,10 @@ python -m backend.maintenance status "$db"
 
 手動工作存放在私有資料目錄的 `.enrichment-jobs.json`。Web 和 Worker 透過檔案鎖更新佇列，查價前會先釋放鎖。最多保留 128 筆，排隊或執行滿 10 分鐘視為逾時，結果保留一天。檔案僅含任務、輪次、日期、版本和工作狀態等資訊，不含供應商憑證。配對資訊只留在記憶體，重啟或還原備份後無法接續舊報價的補查。
 
+## 升級至 0014
+
+停止 Web 和 Worker，備份 0013 資料庫並在隔離目錄還原。對副本執行 `python -m backend.maintenance migrate "$db"`，再用 `python -m backend.maintenance status "$db"` 確認版號。比對原有摘要與通知，確認舊摘要沒有被當成完整目錄。
+
 票價目錄預設關閉，啟用前請評估[容量與備份成本](fare-catalog-capacity.md)。遷移 0014 的降級有資料保護：目錄標頭或子資料任一表仍有資料時會拒絕降級（包含已清理內容的標頭），請記錄並保留子資料筆數，先備份、核對復原與資料處置，再規劃回退。
 
 ## 明細間隔縮短後的回滾
