@@ -174,12 +174,32 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | `worker_status`、`activity` | 閒置為 idle，執行操作為 busy。未收到心跳、心跳在未來或距今已達 `heartbeat_timeout_seconds` 時為 offline。閒置上限 90 秒，忙碌上限 300 秒。 |
 | `live_enabled`、`partial_warning_threshold` | Worker 最近回報的明細查詢開關與連續部分失敗告警門檻。尚未回報或個別設定損壞時為 null。未知活動也回傳 null，使用閒置期限。離線時僅代表最後一次回報。0 表示關閉部分失敗告警。 |
 | `running_id`、`running_completed`、`running_planned` | 資料庫中仍為 running 的工作與完成進度。中斷後可能要等到下次啟動才會清除。 |
-| `pause_reasons` | ledger 表示帳本無法驗證，budget 為額度用盡，in_flight 為明細請求進行中或異常中斷，restriction 為停查，cooldown 為冷卻，state 為狀態或時鐘異常，live_disabled 為 Worker 未開啟明細。最後一項獨立於共用檔案的 `blocked`。 |
+| `pause_reasons` | ledger 表示帳本或設定無法驗證，budget 為總額度用盡，general_budget 表示僅剩通知補查保留額度，in_flight 為明細請求進行中或異常中斷，restriction 為停查，cooldown 為冷卻，state 為狀態或時鐘異常，live_disabled 為 Worker 未開啟明細。最後一項獨立於共用檔案的 `blocked`。 |
 | `daily_demand` | 每個啟用且未過期的明細任務，以尚未過出發日的天數乘以每個出發日的請求上限及向上取整的每日輪數，再加總。每個出發日的上限為來源數，僅每輪補查時另加 6。啟用逾時重試時，每輪總數再加 1。忽略快取、排程相位和停查，未計通知時補查、手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
+| `daily_base_demand`、`daily_retry_demand`、`daily_always_demand` | 基礎查價、逾時重試與每輪補查的每日上限估算，三者合計為 `daily_demand`。 |
+| `daily_notify_demand`、`daily_manual_demand` | 若各輪每個出發日都需要通知或手動補查的額外需求上限，未計入一般估算。 |
+| `general_limit`、`general_remaining` | 扣除保留筆數後的一般額度及剩餘可用量。 |
+| `notification_remaining` | 符合通知資格的補查可使用所有剩餘量。減去 `general_remaining` 即為目前只供通知補查使用的筆數。 |
 | `daily_remaining` | 共用上限減當日已用額度，最低為零，無法讀取時為 null。 |
 | `latest_completed`、`latest_planned`、`latest_cache_hits_estimate` | 每個啟用且未過期任務目前版本最近一次結束工作的完成與計劃數加總。完成數包括已處理的錯誤。明細任務各取完成數減去含購票條件補查和逾時重試在內的總請求數，最低為零，估算淨節省請求數。欄位沿用舊名稱，無法據此得知實際快取命中次數。最近一輪計數損壞時，略過該輪的計數。 |
 | `max_partial_streak` | 同一批任務中最長連續部分失敗次數，最多 100。預算或設定原因會中止連續計數。 |
 | `queue_depth`、`pending_deliveries`、`pending_evaluations` | 等待執行、待送或待重試的管道筆數、待評估輪次。對應最早時間為 `oldest_queued_at`、`oldest_delivery_at`（事件建立時間）、`oldest_evaluation_at`（工作結束時間），以有效時間換算 UTC 後排序，沒有有效時間時為 null。若心跳時間損壞，會顯示離線並保留積壓筆數。 |
+
+### 健康資訊客戶端升級
+
+升級前，請用下列兩組 `GET /api/v1/health` 欄位片段測試客戶端。若解碼器要求完整物件，可將片段覆蓋到測試環境的完整回應，再重新解碼。請依[目前的 OpenAPI 契約](openapi.json)更新型別，允許新增欄位。
+
+**帳本或設定無法驗證**時，舊版要求整數的 `daily_limit` 會拒絕 `null`。新版應顯示額度未知、停止查價，不可自行代入預設上限。
+
+```json
+{"daily_limit":null,"daily_used":null,"daily_remaining":null,"general_limit":null,"general_remaining":null,"notification_remaining":null,"daily_warning_percent":null,"reserve_percent":null,"blocked":true,"pause_reasons":["ledger"]}
+```
+
+**一般查價已用完可用額度**時，舊版列舉可能拒絕 `general_budget`。新版應顯示一般查價暫停，仍有 80 次可供符合資格的通知補查使用。其他停查原因仍可能禁止補查。
+
+```json
+{"daily_limit":800,"daily_used":720,"daily_remaining":80,"general_limit":720,"general_remaining":0,"notification_remaining":80,"daily_warning_percent":80,"reserve_percent":10,"blocked":true,"pause_reasons":["general_budget"]}
+```
 
 ### 本機多分頁基準
 
@@ -262,3 +282,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 - `GET /tasks/{id}/fare-scopes?version=…` 取得目前提醒範圍、是否有保留紀錄、是否有待評估或待送通知（`pending` 包含到期未完成的結束報表，後者另以 `report_pending` 標示），以及各範圍最早觀測時間、觀測數、完整數和可比較有價筆數。按目前航線及來源彙整，以 `start_date` 和 `end_date` 回傳統計的出發日期區間（含首尾）。固定日期只計指定區間，滾動日期從任務時區的今日起計指定天數。`retained_history` 仍可包含已移出滾動區間的紀錄，以保留切換權限。觀測數與完整數可重複計入快取。可比較有價筆數沿用歷史頁的判定，同一範圍、出發日及來源的觀測時間必須晚於先前所有有效觀測。請勿把觀測筆數視為請求數。某範圍有可比資料也不代表每一天、每個來源都有基準。
 - `calendar`、`prices`、`price-trend` 和 `offers` 可帶 `scope=all`、`scope=direct` 或 `scope=connecting`，省略時依目前任務。讀取不改變通知。前三筆限同輪同日與指定範圍。未採集或完整性不足的資料無法推算售罄。
 - 更新仍使用 `PUT /tasks/{id}` 的完整設定及版本。關閉選項須明確傳入 false。已有紀錄時，僅可在有對應保留歷史的任務切換範圍，切換時保留多範圍採集，不同時變更搜尋條件。關閉額外保存時維持現有全部或直飛範圍。排隊、執行、待評估、待送、重試或配對不相容時會阻擋切換。舊任務沿用複製流程。
+
+### 請求額度設定
+
+`GET /api/v1/budget` 讀取版本、每日總額度（1 至 100,000）、警告百分比（1 至 100）和通知補查保留百分比（0 至 99）。四個欄位均須為整數，寫入需要登入與 CSRF 驗證。`PUT /api/v1/budget` 需帶目前 `version` 和三個設定值，成功後版本加一。版本過期回傳 409 `budget_conflict`。設定檔無法驗證或寫入結果不明時回傳 503 `budget_unavailable`。寫入失敗可能發生在替換檔案之前或之後，請重新讀取設定及用量，勿假定查價已停止或新設定已生效。健康資訊會同時顯示總額度、一般查價可用量、通知補查可用量、警告門檻和保留比例。

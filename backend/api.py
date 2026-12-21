@@ -19,6 +19,7 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
 from . import dto, enrichment_jobs
+import request_ledger
 from .auth import Auth, AuthError, validate_bind
 from .contracts import FareScope, TaskSpec, iso_date
 from .store import FlightFilterConflict, ScheduleConflict
@@ -252,6 +253,23 @@ def create_app(
     @routes.get("/health", response_model=dto.Health)
     def health(service: Service):
         return service.health()
+
+    @routes.get("/budget", response_model=dto.BudgetPolicy)
+    def budget(service: Service):
+        try:
+            return service.budget_policy()
+        except (OSError, ValueError):
+            return _error(503, "budget_unavailable", "請求額度設定無法驗證，已停止新增查價。")
+
+    @routes.put("/budget", response_model=dto.BudgetPolicy)
+    def update_budget(body: dto.BudgetUpdate, service: Service):
+        try:
+            return service.update_budget_policy(body.model_dump())
+        except request_ledger.PolicyConflict:
+            return _error(409, "budget_conflict", "請求額度設定已變更，請重新讀取後再試。")
+        except (OSError, ValueError):
+            return _error(503, "budget_unavailable", "無法確認請求額度是否已更新，請重新讀取設定與用量。")
+
 
     @routes.get("/tasks", response_model=list[dto.TaskListItem])
     def tasks(service: Service, limit: Limit = 50, offset: Offset = 0):

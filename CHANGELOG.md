@@ -10,6 +10,8 @@
 
 #### 升級前必讀
 
+- `GET /api/v1/health` 的 `daily_limit` 現在可為 `null`，`pause_reasons` 新增 `general_budget`。使用嚴格型別的客戶端請先驗證[兩種額度回應](docs/api.md#健康資訊客戶端升級)。
+
 - **資料庫**從 `0005` 遷移至 `0009`。先停止排程、CLI、Web 和 Worker，備份整個私有資料目錄，在副本演練還原與升級。同步更新 Web 和 Worker，保留最新請求帳本和冷卻狀態。舊版未綁定收件設定的投遞不會自動補送，請核對[收件設定](docs/alerts.md#收件設定變更)。
 - **自訂 API 客戶端**請先暫停用舊版編輯任務。寫回時漏送 `alert_ttl_minutes` 會把提醒有效期重設為 1440 分鐘。請核對 [OpenAPI](docs/openapi.json) 並完成[改名測試](docs/upgrade-from-v1.md#自訂-api-用戶端)。超過 JavaScript 安全整數範圍的票價改以十進位字串傳回，單位仍為新台幣百分之一元。損壞的事件或投遞紀錄可能有 `null` 欄位。出發日已全數過期的任務在沒有進行中或排隊工作的情況下，手動入隊會收到 HTTP 409。
 
@@ -30,7 +32,7 @@
 - **建置與發行**。容器改用 Python 3.15，前端使用 Node.js 26 與 TypeScript 7，更新 SQLAlchemy 2.1 和相依鎖檔。CI 核對版本和提交。新增[手動容器流程](docs/release.md)，分別驗證 Linux amd64、arm64，產生 SBOM 並掃描映像，預設不推送。（PR #14、#23、#24、#41）
 - **文件**。[首頁](README.md)保留入門步驟，進階 CLI、通知、維護及開發說明移至主題文件。（PR #42）
 
-CLI 測試共 2167 個（test_scraper 425 + test_request_ledger 117 + test_run_schedule 241 + test_state_util 52 + test_price_rules 203 等）。
+CLI 測試共 2179 個（test_scraper 426 + test_request_ledger 117 + test_run_schedule 241 + test_state_util 52 + test_price_rules 203 等）。
 
 ## 原專案開發紀錄（Changelog）
 
@@ -56,7 +58,7 @@ CLI 測試共 2167 個（test_scraper 425 + test_request_ledger 117 + test_run_s
 - **測試**：V2.3 時點共 2051 個（`test_scraper` 381、`test_request_ledger` 111、`test_run_schedule` 222、`test_state_util` 46、`test_ignore_rules` 5、`test_telegram_flow` 6、`test_conftest_network_guard` 18、`test_check_lock` 57、`test_ci_compileall` 4、`test_domain_models` 254、`test_settings_loader` 646、`test_notification_util` 90、`test_sanitize_util` 8、`test_price_rules` 203）。
 
 ### [V2.2] - 2026-12-15
-- **測試**：組合 `python -m pytest tests` 修復可跑（共 162 個：`test_scraper` 112、`test_run_schedule` 43、`test_state_util` 7），單檔直接執行亦可；測試數自 V2.1 時點的 49 個成長至 162 個。（162 為 V2.2 時點數值，已由現行 2167 個取代，見[現行測試](docs/development.md#測試)。）- **脫敏加固**：`sanitize_util` 管線加固（含截斷邊界洩漏防護、URL 編碼變體與鍵值情境遮蔽）。
+- **測試**：組合 `python -m pytest tests` 修復可跑（共 162 個：`test_scraper` 112、`test_run_schedule` 43、`test_state_util` 7），單檔直接執行亦可；測試數自 V2.1 時點的 49 個成長至 162 個。（162 為 V2.2 時點數值，已由現行 2179 個取代，見[現行測試](docs/development.md#測試)。）- **脫敏加固**：`sanitize_util` 管線加固（含截斷邊界洩漏防護、URL 編碼變體與鍵值情境遮蔽）。
 - **狀態檔**：scraper／排程器狀態寫入改走 `state_util` 的 flock 讀-合併-寫與原子寫入，避免舊快照互覆。- **查詢與通知**：API 查詢改為 fail-closed（回應結構/價格解析異常不誤判成功）；通知憑證/格式驗證（LINE、Telegram token 與 user ID 形狀、佔位符視為未設定）。
 - **排程逾時與韌性**：單次逾時公式改為 `max(600, int(days × 有效資源數 × (30+有效延遲秒數)) + 300)`（`days` 夾於 62／400 天，與 400 天硬上限對齊；預設 31 天 2203s ≈ 37 分鐘、62 天 4106s ≈ 68 分鐘；此處 30s／2203／4106 數值已由現行 (60+delay) 公式取代，見[現行排程器逾時說明](docs/cli-maintenance.md)）；排程器加固（singleton 鎖、啟動即執行、config 無法 import 時僅記 log 不發送失敗通知），只設定 Email 時排程器失敗通知不會送達（該路徑僅 LINE／Telegram；此點已由 V2.3 的共用 adapter 與排程器 Email 管道取代）。
 
@@ -69,7 +71,7 @@ CLI 測試共 2167 個（test_scraper 425 + test_request_ledger 117 + test_run_s
 - **脫敏**：抽出唯一 `sanitize_util.py`（消除 scraper／排程器雙份實作的不一致風險）；config 無法 import 時退回**盡力而為**的樣式遮蔽（不保證涵蓋任意形狀，主要防線是 secrets.values 精確替換）；fail-safe 不變
 - **依賴**：LINE 改走 raw HTTPS（`/v2/bot/message/push`），移除 `line-bot-sdk`（requirements 僅 `requests`、`schedule`）
 - 舊版曾發生憑證誤提交事件，處理方式與遷移提醒見 [安全說明](SECURITY.md)。
-- **測試**：11（基線）→ 49 個離線測試為 V2.1 時點的數值（當時；V2.2 時點 162 個，見 V2.2）（非字串憑證、送達閘、62 天上限、sanitize 單一來源與 fallback、惡意 head.message、價格非有限值、scheduler 冷卻／送達閘／逾時推導…）（49／162 均為各時點數值，已由現行 2167 個取代，見[現行測試](docs/development.md#測試)。）- **排程逾時**：單次執行逾時依 config 日期範圍動態推導（天數 × 來源數 ×（30s 請求 + 間隔）+ 300s 緩衝，下限 600s，並夾於 62 天推導值，除非 `EZTRAVEL_ALLOW_LONG_RANGE=1` 放行 400 天）；31 天逾時 2203s ≈ 37 分鐘（實際執行約 2–4 分鐘），62 天逾時 4106s ≈ 68 分鐘，不會被截斷（此處數值已同步為現行公式；V2.1 當時緩衝為 +120 秒，現行公式見 V2.2）（註：30 秒公式與 2203／4106 已被現行 60 秒公式取代，見[現行排程器逾時說明](docs/cli-maintenance.md)。）
+- **測試**：11（基線）→ 49 個離線測試為 V2.1 時點的數值（當時；V2.2 時點 162 個，見 V2.2）（非字串憑證、送達閘、62 天上限、sanitize 單一來源與 fallback、惡意 head.message、價格非有限值、scheduler 冷卻／送達閘／逾時推導…）（49／162 均為各時點數值，已由現行 2179 個取代，見[現行測試](docs/development.md#測試)。）- **排程逾時**：單次執行逾時依 config 日期範圍動態推導（天數 × 來源數 ×（30s 請求 + 間隔）+ 300s 緩衝，下限 600s，並夾於 62 天推導值，除非 `EZTRAVEL_ALLOW_LONG_RANGE=1` 放行 400 天）；31 天逾時 2203s ≈ 37 分鐘（實際執行約 2–4 分鐘），62 天逾時 4106s ≈ 68 分鐘，不會被截斷（此處數值已同步為現行公式；V2.1 當時緩衝為 +120 秒，現行公式見 V2.2）（註：30 秒公式與 2203／4106 已被現行 60 秒公式取代，見[現行排程器逾時說明](docs/cli-maintenance.md)。）
 ### [V2] - 2026-11-17
 - **API 適配**：適配 ezTravel `/apiv2/flight/list` 新版封包（`head{clientID, transactionID, userAgent, appid}` 信封 + `appid/clientid/transactionid` headers + `resourceType: Ct|EzTravel` 雙來源合併取價），舊 payload 會收到 `400405 請求參數無效`
 - **不需 cookies**：API 不驗 cookies，移除舊的「F12 抓 credentials.py」流程（`credentials.py` 已完全棄用）

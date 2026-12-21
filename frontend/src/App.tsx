@@ -47,7 +47,7 @@ const activities = {
   testing:"測試管道", delivering:"投遞通知", warning:"發送警告",
 }
 const reasons = {
-  ledger:"帳本無法驗證", budget:"額度耗盡", in_flight:"明細請求進行中或上次未完成",
+  general_budget:"一般查價額度耗盡", ledger:"帳本無法驗證", budget:"額度耗盡", in_flight:"明細請求進行中或上次未完成",
   restriction:"來源限制", cooldown:"冷卻中", state:"停查狀態異常", live_disabled:"明細查價未啟用",
 }
 
@@ -74,10 +74,22 @@ export function WorkerReport({data,now}: {data: Health, now: number}) {
     <p className="row">下次排程<span>{stamp(data.next_run_at,true)}</span></p>
     <strong>全站明細查價</strong>
     <p className="row">查價開關<span>{data.live_enabled == null ? "未知" : data.live_enabled ? "已啟用" : "未啟用"}</span></p>
-    <p className="row">今日已用 / 上限<span>{data.daily_used ?? "—"} / {data.daily_limit}</span></p>
-    <p className="row">今日剩餘<span>{data.daily_remaining ?? "未知"}</span></p>
-    <p className="row">預估每日需求<span>{data.daily_demand ?? "未知"}</span></p>
-    {data.daily_demand != null && data.daily_demand > data.daily_limit && <p className="warning">預估需求超出每日上限</p>}
+    <p className="row">今日已用 / 上限<span>{data.daily_used ?? "—"} / {data.daily_limit ?? "—"}</span></p>
+    <p className="row">用量警告門檻<span>{data.daily_warning_percent == null ? "未知" : data.daily_warning_percent + "%"}</span></p>
+    {data.daily_used != null && data.daily_limit != null && data.daily_warning_percent != null &&
+      data.daily_used * 100 >= data.daily_limit * data.daily_warning_percent &&
+      <p className="warning">今日用量已達警告門檻 {data.daily_warning_percent}%</p>}
+    <p className="row">今日剩餘（通知補查可用）<span>{data.notification_remaining ?? "未知"}</span></p>
+    <p className="row">一般查價剩餘 / 上限<span>{data.general_remaining ?? "—"} / {data.general_limit ?? "—"}</span></p>
+    <p className="row">其中僅供通知補查<span>{data.notification_remaining == null || data.general_remaining == null
+      ? "未知" : data.notification_remaining - data.general_remaining}</span></p>
+    <strong>啟用任務 · 每日預估請求數</strong>
+    <p className="row">一般查價合計<span>{data.daily_demand ?? "未知"}</span></p>
+    <p>基礎 {data.daily_base_demand ?? "—"} · 重試最多 {data.daily_retry_demand ?? "—"} · 每輪補查最多 {data.daily_always_demand ?? "—"}</p>
+    <p>另計條件補查估算 · 通知 {data.daily_notify_demand ?? "—"} · 手動 {data.daily_manual_demand ?? "—"}</p>
+    {data.daily_demand != null && data.general_limit != null && data.daily_demand > data.general_limit &&
+      <p className="warning">{data.daily_limit != null && data.daily_demand > data.daily_limit
+        ? "預估需求超出每日上限" : "預估需求超出一般查價上限"}</p>}
     {!!data.pause_reasons.length && <p className="warning">查價限制 · {data.pause_reasons.map(reason => reasons[reason]).join("、")}</p>}
     {data.cooldown_until && <p>冷卻至 {stamp(data.cooldown_until,true)}</p>}
     <strong>啟用中任務 · 各自最近一輪</strong>
@@ -96,6 +108,58 @@ export function WorkerReport({data,now}: {data: Health, now: number}) {
   </>
 }
 
+function BudgetEditor() {
+  const client = useQueryClient()
+  const query = useQuery({queryKey:["budget"], queryFn:api.budget})
+  // Keep the version paired with the original values while polling continues.
+  const [revision,setRevision] = useState(0)
+  const [draft,setDraft] = useState<typeof query.data>()
+  const mutation = useMutation({mutationFn:api.updateBudget, onError:error => {
+    if (error instanceof ApiError && error.status === 409) void query.refetch()
+  }, onSuccess:async value => {
+    await client.cancelQueries({queryKey:["budget"]})
+    client.setQueryData(["budget"], value)
+    setDraft(undefined)
+    void client.invalidateQueries({queryKey:["health"]})
+  }})
+  const policy = draft ?? query.data
+  if (!policy) return query.error ? <Feedback error={query.error}/> : <p>額度設定讀取中…</p>
+  const status = mutation.error instanceof ApiError ? mutation.error.status : undefined
+  const uncertain = status === 0 || (status != null && status >= 500)
+  const conflict = !uncertain && (status === 409 || (draft && query.data && draft.version !== query.data.version))
+  const needsReload = uncertain || !!conflict
+  async function reload() {
+    const result = await query.refetch()
+    if (result.isSuccess) {
+      setDraft(undefined)
+      setRevision(previous => previous + 1)
+      mutation.reset()
+      void client.invalidateQueries({queryKey:["health"]})
+    }
+  }
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!policy || needsReload || mutation.isPending || query.error) return
+    setDraft(policy)
+    const form = new FormData(event.currentTarget)
+    mutation.mutate({version:policy.version, daily_limit:Number(form.get("daily_limit")), warning_percent:Number(form.get("warning_percent")), reserve_percent:Number(form.get("reserve_percent"))})
+  }
+  return <form key={policy.version + "-" + revision} onSubmit={submit} onChange={() => {
+    setDraft(policy)
+    if (mutation.isSuccess) mutation.reset()
+  }} className="stack mt-2">
+    <strong>共用每日請求額度</strong>
+    <label>每日總額度<input name="daily_limit" required disabled={mutation.isPending} type="number" min="1" max="100000" defaultValue={policy.daily_limit}/></label>
+    <label>用量警告門檻（%）<input name="warning_percent" required disabled={mutation.isPending} type="number" min="1" max="100" defaultValue={policy.warning_percent}/></label>
+    <label>通知補查保留（%）<input name="reserve_percent" required disabled={mutation.isPending} type="number" min="0" max="99" defaultValue={policy.reserve_percent}/></label>
+    <button disabled={mutation.isPending || needsReload || !!query.error}>儲存額度設定</button>
+    {mutation.isSuccess && <p role="status">額度設定已更新。</p>}
+    {conflict && <p role="alert">設定已被其他程序修改，請重新讀取。</p>}
+    {needsReload && <button type="button" disabled={query.isFetching || mutation.isPending} onClick={reload}>捨棄草稿並重新讀取</button>}
+    <Feedback error={query.error ?? (conflict ? null : mutation.error)}/>
+  </form>
+}
+
 function Worker() {
   const { data, error, stale, current, now } = useHealth()
   const label = error ? "連線異常" : stale ? "資料過期" : !data ? "…"
@@ -108,6 +172,7 @@ function Worker() {
       <Feedback error={error}/>
       {!error && stale && <p>資料已過期，等待更新。</p>}
       {current && <WorkerReport data={current} now={now}/>}
+      <BudgetEditor/>
     </div>
   </details>
 }

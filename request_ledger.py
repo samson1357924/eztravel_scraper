@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""滾動每日請求預算帳本（#6，決策 D3）：自然日窗口、每日 800 次實際嘗試上限。
+"""滾動每日請求預算帳本（#6，決策 D3）：自然日窗口、預設每日 800 次實際嘗試上限。
 
 本模組只用標準函式庫（與本機 ``state_util`` 共用 flock 鎖模式與原子寫入），
 import 時零副作用（不讀寫任何檔案、不印訊息）。
@@ -53,9 +53,13 @@ YYYY-MM-DD、值為非 bool 且 0..MAX_LEDGER_USED 的 int、≤ 16 筆），不
   不接受 bool。額外欄位忽略，updated_at 僅供參考，不以其值決定用量。
 
 預檢與記帳語意：
-- ``planned_fits_budget(path, planned)``：``effective_used + planned <= 800``
+- 正式查價傳入 budget="general"（總額扣除無條件捨去的保留筆數）或
+  budget="notification"（總額）。兩者在帳本鎖內讀取 .policy.json，
+  再扣除 holdback，最低為零。首次設定後帳本記錄 policy_required=true，
+  缺少設定即停止查價。數字相容介面直接使用指定上限，不套用保留比例。
+- ``planned_fits_budget(path, planned)``：``effective_used + planned <= 上限（數字預設 800）``
   才回 True；``planned`` 必須為非 bool 的非負 int，否則 ``ValueError``。
-  此預檢不持鎖（原子 replace 保證讀者只見完整新舊檔），兩行程可能同時
+  以數字指定預算的相容介面預檢不持鎖（原子 replace 保證讀者只見完整新舊檔），兩行程可能同時
   通過預檢，屬刻意取捨（見下）。TOCTOU 量化與平台鎖前提：跨行程序列化
   記帳（不遺失更新）僅在具可靠互斥鎖之環境成立（Unix 具 ``fcntl`` 之
   flock）；官方 ``main``／``run_scraper`` 路徑由 singleton 執行鎖緩解
@@ -78,6 +82,9 @@ YYYY-MM-DD、值為非 bool 且 0..MAX_LEDGER_USED 的 int、≤ 16 筆），不
   後原子寫回，回傳新的 effective used。record 是記帳不是閘門：即使已超限
   仍累計（實際已發出的嘗試不得漏記，競態下 used 可超過 800，由下一輪
   預檢拒絕）。呼叫端若 record 失敗應 fail-closed 停輪（見 scraper 接線）。
+- 使用 general（一般查詢）或 notification（通知補查）時，預檢與記帳各自在帳本鎖內
+  重新讀取預算設定。一般查詢扣除保留額度，通知補查可用全部剩餘額度，兩者再
+  扣除呼叫端的 holdback。
 - 閘門式記帳：``record_attempt(path, budget=N)``（N 為 0..``MAX_LEDGER_USED``
   之非 bool int，否則 ``ValueError``）在鎖內以取樣當下的 effective used
   計算，若 ``used + 1 > N`` 即拋 ``BudgetExhausted``（帶 ``used``／``budget``，
@@ -102,7 +109,14 @@ __all__ = [
     'LEDGER_SCHEMA_VERSION',
     'MAX_LEDGER_BYTES',
     'MAX_LEDGER_USED',
+    'MAX_POLICY_VERSION',
     'BudgetExhausted',
+    'PolicyConflict',
+    'read_policy',
+    'read_budget_snapshot',
+    'repair_first_policy_offline',
+    'update_policy',
+    'general_limit',
     'InvalidLedgerError',
     'UnverifiableClockRollbackError',
     'MAX_LEDGER_HISTORY_READ',
@@ -121,6 +135,7 @@ LEDGER_FILENAME = '.request_ledger.json'
 LEDGER_SCHEMA_VERSION = 1
 # 容許舊版已超額的計數，拒絕不合理巨值。
 MAX_LEDGER_USED = 1_000_000
+MAX_POLICY_VERSION = 2**53 - 1  # JavaScript Number.MAX_SAFE_INTEGER
 MAX_LEDGER_BYTES = 64 * 1024
 # history 有界：寫入至多保留最近 7 個日期；讀取至多容許 16 筆，超過視同損壞。
 MAX_LEDGER_HISTORY_KEEP = 7
@@ -239,6 +254,8 @@ def _read_ledger(path):
         data = state_util._read_dict_strict(path, max_bytes=MAX_LEDGER_BYTES)
         if type(data.get('version')) is not int or data['version'] != LEDGER_SCHEMA_VERSION:
             raise ValueError
+        if data.get('policy_required', True) is not True:
+            raise ValueError
         date_local = _validate_today(data.get('date_local'))
         used = data.get('used')
         if type(used) is not int or not 0 <= used <= MAX_LEDGER_USED:
@@ -256,9 +273,8 @@ def _read_ledger(path):
     return data
 
 
-def _load_ledger_state(path, today_str):
+def _resolve_ledger_state(data, today_str):
     """Resolve usage for the local date without discarding newer history."""
-    data = _read_ledger(path)
     if data is None:
         return {'used': 0, 'date': today_str, 'latest_used': 0, 'history': {}, 'rollback': False}
     date_local = data['date_local']
@@ -284,8 +300,134 @@ def _load_ledger_state(path, today_str):
     return state
 
 
-def _validate_budget(budget):
-    """驗證 budget 必須為 0..MAX_LEDGER_USED 的 int（非 bool），否則 ValueError。"""
+class PolicyConflict(Exception):
+    """管理者送出的設定版本已過期。"""
+
+
+def _validate_policy(policy, *, persisted):
+    if policy.keys() != {'version', 'daily_limit', 'warning_percent', 'reserve_percent'}:
+        raise ValueError('預算設定欄位錯誤')
+    if (any(type(value) is not int for value in policy.values())
+            or policy['version'] < (1 if persisted else 0)
+            or policy['version'] > MAX_POLICY_VERSION
+            or not 1 <= policy['daily_limit'] <= 100_000
+            or not 1 <= policy['warning_percent'] <= 100
+            or not 0 <= policy['reserve_percent'] <= 99):
+        raise ValueError('預算設定必須為範圍內的整數')
+
+
+def read_policy(path):
+    """讀取帳本旁的預算設定。僅未標記 policy_required 且查無設定檔時採用版本 0。"""
+    path = _normalize_path(path)
+    return _read_policy(path, _read_ledger(path))
+
+
+def _read_policy(path, data):
+    target = path + '.policy.json'
+    try:
+        os.lstat(target)
+    except FileNotFoundError:
+        if data and data.get('policy_required'):
+            raise OSError('帳本所需的請求預算設定遺失，請停機核對') from None
+        os.stat(os.path.dirname(target) or '.')
+        return dict(version=0, daily_limit=DAILY_REQUEST_BUDGET,
+                    warning_percent=80, reserve_percent=10)
+    if data is None:
+        raise OSError('請求預算設定所需的帳本遺失，請停機核對')
+    if not data.get('policy_required'):
+        raise OSError('請求預算設定與未標記的帳本不相符，請停機核對')
+    try:
+        policy = state_util._read_dict_strict(target, max_bytes=MAX_LEDGER_BYTES)
+        _validate_policy(policy, persisted=True)
+    except ValueError:
+        raise OSError('無法驗證請求預算設定，請停機核對') from None
+    return policy
+
+
+def read_budget_snapshot(path):
+    """同一把鎖內取得今日用量及其適用的設定。"""
+    path = _normalize_path(path)
+    if state_util.fcntl is None:
+        raise OSError('無法鎖定帳本以核對用量與設定')
+    with state_util.state_lock(path):
+        data = _read_ledger(path)
+        policy = _read_policy(path, data)
+        return _resolve_ledger_state(data, local_today_str())['used'], policy
+
+
+def repair_first_policy_offline(path, *, daily_limit, warning_percent, reserve_percent,
+                                confirmed_first_write):
+    """僅限停機並確認首次設定中斷後使用。無法自動區分既有設定遺失。"""
+    path = _normalize_path(path)
+    if confirmed_first_write is not True:
+        raise ValueError('須先確認首次設定中斷，詳見 docs/recovery.md')
+    policy = dict(version=1, daily_limit=daily_limit, warning_percent=warning_percent,
+                  reserve_percent=reserve_percent)
+    _validate_policy(policy, persisted=True)
+    if state_util.fcntl is None:
+        raise OSError('缺少檔案鎖，無法修復預算設定')
+    with state_util.state_lock(path):
+        data = _read_ledger(path)
+        if not data or not data.get('policy_required'):
+            raise OSError('缺少已標記的帳本，無法修復預算設定')
+        target = path + '.policy.json'
+        try:
+            os.lstat(target)
+        except FileNotFoundError:
+            state_util.atomic_write_json(target, policy, indent=1, require_dir_sync=True)
+        else:
+            raise FileExistsError('設定檔已存在，請先核對')
+        return _read_policy(path, data)
+
+
+def update_policy(path, *, version, daily_limit, warning_percent, reserve_percent):
+    """與記帳共用鎖，版本相符才標記帳本並原子替換設定，保留既有用量。"""
+    path = _normalize_path(path)
+    policy = dict(version=version, daily_limit=daily_limit,
+                  warning_percent=warning_percent, reserve_percent=reserve_percent)
+    _validate_policy(policy, persisted=False)
+    if state_util.fcntl is None:
+        raise OSError('缺少檔案鎖，無法更新預算設定')
+    with state_util.state_lock(path):
+        data = _read_ledger(path)
+        if version != _read_policy(path, data)['version']:
+            raise PolicyConflict('請求預算設定版本已變更')
+        if version == MAX_POLICY_VERSION:
+            raise ValueError('預算設定版本已達上限')
+        # 先標記帳本，避免設定遺失時靜默恢復預設額度。
+        if data is None or not data.get('policy_required'):
+            now = _validate_now_ts(time.time())
+            if data is None:
+                data = dict(date_local=local_today_str(now), used=0)
+            # As in record_attempt, omit ignored fields so adding the marker
+            # cannot push a valid legacy ledger over MAX_LEDGER_BYTES.
+            data = dict(version=LEDGER_SCHEMA_VERSION, date_local=data['date_local'],
+                        used=data['used'], history=data.get('history', {}),
+                        updated_at=now, policy_required=True)
+            state_util.atomic_write_json(path, data, indent=1, require_dir_sync=os.name == 'posix')
+        policy['version'] += 1
+        state_util.atomic_write_json(path + '.policy.json', policy, indent=1,
+                                     require_dir_sync=os.name == 'posix')
+    return policy
+
+
+def general_limit(policy):
+    """保留筆數無條件捨去，通知補查可使用全部剩餘額度。"""
+    total = policy['daily_limit']
+    return total - total * policy['reserve_percent'] // 100
+
+
+def _effective_limit(budget, holdback, policy=None):
+    if isinstance(budget, str):
+        budget = general_limit(policy) if budget == 'general' else policy['daily_limit']
+    return max(0, budget - holdback)
+
+
+def _validate_budget(budget, holdback):
+    if type(holdback) is not int or holdback < 0:
+        raise ValueError('holdback 必須為非負整數')
+    if isinstance(budget, str) and budget in ('general', 'notification'):
+        return
     if (isinstance(budget, bool) or not isinstance(budget, int)
             or budget < 0 or budget > MAX_LEDGER_USED):
         raise ValueError(
@@ -297,25 +439,34 @@ def read_used(path, *, today=None):
     """回傳今日 effective used（缺檔為 0，既有帳本異常及無歷史回撥上拋）。"""
     path = _normalize_path(path)
     today_str = _resolve_today(today)
-    return _load_ledger_state(path, today_str)['used']
+    data = _read_ledger(path)
+    _read_policy(path, data)
+    return _resolve_ledger_state(data, today_str)['used']
 
 
-def check_planned(path, planned, *, today=None, budget=DAILY_REQUEST_BUDGET):
+def check_planned(path, planned, *, today=None, budget=DAILY_REQUEST_BUDGET, holdback=0):
     """單次讀帳預檢：回傳 (effective_used, fits)，fits 為 used + planned <= budget。"""
     path = _normalize_path(path)
     if isinstance(planned, bool) or not isinstance(planned, int) or planned < 0:
         raise ValueError(f'planned 必須為非負 int（型別 {type(planned).__name__}）')
-    _validate_budget(budget)
+    _validate_budget(budget, holdback)
+    if isinstance(budget, str):
+        with state_util.state_lock(path):
+            data = _read_ledger(path)
+            limit = _effective_limit(budget, holdback, _read_policy(path, data))
+            used = _resolve_ledger_state(data, _resolve_today(today))['used']
+            return used, used + planned <= limit
+    limit = _effective_limit(budget, holdback)
     used = read_used(path, today=today)
-    return used, used + planned <= budget
+    return used, used + planned <= limit
 
 
-def planned_fits_budget(path, planned, *, today=None, budget=DAILY_REQUEST_BUDGET):
+def planned_fits_budget(path, planned, *, today=None, budget=DAILY_REQUEST_BUDGET, holdback=0):
     """預檢：effective_used + planned <= budget 才回 True（整輪拒絕語意由呼叫端執行）。"""
-    return check_planned(path, planned, today=today, budget=budget)[1]
+    return check_planned(path, planned, today=today, budget=budget, holdback=holdback)[1]
 
 
-def record_attempt(path, *, today=None, now_ts=None, budget=None):
+def record_attempt(path, *, today=None, now_ts=None, budget=None, holdback=0):
     """在帳本鎖內累計一次實際嘗試並原子寫回（POSIX 0600），回傳新的 effective used。
 
     在具可靠 ``fcntl`` flock 之 Unix 環境，鎖內單次取樣時鐘並重讀帳本以最新
@@ -326,17 +477,23 @@ def record_attempt(path, *, today=None, now_ts=None, budget=None):
     回撥（``UnverifiableClockRollbackError``）直接上拋且不寫入；可驗證回撥
     維持單調最大日期 ``date_local`` 不倒退；used 上限鉗制於 MAX_LEDGER_USED。
 
-    ``budget`` 為 0..MAX_LEDGER_USED 之 int 時為閘門：鎖內 effective used + 1
+    ``budget`` 指定 general、notification 或 0..MAX_LEDGER_USED 之 int 時為閘門：鎖內 effective used + 1
     > budget 即拋 ``BudgetExhausted`` 且不寫入；None 則僅記帳。近期各日用量存於
     ``history``（寫入至多保留 7 筆，見模組 docstring），回撥期間僅遞增
     ``history[today]``。
     """
     path = _normalize_path(path)
     if budget is not None:
-        _validate_budget(budget)
+        _validate_budget(budget, holdback)
+    elif type(holdback) is not int or holdback != 0:
+        raise ValueError('未指定 budget 時 holdback 必須為 0')
     validated_today = _validate_today(today) if today is not None else None
     validated_now_ts = _validate_now_ts(now_ts) if now_ts is not None else None
     with state_util.state_lock(path):
+        data = _read_ledger(path)
+        policy = _read_policy(path, data)
+        if budget is not None:
+            budget = _effective_limit(budget, holdback, policy)
         if validated_now_ts is None:
             sampled_ts = _validate_now_ts(time.time())
             updated_at = sampled_ts
@@ -349,7 +506,7 @@ def record_attempt(path, *, today=None, now_ts=None, budget=None):
             today_str = local_today_str(sampled_ts)
         else:
             today_str = local_today_str()
-        state = _load_ledger_state(path, today_str)
+        state = _resolve_ledger_state(data, today_str)
         base_used = state['used']
         if budget is not None and base_used + 1 > budget:
             raise BudgetExhausted(base_used, budget)
@@ -374,6 +531,8 @@ def record_attempt(path, *, today=None, now_ts=None, budget=None):
             'used': stored_used,
             'updated_at': updated_at,
         }
+        if policy['version']:
+            payload['policy_required'] = True
         if history:
             payload['history'] = history
         state_util.atomic_write_json(path, payload, indent=1, require_dir_sync=os.name == 'posix')

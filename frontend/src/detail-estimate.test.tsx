@@ -63,3 +63,11 @@ it("separates run-level stops from source failures without displaying raw errors
   expect(renderToStaticMarkup(<RunStatus run={{...run,error:"rate_limited"}}/>)).toContain("本輪停止 · 查詢頻率受限")
   expect(renderToStaticMarkup(<RunStatus run={{...run,error:"secret" as Run["error"]}}/>)).not.toContain("secret")
 })
+
+it("distinguishes the general budget pause from a full stop", () => {
+  const html = renderToStaticMarkup(<DetailEstimate pairs={5} interval={60} health={{
+    daily_limit:800, daily_used:720, blocked:true, pause_reasons:["general_budget"],
+  }}/>)
+  expect(html).toContain("剩餘額度僅供通知補查")
+  expect(html).not.toContain("暫停對外查詢")
+})

@@ -5,6 +5,7 @@ import sqlite3
 
 import pytest
 
+import request_ledger
 from backend import enrichment_jobs
 from backend.contracts import TaskSpec
 from backend.worker import Worker
@@ -151,6 +152,24 @@ def test_deferred_network_releases_db_and_checks_stop_between_posts(tmp_path, mo
     check_count(tmp_path, http, worker.store.get_run(done["id"]), 3)
 
 
+@pytest.mark.parametrize("mode", ["manual", "notify"])
+def test_only_guarded_notification_can_spend_last_slot(tmp_path, monkeypatch, mode):
+    worker, http, done = collected(tmp_path, monkeypatch, mode)
+    ledger = tmp_path / request_ledger.LEDGER_FILENAME
+    request_ledger.update_policy(
+        ledger, version=request_ledger.read_policy(ledger)["version"],
+        daily_limit=3, warning_percent=80, reserve_percent=34,
+    )
+    args = done["task_id"], done["id"], DAY
+    assert worker.supplement(*args, guard=lambda: False) == ("unavailable", 0)
+    check_count(tmp_path, http, worker.store.get_run(done["id"]), 2)
+    if mode == "manual":
+        assert worker.supplement(*args, version=1)[1] == 0
+    else:
+        assert worker.supplement(*args, guard=lambda: True)[1] == 1
+    check_count(tmp_path, http, worker.store.get_run(done["id"]), 2 + int(mode == "notify"))
+
+
 def test_manual_job_survives_delivery_read_error(tmp_path, monkeypatch):
     from unittest.mock import Mock
     from backend.alerts import DeliveryReadError
@@ -212,3 +231,41 @@ def test_manual_work_only_continues_for_isolated_outbox_failures(tmp_path, monke
         assert job["status"] == "partial" and http.call_count == 7
     if failure == "write":
         assert worker._pending_result == {"delivery_id": "pending"}
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_unsent_manual_job_keeps_original_deadline_during_shared_db_failure(tmp_path, monkeypatch, expired):
+    from unittest.mock import Mock
+
+    worker, http, done = collected(tmp_path, monkeypatch, "manual")
+    args = done["task_id"], done["id"], DAY
+    original = enrichment_jobs.enqueue(tmp_path, *args, 1, NOW)
+    worker._pending_result.update(delivery_id="pending")
+    worker.now = lambda: NOW + timedelta(seconds=5)
+    with monkeypatch.context() as patch:
+        for name in ("record_delivery", "get_task"):
+            patch.setattr(worker.store, name, Mock(side_effect=sqlite3.OperationalError("busy")))
+        worker.tick()
+        assert sum(call.args == (args[0],) for call in worker.store.get_task.call_args_list) == 1
+    assert enrichment_jobs.lookup(tmp_path, *args, worker.now()) == original
+    assert http.call_count == 2
+    if expired:
+        worker.now = lambda: NOW + timedelta(minutes=10)
+    worker._manual_job()
+    saved = enrichment_jobs.lookup(tmp_path, *args, worker.now())
+    assert saved["status"] == ("unavailable" if expired else "partial")
+    assert http.call_count == (2 if expired else 7)
+
+
+def test_failed_write_after_dispatch_never_requeues_manual_claim(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    worker, http, done = collected(tmp_path, monkeypatch, "manual")
+    args = done["task_id"], done["id"], DAY
+    enrichment_jobs.enqueue(tmp_path, *args, 1, NOW)
+    monkeypatch.setattr(worker.store, "enrich_offers_batch", Mock(side_effect=sqlite3.OperationalError("busy")))
+    worker._manual_job()
+    worker._manual_job()
+    job = enrichment_jobs.lookup(tmp_path, *args, NOW)
+    assert job["status"] == "failed" and job["requests"] == 5
+    assert http.call_count == 7

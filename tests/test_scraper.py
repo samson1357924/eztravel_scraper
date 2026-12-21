@@ -2025,6 +2025,11 @@ def test_date_range_exactly_400_days_allowed_with_override():
     scraper.STATE_FILE = state_tmp
     fake_config.REQUEST_DELAY_SECONDS = 0
     try:
+        import request_ledger
+        request_ledger.update_policy(
+            scraper._request_ledger_path(), version=0, daily_limit=800,
+            warning_percent=80, reserve_percent=0,
+        )
         now = datetime.now()
         start = (now + timedelta(days=30)).strftime('%Y-%m-%d')
         end = (now + timedelta(days=30 + 399)).strftime('%Y-%m-%d')  # 含首尾共 400 天
@@ -12999,7 +13004,7 @@ def _ledger_today_str(offset_days=0):
 def _ledger_run_case(*, seed_ledger=None, seed_ledger_raw=None, seed_state=None,
                      query_behavior=None, rounds=1, start=None, end=None,
                      record_stub=None, use_main=False, send_result=True,
-                     save_result=None, check_stub=None):
+                     save_result=None, check_stub=None, policy=None):
     """跑一至多輪 run_scraper（或 main），回傳 (results, outs, sends, queries, ledger_after, ledger_path, tmpdir)。
 
     seed_ledger：dict 時寫入 version/date_local/used/updated_at 帳本種子；
@@ -13029,6 +13034,9 @@ def _ledger_run_case(*, seed_ledger=None, seed_ledger_raw=None, seed_state=None,
         elif seed_ledger is not None:
             with open(ledger_path, 'w', encoding='utf-8') as f:
                 json.dump(seed_ledger, f)
+
+        if policy is not None:
+            _ledger_mod.update_policy(ledger_path, **policy)
 
         def fake_query(date, rt):
             queries.append((date, rt))
@@ -13084,10 +13092,15 @@ def _ledger_run_case(*, seed_ledger=None, seed_ledger_raw=None, seed_state=None,
         raise
 
 
-def test_daily_budget_constant_mirrors_ledger_module():
-    import request_ledger
-    assert scraper.DAILY_REQUEST_BUDGET == 800
-    assert scraper.DAILY_REQUEST_BUDGET == request_ledger.DAILY_REQUEST_BUDGET
+def test_cli_default_general_budget_protects_reserve():
+    seed = {'version': 1, 'date_local': _ledger_today_str(), 'used': 719, 'updated_at': 1.0}
+    results, outs, sends, queries, ledger, _path, tmpdir = _ledger_run_case(seed_ledger=seed)
+    try:
+        assert results == [([], 7)], outs
+        assert queries == [] and sends == []
+        assert ledger == seed
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def test_ledger_cross_round_accumulation_two_rounds():
@@ -13103,15 +13116,27 @@ def test_ledger_cross_round_accumulation_two_rounds():
 
 
 def test_ledger_over_budget_second_round_zero_queries_rc7():
-    # 種子 used=798：首輪 planned=2 恰滿 800 放行；次輪 planned=2 超限整輪拒絕 rc7、零額外查詢
-    seed = {'version': 1, 'date_local': _ledger_today_str(), 'used': 798, 'updated_at': 1.0}
+    # 種子 used=718：首輪 planned=2 恰滿 720 放行；次輪 planned=2 超限整輪拒絕 rc7、零額外查詢
+    seed = {'version': 1, 'date_local': _ledger_today_str(), 'used': 718, 'updated_at': 1.0}
     results, outs, sends, queries, ledger, _path, tmpdir = _ledger_run_case(seed_ledger=seed, rounds=2)
     try:
         assert results[0] == ([], 0), outs
         assert results[1] == ([], 7) == ([], scraper.EXIT_RATE_LIMITED_INCOMPLETE), outs
         assert len(queries) == 2 and sends == []
-        assert '每日請求預算' in outs[1] and '800' in outs[1]
-        assert ledger['used'] == 800
+        assert '每日請求預算' in outs[1]
+        assert ledger['used'] == 720
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def test_cli_honors_configured_general_budget():
+    seed = {'version': 1, 'date_local': _ledger_today_str(), 'used': 8, 'updated_at': 1.0}
+    policy = {'version': 0, 'daily_limit': 10, 'warning_percent': 80, 'reserve_percent': 10}
+    results, outs, sends, queries, ledger, _path, tmpdir = _ledger_run_case(seed_ledger=seed, policy=policy)
+    try:
+        assert results == [([], 7)], outs
+        assert queries == [] and sends == []
+        assert ledger['used'] == 8
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
@@ -14101,7 +14126,7 @@ def test_ledger_preflight_vs_record_date_change_gate():
     real_check = _ledger_mod.check_planned
     try:
         # (a) 預檢在 D+1 (used=0, history={D: 800}) 通過，但在第 1 次 attempt 前時鐘回撥到 D →
-        #     record_attempt(budget=800) 拋 BudgetExhausted，零查詢、rc=7、daily_budget_exhausted、帳本不動。
+        #     record_attempt(budget='general') 拋 BudgetExhausted，零查詢、rc=7、daily_budget_exhausted、帳本不動。
         current_dt = [next_dt]
         _ledger_mod.time.localtime = lambda *_a: _tm_for(current_dt[0])
 
@@ -14147,7 +14172,7 @@ def test_ledger_preflight_vs_record_date_change_gate():
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
-        # (c) 正常跨日：預檢在 D (used=798) 通過，查詢開始時跨午夜進入 D+1 → rc=0、D+1 used=2、history[D]==798。
+        # (c) 正常跨日：預檢在 D (used=718) 通過，查詢開始時跨午夜進入 D+1 → rc=0、D+1 used=2、history[D]==718。
         current_dt = [base_dt]
         _ledger_mod.time.localtime = lambda *_a: _tm_for(current_dt[0])
 
@@ -14156,7 +14181,7 @@ def test_ledger_preflight_vs_record_date_change_gate():
             current_dt[0] = next_dt
             return res
 
-        seed_c = {'version': 1, 'date_local': d_str, 'used': 798, 'updated_at': 1.0}
+        seed_c = {'version': 1, 'date_local': d_str, 'used': 718, 'updated_at': 1.0}
         results, outs, sends, queries, ledger, ledger_path, tmpdir = _ledger_run_case(
             seed_ledger=seed_c, check_stub=_midnight_after_check)
         try:
@@ -14164,7 +14189,7 @@ def test_ledger_preflight_vs_record_date_change_gate():
             assert len(queries) == 2 and sends == []
             assert ledger['date_local'] == d_plus_1_str
             assert ledger['used'] == 2
-            assert ledger['history'] == {d_str: 798}
+            assert ledger['history'] == {d_str: 718}
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
     finally:

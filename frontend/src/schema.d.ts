@@ -4,6 +4,24 @@
  */
 
 export interface paths {
+    "/api/v1/budget": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Budget */
+        get: operations["budget_api_v1_budget_get"];
+        /** Update Budget */
+        put: operations["update_budget_api_v1_budget_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/channels": {
         parameters: {
             query?: never;
@@ -460,6 +478,28 @@ export interface components {
             /** Sequence */
             sequence?: number | null;
         };
+        /** BudgetPolicy */
+        BudgetPolicy: {
+            /** Daily Limit */
+            daily_limit: number;
+            /** Reserve Percent */
+            reserve_percent: number;
+            /** Version */
+            version: number;
+            /** Warning Percent */
+            warning_percent: number;
+        };
+        /** BudgetUpdate */
+        BudgetUpdate: {
+            /** Daily Limit */
+            daily_limit: number;
+            /** Reserve Percent */
+            reserve_percent: number;
+            /** Version */
+            version: number;
+            /** Warning Percent */
+            warning_percent: number;
+        };
         /** CalendarRow */
         CalendarRow: {
             /** Complete */
@@ -802,16 +842,32 @@ export interface components {
             blocked: boolean;
             /** Cooldown Until */
             cooldown_until: string | null;
+            /** Daily Always Demand */
+            daily_always_demand: number | null;
+            /** Daily Base Demand */
+            daily_base_demand: number | null;
             /** Daily Demand */
             daily_demand: number | null;
             /** Daily Limit */
-            daily_limit: number;
+            daily_limit: number | null;
+            /** Daily Manual Demand */
+            daily_manual_demand: number | null;
+            /** Daily Notify Demand */
+            daily_notify_demand: number | null;
             /** Daily Remaining */
             daily_remaining: number | null;
+            /** Daily Retry Demand */
+            daily_retry_demand: number | null;
             /** Daily Used */
             daily_used: number | null;
+            /** Daily Warning Percent */
+            daily_warning_percent: number | null;
             /** Detail In Flight */
             detail_in_flight: boolean;
+            /** General Limit */
+            general_limit: number | null;
+            /** General Remaining */
+            general_remaining: number | null;
             /** Heartbeat At */
             heartbeat_at: string | null;
             /** Heartbeat Timeout Seconds */
@@ -832,6 +888,8 @@ export interface components {
             max_partial_streak: number;
             /** Next Run At */
             next_run_at: string | null;
+            /** Notification Remaining */
+            notification_remaining: number | null;
             /** Oldest Delivery At */
             oldest_delivery_at: string | null;
             /** Oldest Evaluation At */
@@ -841,13 +899,15 @@ export interface components {
             /** Partial Warning Threshold */
             partial_warning_threshold: number | null;
             /** Pause Reasons */
-            pause_reasons: ("ledger" | "budget" | "in_flight" | "restriction" | "cooldown" | "state" | "live_disabled")[];
+            pause_reasons: ("ledger" | "budget" | "general_budget" | "in_flight" | "restriction" | "cooldown" | "state" | "live_disabled")[];
             /** Pending Deliveries */
             pending_deliveries: number;
             /** Pending Evaluations */
             pending_evaluations: number;
             /** Queue Depth */
             queue_depth: number;
+            /** Reserve Percent */
+            reserve_percent: number | null;
             /** Running Completed */
             running_completed: number | null;
             /** Running Id */
@@ -1613,6 +1673,286 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    budget_api_v1_budget_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetPolicy"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Length Required */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_budget_api_v1_budget_put: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetPolicy"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Length Required */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     channels_api_v1_channels_get: {
         parameters: {
             query?: never;
