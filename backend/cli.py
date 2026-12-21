@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from .calendar_import import PublishedDurabilityUnknown
-from .contracts import TaskSpec
+from .contracts import CreateTaskSpec
 from .maintenance import legacy_price_minor
 from .store import Store, migrate
 
@@ -41,7 +41,7 @@ def legacy_spec(path, *, notify_first=False):
         target_price_minor=target,
         notify_first=notify_first,
     )
-    return TaskSpec.model_validate(candidate)
+    return CreateTaskSpec.model_validate(candidate)
 
 
 def _legacy_preview(spec, now):
@@ -123,7 +123,7 @@ def main(argv=None):
             else:
                 if args.dry_run or args.notify_first is not None:
                     raise ValueError("legacy options require --legacy")
-                spec = TaskSpec.model_validate_json(
+                spec = CreateTaskSpec.model_validate_json(
                     args.json.read_text(encoding="utf-8")
                 ).for_creation()
             now = datetime.now(timezone.utc)

@@ -936,6 +936,147 @@ export interface components {
                 [key: string]: string;
             } | null;
         };
+        /**
+         * CreateTaskSpec
+         * @description New tasks use a shorter TTL than legacy tasks and queued snapshots.
+         */
+        CreateTaskSpec: {
+            /**
+             * Alert Ttl Minutes
+             * @default 60
+             */
+            alert_ttl_minutes: number;
+            /**
+             * Best Fare
+             * @default false
+             */
+            best_fare: boolean;
+            /**
+             * Connecting Only
+             * @default false
+             */
+            connecting_only: boolean;
+            /**
+             * Cooldown Minutes
+             * @default 0
+             */
+            cooldown_minutes: number;
+            /**
+             * Daily Summary
+             * @default false
+             */
+            daily_summary: boolean;
+            /** Destination */
+            destination: string;
+            /**
+             * Direct Only
+             * @default false
+             */
+            direct_only: boolean;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** End Date */
+            end_date?: string | null;
+            /**
+             * Enrich Conditions
+             * @default false
+             */
+            enrich_conditions: boolean;
+            /**
+             * Enrichment
+             * @description New detail tasks default to notify if both condition fields are omitted. Older snapshots without a policy use enrich_conditions.
+             */
+            enrichment?: ("never" | "notify" | "always" | "manual") | null;
+            /**
+             * History Low
+             * @default false
+             */
+            history_low: boolean;
+            /**
+             * Interval Minutes
+             * @description Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.
+             * @default 60
+             */
+            interval_minutes: number;
+            /** Min Drop Minor */
+            min_drop_minor?: number | null;
+            /**
+             * Mode
+             * @default detail
+             * @enum {string}
+             */
+            mode: "detail" | "calendar";
+            /** Name */
+            name: string;
+            /**
+             * Notify Baggage
+             * @default false
+             */
+            notify_baggage: boolean;
+            /**
+             * Notify First
+             * @default false
+             */
+            notify_first: boolean;
+            /**
+             * Observe
+             * @default false
+             */
+            observe: boolean;
+            /** Observe Until */
+            observe_until?: string | null;
+            /** Origin */
+            origin: string;
+            /** Pair With */
+            pair_with?: string | null;
+            /**
+             * Range Lowest
+             * @default false
+             */
+            range_lowest: boolean;
+            /** Rearm Pct */
+            rearm_pct?: number | null;
+            /** Relative Drop Pct */
+            relative_drop_pct?: number | null;
+            /**
+             * Retain Connecting
+             * @default false
+             */
+            retain_connecting: boolean;
+            /**
+             * Retry Timeouts
+             * @default false
+             */
+            retry_timeouts: boolean;
+            /** Rolling Days */
+            rolling_days?: number | null;
+            rules?: components["schemas"]["RuleOptions"] | null;
+            /**
+             * Sources
+             * @default [
+             *       "Ct",
+             *       "EzTravel"
+             *     ]
+             */
+            sources: ("Ct" | "EzTravel")[];
+            /** Start Date */
+            start_date?: string | null;
+            /** Target Price Minor */
+            target_price_minor?: number | null;
+            /**
+             * Telegram Offer Count
+             * @default 3
+             */
+            telegram_offer_count: number;
+            /**
+             * Timezone
+             * @default Asia/Taipei
+             */
+            timezone: string;
+        };
         /** Delivery */
         Delivery: {
             /** Attempts */
@@ -4839,7 +4980,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["TaskSpec"];
+                "application/json": components["schemas"]["CreateTaskSpec"];
             };
         };
         responses: {

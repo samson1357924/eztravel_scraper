@@ -357,6 +357,9 @@ class PreservedSettingsError(ValueError):
 EnrichmentPolicy = Literal["never", "notify", "always", "manual"]
 
 
+AlertTTLMinutes = Annotated[int, Field(ge=1, le=10080, strict=True)]
+
+
 class TaskSpec(BaseModel):
     model_config = ConfigDict(
         frozen=True, extra="forbid", revalidate_instances="always"
@@ -404,7 +407,7 @@ class TaskSpec(BaseModel):
     relative_drop_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
     rearm_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
     cooldown_minutes: int = Field(default=0, ge=0, le=525600, strict=True)
-    alert_ttl_minutes: int = Field(default=1440, ge=1, le=10080, strict=True)
+    alert_ttl_minutes: AlertTTLMinutes = 1440
     notify_first: bool = Field(default=False, strict=True)
 
     @model_validator(mode="before")
@@ -447,6 +450,8 @@ class TaskSpec(BaseModel):
     def preserve_enrichment(self, previous):
         """A client unaware of the policy cannot silently disable or reset it."""
         updates = {}
+        if "alert_ttl_minutes" not in self.model_fields_set:
+            updates["alert_ttl_minutes"] = previous.alert_ttl_minutes
         if "telegram_offer_count" not in self.model_fields_set:
             updates["telegram_offer_count"] = previous.telegram_offer_count
         if "notify_baggage" not in self.model_fields_set:
@@ -614,6 +619,12 @@ class TaskSpec(BaseModel):
         if started_at.utcoffset() is None:
             raise ValueError("started_at must be timezone-aware")
         return max(start, started_at.astimezone(ZoneInfo(self.timezone)).date()), end
+
+
+class CreateTaskSpec(TaskSpec):
+    """New tasks use a shorter TTL than legacy tasks and queued snapshots."""
+
+    alert_ttl_minutes: AlertTTLMinutes = 60
 
 
 def validate_scope(scope: FareScope, projection, source, spec: TaskSpec, day: str):

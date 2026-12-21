@@ -863,14 +863,17 @@ def test_legacy_task_can_switch_filters_until_run_is_queued(client, data):
                 enabled=False, history_low=True, notify_first=True, enrich_conditions=True)
     task = client.post(url, json=spec).json()
     assert task["flight_filter_lock"] is None
+    assert task["spec"]["alert_ttl_minutes"] == 60
     path = url + "/" + task["id"]
     with closing(sqlite3.connect(data / "monitor.sqlite3")) as db, db:
         db.execute("UPDATE monitor_tasks SET spec = ?", (json.dumps(spec),))
+    task = task | {"spec": task["spec"] | {"alert_ttl_minutes": 1440}}
     assert client.get(path).json() == task
     change = dict(spec, direct_only=True, best_fare=True)
     body = dict(spec=change, version=task["version"])
     edited = client.put(path, json=body).json()
     assert edited["flight_filter_lock"] is None
+    assert edited["spec"]["alert_ttl_minutes"] == 1440
     assert edited["spec"] == task["spec"] | {"direct_only": True, "best_fare": True}
     error(client.put(path, json=body), 409)
 

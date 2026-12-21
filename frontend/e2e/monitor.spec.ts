@@ -792,6 +792,7 @@ for (const failure of [false, true]) {
       await route.fulfill({response, json: {...data, version: data.version + (read === 3 ? 2 : 1)}});
     });
     const name = page.getByLabel("任務名稱");
+    const ttl = page.getByLabel("票價通知時效（分鐘）");
     const save = page.getByRole("button", {name: "儲存變更", exact: true});
     const remove = page.getByRole("button", {name: "刪除任務", exact: true});
     try {
@@ -804,6 +805,7 @@ for (const failure of [false, true]) {
       await poll;
       await click("編輯任務");
       await name.fill("新草稿");
+      await ttl.fill("93");
       await expect(save).toBeEnabled();
       await page.clock.fastForward(16_000);
       await expect(save).toBeDisabled();
@@ -816,6 +818,7 @@ for (const failure of [false, true]) {
     }
     await page.clock.fastForward(500);
     await expect(name).toHaveValue("新草稿");
+    await expect(ttl).toHaveValue("93");
     await expect(save).toBeDisabled();
     await expect(remove).toBeDisabled();
   });
@@ -978,8 +981,14 @@ test("unused filters toggle both ways until a competing enqueue", async ({page, 
   }
   await click("編輯任務");
   await page.getByLabel("結束日期").fill("2099-08-25");
-  await page.locator("dialog summary, [role=dialog] summary").filter({hasText:"通知條件"}).click();
   await page.getByLabel("目標價（元）").fill("3500");
+  const preview = page.locator(".rule-preview");
+  await expect(preview).toContainText("目標價 ≤ 3500 元");
+  await expect(preview).toContainText("高於上次即時通知價");
+  await page.getByLabel("自訂通知規則").check();
+  await expect(preview).not.toContainText("高於上次即時通知價");
+  await expect(preview).toContainText("舊版明細通知價");
+  await page.getByLabel("自訂通知規則").uncheck();
   await direct.check();
   await best.check();
   await page.getByLabel("任務名稱").fill("保留草稿");
@@ -1015,6 +1024,7 @@ test("unused filters toggle both ways until a competing enqueue", async ({page, 
   await expect(direct).toBeDisabled();
   await expect(best).toBeDisabled();
   await expect(page.getByRole("dialog")).toContainText("已有執行紀錄或比價基準");
+  await expect(page.getByLabel("票價通知時效（分鐘）")).toBeEditable();
 });
 
 test("copy a paired task without inheriting its schedule or cancelled run", async ({page,baseURL}) => {
@@ -1557,23 +1567,23 @@ test("an observation ending during an edit preserves a task without runs", async
   await page.goto("/tasks/" + key);
   await click("編輯任務");
   const direct = page.getByLabel("僅限直飛", {exact:true});
+  const ttl = page.getByLabel("票價通知時效（分鐘）");
+  await ttl.fill("75");
   await direct.uncheck();
   await click("儲存變更");
   await expect(page.getByText(/觀察期結束報表待送/)).toBeVisible();
   await expect(direct).toBeDisabled();
   await click("還原直飛與最低價設定");
   await expect(direct).toBeChecked();
+  await expect(ttl).toHaveValue("75");
   await expect(page.getByRole("button", {name:"儲存變更"})).toBeEnabled();
 });
 
 test("custom minimum across sources survives editing and copying", async ({page,baseURL}) => {
   const click = (name:string) => page.getByRole("button", {name, exact:true}).click();
   const field = (name:string) => page.getByLabel(name, {exact:true});
-  const openRules = async () => {
-    if (!await field("歷史新低").isVisible()) {
-      await page.locator("[role=dialog] summary, dialog summary").filter({hasText:"通知條件"}).click();
-    }
-  };
+  const ttl = field("票價通知時效（分鐘）");
+  const preview = page.locator(".rule-preview");
   await page.route("**/*", route => new URL(route.request().url()).origin === baseURL
     ? route.continue() : route.abort());
   await page.goto("/");
@@ -1587,25 +1597,63 @@ test("custom minimum across sources survives editing and copying", async ({page,
   await field("啟用排程").uncheck();
   await field("跨來源最低價提醒").check();
   await field("開始日期").fill("2099-01-25");
-  await field("自訂通知規則").check();
-  await openRules();
+  await expect(ttl).toHaveValue("60");
+  for (const invalid of ["", "0", "1.5", "10081"]) {
+    await ttl.fill(invalid);
+    await expect(ttl.and(page.locator(":invalid"))).toHaveCount(1);
+  }
+  for (const valid of ["1", "10080", "60"]) {
+    await ttl.fill(valid);
+    await expect(ttl.and(page.locator(":valid"))).toHaveCount(1);
+  }
+  const custom = field("自訂通知規則");
+  await custom.focus();
+  await page.keyboard.press("Space");
+  await expect(custom).toBeChecked();
   await field("首次有價").uncheck();
   await field("歷史新低").check();
   await field("新低至少降價（元）").fill("100");
+  await field("降幅（%）").fill("10");
+  await field("冷卻時間（分鐘）").fill("30");
+  const logic = page.getByLabel("即時條件組合");
+  const baseline = page.getByLabel("降價基準");
+  await baseline.selectOption("notified");
+  await logic.selectOption("and");
+  const warning = page.getByText(/這組條件無法建立第一筆即時通知/);
+  await expect(warning).toBeVisible();
+  await expect(preview).toContainText("全部符合（AND）");
+  await logic.selectOption("or");
+  await expect(warning).toBeHidden();
+  await expect(preview).toContainText("任一符合（OR）");
+  await baseline.selectOption("previous");
+  await logic.selectOption("and");
+  await field("首次有價").check();
+  await click("建立任務");
+  await expect(page.getByText(/首次有價無歷史可比較/).first()).toBeVisible();
+  await field("首次有價").uncheck();
   await field("每日摘要").check();
   await field("摘要時間（任務時區）").fill("19:30");
+  await custom.uncheck();
+  await custom.check();
+  await field("跨來源最低價提醒").uncheck();
+  await field("跨來源最低價提醒").check();
+  for (const text of ["全部符合（AND）", "降幅至少 10%", "冷卻 30 分鐘", "每日摘要 19:30"]) {
+    await expect(preview).toContainText(text);
+  }
   await click("建立任務");
   await expect(page).toHaveURL(/\/tasks\//);
   const url = "/api/v1" + new URL(page.url()).pathname;
-  const check = async () => expect((await (await page.request.get(url)).json()).spec).toMatchObject({
+  const check = async (minutes:number) => expect((await (await page.request.get(url)).json()).spec).toMatchObject({
+    alert_ttl_minutes:minutes, relative_drop_pct:10, cooldown_minutes:30,
     enabled:false, best_fare:true, history_low:true, notify_first:false, daily_summary:true,
-    rules:{low_drop_minor:10000, summary_time:"19:30"},
+    rules:{mode:"and", baseline:"previous", low_drop_minor:10000, summary_time:"19:30"},
   });
-  await check();
+  await check(60);
   await page.reload();
   await click("編輯任務");
-  await expect(field("自訂通知規則")).toBeChecked();
-  await openRules();
+  await expect(ttl).toHaveValue("60");
+  await ttl.fill("1440");
+  await expect(custom).toBeChecked();
   await expect(field("新低至少降價（元）")).toHaveValue("100");
   await field("歷史新低").uncheck();
   await expect(page.getByText("儲存時會移除新低最低降價金額。")).toBeVisible();
@@ -1616,9 +1664,10 @@ test("custom minimum across sources survives editing and copying", async ({page,
   await field("任務名稱").fill("新低通知");
   await click("儲存變更");
   await expect(page.getByRole("dialog")).toHaveCount(0);
-  await check();
+  await check(1440);
+  await page.reload();
   await click("複製為新任務");
-  await openRules();
+  await expect(ttl).toHaveValue("1440");
   await expect(field("摘要時間（任務時區）")).toHaveValue("19:30");
   await expect(field("啟用排程")).not.toBeChecked();
   await click("取消");
