@@ -92,3 +92,56 @@ def test_superseded_run_cannot_use_later_event_on_recovery(store):
     assert collect(store, key, 1, 600000)
     assert not evaluate_run(store, old, NOW + HOUR, ["line"])
     assert len(store.list_events(key)) == 1
+
+
+def test_backlog_first_prices_recover_in_task_order_across_partial_sources(store, tmp_path):
+    from unittest.mock import Mock
+
+    from backend.worker import Worker
+
+    key = task(store, rules={}, notify_first=True, alert_ttl_minutes=180)
+    for i, source in enumerate(("Ct", "EzTravel")):
+        assert not collect(store, key, i, 650000 + i * 100, source=source, channels=())
+    worker = Worker(tmp_path, now=lambda: NOW + HOUR, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    pending = store.unfinished_evaluations()
+    assert len(pending) == 2
+    worker.evaluate(pending[1])
+    assert not store.list_events(key)
+    for rid in pending:
+        worker.evaluate(rid)
+    assert not store.unfinished_evaluations()
+    assert {e["payload"]["source"]: e["rule"] for e in store.list_events(key)} == {
+        "Ct": "first", "EzTravel": "first",
+    }
+    assert not evaluate_run(store, pending[0], NOW + HOUR, ["line"])
+
+
+def test_first_price_survives_same_source_backlog_and_finished_replay(store):
+    key = task(store, rules={}, notify_first=True)
+    for hour in range(2):
+        assert not collect(store, key, hour, 650000 + hour * 100, channels=())
+    first, second = store.unfinished_evaluations()
+    event, = evaluate_run(store, first, NOW + HOUR, ["line"])
+    assert event["payload"]["price_minor"] == 650000
+    assert not evaluate_run(store, first, NOW + HOUR, ["line"])
+    store.evaluation_complete(first)
+    assert not evaluate_run(store, second, NOW + HOUR, ["line"])
+    store.evaluation_complete(second)
+    assert len(store.list_events(key)) == 1
+
+
+def test_damaged_event_cannot_supply_notified_baseline_for_any_day(store):
+    from v3_tests.test_alert_history_isolation import damage_payload
+
+    key = task(store, days=2, rules={"baseline": "notified"}, min_drop_minor=10000,
+               target_price_minor=500000, cooldown_minutes=120)
+    first, = collect(store, key, 0, 500000, 650000)
+    damage_payload(store, first, "json")
+    assert not collect(store, key, 1, 490000, 640000)  # conservative cooldown
+    assert not collect(store, key, 2, 500000, 640000)  # same price and unknown baseline
+    target, = collect(store, key, 3, 490000, 640000)
+    assert target["rule"] == "target"
+    drop, = collect(store, key, 5, 480000, 640000)
+    assert drop["rule"] == "relative_drop,target"
+    assert drop["payload"]["baseline_minor"] == 490000

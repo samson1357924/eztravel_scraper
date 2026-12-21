@@ -2530,6 +2530,10 @@
             "title": "Created At",
             "type": "string"
           },
+          "custom_source_lock": {
+            "title": "Custom Source Lock",
+            "type": "boolean"
+          },
           "deleted": {
             "title": "Deleted",
             "type": "boolean"
@@ -2598,6 +2602,10 @@
             "format": "date-time",
             "title": "Created At",
             "type": "string"
+          },
+          "custom_source_lock": {
+            "title": "Custom Source Lock",
+            "type": "boolean"
           },
           "deleted": {
             "title": "Deleted",

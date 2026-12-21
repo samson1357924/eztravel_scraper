@@ -1210,6 +1210,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Custom Source Lock */
+            custom_source_lock?: boolean;
             /** Deleted */
             deleted: boolean;
             /** Flight Filter Lock */
@@ -1234,6 +1236,8 @@ export interface components {
              * Format: date-time
              */
             created_at: string;
+            /** Custom Source Lock */
+            custom_source_lock?: boolean;
             /** Deleted */
             deleted: boolean;
             /** Flight Filter Lock */

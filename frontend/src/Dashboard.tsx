@@ -77,7 +77,8 @@ export function CalendarCheck({ task }: { task: Task }) {
 
 export function liveEditorTask(editor: Task, task: Task): Task {
   return task.version === editor.version
-    ? { ...editor, next_run_at: task.next_run_at, flight_filter_lock: task.flight_filter_lock }
+    ? { ...editor, next_run_at: task.next_run_at, flight_filter_lock: task.flight_filter_lock,
+      custom_source_lock: task.custom_source_lock }
     : editor
 }
 

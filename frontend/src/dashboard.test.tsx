@@ -261,6 +261,7 @@ it("renders History missing cells, non-warning valid sold_out, observed_since ba
 })
 
 const editorTask: Task = {
+  custom_source_lock: false,
   id: "task-live",
   version: 3,
   next_run_at: null,
@@ -553,4 +554,27 @@ it("locks source choices for existing custom rule history but frees a copied dra
   expect(locked).toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
   const copy = renderEditor({initialSpec:copyTaskSpec(task.spec)})
   expect(copy).not.toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
+})
+
+it("warns when a notified-price comparison cannot create the first immediate event", () => {
+  const spec = {...editorTask.spec, rules:{...customOptions,low_drop_minor:null},
+    target_price_minor:650000, min_drop_minor:10000, daily_summary:true}
+  const copy = renderEditor({initialSpec:copyTaskSpec(spec)})
+  expect(copy).toContain("新任務沒有上次通知價")
+  expect(copy).toContain("每日摘要也無法提供基準")
+  expect(copy).toContain("任一符合（OR）搭配首次有價")
+  const edit = renderEditor({task:{...editorTask,spec}})
+  expect(edit).toContain("若此比價序列尚無即時通知")
+  expect(edit).not.toMatch(/<button [^>]*disabled[^>]*>儲存變更/)
+  const or = {...spec, rules:{...spec.rules, mode:"or" as const}}
+  expect(renderEditor({initialSpec:or})).not.toContain("新任務沒有上次通知價")
+  expect(renderEditor({initialSpec:{...or,target_price_minor:null}})).toContain("新任務沒有上次通知價")
+  expect(renderEditor({initialSpec:{...spec,min_drop_minor:null}})).not.toContain("新任務沒有上次通知價")
+})
+
+it("keeps the historical source lock after custom rules are disabled", () => {
+  const task = {...editorTask,flight_filter_lock:"history" as const}
+  const html = renderEditor({task:liveEditorTask(task, {...task,custom_source_lock:true})})
+  expect(html).toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
+  expect(renderEditor({task})).not.toMatch(/<input [^>]*disabled[^>]*\/>Ct/)
 })

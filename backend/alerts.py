@@ -37,6 +37,7 @@ from .schema import (
     legacy_baselines,
     monitor_tasks as tasks,
     notification_events as events,
+    pending_evaluations,
     price_observations as prices,
     runs,
 )
@@ -72,6 +73,8 @@ class _Series:
     low: PriceObservation | None = None
     peak: int = 0
     alert: dict | None = None
+    inferred_alert: bool = False
+    replay: bool = False
     legacy: int | None = None
     seen: set[int] = field(default_factory=set)
     uncertain: set[int] = field(default_factory=set)
@@ -141,11 +144,15 @@ def _history(conn, run, criteria, spec, today):
     e = events.c
     summarized = set()
     damaged_runs = set()
+    current_order = conn.scalar(select(RUN_SEQUENCE).select_from(runs).where(runs.c.id == run["id"]))
     # JSON extraction in SQLite aborts the whole query on malformed history.
     # Stream bytes and retain the original event keys, including failed sends.
     history = (
         event_query()
-        .add_columns(runs.c.finished_at.cast(LargeBinary).label("finished_at"))
+        .add_columns(
+            runs.c.finished_at.cast(LargeBinary).label("finished_at"),
+            RUN_SEQUENCE.label("run_order"),
+        )
         # A run linked to an existing task owns the event even if its payload
         # is unreadable. Use the event key only when that link is unavailable.
         .outerjoin(tasks, tasks.c.id == runs.c.task_id)
@@ -167,6 +174,16 @@ def _history(conn, run, criteria, spec, today):
         if original is not None and original.fare_scope != spec.fare_scope:
             continue
         payload = event["payload"]
+        if spec.rules is not None and raw["run_order"] is not None and raw["run_order"] >= current_order:
+            # A partial replay can already own some of this run's intents.
+            # A manually replayed older run must not overtake later events.
+            # Neither may supply a baseline or a cooldown timestamp.
+            if payload is None:
+                return None
+            series[payload["source"], payload["departure_date"]].replay = True
+            if payload.get("summary_date") == today:
+                summarized.add(payload["source"])
+            continue
         if payload is None:
             run_key = raw["stored_run_id"]
             rule = event["rule"]
@@ -208,9 +225,6 @@ def _history(conn, run, criteria, spec, today):
     p, r = prices.c, runs.c
     # A task runs serially. Wall times can tie or roll back between runs,
     # so recovery must use insertion order alone to identify earlier runs.
-    current_order = (
-        select(RUN_SEQUENCE).where(r.id == run["id"]).correlate(None).scalar_subquery()
-    )
     query = (
         # Only the observed minimum participates in alert history.
         select(*HISTORY_COLUMNS)
@@ -236,6 +250,7 @@ def _history(conn, run, criteria, spec, today):
             # re-arm it, but allow a genuinely lower price after cooldown.
             state.uncertain.add(row["price_minor"])
             if not state.alert or row["observed_at"] > state.alert["observed_at"]:
+                state.inferred_alert = True
                 state.alert = {
                     "generation": state.alert["generation"] if state.alert else 0,
                     "observed_at": row["observed_at"],
@@ -278,7 +293,7 @@ def _match(spec, rule, current, state, is_lowest):
             spec, amount=amount, observed_at=current.observed_at,
             previous=state.last.amount_minor if state.last else None,
             low=state.low.amount_minor if state.low else None,
-            notified=alert["price_minor"] if alert else None,
+            notified=alert["price_minor"] if alert and not state.inferred_alert else None,
             notified_at=datetime.fromisoformat(alert["observed_at"]) if alert else None,
             generation=generation, peak=state.peak, is_lowest=is_lowest,
             seen=amount in state.seen, uncertain=amount in state.uncertain,
@@ -376,19 +391,16 @@ def evaluate_run(store, run_id, now, channels):
     today = finished.astimezone(ZoneInfo(spec.timezone)).date()
     summary = summary_due(spec, finished)
     with store.engine.connect() as conn:
-        # A resumed evaluation must not use a newer run's events as its
-        # baseline. Compare insertion order, even across wall-clock rollback.
-        if spec.rules is not None and conn.scalar(
-            select(1).select_from(runs).where(
-                runs.c.task_id == run["task_id"],
-                runs.c.status.in_(("succeeded", "partial", "scope_gap", "empty")),
-                RUN_SEQUENCE > select(RUN_SEQUENCE).select_from(runs).where(
-                    runs.c.id == run_id
-                ).correlate(None).scalar_subquery(),
-            ).limit(1)
+        # Worker processes pending evaluations in FIFO order per task.
+        # A newer observation must not invalidate an earlier pending first.
+        if spec.rules is not None and not conn.scalar(
+            select(1).where(pending_evaluations.c.run_id == run_id)
         ):
             return []
-        series, summarized = _history(conn, run, criteria, spec, today.isoformat())
+        history = _history(conn, run, criteria, spec, today.isoformat())
+        if history is None:
+            return []
+        series, summarized = history
     # A run has at most 366 calendar or 124 detail rows.
     rows = store.list_prices(run["task_id"], start, end, run_id=run_id, limit=500)
     cutoff = min(utc(now), run["finished_at"])
@@ -414,6 +426,8 @@ def evaluate_run(store, run_id, now, channels):
         for row in valid:
             current = _observation(row, criteria)
             state = series[source, row["departure_date"]]
+            if state.replay:
+                continue
             if row["observed_at"] == state.watermark:
                 # Repeated calendar exports can still supply a new day's summary.
                 reasons, baseline, generation = set(), None, 0

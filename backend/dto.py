@@ -109,6 +109,7 @@ class Task(BaseModel):
     id: str
     version: int
     spec: TaskSnapshot
+    custom_source_lock: bool = Field(default_factory=bool, exclude_if=lambda v: not v)
     flight_filter_lock: Literal["active", "history", "paired"] | None
     next_run_at: AwareDatetime | None
     created_at: AwareDatetime

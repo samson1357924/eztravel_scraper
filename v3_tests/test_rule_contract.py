@@ -76,3 +76,19 @@ def test_backup_preserves_legacy_and_new_pending_snapshots(client, tmp_path):
     for key, (rid, spec) in expected.items():
         assert TaskSpec.model_validate(store.get_task(key)["spec"]) == spec
         assert TaskSpec.model_validate(store.get_run(rid)["snapshot"]) == spec
+
+
+def test_returning_to_legacy_cannot_unlock_custom_source_history(client):
+    task = client.post(TASKS, json=SPEC | {"rules": {}}).json()
+    key = TASKS + "/" + task["id"]
+    run = client.post(key + "/runs").json()
+    store = client.app.state.monitor
+    store.cancel(run["id"], test_api.NOW)
+    legacy = SPEC | {"rules": None}
+    changed = client.put(key, json=dict(version=1, spec=legacy)).json()
+    assert changed["custom_source_lock"]
+    assert client.get(key).json()["custom_source_lock"]
+    assert client.get(TASKS).json()[0]["custom_source_lock"]
+    response = client.put(key, json=dict(version=2, spec=legacy | {"sources": ["Ct"]}))
+    error(response, 409)
+    assert response.json()["error"]["code"] == "flight_filter_history"

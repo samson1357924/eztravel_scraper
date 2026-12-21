@@ -154,8 +154,17 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const [name, setName] = useState(spec?.name ?? "")
   const [from, setFrom] = useState(spec?.origin ?? "")
   const [to, setTo] = useState(spec?.destination ?? "")
+  // Track only whether a condition can create an initial immediate event.
+  // Inputs stay mounted when switching modes so the draft remains intact.
+  const [triggers, setTriggers] = useState({
+    baseline: spec?.rules?.baseline ?? "previous", logic: spec?.rules?.mode ?? "or",
+    target: !!spec?.target_price_minor, drop: !!spec?.min_drop_minor, percent: !!spec?.relative_drop_pct,
+    history: !!spec?.history_low, first: !!spec?.notify_first, lowest: !!spec?.range_lowest,
+  })
   const [custom,setCustom] = useState(!!spec?.rules)
   const [best, setBest] = useState(spec?.best_fare ?? false)
+  const needsNotification = custom && triggers.baseline === "notified" && (triggers.drop || triggers.percent) &&
+    (triggers.logic === "and" || !(triggers.target || triggers.history || triggers.first || (!best && triggers.lowest)))
   const [observe, setObserve] = useState(spec?.observe ?? false)
   const [until, setUntil] = useState(localMinute(spec?.observe_until))
   const [pair, setPair] = useState(spec?.pair_with ?? "")
@@ -189,7 +198,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const rolling = !best && rollingDraft
   const end = best ? start : endDraft
   const frozenSeries = !!task?.spec.best_fare
-  const lockSources = !!task && !!lock && (custom || !!task.spec.rules)
+  const lockSources = !!task && (task.custom_source_lock || (!!lock && (custom || !!task.spec.rules)))
   const selectedSources: TaskSpec["sources"] = calendar ? ["EzTravel"] : sources
   const sourceChanged = lockSources && (selectedSources.length !== task.spec.sources.length ||
     task.spec.sources.some(source => !selectedSources.includes(source)))
@@ -496,7 +505,18 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       {custom && spec?.rules && !(best && observe) && (spec.rules.observation_target_minor ||
         spec.rules.observation_min_samples !== 8 || spec.rules.observation_drop_pct !== 20) &&
         <p className="warning">未啟用觀察期，儲存時會移除自訂觀察期例外。</p>}
-      <details className="conditions" onInvalidCapture={event => { event.currentTarget.open = true }}>
+      {needsNotification && <p className="warning" role="status">
+        {task ? "若此比價序列尚無即時通知，" : "新任務沒有上次通知價，"}這組條件無法建立第一筆即時通知。每日摘要也無法提供基準。請改用上次有效查價，或使用任一符合（OR）搭配首次有價或目標價。
+      </p>}
+      <details className="conditions" onChange={event => {
+        const input = event.target
+        if (input instanceof HTMLSelectElement && (input.name === "baseline" || input.name === "logic"))
+          setTriggers(previous => ({...previous, [input.name]:input.value}))
+        if (input instanceof HTMLInputElement && Object.hasOwn(triggers, input.name)) {
+          const enabled = input.type === "checkbox" ? input.checked : input.valueAsNumber > 0
+          setTriggers(previous => ({...previous, [input.name]:enabled}))
+        }
+      }} onInvalidCapture={event => { event.currentTarget.open = true }}>
         <summary>通知條件 <span className="muted">{custom ? "自訂" : best ? "首次與歷史新低" : spec && !spec.best_fare ? "目前 · " + rules(spec) : "選填"}</span></summary>
         <Rules spec={spec} best={best} custom={custom} observing={best && observe}/>
       </details>

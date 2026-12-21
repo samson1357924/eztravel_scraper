@@ -31,7 +31,7 @@ def _itinerary_departure(conn, winner, spec):
     return valid["offers"][0]["itinerary"]["legs"][0]["departure"]
 
 
-def samples(store, task_id, spec, *, conn=None):
+def samples(store, task_id, spec, *, conn=None, through=None):
     """Yield the winning observations in collection order, excluding reused quotes."""
     p, r = prices.c, runs.c
     query = (
@@ -59,6 +59,9 @@ def samples(store, task_id, spec, *, conn=None):
         )
         .order_by(RUN_SEQUENCE, p.source)
     )
+    if through is not None:
+        cutoff = select(RUN_SEQUENCE).select_from(runs).where(r.id == through).correlate(None)
+        query = query.where(RUN_SEQUENCE <= cutoff.scalar_subquery())
     watermark = {}
     itinerary_known = False
     with store.engine.connect() if conn is None else nullcontext(conn) as conn:
@@ -152,7 +155,11 @@ def _prior_intents(conn, run, spec, today, amount):
 
 def _configured(store, run, spec, now, channels):
     task_id = run["task_id"]
-    rows = list(samples(store, task_id, spec))
+    # Only the oldest pending evaluation can consume an earlier winner.
+    # Replaying a completed evaluation must still reject superseded quotes.
+    pending = store.unfinished_evaluations(task_id=task_id)
+    through = run["id"] if pending == [run["id"]] else None
+    rows = list(samples(store, task_id, spec, through=through))
     if not rows or rows[-1]["run_id"] != run["id"]:
         return []  # No eligible winner or a superseded run.
     winner = rows[-1]
@@ -294,7 +301,7 @@ def evaluate(store, run, spec, now, channels):
 
 def coverage_fresh(store, task_id, run_id, spec, now, *, conn=None):
     """Recheck the observation window and the oldest source before each send."""
-    rows = list(samples(store, task_id, spec, conn=conn))
+    rows = list(samples(store, task_id, spec, conn=conn, through=run_id if spec.rules else None))
     for row in rows:
         if row["run_id"] == run_id:
             return row["selected"] and spec.alert_fresh(
