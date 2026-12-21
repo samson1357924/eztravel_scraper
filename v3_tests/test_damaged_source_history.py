@@ -162,3 +162,30 @@ def test_unreadable_historical_time_cannot_establish_a_low(store):
     third, = store.unfinished_evaluations()
     event, = evaluate_run(store, third, NOW + 120 * MINUTE, ["line"])
     assert event["payload"]["baseline_minor"] == 600000
+
+
+def test_bad_date_already_expired_at_completion_cannot_own_an_event(store):
+    from datetime import timedelta
+
+    from v3_tests.test_alerts import DAY
+
+    key = task(store, days=2, sources=["EzTravel"], rules={}, notify_first=True,
+               alert_ttl_minutes=10)
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    store.record_price(rid, DAY, "EzTravel", NOW, "price", 650000)
+    finished = NOW + 10 * MINUTE
+    store.record_price(rid, DAY + timedelta(days=1), "EzTravel", finished, "price", 660000)
+    store.finish(rid, "succeeded", finished, completed=2)
+    event, = evaluate_run(store, rid, finished, ["line"])
+    damage_payload(store, event, "utf8")
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET departure_date='broken' WHERE run_id=? AND price_minor=650000",
+            (rid,),
+        )
+    worker = Worker(store.path.parent, now=lambda: finished + MINUTE, channels=Mock())
+    worker.channels.enabled.return_value = ["line"]
+    worker.evaluate(rid)
+    assert not store.unfinished_evaluations(task_id=key)
+    assert len(store.list_events(key)) == 1

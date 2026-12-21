@@ -24,6 +24,77 @@ def set_time(store, observation, stamp):
         conn.execute(prices.update().where(prices.c.id == observation["id"]).values(observed_at=stamp))
 
 
+@pytest.mark.parametrize("bad_date", [b"2027-03-01x", b"2027-03-01\xff"])
+@pytest.mark.parametrize("repair", ["event", "both", "never"])
+def test_damaged_event_and_date_preserve_missing_day(store, bad_date, repair):
+    from backend.schema import notification_events
+    from v3_tests.test_alert_history_isolation import damage_payload
+    from v3_tests.test_source_rule_engine import enqueue_only
+
+    key = task(store, days=2, sources=["EzTravel"], rules={}, notify_first=True,
+               alert_ttl_minutes=60)
+    enqueue_only(store, key, 0, 650000, 660000)
+    rid, = store.unfinished_evaluations()
+    first = next(row for row in store.list_prices(key, run_id=rid) if row["price_minor"] == 650000)
+    event = store.queue_event(first["id"], {"first"}, ["line"], NOW)
+    damage_payload(store, event, "utf8")
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE price_observations SET departure_date=CAST(? AS TEXT) WHERE id=?",
+                             (bad_date, first["id"]))
+    worker = worker_at(store, NOW + MINUTE)
+    worker.evaluate(rid)
+    assert store.unfinished_evaluations(task_id=key) == [rid]
+    if repair != "never":
+        with store.write() as conn:
+            conn.execute(notification_events.update().where(notification_events.c.id == event["id"])
+                         .values(payload=event["payload"]))
+            if repair == "both":
+                conn.execute(prices.update().where(prices.c.id == first["id"])
+                             .values(departure_date=first["departure_date"]))
+        worker.now = lambda: NOW + 30 * MINUTE
+    else:
+        worker.now = lambda: NOW + HOUR
+    worker.evaluate(rid)
+    assert not store.unfinished_evaluations(task_id=key)
+    events = store.list_events(key)
+    assert len(events) == (1 if repair == "never" else 2)
+    if repair != "never":
+        assert [e["payload"]["price_minor"] for e in events if e["id"] != event["id"]] == [660000]
+    worker.evaluate(rid)
+    assert {e["id"] for e in store.list_events(key)} == {e["id"] for e in events}
+
+
+@pytest.mark.parametrize("bad_date", [b"2027-03-01x", b"2027-03-01\xff"])
+def test_complete_run_with_damaged_event_and_date_does_not_block_fifo(store, bad_date):
+    from backend.alerts import evaluate_run
+    from v3_tests.test_alert_history_isolation import damage_payload
+    from v3_tests.test_source_rule_engine import enqueue_only
+
+    key = task(store, days=2, sources=["EzTravel"], rules={}, notify_first=True,
+               alert_ttl_minutes=60)
+    enqueue_only(store, key, 0, 650000, 660000)
+    first, = store.unfinished_evaluations()
+    original = evaluate_run(store, first, NOW, ["line"])
+    assert len(original) == 2
+    damaged = next(e for e in original if e["payload"]["price_minor"] == 650000)
+    damage_payload(store, damaged, "utf8")
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE price_observations SET departure_date=CAST(? AS TEXT) "
+                             "WHERE run_id=? AND price_minor=?", (bad_date, first, 650000))
+    enqueue_only(store, key, 1 / 60, 640000, 650000)
+    _, second = store.unfinished_evaluations()
+    worker = worker_at(store, NOW + 2 * MINUTE)
+    worker.evaluate(first)
+    assert store.unfinished_evaluations(task_id=key) == [second]
+    worker.evaluate(second)
+    assert not store.unfinished_evaluations(task_id=key)
+    events = store.list_events(key)
+    assert {e["id"] for e in events if e["run_id"] == first} == {e["id"] for e in original}
+    worker.evaluate(first)
+    worker.evaluate(second)
+    assert {e["id"] for e in store.list_events(key)} == {e["id"] for e in events}
+
+
 @pytest.mark.parametrize("damaged, healthy", [("Ct", "EzTravel"), ("EzTravel", "Ct")])
 def test_repair_waits_only_for_the_source_missing_coverage(store, damaged, healthy):
     key = task(store, days=2, rules={}, notify_first=True, range_lowest=True, daily_summary=True)
