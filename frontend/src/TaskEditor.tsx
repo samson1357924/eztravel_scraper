@@ -15,9 +15,9 @@ export function ScopeHistoryTime({ firstAt, total }: { firstAt: string | null, t
   return <>{total === 0 ? "尚無紀錄" : firstAt ? stamp(firstAt, true) + " 起" : "觀測時間不明"}</>
 }
 
-function EnableEstimate({spec}: {spec: TaskSpec}) {
-  const {current, now} = useHealth()
-  return <DetailEstimate spec={{...spec, enabled:true}} health={current} now={new Date(now)}/>
+function EnableEstimate({task}: {task: Task}) {
+  const {current, now} = useHealth(task.id)
+  return <DetailEstimate spec={{...task.spec, enabled:true}} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>
 }
 
 export function TaskAction({ task, close, remove = false, done, blocked }: Required<Props> & {
@@ -51,7 +51,7 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
       ? "請先取消或完成執行。刪除後無法復原任務，歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。"
       : enabled ? "停止後續排程，已排隊或執行中的工作仍會繼續，待送通知仍可能送出。"
         : schedulePreview({...task.spec, enabled:true},task)}</p>
-    {!remove && !enabled && !cannotEnable && task.spec.mode === "detail" && <EnableEstimate spec={task.spec}/>}
+    {!remove && !enabled && !cannotEnable && task.spec.mode === "detail" && <EnableEstimate task={task}/>}
     {blocked ? <p role="alert">{blocked}</p> : <Feedback error={mutation.error}/>}
     <div className="actions">
       <button onClick={close}>返回</button>
@@ -210,7 +210,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   ) ?? []
   const missingPair = best && !!pair && !outbound.some(o => o.id === pair)
   const changedPairedFilter = missingPair && pair === task?.spec.pair_with && scopeChanged
-  const {current: health, now} = useHealth()
+  const {current: health, now} = useHealth(task?.id)
   const mode = calendar ? "calendar" : "detail"
   const intervalOK = validInterval(mode, interval)
   const limit = calendar ? 366 : 62
@@ -478,7 +478,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
           </p>}
           最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
-            <DetailEstimate health={health} now={new Date(now)} previous={task?.spec} spec={{
+            <DetailEstimate health={health} now={new Date(now)} previous={task?.spec} previousVersion={task?.version} spec={{
               interval_minutes:interval, timezone:timezone.trim(), enabled, sources, retry_timeouts:retry,
               enrichment, enrich_conditions:enrichment === "always",
               rolling_days:rolling ? days : null, start_date:rolling ? null : start, end_date:rolling ? null : end,

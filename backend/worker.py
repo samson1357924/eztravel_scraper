@@ -109,7 +109,8 @@ class Worker:
                     provider.collect_catalog = self.collect_catalog
                     provider.deadline = deadline
                     provider.scheduled_at = scheduled_at
-                    provider.now = lambda: self._heartbeat("collecting")
+                    provider.now = self.now
+                    provider.retry_now = lambda: self._heartbeat("collecting")
                     provider.cancelled = lambda: (
                         self.stop.is_set() or self.store.get_run(run_id)["cancel_requested"]
                     )
@@ -352,6 +353,7 @@ class Worker:
         from .offers import comparison
 
         requests = 0
+        preflight = True
         try:
             mode = "manual" if version is not None else "notify"
             if mode == "notify" and guard is None:
@@ -416,6 +418,7 @@ class Worker:
 
             if cancelled():
                 return "unavailable", 0
+            preflight = False
             matching = self._fares.take(run_id, day, rows)
             if matching is None:
                 # A cache hit, eviction or restart never triggers a list refresh.
@@ -461,7 +464,9 @@ class Worker:
             if statuses & {"matched", "partial", "conflict"}:
                 return "partial", requests
             return ("failed" if "failed" in statuses else "unavailable"), requests
-        except Exception:
+        except Exception as exc:
+            if version is not None and preflight and isinstance(exc, STORAGE_ERRORS):
+                return "retry_unsent", 0
             # No exception text, upstream data or credentials in worker logs.
             _log("supplement_failed", run_id=run_id)
             return "failed", requests
@@ -483,6 +488,9 @@ class Worker:
                     job["task_id"], job["run_id"], date.fromisoformat(job["departure_date"]),
                     version=job["version"],
                 )
+                if status == "retry_unsent":
+                    enrichment_jobs.release_unsent(self.data_dir, job, self.now())
+                    break
                 enrichment_jobs.finish(self.data_dir, job, status, requests, self.now())
         except STORAGE_ERRORS + DATA_ERRORS:
             if not self._manual_error:

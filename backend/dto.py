@@ -86,6 +86,9 @@ class Health(BaseModel):
     ]
     daily_remaining: int | None
     daily_demand: int | None
+    daily_demand_at: AwareDatetime
+    task_daily_demand: int | None
+    demand_task_version: int | None
     daily_base_demand: int | None
     daily_retry_demand: int | None
     daily_always_demand: int | None

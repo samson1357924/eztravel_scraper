@@ -65,7 +65,7 @@ export function Diagnostic({row}: {row: Price}) {
       http != null && Number.isInteger(http) && http >= 100 && http <= 599 && "HTTP " + http,
       ms != null && Number.isSafeInteger(ms) && ms >= 0 && "耗時 " + ms + " ms",
     ].filter(Boolean).join(" · ")}</small>
-    {(needsReason || code || info.cached || !row.complete) && expiry && <small className="block muted">原請求快取到期 <time dateTime={info.cache_expires_at ?? undefined}>{expiry}</time>，重新查詢仍受停查、冷卻與額度限制。</small>}
+    {(needsReason || code || info.cached || !row.complete) && expiry && <small className="block muted">本輪讀取所用快取到期 <time dateTime={info.cache_expires_at ?? undefined}>{expiry}</time>，重新查詢仍受停查、冷卻與額度限制。</small>}
   </>
 }
 

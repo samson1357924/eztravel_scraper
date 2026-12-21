@@ -251,8 +251,8 @@ def create_app(
         return dto.OK(ok=True)
 
     @routes.get("/health", response_model=dto.Health)
-    def health(service: Service):
-        return service.health()
+    def health(service: Service, task_id: str | None = None):
+        return service.health(task_id)
 
     @routes.get("/budget", response_model=dto.BudgetPolicy)
     def budget(service: Service):

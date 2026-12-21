@@ -176,6 +176,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | `running_id`、`running_completed`、`running_planned` | 資料庫中仍為 running 的工作與完成進度。中斷後可能要等到下次啟動才會清除。 |
 | `pause_reasons` | ledger 表示帳本或設定無法驗證，budget 為總額度用盡，general_budget 表示僅剩通知補查保留額度，in_flight 為明細請求進行中或異常中斷，restriction 為停查，cooldown 為冷卻，state 為狀態或時鐘異常，live_disabled 為 Worker 未開啟明細。最後一項獨立於共用檔案的 `blocked`。 |
 | `daily_demand` | 每個啟用且未過期的明細任務，以尚未過出發日的天數乘以每個出發日的請求上限及向上取整的每日輪數，再加總。每個出發日的上限為來源數，僅每輪補查時另加 6。啟用逾時重試時，每輪總數再加 1。忽略快取、排程相位和停查，未計通知時補查、手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
+| `daily_demand_at`、`task_daily_demand`、`demand_task_version` | 需求估算的伺服器時刻。用 `GET /api/v1/health?task_id=…` 可同時取得該任務在同一快照中的每日需求與版本。停用、過期及日曆任務計零。無法確認原需求或版本不符時，請勿自行扣除舊成本。 |
 | `daily_base_demand`、`daily_retry_demand`、`daily_always_demand` | 基礎查價、逾時重試與每輪補查的每日上限估算，三者合計為 `daily_demand`。 |
 | `daily_notify_demand`、`daily_manual_demand` | 若各輪每個出發日都需要通知或手動補查的額外需求上限，未計入一般估算。 |
 | `general_limit`、`general_remaining` | 扣除保留筆數後的一般額度及剩餘可用量。 |
@@ -184,6 +185,22 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | `latest_completed`、`latest_planned`、`latest_cache_hits_estimate` | 每個啟用且未過期任務目前版本最近一次結束工作的完成與計劃數加總。完成數包括已處理的錯誤。明細任務各取完成數減去含購票條件補查和逾時重試在內的總請求數，最低為零，估算淨節省請求數。欄位沿用舊名稱，無法據此得知實際快取命中次數。最近一輪計數損壞時，略過該輪的計數。 |
 | `max_partial_streak` | 同一批任務中最長連續部分失敗次數，最多 100。預算或設定原因會中止連續計數。 |
 | `queue_depth`、`pending_deliveries`、`pending_evaluations` | 等待執行、待送或待重試的管道筆數、待評估輪次。對應最早時間為 `oldest_queued_at`、`oldest_delivery_at`（事件建立時間）、`oldest_evaluation_at`（工作結束時間），以有效時間換算 UTC 後排序，沒有有效時間時為 null。若心跳時間損壞，會顯示離線並保留積壓筆數。 |
+
+### 健康資訊客戶端升級
+
+升級前，請用下列兩組 `GET /api/v1/health` 欄位片段測試客戶端。若解碼器要求完整物件，可將片段覆蓋到測試環境的完整回應，再重新解碼。請依[目前的 OpenAPI 契約](openapi.json)更新型別，允許新增欄位。
+
+**帳本或設定無法驗證**時，舊版要求整數的 `daily_limit` 會拒絕 `null`。新版應顯示額度未知、停止查價，不可自行代入預設上限。
+
+```json
+{"daily_limit":null,"daily_used":null,"daily_remaining":null,"general_limit":null,"general_remaining":null,"notification_remaining":null,"daily_warning_percent":null,"reserve_percent":null,"blocked":true,"pause_reasons":["ledger"]}
+```
+
+**一般查價已用完可用額度**時，舊版列舉可能拒絕 `general_budget`。新版應顯示一般查價暫停，仍有 80 次可供符合資格的通知補查使用。其他停查原因仍可能禁止補查。
+
+```json
+{"daily_limit":800,"daily_used":720,"daily_remaining":80,"general_limit":720,"general_remaining":0,"notification_remaining":80,"daily_warning_percent":80,"reserve_percent":10,"blocked":true,"pause_reasons":["general_budget"]}
+```
 
 ### 本機多分頁基準
 
@@ -239,7 +256,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | `duration_ms` | 原始清單請求以單調時鐘量測的毫秒數。 |
 | `retry_count` | 原查詢的重試次數，最多 1 次。若有重試，原因、HTTP 狀態及耗時描述最後一次清單請求。舊資料可能缺少此欄位。 |
 | `cached` | 為真表示使用快取。觀測時間、狀態與耗時屬於原始查詢，本輪未因此發出 HTTP 請求。 |
-| `cache_expires_at` | 依本次讀取任務計算的快取到期時間，其他航程範圍的獨立查詢另計。明確連線或讀取逾時的失敗結果為原始觀測時間加 60 秒。符合可恢復條件的首次不完整結果為 2 分鐘。若同鍵的先前短期快取仍在原始觀測後 15 分鐘內，再次不完整時為 15 分鐘。完整票價、售罄及已驗證的 `scope_gap` 由讀取任務依自己的間隔判斷，超過 15 分鐘時固定採 15 分鐘；排程結果以產生該結果的排程建立時間計算，即使由手動執行讀取也一樣，延遲完成至少保留 60 秒。手動產生的結果以觀測時間計算。其他結果為 15 分鐘。中途逾時不重置不完整結果的退避期限。到期後仍受全域冷卻、停查、額度與排程限制。 |
+| `cache_expires_at` | 依本次讀取任務計算的快取到期時間，其他航程範圍的獨立查詢另計。明確連線或讀取逾時的失敗結果為原始觀測時間加 60 秒。符合可恢復條件的首次不完整結果為 2 分鐘。若同鍵的先前短期快取仍在原始觀測後 15 分鐘內，再次不完整時為 15 分鐘。完整票價、售罄及已驗證的 `scope_gap` 由讀取任務依自己的間隔判斷，超過 15 分鐘時固定採 15 分鐘；排程結果以產生該結果的排程建立時間計算，即使由手動執行讀取也一樣，5 至 15 分鐘間隔的結果可延至回應完成後 60 秒，最晚在原始觀測後 15 分鐘到期。手動產生的結果以觀測時間計算。其他結果為 15 分鐘。中途逾時不重置不完整結果的退避期限。到期後仍受全域冷卻、停查、額度與排程限制。 |
 
 `coverage` 的每個範圍以 `routes`、`offers` 記錄取前三筆之前檢查的航程數和方案數，含未通過驗證的項目。`affected_routes`、`affected_offers` 分別計算其中有問題的航程與方案。例如同一航程有兩筆幣別異常，會計入一個受影響航程、兩筆受影響方案。無法分類的航程會計入三個範圍，不可把三組數字相加。分頁或截斷時，未收到的項目數未知。
 

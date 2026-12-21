@@ -11,6 +11,7 @@ const data: Health = {
   last_failure_at:null, last_success_at:null, next_run_at:null,
   general_limit:720, daily_base_demand:990, daily_retry_demand:10, daily_always_demand:200, daily_notify_demand:90, daily_manual_demand:60,
   daily_limit:800, daily_warning_percent:80, reserve_percent:10, general_remaining:0, notification_remaining:10, daily_used:790, daily_remaining:10, daily_demand:1200,
+  daily_demand_at:"2030-01-01T12:00:00Z", task_daily_demand:null, demand_task_version:null,
   blocked:false, pause_reasons:[], detail_in_flight:false, cooldown_until:null,
   running_id:"r", running_completed:5, running_planned:40,
   latest_completed:30, latest_planned:55, latest_cache_hits_estimate:3,

@@ -174,7 +174,7 @@ export const api = {
       if (logoutGeneration === generation) logoutGeneration = undefined;
     }
   },
-  health: () => request<Health>("/health"),
+  health: (taskId?: string) => request<Health>(query("/health", taskId ? {task_id:taskId} : {})),
   tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),
   task: (id: string) => request<Task>("/tasks/" + key(id)),
   createTask: (spec: TaskSpec) => request<Task>("/tasks", "POST", spec),
