@@ -87,7 +87,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 任務、執行、歷史觀測與事件清單回傳陣列，預設 `limit=50&offset=0`，limit 為 1 至 500。未指定的篩選條件請省略。日期使用 YYYY-MM-DD，時間戳使用 UTC，金額為新台幣的百分之一元。保留多範圍時，`scope_gap` 觀測代表有效清單中該範圍無可核對報價（`complete=false`）。該輪若只有這類缺口且其餘查詢完整，輪次也回傳 `scope_gap`。缺價不等於零元，[日曆](calendar.md)價格只供參考。
 
-錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘，503 表示服務尚未就緒或日曆無法安全讀取（`calendar_unavailable`）。
+錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多、手動補查佇列已滿或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘，503 表示服務尚未就緒或日曆無法安全讀取（`calendar_unavailable`）。
 
 ## 票價歷史及比較資格
 
@@ -175,7 +175,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | `live_enabled`、`partial_warning_threshold` | Worker 最近回報的明細查詢開關與連續部分失敗告警門檻。尚未回報或個別設定損壞時為 null。未知活動也回傳 null，使用閒置期限。離線時僅代表最後一次回報。0 表示關閉部分失敗告警。 |
 | `running_id`、`running_completed`、`running_planned` | 資料庫中仍為 running 的工作與完成進度。中斷後可能要等到下次啟動才會清除。 |
 | `pause_reasons` | ledger 表示帳本無法驗證，budget 為額度用盡，in_flight 為明細請求進行中或異常中斷，restriction 為停查，cooldown 為冷卻，state 為狀態或時鐘異常，live_disabled 為 Worker 未開啟明細。最後一項獨立於共用檔案的 `blocked`。 |
-| `daily_demand` | 每個啟用且未過期的明細任務，以尚未過出發日的天數乘以每個出發日的請求上限及向上取整的每日輪數，再加總。每個出發日的上限為來源數，補查購票條件時另加 6。啟用逾時重試時，每輪總數再加 1。忽略快取、排程相位和停查，未計手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
+| `daily_demand` | 每個啟用且未過期的明細任務，以尚未過出發日的天數乘以每個出發日的請求上限及向上取整的每日輪數，再加總。每個出發日的上限為來源數，僅每輪補查時另加 6。啟用逾時重試時，每輪總數再加 1。忽略快取、排程相位和停查，未計通知時補查、手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
 | `daily_remaining` | 共用上限減當日已用額度，最低為零，無法讀取時為 null。 |
 | `latest_completed`、`latest_planned`、`latest_cache_hits_estimate` | 每個啟用且未過期任務目前版本最近一次結束工作的完成與計劃數加總。完成數包括已處理的錯誤。明細任務各取完成數減去含購票條件補查和逾時重試在內的總請求數，最低為零，估算淨節省請求數。欄位沿用舊名稱，無法據此得知實際快取命中次數。最近一輪計數損壞時，略過該輪的計數。 |
 | `max_partial_streak` | 同一批任務中最長連續部分失敗次數，最多 100。預算或設定原因會中止連續計數。 |
@@ -213,7 +213,11 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 `complete=false` 時，只能將傳回的報價作為局部資訊。空陣列也可能是舊資料缺乏明細。每筆方案附上來源和原始觀測時間，`price_minor`、`change_fee_minor` 是新台幣百分之一元，超出 JavaScript 安全整數的值以十進位字串提供。缺少的票規欄位表示未知。
 
-明細任務可在建立或更新時傳入 `enrich_conditions: true` 以啟用[購票條件補查](detail.md#購票條件補查)。省略時預設關閉。日曆任務不接受開啟此選項。`planned` 與 `completed` 仍按日期和來源計算，`requests` 包含補查及逾時重試，可能大於 `planned`。
+明細任務使用 `enrichment` 選擇[購票條件補查](detail.md#購票條件補查)，可選 `never`、`notify`、`always` 或 `manual`。新建明細任務省略此欄與 `enrich_conditions` 時預設 `notify`。舊快照缺少策略時沿用布林值，true 為每輪，false 或缺欄為不補查。更新請明確指定策略，僅省略欄位不會關閉原設定。舊開關為 true 時不可同時指定非 always 策略。日曆只允許不補查。`planned` 與 `completed` 按日期和來源計算，`requests` 含重試及補查，結算後仍可能增加。
+
+`GET /tasks/{id}/enrichment` 讀取手動工作或回傳 null。`POST` 需登入和 CSRF，限目前版本的手動模式與完整、仍有效的所選範圍。兩者均需查詢參數 `version`、`run_id` 和 `departure_date`。重複提交同版本、同輪、同日且仍保留的工作會回傳原工作，即使票價已過期也不重新補查。狀態依序為 queued、running，結束時為 complete、partial、unavailable 或 failed。請求數未知時為 null。版本衝突或不具資格回傳 409。佇列已滿回傳 429 和 `enrichment_queue_full`，請稍候再試。佇列無法使用回傳 503。
+
+`condition_status` 區分已配對、僅部分資料、未提供、略過、無法配對、失敗及衝突。缺值表示未補查或舊資料未知。`baggage_evidence` 標示明細、標籤、衝突或未提供。`penalties_status` 另記退改明細的取得狀況。
 
 `offers[]` 的 `baggage` 依航段和旅客列出託運、手提、個人物品及共用重量上限（`combined_kg`）。`refund_tag`、`change_tag` 和 `penalties[].fee` 為顯示文字，保留原幣別和「起」或「/人」等單位。`penalties` 區分退票、改票和服務費，另列適用時段、旅客與限制。比較的 `complete` 僅代表票價涵蓋情形，無法保證票規齊全。
 

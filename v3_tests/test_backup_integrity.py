@@ -8,7 +8,7 @@ from backend.database import Database, migrate
 
 
 @pytest.mark.parametrize(
-    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012"]
+    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013"]
 )
 def test_restore_then_upgrade(tmp_path, revision):
     source, copy = tmp_path / "source", tmp_path / "copy"
@@ -202,6 +202,7 @@ def test_direct_tasks_block_downgrade_to_unfiltered_client(tmp_path):
 
 @pytest.mark.parametrize("active_table, option", [
     (None, None), ("monitor_tasks", "best_fare"), ("runs", "best_fare"),
+    ("monitor_tasks", "enrichment"), ("runs", "enrichment"),
     ("monitor_tasks", "enrich_conditions"), ("runs", "enrich_conditions"),
     ("monitor_tasks", "retry_timeouts"), ("runs", "retry_timeouts"),
 ])
@@ -235,7 +236,7 @@ def test_downgrade_strips_defaults_and_protects_options(tmp_path, active_table, 
         with store.write() as conn:
             conn.exec_driver_sql(
                 f"UPDATE {active_table} SET {column}=?",
-                (spec.model_copy(update={option: True}).model_dump_json(),),
+                (spec.model_copy(update={option: "notify" if option == "enrichment" else True}).model_dump_json(),),
             )
         with pytest.raises(RuntimeError, match=option), store.engine.begin() as conn:
             config.attributes["connection"] = conn
@@ -353,3 +354,42 @@ def test_enriched_comparisons_survive_backup_and_restore(tmp_path):
     copy = Store(restored)
     assert copy.get_run(rid)["snapshot"]["enrich_conditions"] is True
     assert copy.list_prices(key)[0]["offers"] == offers
+
+
+@pytest.mark.parametrize("field,value", [
+    ("condition_status", "matched"),
+    ("baggage_evidence", "detail"),
+    ("penalties_status", "provided"),
+])
+def test_legacy_task_new_evidence_blocks_downgrade_after_restore(tmp_path, field, value):
+    from datetime import UTC, datetime
+
+    from alembic import command
+    from alembic.config import Config
+
+    from backend.contracts import TaskSpec
+    from backend.database import MIGRATIONS
+    from backend.store import Store
+
+    path, backup, restored = (tmp_path / name for name in ("db", "backup", "restored"))
+    migrate(path, "0012")
+    assert not Database(path).schema_ready()
+    migrate(path)
+    store = Store(path)
+    now = datetime(2027, 1, 1, tzinfo=UTC)
+    spec = TaskSpec(name="trip", origin="TPE", destination="BKI", rolling_days=2,
+                    enrich_conditions=True)
+    task = store.create_task(spec, now)
+    run = store.enqueue(task["id"], now)
+    store.claim(now)
+    offers = [{"source": "Ct", "price_minor": 50000, field: value}]
+    store.record_price(run["id"], now.date(), "Ct", now, "price", 50000, offers=offers)
+    maintenance.backup_database(path, backup)
+    maintenance.restore_database(backup, restored)
+    copy = Store(restored)
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with pytest.raises(RuntimeError, match="offers contain enrichment"), copy.engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0012")
+    assert copy.schema_ready()

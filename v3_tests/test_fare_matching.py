@@ -48,17 +48,21 @@ def test_selected_fares_same_segment_joined_by_identity_only(monkeypatch):
         "EzTravel": collect(monkeypatch, match, "EzTravel", route("AB1", second)),
     }
     post = Mock(side_effect=[
-        [expanded(other, "成人20KG"), expanded(second), expanded(first)],
-        {"rebookTag": "TWD20起"}, None, None,
+        [expanded(other, "成人20KG"), expanded(first)],
+        {"rebookTag": "TWD20起"}, None, [expanded(second)], None,
     ])
     match.enrich(rows, post)
-    assert post.call_count == 4
+    assert post.call_count == 5
     endpoint, data = post.call_args_list[0].args
     assert endpoint == "prices" and data["outboundDate"] == "12/10/2030"
     assert data["ctripToken"] == first["routeSearchToken"]
+    assert "eztravelToken" not in data
+    endpoint, data = post.call_args_list[3].args
+    assert endpoint == "prices" and "ctripToken" not in data
     assert data["eztravelToken"] == second["routeSearchToken"]
     assert "resourceType" not in data and data["isDirectFlight"]
-    for call, item, source in zip(post.call_args_list[1:], [first, second, other], ["Ct", "EzTravel", "Ct"]):
+    for call, item, source in zip(post.call_args_list[1:3] + post.call_args_list[4:],
+                                  [first, other, second], ["Ct", "Ct", "EzTravel"]):
         assert call.args == ("penalties", dict(remarkid=item["remarkId"], engineType="Example",
                                                resourceType=source, scroll=True))
     a, b, c = rows["Ct"]["offers"]
@@ -67,7 +71,7 @@ def test_selected_fares_same_segment_joined_by_identity_only(monkeypatch):
     assert ez["refundable"] is False and "change_fee_minor" not in ez
     assert all(name not in json.dumps(rows) for name in ("remarkId", "Token", "engineType"))
     match.enrich(rows, post)
-    assert post.call_count == 4
+    assert post.call_count == 5
 
 
 @pytest.mark.parametrize("case", ["list_duplicate", "duplicate", "missing", "changed",
@@ -187,3 +191,52 @@ def test_penalties_reconcile_with_original_quote_not_provisional_summary(monkeyp
     match.enrich(rows, post)
     quote, = rows["Ct"]["offers"]
     assert not quote.keys() & {"checked_baggage", "baggage_kg", "refundable"}
+
+
+def test_wrong_source_same_id_and_amount_is_unmatched(monkeypatch):
+    match = FareMatching()
+    a = offer(100)
+    rows = {"Ct": collect(monkeypatch, match, "Ct", route("AB1", a))}
+    post = Mock(return_value=[dict(expanded(a), resourceType="EzTravel")])
+    match.enrich(rows, post)
+    assert post.call_count == 1
+    assert rows["Ct"]["offers"][0]["condition_status"] == "unmatched"
+
+
+def test_shared_remark_is_scoped_to_source_after_compaction(monkeypatch):
+    match = FareMatching()
+    item = offer(100)
+    rows = {src: collect(monkeypatch, match, src, route("AB1", item)) for src in ("Ct", "EzTravel")}
+    match.compact(rows)
+    post = Mock(side_effect=[
+        [dict(expanded(item), resourceType="Ct")], {"refundTag": "不可退票"},
+        [dict(expanded(item), resourceType="EzTravel")], {"baggageTag": "無免費託運行李"},
+    ])
+    match.enrich(rows, post)
+    assert post.call_count == 4
+    assert rows["Ct"]["offers"][0]["condition_status"] == "matched"
+    assert rows["EzTravel"]["offers"][0]["condition_status"] == "partial"
+
+
+@pytest.mark.parametrize("direct_only", [True, False])
+def test_legacy_baggage_requires_verified_leg_count(monkeypatch, direct_only):
+    match = FareMatching()
+    item = offer(100)
+    routing = route("AB1", item)
+    if not direct_only:
+        del routing["isDirectFlight"]
+    monkeypatch.setattr(scraper.requests, "post", Mock(return_value=response([routing])))
+    result = scraper.query_detail(
+        date(2030, 10, 12), "Ct", origin="AAA", destination="BBB", direct_only=direct_only,
+        matching=match, to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
+    )
+    row, = result.offers
+    assert "itinerary" not in row
+    terms = {"baggageFormats": [
+        dict(segmentNo=n, passengerType="成人", checkIn={"text": "20KG"}) for n in (1, 2, 99)
+    ]}
+    post = Mock(side_effect=[[dict(expanded(item), farePenalties=terms)], terms])
+    match.enrich({"Ct": dict(status="price", complete=True, offers=result.offers)}, post)
+    assert post.call_count == 2
+    assert [bag["segment"] for bag in row.get("baggage", ())] == ([1] if direct_only else [])
+    assert row.get("baggage_kg") == (20 if direct_only else None)

@@ -38,14 +38,15 @@ class TestChannels(Channels):
         return True
 
 
-def seed_offers(root):
+def seed_offers(root, *, manual=False):
     """One task with legacy, partial and complete results, without provider I/O."""
     store = Store(root / "monitor.sqlite3")
     now = datetime.now(UTC) - timedelta(minutes=5)
     day = now.date() + timedelta(days=30)
     spec = TaskSpec(
         name="方案比較", origin="TPE", destination="KIX", direct_only=True,
-        start_date=day, end_date=day, enabled=False, enrich_conditions=True,
+        start_date=day, end_date=day, enabled=False, enrich_conditions=not manual,
+        enrichment="manual" if manual else None,
     )
     key = store.create_task(spec, now)["id"]
     flight = dict(
@@ -226,6 +227,9 @@ def main():
         return
     if sys.argv[2:] == ["diagnostics"]:
         print(seed_diagnostics(root))
+        return
+    if sys.argv[2:] == ["manual"]:
+        print(seed_offers(root, manual=True))
         return
     if sys.argv[2:] == ["offers"]:
         print(seed_offers(root))

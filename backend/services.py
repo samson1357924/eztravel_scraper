@@ -12,6 +12,7 @@ import cli_policy
 import request_ledger
 import state_util
 
+from . import enrichment_jobs
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
@@ -116,7 +117,7 @@ def _task_metrics(conn, now):
         if spec.mode == "detail":
             # At most three prices and three penalties calls per departure day,
             # shared across the chosen sources.
-            per_day = len(spec.sources) + (6 if spec.enrich_conditions else 0)
+            per_day = len(spec.sources) + (6 if spec.enrichment_policy == "always" else 0)
             # Timeout retries share a single extra attempt across the entire run.
             per_run = ((end - start).days + 1) * per_day + int(spec.retry_timeouts)
             demand += per_run * (
@@ -357,6 +358,48 @@ class MonitorService(Store):
         result = comparison(self, task_id, run_id, departure_date, scope=scope)
         self.get_task(task_id, version=task["version"])
         return result
+
+    def enrichment(self, task_id, run_id, departure_date, version, *, enqueue=False):
+        """Admit one explicit request. Only the worker may contact a supplier."""
+        task = self.get_task(task_id, version=version)
+        current = TaskSpec.model_validate(task["spec"])
+        run = self.get_run(run_id)
+        if run["task_id"] != task_id:
+            raise NotFound("unknown run")
+        original = TaskSpec.model_validate(run["snapshot"])
+        if current.mode != "detail" or not _same_offer_search(current, original, current.fare_scope):
+            raise NotFound("different search")
+        now = datetime.now(UTC)
+        if enqueue:
+            if (
+                run["task_version"] != version
+                or current.enrichment_policy != "manual" or original.enrichment_policy != "manual"
+                or original.fare_scope != current.fare_scope
+                or original.retain_connecting != current.retain_connecting
+            ):
+                raise Conflict("manual requests require the current manual task")
+            # Expiry prevents new work, not a retry of an accepted POST.
+            try:
+                existing = enrichment_jobs.lookup(self.path.parent, task_id, run_id, departure_date, now)
+            except ValueError:
+                raise OSError("invalid manual queue") from None
+            if existing and existing["version"] == version:
+                self.get_task(task_id, version=version)
+                return existing
+            ranked = comparison(self, task_id, run_id, departure_date, fresh_at=now)
+            if not ranked["complete"] or not ranked["offers"]:
+                raise Conflict("no complete fresh comparison")
+        self.get_task(task_id, version=version)
+        # No DB transaction spans the mailbox lock. The worker checks the
+        # task version and eligibility again before spending any requests.
+        try:
+            if enqueue:
+                return enrichment_jobs.enqueue(
+                    self.path.parent, task_id, run_id, departure_date, version, now,
+                )
+            return enrichment_jobs.lookup(self.path.parent, task_id, run_id, departure_date, now)
+        except ValueError:
+            raise OSError("invalid manual queue") from None
 
     def reliability(
         self, task_id, start, end, departure_date, source, retry_timeouts, *, version=None, scope=None

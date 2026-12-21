@@ -11,6 +11,8 @@ from .maintenance import legacy_price_minor
 
 # Beyond this bound we cannot safely retain all joins and detect collisions.
 MAX_DAILY_QUOTES = 2048
+REQUEST_FAILED = object()
+NO_REQUEST = object()
 
 
 def _handle(value):
@@ -109,7 +111,7 @@ class FareMatching:
         tokens[source] = token if source not in tokens else None
         # Include non-winners too. A collision anywhere in this segment
         # makes the source ambiguous even when only one quote ranked.
-        self._remarks[segment].update(remarks)
+        self._remarks[segment].update((source, remark) for remark in remarks)
         return segment
 
     def capture(self, segment, offer, price):
@@ -122,6 +124,23 @@ class FareMatching:
             if key not in self._matches and segment else None
         )
 
+    def compact(self, rows):
+        """Drop unrelated handles, keeping original collision counts even for hidden offers."""
+        keys = {_key(o): o["source"] for row in rows.values() for o in row.get("offers") or []}
+        self._matches = {k: v for k, v in self._matches.items() if k in keys}
+        tokens = defaultdict(dict)
+        remarks = defaultdict(Counter)
+        counts = Counter()
+        for key, match in self._matches.items():
+            if match:
+                segment, remark = match
+                tokens[segment] = self._tokens[segment]
+                pair = (keys[key], remark)
+                remarks[segment][pair] = self._remarks[segment][pair]
+                counts[pair] = self._source_remarks[pair]
+        self._tokens, self._remarks, self._source_remarks = tokens, remarks, counts
+        self._token_segments.clear()
+
     def enrich(self, rows, post):
         """Enrich selected offers in place. A stop retains all earlier evidence."""
         try:
@@ -132,25 +151,37 @@ class FareMatching:
             ]
             groups = defaultdict(dict)
             for offer in sorted(offers, key=itemgetter("price_minor", "source"))[:3]:
-                match = self._matches.get(_key(offer))
+                if "condition_status" in offer:
+                    continue
+                key = _key(offer)
+                match = self._matches.get(key)
+                offer["condition_status"] = "unmatched" if key in self._matches else "skipped"
                 if not match:
                     continue
                 segment, remark = match
-                if (remark and self._remarks[segment][remark] == 1
+                if (remark and self._remarks[segment][offer["source"], remark] == 1
                         and self._tokens[segment].get(offer["source"])):
-                    groups[segment][remark] = offer
-            for segment, selected in groups.items():
-                self._enrich_segment(segment, selected, post)
+                    offer["condition_status"] = "skipped"
+                    groups[segment, offer["source"]][remark] = offer
+            for (segment, source), selected in groups.items():
+                self._enrich_segment(segment, source, selected, post)
         finally:
             self.clear()
 
-    def _enrich_segment(self, segment, selected, post):
+    def _enrich_segment(self, segment, source, selected, post):
+        # A mixed response may include extra quotes from the other source
+        # with the same ID and price. Send exactly one source token per
+        # group, bounded by the three selected offers.
         data = dict(self._search)
-        for source, field in (("Ct", "ctripToken"), ("EzTravel", "eztravelToken")):
-            token = self._tokens[segment].get(source)
-            if token:
-                data[field] = token
+        field = {"Ct": "ctripToken", "EzTravel": "eztravelToken"}[source]
+        data[field] = self._tokens[segment][source]
+        for offer in selected.values():
+            offer["condition_status"] = "failed"
         result = post("prices", data)
+        if result is NO_REQUEST or result is None:
+            for offer in selected.values():
+                offer["condition_status"] = "skipped" if result is NO_REQUEST else "unavailable"
+            return
         if not isinstance(result, list):
             return
         matches = {}
@@ -160,23 +191,41 @@ class FareMatching:
             remark = _handle(item.get("remarkId"))
             if remark in selected:
                 matches[remark] = item if remark not in matches else None
+        # Direct-only collection verified each accepted legacy route. In an
+        # unrestricted search a flat flight label alone proves no leg count.
+        legacy_leg_count = 1 if self._search.get("isDirectFlight") is True else 0
+
+        def reconcile(original, terms, penalties, status):
+            return merge_conditions(original, terms, penalties, penalties_status=status,
+                                    legacy_leg_count=legacy_leg_count)
+
         pending = []
         for remark, offer in selected.items():
             item = matches.get(remark)
-            if not item or not _same_quote(item, offer):
+            if not item or item.get("resourceType", source) != source or not _same_quote(item, offer):
+                offer["condition_status"] = "unmatched"
                 continue
             terms = item.get("farePenalties")
-            original = offer.copy()
-            offer.update(merge_conditions(original, terms, None))
+            original = {k: v for k, v in offer.items() if k != "condition_status"}
+            offer.update(reconcile(original, terms, None, "skipped"))
             engine = _handle(item.get("engineType"))
             if engine and self._source_remarks[offer["source"], remark] == 1:
                 pending.append((offer, original, remark, engine, terms))
         for offer, original, remark, engine, terms in pending:
+            offer.update(reconcile(original, terms, None, "failed"))
             penalties = post("penalties", dict(
                 remarkid=remark, engineType=engine, resourceType=offer["source"], scroll=True,
             ))
             # Reconcile both responses against the list, not the provisional
             # prices projection retained above in case of an early stop.
-            merged = merge_conditions(original, terms, penalties)
+            if penalties is NO_REQUEST:
+                status = "skipped"
+            elif penalties is None or isinstance(penalties, dict) and not penalties:
+                status = "unavailable"
+            elif isinstance(penalties, dict):
+                status = "provided"  # Validated against retained rules during reconciliation.
+            else:
+                status = "failed"
+            merged = reconcile(original, terms, penalties, status)
             offer.clear()
             offer.update(merged)

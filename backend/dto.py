@@ -89,6 +89,17 @@ class Health(BaseModel):
     cooldown_until: AwareDatetime | None
 
 
+class EnrichmentJob(BaseModel):
+    task_id: str
+    run_id: str
+    departure_date: date
+    version: int
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+    status: Literal["queued", "running", "complete", "partial", "unavailable", "failed"]
+    requests: int | None = Field(ge=0, le=6)
+
+
 class TaskUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     spec: TaskSpec

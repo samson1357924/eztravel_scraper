@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
-from . import dto
+from . import dto, enrichment_jobs
 from .auth import Auth, AuthError, validate_bind
 from .contracts import FareScope, TaskSpec, iso_date
 from .store import FlightFilterConflict, ScheduleConflict
@@ -263,7 +263,7 @@ def create_app(
 
     @routes.post("/tasks", response_model=dto.Task)
     def create_task(spec: TaskSpec, service: Service):
-        return service.create_task(spec, datetime.now(UTC))
+        return service.create_task(spec.for_creation(), datetime.now(UTC))
 
     @routes.put("/tasks/{id}", response_model=dto.Task)
     def update_task(id: str, body: dto.TaskUpdate, service: Service):
@@ -350,6 +350,36 @@ def create_app(
         scope: FareScope | None = None,
     ):
         return service.offers(id, run_id, departure_date, version=version, scope=scope)
+
+    @routes.get("/tasks/{id}/enrichment", response_model=dto.EnrichmentJob | None)
+    def enrichment_status(
+        id: str,
+        service: Service,
+        run_id: Annotated[str, Query(pattern="^[0-9a-f]{32}$")],
+        departure_date: Day,
+        version: Annotated[int, Query(gt=0, lt=2**63)],
+    ):
+        try:
+            return service.enrichment(id, run_id, departure_date, version)
+        except OSError:
+            return _error(503, "enrichment_unavailable", "無法讀取購票條件補查狀態。")
+
+    @routes.post("/tasks/{id}/enrichment", response_model=dto.EnrichmentJob)
+    def request_enrichment(
+        id: str,
+        service: Service,
+        run_id: Annotated[str, Query(pattern="^[0-9a-f]{32}$")],
+        departure_date: Day,
+        version: Annotated[int, Query(gt=0, lt=2**63)],
+    ):
+        try:
+            return service.enrichment(id, run_id, departure_date, version, enqueue=True)
+        except enrichment_jobs.QueueFull:
+            return _error(429, "enrichment_queue_full", "補查佇列已滿，請稍候再試。")
+        except Conflict:
+            return _error(409, "enrichment_conflict", "請確認任務版本、手動補查設定、票價完整性與時效後再試。")
+        except OSError:
+            return _error(503, "enrichment_unavailable", "購票條件補查佇列無法使用。")
 
     @routes.get("/tasks/{id}/reliability", response_model=dto.Reliability)
     def reliability(

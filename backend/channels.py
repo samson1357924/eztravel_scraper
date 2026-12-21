@@ -302,10 +302,14 @@ class Channels:
             raise RecipientChanged
         return row
 
-    def send_bound(self, channel, text, *, revision, fresh=None, rich=None):
+    def check_recipient(self, channel, revision):
+        """Preflight a bound delivery without disclosing credentials or sending."""
         if not _bound(revision):
             raise RecipientChanged
         self._recipient(channel, revision)
+
+    def send_bound(self, channel, text, *, revision, fresh=None, rich=None):
+        self.check_recipient(channel, revision)
         return self.send(channel, text, revision=revision, fresh=fresh, rich=rich)
 
     def send(self, channel, text, *, revision=None, fresh=None, rich=None):

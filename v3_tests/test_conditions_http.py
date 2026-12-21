@@ -191,3 +191,33 @@ def test_supplementary_pacing_write_failure_stays_blocked(active, monkeypatch):
         provider.post("prices", {})
     assert stop.value.requests == provider.extra_requests == 1
     assert json.loads(provider._state.read_text())["request_blocked"] == "detail_in_flight"
+
+
+def test_matched_post_separates_null_from_http_failure(active):
+    from backend.fare_matching import REQUEST_FAILED
+
+    provider, post = active
+    post.side_effect = [reply(b'{"head":{"code":0},"data":null}'), reply(status=500), reply(b'invalid')]
+    assert provider.post_matched("penalties", {}) is None
+    assert provider.post_matched("penalties", {}) is REQUEST_FAILED
+    assert provider.post_matched("prices", {}) is REQUEST_FAILED
+
+
+def test_short_stream_reads_respect_supplement_deadline(active):
+    provider, post = active
+    response = requests.Response()
+    response.status_code = 200
+    response.raw = Mock()
+    post.return_value = response
+
+    def trickle(*args, **kwargs):
+        provider.deadline = 0
+        return b"{"
+
+    response.raw.read1.side_effect = trickle
+    with pytest.raises(StopQuery, match="timeout"):
+        provider.post_matched("prices", {})
+    response.raw.read1.assert_called_once()
+    response.raw.close.assert_called_once()
+    assert provider.extra_requests == 1
+    assert "request_blocked" not in json.loads(provider._state.read_text())

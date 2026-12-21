@@ -295,6 +295,11 @@ class FareOffer(BaseModel):
     overseas: bool | None = None
     tax_included: bool | None = None
     ticketing_minutes: int | None = Field(default=None, ge=1, le=10080)
+    condition_status: Literal[
+        "matched", "unavailable", "skipped", "unmatched", "failed", "partial", "conflict"
+    ] | None = None
+    baggage_evidence: Literal["detail", "tag", "conflict", "unavailable"] | None = None
+    penalties_status: Literal["provided", "unavailable", "skipped", "failed"] | None = None
     baggage_code: int | None = Field(default=None, ge=0, le=99)
     checked_baggage: bool | None = None
     baggage_kg: int | None = Field(default=None, ge=1, le=100)
@@ -345,6 +350,9 @@ def validate_offers(value, source, amount):
 
 
 
+EnrichmentPolicy = Literal["never", "notify", "always", "manual"]
+
+
 class TaskSpec(BaseModel):
     model_config = ConfigDict(
         frozen=True, extra="forbid", revalidate_instances="always"
@@ -364,6 +372,11 @@ class TaskSpec(BaseModel):
     connecting_only: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     retry_timeouts: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     enrich_conditions: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    enrichment: EnrichmentPolicy | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+        description="New detail tasks default to notify if both condition fields are omitted. "
+                    "Older snapshots without a policy use enrich_conditions.",
+    )
     enabled: bool = Field(default=True, strict=True)
     mode: Literal["detail", "calendar"] = "detail"
     start_date: date | None = None
@@ -405,6 +418,29 @@ class TaskSpec(BaseModel):
     @classmethod
     def validate_date(cls, value):
         return None if value is None else iso_date(value)
+
+    @property
+    def enrichment_policy(self) -> EnrichmentPolicy:
+        return self.enrichment or ("always" if self.enrich_conditions else "never")
+
+    def for_creation(self):
+        """Apply new defaults only at creation, never on persisted task or run reads."""
+        if self.mode == "detail" and not {"enrichment", "enrich_conditions"} & self.model_fields_set:
+            return self.model_copy(update={"enrichment": "notify"})
+        return self
+
+    def preserve_enrichment(self, previous):
+        """A client unaware of the policy cannot silently disable or reset it."""
+        if self.mode != "detail" or previous.mode != "detail":
+            return self
+        if self.enrichment_policy == previous.enrichment_policy or (
+            self.enrichment is None and not self.enrich_conditions
+            and (previous.enrichment is not None or "enrich_conditions" not in self.model_fields_set)
+        ):
+            return self.model_copy(update={
+                "enrichment": previous.enrichment, "enrich_conditions": previous.enrich_conditions,
+            })
+        return self
 
     @property
     def fare_scope(self) -> FareScope:
@@ -471,7 +507,9 @@ class TaskSpec(BaseModel):
                 raise ValueError("best fare requires only first and history low alerts")
         if self.mode == "calendar" and self.retry_timeouts:
             raise ValueError("timeout retry requires detail mode")
-        if self.mode == "calendar" and self.enrich_conditions:
+        if self.enrich_conditions and self.enrichment_policy != "always":
+            raise ValueError("enrich_conditions conflicts with enrichment")
+        if self.mode == "calendar" and self.enrichment_policy != "never":
             raise ValueError("fare conditions require detail mode")
         if self.mode == "calendar" and self.direct_only:
             raise ValueError("direct flights require detail mode")

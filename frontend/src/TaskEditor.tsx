@@ -57,6 +57,7 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
   </Modal>
 }
 
+type Enrichment = NonNullable<TaskSpec["enrichment"]>
 type RuleOptions = NonNullable<TaskSpec["rules"]>
 
 function Rules({ spec, best, custom, observing }: {
@@ -181,7 +182,9 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const [message, setMessage] = useState("")
   const [calendar, setCalendar] = useState(spec?.mode !== "detail")
   const [retry, setRetry] = useState(spec?.retry_timeouts ?? false)
-  const [enrich, setEnrich] = useState(spec?.enrich_conditions ?? false)
+  const [enrichment, setEnrichment] = useState<Enrichment>(
+    spec ? spec.enrichment ?? (spec.enrich_conditions ? "always" : "never") : "notify"
+  )
   const [directOnly, setDirectOnly] = useState(spec?.direct_only ?? false)
   const [retain, setRetain] = useState(spec?.retain_connecting ?? false)
   const [connecting, setConnecting] = useState(spec?.connecting_only ?? false)
@@ -362,7 +365,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       retain_connecting: !calendar && retain,
       connecting_only: !calendar && connecting,
       retry_timeouts: !calendar && retry,
-      enrich_conditions: !calendar && enrich,
+      enrich_conditions: !calendar && enrichment === "always",
+      ...(!calendar && {enrichment}),
       start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
       enabled, interval_minutes: interval, best_fare: best, direct_only: !calendar && directOnly,
       target_price_minor: amount("target"), min_drop_minor: amount("drop"),
@@ -453,8 +457,19 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           <p className="muted">僅限航班清單連線或讀取逾時。等候至少 2 秒後，整輪最多重試 1 次，另計 1 筆請求。剩餘時間或額度不足時略過重試。</p>
         </div>}
         {!calendar && <div className="col-span-full">
-          <label><input type="checkbox" checked={enrich} onChange={e => setEnrich(e.target.checked)}/>補查購票條件</label>
-          <p className="muted">查詢最低三筆的行李與退改規定。每輪每個出發日最多增加 6 筆請求，共用每日額度。快取命中時可能缺少明細。</p>
+          <label>補查購票條件<select value={enrichment} onChange={e => setEnrichment(e.target.value as Enrichment)}>
+            <option value="notify">僅通知時補查</option>
+            <option value="manual">僅手動補查</option>
+            <option value="always">每輪補查</option>
+            <option value="never">不補查</option>
+          </select></label>
+          <p className="muted">{{
+            notify: "票價通知符合投遞條件時才補查，未觸發時只查清單。",
+            manual: "僅在票價歷史手動要求時補查。請趁報價仍有效時操作。",
+            always: "每輪查價時補查，即使未觸發通知也會使用額度。",
+            never: "只顯示清單已有資訊，不另行查詢行李與退改規定。",
+          }[enrichment]}</p>
+          {enrichment !== "never" && <p className="muted">補查所選範圍最低三筆的行李與退改規定。每輪每個出發日最多增加 6 筆請求，各來源共用此上限和每日額度。快取命中或 Worker 重啟後可能無法配對。</p>}
         </div>}
         {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={best} disabled={!!lock} onChange={e => setBest(e.target.checked)}/>跨來源最低價提醒</label>
@@ -478,7 +493,10 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
           </p>}
           最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid &&
-            <DetailEstimate pairs={length * (sources.length + (enrich ? 6 : 0)) + (retry ? 1 : 0)} interval={interval} health={health}/>}
+            <>
+              {(enrichment === "notify" || enrichment === "manual") && <p>以下估算不含{enrichment === "notify" ? "通知" : "手動"}補查。若所有出發日均補查，每輪另計最多 {length * 6} 筆。</p>}
+              <DetailEstimate pairs={length * (sources.length + (enrichment === "always" ? 6 : 0)) + (retry ? 1 : 0)} interval={interval} health={health}/>
+            </>}
         </div>
       </div>
       {best && <fieldset className="fields">

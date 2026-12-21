@@ -74,13 +74,14 @@ def test_top_three_persist_without_handles_or_replaying_cache(tmp_path, monkeypa
     rows = [offer(n) for n in (100, 150, 170, 200)]
     http.side_effect = [
         *listings(rows), prices(rows),
-        result({"rebookTag": "TWD30起"}), result(None), result({"rebookTag": "TWD20起"}),
+        result({"rebookTag": "TWD30起"}), result({"rebookTag": "TWD20起"}),
+        prices(rows), result(None),
     ]
     done = run()
     assert done["status"] == "succeeded" and done["planned"] == done["completed"] == 2
-    check_count(tmp_path, http, done, 6)
+    check_count(tmp_path, http, done, 7)
     assert [call.args[0].split("/")[-1] for call in http.call_args_list] == [
-        "list", "list", "prices", "penalties", "penalties", "penalties",
+        "list", "list", "prices", "penalties", "penalties", "prices", "penalties",
     ]
     a, b, c = ranked(worker, done)
     assert [(o["source"], o["price_minor"]) for o in (a, b, c)] == [
@@ -91,7 +92,7 @@ def test_top_three_persist_without_handles_or_replaying_cache(tmp_path, monkeypa
     assert c["baggage_kg"] == 15 and c["change_fee_minor"] == 2000
     cached = run()
     assert cached["status"] == "succeeded" and cached["requests"] == 0
-    assert http.call_count == 6
+    assert http.call_count == 7
     persisted = str(capsys.readouterr()).encode() + b"".join(
         file.read_bytes() for file in tmp_path.rglob("*") if file.is_file()
     )
@@ -129,7 +130,7 @@ def test_stop_preserves_known_terms(tmp_path, monkeypatch, days, reason, capsys)
         assert done["status"] == "partial" and done["error"] == reason
     a, b, c = ranked(worker, done)
     assert a["change_fee_minor"] == 3000
-    assert b["refundable"] is False and c["baggage_kg"] == 15
+    assert "refundable" not in b and c["baggage_kg"] == 15
     assert all("change_fee_minor" not in o for o in (b, c))
 
 
@@ -206,14 +207,14 @@ def test_cancel_during_pacing_skips_next_charge_and_post(tmp_path, monkeypatch, 
     assert len(observations) == min(sent, 2)
     assert min(item["price_minor"] for item in observations) == 10000
     if sent == 3:
-        assert all(item["offers"][0]["refundable"] is False for item in observations)
+        assert {item["source"]: item["offers"][0].get("refundable") for item in observations} == {"Ct": False, "EzTravel": None}
 
 
 @pytest.mark.parametrize("days", [1, 2])
 def test_failed_save_preserves_stop_and_other_source(tmp_path, monkeypatch, capsys, days):
     worker, http, run = setup(tmp_path, monkeypatch, days=days)
     rows = [offer(n) for n in (100, 150, 170, 200)]
-    http.side_effect = [*listings(rows), prices(rows), reply(status=429)]
+    http.side_effect = [*listings(rows), prices(rows), result(None), result(None), prices(rows), reply(status=429)]
     save = worker.store.enrich_offers
 
     def save_one(run_id, day, source, offers):
@@ -223,7 +224,7 @@ def test_failed_save_preserves_stop_and_other_source(tmp_path, monkeypatch, caps
 
     monkeypatch.setattr(worker.store, "enrich_offers", save_one)
     done = run()
-    check_count(tmp_path, http, done, 4)
+    check_count(tmp_path, http, done, 7)
     if days == 1:
         assert done["status"] == "succeeded" and done["error"] is None
     else:
@@ -234,3 +235,22 @@ def test_failed_save_preserves_stop_and_other_source(tmp_path, monkeypatch, caps
     logs = capsys.readouterr().err
     assert "conditions_save_failed" in logs and "rate_limited" in logs
     assert "private-marker" not in logs
+
+
+def test_deferred_batch_rolls_back_all_sources(tmp_path, monkeypatch):
+    from backend.schema import runs
+
+    worker, _, _ = setup(tmp_path, monkeypatch)
+    store = worker.store
+    task = store.list_tasks()[0]
+    rid = store.enqueue(task["id"], NOW)["id"]
+
+    def update_then_fail(conn, run_id, day, source, offers, *, deferred):
+        if source == "EzTravel":
+            raise OSError("injected")
+        conn.execute(runs.update().where(runs.c.id == run_id).values(requests=42))
+
+    monkeypatch.setattr(store, "_enrich_offers", update_then_fail)
+    with pytest.raises(OSError, match="injected"):
+        store.enrich_offers_batch(rid, DAY, {"Ct": [], "EzTravel": []}, deferred="manual")
+    assert store.get_run(rid)["requests"] == 0

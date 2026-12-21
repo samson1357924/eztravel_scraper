@@ -362,3 +362,33 @@ it("shows the actual Songshan airport for a verified direct Taipei city offer", 
   expect(html).toContain("起飛 TPE（TSA）")
   expect(html).toContain("抵達 TYO（HND）")
 })
+
+it("keeps unverified codes, conflicting evidence and missing penalties separate", () => {
+  const common = {source:"Ct" as const, observed_at:quote.observed_at, price_minor:420000}
+  const html = renderToStaticMarkup(createElement(OfferCards, {comparison:{
+    task_id:"a",run_id:"b",departure_date:quote.departure_date,direct_only:true,
+    complete:true, sources:["Ct"], covered_sources:["Ct"], received_sources:["Ct"], candidates:[], source_status:{Ct:"complete"},
+    offers:[
+      {...common, condition_status:"unmatched", baggage_code:0},
+      {...common, condition_status:"conflict", baggage_code:3, baggage_evidence:"conflict", baggage_kg:30,
+        baggage:[{segment:1, passenger:"adult", carry_on:"1件", combined_kg:7}], penalties_status:"unavailable"},
+      {...common, condition_status:"partial", baggage_code:1, checked_baggage:false, baggage_evidence:"detail",
+        penalties_status:"failed", refundable:false},
+    ],
+  }}))
+  for (const label of ["無法配對相同報價", "清單代碼 0 不代表重量或權益", "託運未知 · 證據衝突",
+    "手提 1件", "合計上限 7 kg", "退改補查 · 未取得更多資料", "不含免費託運 · 航段明細",
+    "退改補查 · 補查失敗", "不可退票", "改票費未知"]) expect(html).toContain(label)
+  expect(html).not.toContain("託運 30 kg")
+})
+
+it("preserves a known restriction when the penalty lookup adds only baggage", () => {
+  const html = renderToStaticMarkup(createElement(OfferCards, {comparison:{
+    task_id:"a", run_id:"b", departure_date:quote.departure_date, direct_only:true,
+    complete:true, sources:["Ct"], covered_sources:["Ct"], received_sources:["Ct"], candidates:[], source_status:{Ct:"complete"},
+    offers:[{source:"Ct", observed_at:quote.observed_at, price_minor:420000, refundable:false,
+      baggage_kg:20, condition_status:"partial", penalties_status:"unavailable"}],
+  }}))
+  for (const label of ["不可退票", "託運 20 kg", "退改補查 · 未取得更多資料"]) expect(html).toContain(label)
+  expect(html).not.toContain("供應商未提供")
+})

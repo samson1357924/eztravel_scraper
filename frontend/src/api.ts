@@ -45,6 +45,7 @@ async function request<T>(
   path: string,
   method = "GET",
   body?: unknown,
+  signal?: AbortSignal,
 ): Promise<T> {
   const generation = sessionGeneration;
   const headers: Record<string, string> = {};
@@ -58,6 +59,7 @@ async function request<T>(
     response = await fetch("/api/v1" + path, {
       method,
       credentials: "same-origin",
+      signal,
       cache: "no-store",
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -191,6 +193,10 @@ export const api = {
     request<CalendarRow[]>(
       query("/tasks/" + key(id) + "/calendar", { start, end, version, scope }),
     ),
+  enrichment: (id: string, run_id: string, departure_date: string, version: number, signal?: AbortSignal) =>
+    request<Models["EnrichmentJob"] | null>(query("/tasks/" + key(id) + "/enrichment", { run_id, departure_date, version }), "GET", undefined, signal),
+  requestEnrichment: (id: string, run_id: string, departure_date: string, version: number) =>
+    request<Models["EnrichmentJob"]>(query("/tasks/" + key(id) + "/enrichment", { run_id, departure_date, version }), "POST"),
   offers: (id: string, run_id: string, departure_date: string, version: number, scope?: FareScope) =>
     request<OfferComparison>(query("/tasks/" + key(id) + "/offers", { run_id, departure_date, version, scope })),
   prices: (

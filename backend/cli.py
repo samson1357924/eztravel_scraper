@@ -125,7 +125,7 @@ def main(argv=None):
                     raise ValueError("legacy options require --legacy")
                 spec = TaskSpec.model_validate_json(
                     args.json.read_text(encoding="utf-8")
-                )
+                ).for_creation()
             now = datetime.now(timezone.utc)
             result = (
                 _legacy_preview(spec, now)
