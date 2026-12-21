@@ -116,7 +116,7 @@ test("authenticated monitor lifecycle with offline prices and delivery", async (
   const updateTask = async (action: string, version: number, withOffers = false) => {
     const selected = page.locator('a[aria-current="page"][href^="/tasks/"]');
     const path = "/api/v1" + await selected.getAttribute("href");
-    const endpoints = withOffers ? ["calendar", "prices", "offers"] : ["calendar", "prices"];
+    const endpoints = withOffers ? ["fare-scopes", "calendar", "prices", "offers"] : ["calendar", "prices"];
     const reads = endpoints.map(endpoint =>
       page.waitForResponse(response => {
         const url = new URL(response.url());
