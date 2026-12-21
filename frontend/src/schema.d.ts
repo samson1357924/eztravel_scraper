@@ -611,6 +611,10 @@ export interface components {
             cache_expires_at?: string | null;
             /** Cached */
             cached: boolean;
+            /** Coverage */
+            coverage?: {
+                [key: string]: components["schemas"]["ScopeCoverage"];
+            } | null;
             /** Duration Ms */
             duration_ms?: number | null;
             /** Http Status */
@@ -858,6 +862,8 @@ export interface components {
         };
         /** OfferComparison */
         OfferComparison: {
+            /** Candidates */
+            candidates: components["schemas"]["RankedOffer"][];
             /** Complete */
             complete: boolean;
             /** Covered Sources */
@@ -871,8 +877,14 @@ export interface components {
             direct_only: boolean;
             /** Offers */
             offers: components["schemas"]["RankedOffer"][];
+            /** Received Sources */
+            received_sources: ("Ct" | "EzTravel")[];
             /** Run Id */
             run_id: string;
+            /** Source Status */
+            source_status: {
+                [key: string]: "complete" | "incomplete" | "scope_gap" | "unavailable" | "unknown" | "no_details";
+            };
             /** Sources */
             sources: ("Ct" | "EzTravel")[];
             /** Task Id */
@@ -1140,6 +1152,24 @@ export interface components {
              * @enum {string}
              */
             trigger: "manual" | "scheduled" | "cli";
+        };
+        /**
+         * ScopeCoverage
+         * @description Counts before ranking. A routing may have several bad offers or none.
+         */
+        ScopeCoverage: {
+            /** Affected Offers */
+            affected_offers: number;
+            /** Affected Routes */
+            affected_routes: number;
+            /** Issues */
+            issues: {
+                [key: string]: number;
+            };
+            /** Offers */
+            offers: number;
+            /** Routes */
+            routes: number;
         };
         /** ScopeSummary */
         ScopeSummary: {

@@ -289,7 +289,7 @@ describe("historical offer comparison", () => {
     }
     const html = renderToStaticMarkup(createElement(OfferCards,{comparison:{
       task_id:"a",run_id:"b",departure_date:quote.departure_date,direct_only:true,
-      complete:false, sources:["Ct","EzTravel"], covered_sources:["Ct"], offers:[
+      complete:false, sources:["Ct","EzTravel"], covered_sources:["Ct"], received_sources:["Ct"], candidates:[], source_status:{Ct:"complete"}, offers:[
         offer,
         {...offer, overseas:true, refundable:false, tax_included:true, baggage_kg:20,
           change_currency:"TWD",change_fee_minor:12000,ticketing_minutes:1440},
@@ -307,7 +307,7 @@ describe("historical offer comparison", () => {
 it("keeps baggage, time restrictions, service fees and unknowns on their own offer", () => {
   const html = renderToStaticMarkup(createElement(OfferCards, {comparison:{
     task_id:"a",run_id:"b",departure_date:quote.departure_date,direct_only:true,
-    complete:true, sources:["Ct"], covered_sources:["Ct"], offers:[{
+    complete:true, sources:["Ct"], covered_sources:["Ct"], received_sources:["Ct"], candidates:[], source_status:{Ct:"complete"}, offers:[{
       source:"Ct", observed_at:quote.observed_at, price_minor:450000,
       change_tag:"USD30起", refundable:true, refund_tag:"TWD200",
       baggage:[{segment:1, sequence:0, passenger:"child", carry_on:"1件", combined_kg:7}],
@@ -329,7 +329,7 @@ it("keeps baggage, time restrictions, service fees and unknowns on their own off
 it("renders each connection with local times, transfers and stops without inventing a flight", () => {
   const html = renderToStaticMarkup(createElement(OfferCards, {comparison:{
     task_id:"a",run_id:"b",departure_date:quote.departure_date,direct_only:false,
-    complete:true, sources:["Ct"], covered_sources:["Ct"], offers:[{
+    complete:true, sources:["Ct"], covered_sources:["Ct"], received_sources:["Ct"], candidates:[], source_status:{Ct:"complete"}, offers:[{
       source:"Ct", observed_at:quote.observed_at, price_minor:450000,
       itinerary:{kind:"connecting",legs:[
         {departure_city:"TYO", departure_airport:"NRT", arrival_city:"KUL", arrival_airport:"KUL",
@@ -344,4 +344,21 @@ it("renders each connection with local times, transfers and stops without invent
   for (const value of ["TYO（NRT）", "XX56", "經停 1 次", "KUL 轉機等待 150 分鐘", "班號未提供",
     "2028-02-29 17:00:00+09:00", "2028-03-01 01:30:00+08:00"]) expect(html).toContain(value)
   expect(html.indexOf("XX56")).toBeLessThan(html.indexOf("班號未提供"))
+})
+
+it("shows the actual Songshan airport for a verified direct Taipei city offer", () => {
+  const html = renderToStaticMarkup(createElement(OfferCards, {comparison:{
+    task_id:"a", run_id:"b", departure_date:quote.departure_date, direct_only:true,
+    complete:true, sources:["Ct"], covered_sources:["Ct"], received_sources:["Ct"], candidates:[], source_status:{Ct:"complete"}, offers:[{
+      source:"Ct", observed_at:quote.observed_at, price_minor:450000,
+      itinerary:{kind:"direct", legs:[{
+        departure_city:"TPE", departure_airport:"TSA", arrival_city:"TYO", arrival_airport:"HND",
+        departure:"2028-02-29T09:00:00+08:00", arrival:"2028-02-29T13:00:00+09:00",
+        stop_count:0, airline:"XX", flight_number:"XX56",
+      }]},
+    }],
+  }}))
+  expect(html).toContain("直飛 · 各地當地時間")
+  expect(html).toContain("起飛 TPE（TSA）")
+  expect(html).toContain("抵達 TYO（HND）")
 })

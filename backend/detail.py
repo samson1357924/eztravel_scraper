@@ -16,7 +16,7 @@ import request_ledger
 import scraper
 import state_util
 
-from .contracts import DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
+from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .maintenance import legacy_price_minor
 
 CACHE_TTL = timedelta(minutes=15)
@@ -181,13 +181,23 @@ def _cache_hit(row, source, *, scoped=False):
             pass
     offers = None
     if status == "price" and "offers" in row:
+        raw = row["offers"]
         try:
-            checked = validate_offers(row["offers"], source, price)
+            checked = validate_offers(raw, source, price)
             if checked and checked[0].get("flight") == flight:
                 offers = checked
         except (TypeError, ValueError):
             # Legacy or damaged optional details cannot replace the winner.
             pass
+        # Dedicated summaries may omit legs. Supplied route evidence must
+        # survive validation so checked_itineraries can verify the search.
+        if not scoped and raw is not None:
+            if not isinstance(raw, list) or any(
+                isinstance(item, dict) and "itinerary" in item
+                and (offers is None or item["itinerary"] is None)
+                for item in raw
+            ):
+                raise StopQuery("provider")
     observed_at = datetime.fromisoformat(row["observed_at"])
     return dict(
         status=status,
@@ -210,8 +220,11 @@ def _scoped_cache_hit(row, spec, day, source):
     if not isinstance(others, dict) or set(others) != {"all", "direct", "connecting"} - {spec.fare_scope}:
         raise StopQuery("provider")
     selected = {key: row.get(key) for key in ("status", "complete", "price_minor", "flight", "offers")}
+    coverage = hit["diagnostic"].get("coverage")
+    if coverage is None:
+        raise StopQuery("provider")
     checked_scopes = validate_projections(
-        {spec.fare_scope: selected, **others}, source, spec, day.isoformat()
+        {spec.fare_scope: selected, **others}, source, spec, day.isoformat(), coverage=coverage
     )
     hit["other_scopes"] = {}
     for scope in others:
@@ -506,9 +519,10 @@ class DetailProvider:
         _check_cooldown(_read(self._state))
         key = f"{spec.origin}>{spec.destination}|{day}|{source}"
         if spec.retain_connecting:
-            key += "|scoped-v2|" + spec.fare_scope
-        elif spec.direct_only:
-            key += "|direct"
+            key += "|scoped-v3|" + spec.fare_scope
+        else:
+            legacy_key = key + ("|direct" if spec.direct_only else "")
+            key = legacy_key + "|dedicated-v2"
         cache = _read(self._cache)
         entries = {
             k: v
@@ -519,10 +533,18 @@ class DetailProvider:
         }
         if not self._remaining():
             raise StopQuery("timeout")
+        # Previous dedicated searches could miss truncation. Never reuse their
+        # prices or sold-out results, but respect original error backoff.
+        if not spec.retain_connecting and key not in entries and legacy_key in entries:
+            legacy = entries[legacy_key]
+            if legacy.get("status") == "error":
+                return _cache_hit(legacy, source)
         if key in entries:
             if spec.retain_connecting:
                 return _scoped_cache_hit(entries[key], spec, day, source)
-            return _cache_hit(entries[key], source)
+            hit = _cache_hit(entries[key], source)
+            checked_itineraries(hit.get("offers", []), source, spec, day.isoformat())
+            return hit
 
         cache = {"entries": entries, "last_response_at": cache.get("last_response_at", 0)}
         retry_enabled = spec.retry_timeouts and not self._retried

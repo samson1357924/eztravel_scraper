@@ -11,7 +11,7 @@ from sqlalchemy import LargeBinary, func, literal_column, select
 from sqlalchemy.dialects.sqlite import insert
 
 from .alert_payload import parse_alert_payload, validate_delivery
-from .contracts import DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
+from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .database import Conflict, Database, NotFound, _get, _page, normalized_due, utc
 from .history import history_query
 from .schema import (
@@ -285,6 +285,7 @@ class Observations(Database):
                 datetime.fromisoformat(run["created_at"]),
                 datetime.fromisoformat(run["started_at"]),
             )
+            coverage = None
             if diagnostic is not None:
                 if spec.mode != "detail":
                     raise ValueError("only detail observations can carry diagnostics")
@@ -292,10 +293,15 @@ class Observations(Database):
                 diagnostic = facts.for_observation(status, complete).model_dump(
                     mode="json", exclude_none=True
                 )
+                coverage = diagnostic.get("coverage")
+                if coverage is not None and (not spec.retain_connecting or other_scopes is None):
+                    raise ValueError("unexpected scope evidence")
             if offers is not None:
                 if status != "price" or spec.mode != "detail":
                     raise ValueError("only detail prices can carry offers")
                 offers = validate_offers(offers, source, price_minor)
+                if not spec.retain_connecting:
+                    checked_itineraries(offers, source, spec, day)
                 if offers[0].get("flight") != flight:
                     raise ValueError("inconsistent winning flight")
             if source not in spec.sources or not start <= departure_date <= end:
@@ -323,7 +329,9 @@ class Observations(Database):
             records = [values]
             if spec.retain_connecting:
                 inactive = {"all", "direct", "connecting"} - {scope}
-                if other_scopes is None and status == "error":
+                # A failure before projection belongs to the single shared request.
+                shared_failure = other_scopes is None and status == "error"
+                if shared_failure:
                     other_scopes = {key: dict(status="error", complete=False) for key in inactive}
                 if not isinstance(other_scopes, dict) or other_scopes.keys() != inactive:
                     raise ValueError("incomplete scope set")
@@ -332,11 +340,17 @@ class Observations(Database):
                     flight=flight, offers=offers,
                 )
                 checked = validate_projections(
-                    other_scopes | {scope: primary}, source, spec, day
+                    other_scopes | {scope: primary}, source, spec, day, coverage=coverage
                 )
                 for key in other_scopes:
+                    sibling = diagnostic if shared_failure else None
+                    if coverage is not None:
+                        sibling = dict(diagnostic)
+                        sibling.pop("reason", None)
+                        if facts.coverage[key].blocked:
+                            sibling["reason"] = "invalid_response"
                     records.append(dict(
-                        values, scope=key, selected=False, diagnostic=None, **checked[key]
+                        values, scope=key, selected=False, diagnostic=sibling, **checked[key]
                     ))
             elif other_scopes is not None:
                 raise ValueError("unexpected scope data")

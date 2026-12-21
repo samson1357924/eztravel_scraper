@@ -590,3 +590,23 @@ it("explains missing notification and observation baselines during learning", ()
   expect(renderEditor({initialSpec:mean})).toContain("若觀察期為零天")
   expect(renderEditor({initialSpec:{...mean,observe:false}})).toContain("須啟用跨來源最低價和觀察期")
 })
+
+it("explains Taipei city coverage before saving a dedicated direct search", () => {
+  const html = renderEditor({initialSpec:{...editorTask.spec,direct_only:true,retain_connecting:false}})
+  expect(html).toContain("台北城市搜尋涵蓋桃園（TPE）與松山（TSA）")
+})
+
+it.each<{issues: Record<string, number>, label:string}>([
+  {issues:{scope_gap:1}, label:"缺價"},
+  {issues:{scope_gap:1, empty:1}, label:"缺價"},
+  {issues:{scope_gap:1, truncated:1}, label:"不完整"},
+  {issues:{truncated:1}, label:"不完整"},
+  {issues:{empty:1, truncated:1}, label:"不完整"},
+])("shows $label for $issues", ({issues, label}) => {
+  const counts = {routes:0, offers:0, affected_routes:0, affected_offers:0}
+  const item = {...counts, issues}
+  const row = makePrice({status:issues.truncated ? "error" : "scope_gap", complete:false, price_minor:null, diagnostic:{
+    cached:false, coverage:{all:item, direct:item, connecting:item},
+  }})
+  expect(renderToStaticMarkup(<Diagnostic row={row}/>)).toContain("直飛 · " + label)
+})

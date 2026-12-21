@@ -85,7 +85,7 @@ def test_missing_evidence_never_advances_cursor(active):
     assert store.detail_cursor(key, 1) == 0
 
 
-def test_transport_failure_records_one_diagnostic_and_two_gaps(active):
+def test_transport_failure_shares_one_request_diagnostic_across_scopes(active):
     store, key, run = active
     store.record_price(run, DAY, "Ct", NOW, "error", complete=False,
                        diagnostic=dict(cached=False, reason="read_timeout"))
@@ -94,7 +94,7 @@ def test_transport_failure_records_one_diagnostic_and_two_gaps(active):
     for scope in ("all", "connecting"):
         row, = store.list_prices(key, scope=scope)
         assert row["status"] == "error" and not row["complete"]
-        assert row["diagnostic"] is None and row["price_minor"] is None
+        assert row["diagnostic"] == selected["diagnostic"] and row["price_minor"] is None
 
 
 def test_reject_inconsistent_sibling_rankings(active):

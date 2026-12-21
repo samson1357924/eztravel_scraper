@@ -566,6 +566,29 @@
             "title": "Cached",
             "type": "boolean"
           },
+          "coverage": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/ScopeCoverage"
+                },
+                "maxProperties": 3,
+                "minProperties": 3,
+                "propertyNames": {
+                  "enum": [
+                    "all",
+                    "direct",
+                    "connecting"
+                  ]
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Coverage"
+          },
           "duration_ms": {
             "anyOf": [
               {
@@ -1441,6 +1464,14 @@
       },
       "OfferComparison": {
         "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/RankedOffer"
+            },
+            "maxItems": 6,
+            "title": "Candidates",
+            "type": "array"
+          },
           "complete": {
             "title": "Complete",
             "type": "boolean"
@@ -1473,9 +1504,41 @@
             "title": "Offers",
             "type": "array"
           },
+          "received_sources": {
+            "items": {
+              "enum": [
+                "Ct",
+                "EzTravel"
+              ],
+              "type": "string"
+            },
+            "title": "Received Sources",
+            "type": "array"
+          },
           "run_id": {
             "title": "Run Id",
             "type": "string"
+          },
+          "source_status": {
+            "additionalProperties": {
+              "enum": [
+                "complete",
+                "incomplete",
+                "scope_gap",
+                "unavailable",
+                "unknown",
+                "no_details"
+              ],
+              "type": "string"
+            },
+            "propertyNames": {
+              "enum": [
+                "Ct",
+                "EzTravel"
+              ]
+            },
+            "title": "Source Status",
+            "type": "object"
           },
           "sources": {
             "items": {
@@ -1499,6 +1562,9 @@
           "departure_date",
           "direct_only",
           "sources",
+          "received_sources",
+          "source_status",
+          "candidates",
           "covered_sources",
           "complete",
           "offers"
@@ -2348,6 +2414,69 @@
           "error"
         ],
         "title": "Run",
+        "type": "object"
+      },
+      "ScopeCoverage": {
+        "additionalProperties": false,
+        "description": "Counts before ranking. A routing may have several bad offers or none.",
+        "properties": {
+          "affected_offers": {
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Affected Offers",
+            "type": "integer"
+          },
+          "affected_routes": {
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Affected Routes",
+            "type": "integer"
+          },
+          "issues": {
+            "additionalProperties": {
+              "maximum": 2147483647.0,
+              "minimum": 1.0,
+              "type": "integer"
+            },
+            "maxProperties": 10,
+            "propertyNames": {
+              "enum": [
+                "endpoint",
+                "city_airport",
+                "airport_change",
+                "time",
+                "segments",
+                "price",
+                "currency",
+                "truncated",
+                "empty",
+                "scope_gap"
+              ]
+            },
+            "title": "Issues",
+            "type": "object"
+          },
+          "offers": {
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Offers",
+            "type": "integer"
+          },
+          "routes": {
+            "maximum": 2147483647.0,
+            "minimum": 0.0,
+            "title": "Routes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "routes",
+          "offers",
+          "affected_routes",
+          "affected_offers",
+          "issues"
+        ],
+        "title": "ScopeCoverage",
         "type": "object"
       },
       "ScopeSummary": {

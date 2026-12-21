@@ -94,3 +94,108 @@ def test_switch_blocks_failed_channel_recovery(tmp_path):
     switch(store, key, spec, 7, "connecting")
     with pytest.raises(Conflict):
         store.recover_delivery(failed["id"], NOW + timedelta(minutes=8), revisions)
+
+
+@pytest.mark.parametrize("reverse", [False, True, None])
+def test_taipei_city_direct_alert_preserves_airports_and_city_link(tmp_path, reverse):
+    from v3_tests.test_itinerary import classify
+
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    store = Store(path)
+    spec = task_spec(sources=("Ct",), direct_only=True, notify_first=True, target_price_minor=500000)
+    itinerary = classify([nonstop()])
+    leg = itinerary["legs"][0]
+    leg["arrival_airport"] = "TSA"
+    if reverse:
+        spec = spec.model_copy(update=dict(origin="TPE", destination="BKI"))
+        leg.update(departure_airport="TSA", departure_city="TPE", arrival_airport="BKI", arrival_city="BKI")
+    key = store.create_task(spec, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    offer = dict(price_minor=408200, source="Ct")
+    if reverse is not None:
+        offer["itinerary"] = itinerary
+    store.record_price(rid, DAY, "Ct", NOW, status="price", complete=True, price_minor=408200, offers=[offer])
+    store.finish(rid, "succeeded", NOW, completed=1, requests=1)
+    assert evaluate_run(store, rid, NOW, ("telegram", "line", "email"))
+    sent = messages(store, 0)
+    assert len(sent) == 3
+    if reverse is None:
+        assert all(text.startswith("城市搜尋 BKI → TPE") and "TSA" not in text for text in sent.values())
+        return
+    actual = "TSA → BKI" if reverse else "BKI → TSA"
+    for text in sent.values():
+        assert text.startswith(actual)
+        assert f"tickets-oneway-{spec.origin.lower()}-{spec.destination.lower()}/" in text
+        assert "direct=true" in text
+    assert sent["telegram"].count(actual) == 2
+
+
+@pytest.mark.parametrize("scope", ["all", "connecting"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_city_alert_uses_winner_airports_for_other_scopes(tmp_path, scope, reverse):
+    from backend.alerts import _actual_airports, fare_view
+    from backend.alert_rendering import render_alert
+
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    store = Store(path)
+    spec = task_spec(sources=("Ct",), retain_connecting=True,
+                     connecting_only=scope == "connecting", notify_first=True, target_price_minor=500000)
+    if reverse:
+        spec = spec.model_copy(update={"origin": "TPE", "destination": "BKI"})
+    key = store.create_task(spec, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    direct = projection([nonstop()], 408200)
+    connecting = projection(via(), 300000)
+    for row in (direct, connecting):
+        legs = row["offers"][0]["itinerary"]["legs"]
+        if reverse:
+            legs[0].update(departure_city="TPE", departure_airport="TSA")
+            legs[-1].update(arrival_city="BKI", arrival_airport="BKI")
+        else:
+            legs[-1]["arrival_airport"] = "TSA"
+    combined = dict(connecting, offers=[connecting["offers"][0], direct["offers"][0]])
+    projections = {"all": combined, "direct": direct, "connecting": connecting}
+    store.record_price(rid, DAY, "Ct", NOW, **projections.pop(scope), other_scopes=projections)
+    store.finish(rid, "succeeded", NOW, completed=1, requests=1)
+    event, = evaluate_run(store, rid, NOW, ("telegram", "line", "email"))
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE price_observations SET observed_at='2030-01-01T08:00:00+08:00' WHERE run_id=?", (rid,))
+    airports = _actual_airports(store, event, spec)
+    assert airports == (("TSA", "BKI") if reverse else ("BKI", "TSA"))
+    view = fare_view(event["payload"], connecting_only=scope == "connecting", airports=airports)
+    assert view.route_date.startswith("TSA → BKI" if reverse else "BKI → TSA")
+    assert f"tickets-oneway-{spec.origin.lower()}-{spec.destination.lower()}/" in view.url and "direct=false" in view.url
+    for channel in ("telegram", "line", "email"):
+        rich = render_alert(channel, view, view.plain_text())
+        assert rich is not None
+        if channel == "telegram":
+            assert rich.telegram_text.startswith(view.route_date)
+            assert next(e for e in rich.telegram_entities if e["type"] == "text_link")["url"] == view.url
+        elif channel == "line":
+            assert rich.line_flex["contents"]["body"]["contents"][0]["text"] == view.route_date
+            assert rich.line_flex["contents"]["footer"]["contents"][0]["action"]["uri"] == view.url
+        else:
+            assert view.route_date in rich.email_html and view.url.replace("&", "&amp;") in rich.email_html
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE price_observations SET offers=NULL WHERE run_id=? AND selected=1", (rid,))
+    assert _actual_airports(store, event, spec) is None
+    fallback = fare_view(event["payload"], connecting_only=scope == "connecting")
+    assert fallback.route_date.startswith(f"城市搜尋 {spec.origin} → {spec.destination}")
+    assert "請確認機場" in fallback.disclaimer
+    assert fallback.url == view.url
+
+
+def test_taipei_calendar_alert_does_not_claim_detail_airport_coverage():
+    from backend.alerts import format_alert
+
+    text = format_alert(dict(
+        origin="TPE", destination="BKI", departure_date=DAY.isoformat(), source="EzTravel",
+        mode="calendar", reasons=["first"], baseline_minor=None, price_minor=419700, verified=False,
+        observed_at=NOW.isoformat(),
+    ))
+    assert text.startswith("TPE → BKI") and "日曆參考價" in text
+    assert "城市搜尋" not in text and "松山" not in text

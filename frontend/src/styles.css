@@ -247,8 +247,12 @@ button.icon { width: 2.5rem; padding: 0; }
   background: var(--paper);
   font-size: .875rem;
 }
-.fare-cards > li:first-child { background: var(--wash); }
+ol.fare-cards > li:first-child { background: var(--wash); }
 .fare-cards strong { font-size: 1.07rem; color: var(--accent); }
+ul.fare-cards strong { color: inherit; }
+.coverage { white-space: normal; overflow-wrap: anywhere; }
+.coverage summary { padding-block: .5rem; }
+.coverage > div { border-top: 1px solid var(--line); padding-block: .5rem; }
 .calendar .scope-filter { display: flex; align-items: center; gap: .5rem; white-space: nowrap; }
 .calendar .scope-filter select { width: auto; margin-top: 0; }
 .fare-itinerary { margin-top: .5rem; overflow-wrap: anywhere; }
