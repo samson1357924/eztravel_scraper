@@ -61,7 +61,7 @@ def _denial(run_id, exc, requests, completed):
             "access_denied", run_id=run_id, source=exc.source, origin=exc.origin,
             requests=requests, completed=completed, stop_detail=exc.detail,
             http_status=int(exc.detail[-3:]) if exc.origin == "response" else None,
-            response_facts=exc.response_facts,
+            response_facts=exc.response_facts, persistence_failed=exc.reason == "provider",
         )
 
 
@@ -411,7 +411,7 @@ class Worker:
             requests += exc.requests
             if exc.reason == "rate_limited":
                 stop_detail, stop_source, stop_origin = exc.detail, exc.source, exc.origin
-                _denial(run_id, exc, requests, completed)
+            _denial(run_id, exc, requests, completed)
             error = exc.reason if exc.reason in _STOP_REASONS else "provider"
             # StopQuery counts only this fetch. Two POSTs mean the retry
             # was sent but stopped before an observation could be recorded.

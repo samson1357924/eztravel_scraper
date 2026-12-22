@@ -70,7 +70,7 @@ def test_bad_optional_stop_facts_do_not_hide_runs(tmp_path):
         ("stop_detail='future'", UNKNOWN),
         ("stop_detail=CAST(x'ff' AS TEXT)", UNKNOWN),
         ("stop_source=CAST(x'ff' AS TEXT)", dict(STOP, stop_source=None)),
-        ("stop_origin=x'ff'", dict(STOP, stop_origin=None)),
+        ("stop_origin=x'ff'", dict(STOP, stop_origin=None, stop_source=None)),
         ("stop_origin='local_guard'", dict(STOP, stop_origin="local_guard", stop_source=None)),
         ("stop_detail='blocked'", dict(UNKNOWN, stop_detail="blocked")),
         ("error='timeout'", UNKNOWN),

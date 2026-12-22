@@ -620,9 +620,16 @@ class DetailProvider:
             yield
         except scraper._RateLimitedError as exc:
             # A failed restriction write must leave the in-flight guard intact.
-            _save_cooldown(self._state, exc)
+            try:
+                _save_cooldown(self._state, exc)
+            except (Exception, SystemExit):
+                # Keep the failure semantics and the in-flight guard. Carry only
+                # the safe response facts to the worker's single logging boundary.
+                reason = "provider"
+            else:
+                reason = "rate_limited"
             raise StopQuery(
-                "rate_limited", self._attempted, detail=f"http_{exc.status_code}", source=source,
+                reason, self._attempted, detail=f"http_{exc.status_code}", source=source,
                 origin="response", response_facts=getattr(exc, "stop_facts", None)
             ) from None
         except (Exception, SystemExit):

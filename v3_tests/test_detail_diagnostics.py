@@ -297,3 +297,31 @@ def test_cli_supersedes_previous_status(tmp_path, monkeypatch):
     with pytest.raises(StopQuery) as guard:
         _check_cooldown(json.loads(path.read_text()))
     assert guard.value.detail == "http_429" and guard.value.origin == "local_guard"
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_denial_survives_failed_state_write(tmp_path, monkeypatch, capsys, code):
+    import request_ledger
+    import state_util
+
+    _, http, run = setup(tmp_path, monkeypatch, enabled=False)
+    http.return_value = response(status=code)
+    write = state_util.atomic_write_json
+    path = tmp_path / STATE
+
+    def fail(target, data, **kwargs):
+        if target == path and "rate_limit_until" in data:
+            raise OSError("private-marker")
+        return write(target, data, **kwargs)
+
+    monkeypatch.setattr(state_util, "atomic_write_json", fail)
+    first, second = run(), run()
+    assert first["error"] == "provider" and first["requests"] == 1
+    assert second["requests"] == 0 and http.call_count == 1
+    assert json.loads(path.read_text())["request_blocked"] == "detail_in_flight"
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    logs = capsys.readouterr().err
+    assert "private-marker" not in logs
+    event, = [row for row in map(json.loads, logs.splitlines()) if row["event"] == "access_denied"]
+    assert event["http_status"] == code and event["origin"] == "response"
+    assert event["persistence_failed"] and event["run_id"] == first["id"]

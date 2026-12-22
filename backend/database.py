@@ -256,6 +256,8 @@ def normalize_stop(row):
     elif not detail.startswith("http_") or not row["requests"]:
         row["stop_source"] = None
         row["stop_origin"] = None
+    elif row["stop_origin"] != "response":
+        row["stop_source"] = None
     return row
 
 
