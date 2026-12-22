@@ -677,10 +677,18 @@ def _matches_observation(row, payload):
     )
 
 
+def _detail_cities(mode, origin, destination):
+    if mode != "detail":
+        return set()
+    from scraper import _SCOPED_CITY_ALTERNATES
+
+    return {origin, destination}.intersection(_SCOPED_CITY_ALTERNATES)
+
+
 def _actual_airports(store, event, spec):
     """The alerted source may not be in the three cheapest combined offers."""
     payload = event["payload"]
-    if spec.mode != "detail" or "TPE" not in (spec.origin, spec.destination):
+    if not _detail_cities(spec.mode, spec.origin, spec.destination):
         return None
     try:
         day = date.fromisoformat(payload["departure_date"])
@@ -717,10 +725,10 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
     elif connecting_only:
         mode = "轉機明細價"
     route_date = f"{origin} → {destination}　{day.isoformat()} 出發"
-    taipei_detail = payload["mode"] == "detail" and "TPE" in (origin, destination)
+    cities = _detail_cities(payload["mode"], origin, destination)
     if airports:
         route_date = f"{airports[0]} → {airports[1]}　{day.isoformat()} 出發"
-    elif taipei_detail:
+    elif cities:
         route_date = "城市搜尋 " + route_date
     source_mode = mode
     labels = _LABELS | {"relative_drop": "達降價門檻"} if configurable else _LABELS
@@ -759,8 +767,10 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
         if payload["verified"]
         else "尚未驗證，票價未保證可下單，請以訂購頁為準。"
     )
-    if taipei_detail:
+    if cities == {"TPE"}:
         disclaimer += " 台北城市搜尋可能包含桃園與松山，請確認機場。"
+    elif cities:
+        disclaimer += " 城市搜尋可能包含多個機場，請確認機場。"
     if connecting_only:
         disclaimer += " 訂購頁含直飛，請核對轉機航段。"
     url = (

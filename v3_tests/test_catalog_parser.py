@@ -22,12 +22,12 @@ def post(monkeypatch):
     return fake
 
 
-def query(post, routes, *, source="Ct", enabled=True, metadata=None, **kwargs):
+def query(post, routes, *, source="Ct", destination="TPE", enabled=True, metadata=None, **kwargs):
     post.return_value = response(routes)
     if metadata:
         post.return_value.json.return_value["data"].update(metadata)
     return scraper.query_detail(
-        DAY, source, origin="BKI", destination="TPE",
+        DAY, source, origin="BKI", destination=destination,
         to_minor=lambda n: legacy_price_minor(n, 2**63 - 1), collect_catalog=enabled, **kwargs,
     )
 
