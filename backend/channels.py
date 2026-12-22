@@ -392,16 +392,13 @@ class Channels:
                 continue
 
     def _warn_unknown(self, now):
-        return self._warn_operational(
-            now, "unknown", "無法驗證共用停查狀態，已暫停明細排程。請檢查狀態檔及時鐘。"
-        )
+        handled, recipient = self.reserve_operational(now, "unknown")
+        if recipient:
+            self.send_operational("unknown", recipient)
+        return handled
 
-    def warn_orphan(self, now):
-        return self._warn_operational(
-            now, "orphan", "明細查價保護仍在，但查詢程序已未持鎖。已暫停明細排程，請人工檢查。"
-        )
-
-    def _warn_operational(self, now, kind, text):
+    def reserve_operational(self, now, kind):
+        """Return (handled, recipient to notify after releasing caller locks)."""
         # Missing or damaged evidence can prevent any scheduled run from
         # existing. Keep a separate throttle so it cannot mask a known denial.
         path = self.root / f".stop-telegram.json.{kind}"
@@ -409,16 +406,22 @@ class Channels:
             try:
                 previous = _read_dict_strict(path, max_bytes=4096)
                 if now - datetime.fromisoformat(previous["sent"]) < timedelta(hours=6):
-                    return True
+                    return True, None
             except FileNotFoundError:
                 pass
             recipient = self.enabled_revisions(warnings=True).get("telegram")
             if not recipient:
-                return False
+                return False, None
             atomic_write_json(path, {"sent": now.isoformat()}, require_dir_sync=True)
+        return True, recipient
+
+    def send_operational(self, kind, recipient):
+        text = {
+            "unknown": "無法驗證共用停查狀態，已暫停明細排程。請檢查狀態檔及時鐘。",
+            "orphan": "明細查價保護仍在，但查詢程序已未持鎖。已暫停明細排程，請人工檢查。",
+        }[kind]
         if not self._send_once("telegram", text, recipient):
             print(json.dumps({"event": "stop_telegram_failed", "kind": kind}), file=sys.stderr)
-        return True
 
     @staticmethod
     def _stop_identity(status):
@@ -550,6 +553,7 @@ class Channels:
             f"已完成 {run['completed']} / {run['planned']}，請檢查執行紀錄及服務存取權限。"
         )
         channels = self.enabled_revisions(warnings=True)
+        carries_stop = False
         claim = {"sent": now.isoformat()}
         if isinstance(state.get("incident"), str):
             claim["incident"] = state["incident"]
@@ -567,6 +571,7 @@ class Channels:
                 channels.pop("telegram", None)
             elif incident:
                 claim["incident"] = incident
+                carries_stop = True
         if channels:
             # Reserve before sending so a failed write or crash cannot flood recipients.
             def reserve(data):
@@ -583,11 +588,13 @@ class Channels:
                 # Publication may have succeeded. Leave any visible claim intact.
                 print(json.dumps({"event": "stop_reservation_failed"}), file=sys.stderr)
                 return
-            delivered = [
-                self._send_once(channel, text, revision)
+            delivered = {
+                channel: self._send_once(channel, text, revision)
                 for channel, revision in channels.items()
-            ]
-            if not any(delivered):
+            }
+            if carries_stop and not delivered["telegram"]:
+                print(json.dumps({"event": "stop_telegram_failed"}), file=sys.stderr)
+            if not any(delivered.values()):
                 failure = dict(claim, failed=True)
                 try:
                     reserve(failure)

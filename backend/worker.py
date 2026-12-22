@@ -963,18 +963,21 @@ class Worker:
             return
         if state_util.fcntl is None:
             return
-        fd = None
         try:
             fd = state_util.try_acquire_lock(self.data_dir / stops.STATE)
-            if fd is not None:
+            if fd is None:
+                return
+            try:
                 current = stops.current(self.data_dir)
-                if current.kind == "in_flight":
-                    self.channels.warn_orphan(current.now)
+                if current.kind != "in_flight":
+                    return
+                _, recipient = self.channels.reserve_operational(current.now, "orphan")
+            finally:
+                os.close(fd)
+            if recipient:
+                self.channels.send_operational("orphan", recipient)
         except (ConfigUnavailable, *DATA_ERRORS, *STORAGE_ERRORS):
             _log("orphan_warning_error")
-        finally:
-            if fd is not None:
-                os.close(fd)
 
     def _notify_stop(self, status):
         if status.kind not in ("blocked", "cooldown", "unknown") or not isinstance(self.channels, Channels):

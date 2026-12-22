@@ -339,3 +339,39 @@ def test_expired_invalid_incident_preserved_with_both_channels(tmp_path, monkeyp
     assert path.read_bytes() == original
     assert not worker._notify_stop(status)
     send.assert_not_called()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_stop_fallback_logs_telegram_failure_per_channel(tmp_path, monkeypatch, capsys, partial, mixed):
+    from backend import channels as module
+    from v3_tests.test_stop_management import block
+
+    block(tmp_path)
+    channels = Channels(tmp_path)
+    recipients = {"telegram": "private"}
+    if mixed:
+        recipients["line"] = "private"
+    send = Mock(side_effect=lambda channel, *_: channel == "line")
+    monkeypatch.setattr(channels, "enabled_revisions", lambda **kw: dict(recipients))
+    monkeypatch.setattr(channels, "_send_once", send)
+
+    def fail_dedicated(path, *args, **kwargs):
+        if path.name.startswith(".stop-telegram"):
+            raise OSError("private")
+        state_util.atomic_write_json(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "atomic_write_json", fail_dedicated)
+    status = stops.current(tmp_path)
+    assert not channels.warn_stop(status)
+    run = dict(id="private", status="partial" if partial else "failed", error="rate_limited", completed=1, planned=2)
+    if partial:
+        channels.warn_partial(run, datetime.now(UTC), 1)
+    else:
+        channels.warn_failure(run, datetime.now(UTC))
+    assert json.loads(capsys.readouterr().err) == {"event": "stop_telegram_failed"}
+    claim = json.loads((tmp_path / (".worker-partial-alert.json" if partial else ".worker-alert.json")).read_text())
+    assert claim["incident"] == status.incident_id
+    assert bool(claim.get("failed")) == (not mixed)
+    assert channels.warn_stop(status)
+    assert [call.args[0] for call in send.call_args_list] == list(recipients)

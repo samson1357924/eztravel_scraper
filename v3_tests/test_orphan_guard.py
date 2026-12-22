@@ -13,8 +13,8 @@ def test_orphan_alert_requires_unheld_round_lock(tmp_path, monkeypatch):
     worker = object.__new__(Worker)
     worker.data_dir = tmp_path
     worker.channels = object.__new__(Channels)
-    warn = Mock()
-    monkeypatch.setattr(worker.channels, 'warn_orphan', warn, raising=False)
+    warn = Mock(return_value=(True, None))
+    monkeypatch.setattr(worker.channels, 'reserve_operational', warn, raising=False)
     status = stops.current(tmp_path)
     fd = state_util.try_acquire_lock(state)
     try:
@@ -32,8 +32,8 @@ def test_orphan_rechecks_state_under_round_lock(tmp_path, monkeypatch):
     worker = object.__new__(Worker)
     worker.data_dir = tmp_path
     worker.channels = object.__new__(Channels)
-    warn = Mock()
-    monkeypatch.setattr(worker.channels, 'warn_orphan', warn, raising=False)
+    warn = Mock(return_value=(True, None))
+    monkeypatch.setattr(worker.channels, 'reserve_operational', warn, raising=False)
     worker._notify_orphan(stops.Status(kind='in_flight'))
     warn.assert_not_called()
 
@@ -50,7 +50,27 @@ def test_orphan_tick_restart_pauses_due_detail_and_notifies_once(tmp_path, monke
                                rolling_days=1, mode='detail', sources=('EzTravel',)), now)
     state = tmp_path / stops.STATE
     state_util.atomic_write_json(state, {'request_blocked': 'detail_in_flight'})
-    send = Mock(return_value=True)
+    observations = []
+    write = state_util.atomic_write_json
+
+    def observe_lock(stage):
+        import os
+        fd = state_util.try_acquire_lock(state)
+        observations.append((stage, fd is None))
+        if fd is not None:
+            os.close(fd)
+
+    def reserve(path, *args, **kwargs):
+        write(path, *args, **kwargs)
+        if path.name == '.stop-telegram.json.orphan':
+            observe_lock('reserved')
+
+    def deliver(*args):
+        observe_lock('sending')
+        return True
+
+    monkeypatch.setattr('backend.channels.atomic_write_json', reserve)
+    send = Mock(side_effect=deliver)
     fetch = Mock(side_effect=AssertionError('unexpected provider request'))
     monkeypatch.setattr(Channels, 'enabled_revisions', lambda self, **kw: {'telegram': 'fake'})
     monkeypatch.setattr(Channels, '_send_once', send)
@@ -59,6 +79,7 @@ def test_orphan_tick_restart_pauses_due_detail_and_notifies_once(tmp_path, monke
         worker = Worker(tmp_path, now=lambda: now)
         assert worker.tick() is None
         assert worker.tick() is None
+    assert observations == [('reserved', True), ('sending', False)]
     send.assert_called_once()
     assert send.call_args.args[0] == 'telegram'
     fetch.assert_not_called()
