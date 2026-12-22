@@ -39,6 +39,28 @@ def mirror_path(path):
     return Path(path).with_suffix(".current.json")
 
 
+def marker_path(path):
+    return Path(path).with_name(Path(path).name + ".migrated")
+
+
+def _has_migration_evidence(path):
+    try:
+        marker_path(path).lstat()
+        return True
+    except FileNotFoundError:
+        pass
+    name = Path(path).name
+    prefix = name + ".bak."
+    try:
+        children = Path(path).parent.iterdir()
+    except FileNotFoundError:
+        return False
+    for child in children:
+        if child.name.startswith(prefix):
+            return True
+    return False
+
+
 def _require_no_mirror(path):
     try:
         mirror_path(path).lstat()
@@ -53,6 +75,8 @@ def read(path, *, required=False):
         stream = _open_regular_state_file(path)
     except FileNotFoundError:
         _require_no_mirror(path)
+        if _has_migration_evidence(path):
+            raise ValueError("report state missing after migration")
         if required:
             raise
         return prepare({"version": 1, "slots": {}})
@@ -88,6 +112,9 @@ def publish(path, saved, *, writer=None):
     state = prepare(saved)
     if state["version"] == 2:
         write(mirror_path(path), state, require_dir_sync=True)
+        # Marker after mirror preserves a fail-closed mismatch window; before
+        # main it ensures "missing both but migrated" is still detectable.
+        write(marker_path(path), {"version": 2}, require_dir_sync=True)
     else:
         _require_no_mirror(path)
     write(path, state, require_dir_sync=True)

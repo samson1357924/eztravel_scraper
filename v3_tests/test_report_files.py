@@ -176,3 +176,73 @@ def test_reservation_blocks_maintenance_until_retry_is_durable(ledger, monkeypat
     assert not send_reports(store, telegram, NOW)
     marker, = compress(path)["slots"].values()
     assert marker["attempt"] == 1
+
+
+def test_missing_main_and_mirror_with_bak_fails_closed(ledger):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    compress(path)
+    mirror = report_files.mirror_path(path)
+    bak = path.with_name("reports.json.bak.deadbeef")
+    bak.write_bytes(path.read_bytes())
+    path.unlink()
+    mirror.unlink()
+    report_files.marker_path(path).unlink()
+
+    def snapshot():
+        return {
+            p.name: p.read_bytes()
+            for p in path.parent.iterdir()
+            if p.name.startswith("reports.json")
+        }
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="report state missing after migration"):
+        report_files.read(path)
+    with pytest.raises(ValueError, match="report state missing after migration"):
+        report_files.read(path, required=True)
+    with pytest.raises(ValueError, match="report state missing after migration"):
+        send_reports(Store(store.path), telegram, NOW + DAY)
+    assert snapshot() == before
+    assert len(telegram.messages) == 1
+
+
+def test_missing_main_and_mirror_with_marker_fails_closed(ledger):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    compress(path)
+    mirror = report_files.mirror_path(path)
+    path.unlink()
+    mirror.unlink()
+    assert report_files.marker_path(path).exists()
+    assert not list(path.parent.glob("reports.json.bak.*"))
+
+    def snapshot():
+        return {
+            p.name: p.read_bytes()
+            for p in path.parent.iterdir()
+            if p.name.startswith("reports.json")
+        }
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="report state missing after migration"):
+        report_files.read(path)
+    with pytest.raises(ValueError, match="report state missing after migration"):
+        send_reports(Store(store.path), telegram, NOW + DAY)
+    assert snapshot() == before
+    assert len(telegram.messages) == 1
+
+
+def test_fresh_install_without_evidence_returns_empty_v1(tmp_path):
+    path = tmp_path / "reports.json"
+    assert not path.exists()
+    assert not report_files.mirror_path(path).exists()
+    assert not report_files.marker_path(path).exists()
+    assert not list(tmp_path.glob("reports.json.bak.*"))
+
+    state = report_files.read(path)
+    assert state == {"version": 1, "slots": {}}
+    with pytest.raises(FileNotFoundError):
+        report_files.read(path, required=True)
