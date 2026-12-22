@@ -8750,6 +8750,12 @@ def test_query_one_resource_stop_text_raising_snippet_safe():
     assert 'close boom marker' not in _caught.message
     assert _e2.text_accesses == 0 and _e2.content_accesses == 0 and _e2.json_calls == 0
 
+    present = TripwireResp(status_code=403, headers={'Retry-After': None}, forbid_body=True)
+    _, refusal, _ = _tripwire_run(present)
+    assert refusal.retry_after == '有標頭，套用 300 秒'
+    assert refusal.retry_after_evidence == 'unreadable'
+    assert refusal.retry_after_clamped is None
+
     # B/E8：停輪 429 headers.get 拋 RuntimeError → 無標頭預設 300 秒，body 零存取、close 恰一次
     class _BadHeaders:
         def get(self, *a, **k):

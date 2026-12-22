@@ -2359,9 +2359,11 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         try:
             _headers = getattr(response, 'headers', None)
             _raw_retry_after = _headers.get('Retry-After')
-            _headers_failed = _raw_retry_after is None and 'Retry-After' in _headers
+            has_header = _raw_retry_after is not None or 'Retry-After' in _headers
+            _headers_failed = has_header and _raw_retry_after is None
         except Exception:
             _raw_retry_after = None
+            has_header = False
             _headers_failed = True
         # 已驗證資訊以原始值 + 單次取樣 now 計算（time.time() 失敗/非有限時
         # 核心回 None，四欄位全 None，停用自動查詢並預設冷卻 300 秒）。
@@ -2383,7 +2385,6 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             # Keep the default cooldown but never treat unreadable headers
             # as proof of the complete wait for a manual release.
             _verified_clamped = None if _headers_failed else _cooldown_info['clamped']
-        has_header = (_raw_retry_after is not None)
         if _cooldown_info is not None:
             secs = _verified_seconds
             if has_header:
