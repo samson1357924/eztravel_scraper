@@ -8,6 +8,8 @@ down_revision = "0014"
 
 
 def upgrade():
+    # Keep 0014 catalogs untouched. Their summaries may already be enriched.
+    op.add_column("fare_catalogs", sa.Column("summary_proof", sa.Text()))
     op.create_table(
         "catalog_policy",
         sa.Column("id", sa.Integer, primary_key=True),
@@ -28,7 +30,12 @@ def downgrade():
     conn = op.get_bind()
     conn.exec_driver_sql("UPDATE alembic_version SET version_num=version_num WHERE 0")
     if conn.exec_driver_sql(
-        "SELECT 1 FROM catalog_policy WHERE days IS NOT NULL OR version != 1"
+        "SELECT id, version, days FROM catalog_policy LIMIT 2"
+    ).all() != [(1, 1, None)]:
+        raise RuntimeError("cannot downgrade with customized or invalid catalog policy")
+    if conn.exec_driver_sql(
+        "SELECT 1 FROM fare_catalogs WHERE summary_proof IS NOT NULL LIMIT 1"
     ).first():
-        raise RuntimeError("cannot downgrade while catalog policy is customized")
+        raise RuntimeError("cannot downgrade while fare catalogs have summary evidence")
+    op.drop_column("fare_catalogs", "summary_proof")
     op.drop_table("catalog_policy")

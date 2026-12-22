@@ -36,22 +36,29 @@ function penaltyText(rule: Rule) {
   return rule.fee ? label + " " + rule.fee : "可" + label + " · 費用未知"
 }
 
-function FareConditions({offer}: {offer: Offer | Models["QuoteOffer"]}) {
+function FareConditions({offer, defer}: {offer: Offer | Models["QuoteOffer"]; defer:boolean}) {
+  const [open, setOpen] = useState(false)
   if (!offer.baggage?.length && !offer.penalties?.length) return null
-  return <details className="fare-conditions">
+  const { conflicted } = baggageIsUnknown(offer)
+  // The conflict grades the adult summary. Uncontested child and infant rows remain valid.
+  const checked = (bag: Models["Baggage"]) => conflicted && (bag.passenger === "adult" || !bag.check_in)
+    ? "託運行李額度衝突／未知" : "託運 " + (bag.check_in ?? "未知")
+  return <details className="fare-conditions" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>行李與退改明細</summary>
-    {!offer.baggage?.length && <p className="muted">行李明細未知</p>}
-    {offer.baggage?.map((bag,i) => <div key={i}>
-      <p className="muted">航段 {bag.segment} · {passenger[bag.passenger]}{bag.sequence != null && " · 序號 " + bag.sequence}</p>
-      <p>託運 {bag.check_in ?? "未知"} · 手提 {bag.carry_on ?? "未知"} · 個人物品 {bag.personal ?? "未知"}</p>
-      {bag.combined_kg != null && <p>手提與個人物品合計上限 {bag.combined_kg} kg</p>}
-    </div>)}
-    {!offer.penalties?.length && <p className="muted">退改明細未知</p>}
-    {offer.penalties?.map((rule,i) => <div key={i}>
-      <p className="muted">{rule.usage ?? "使用狀態未知"}{rule.kind !== "service" &&
-        <> · {rule.passenger ? passenger[rule.passenger] : "旅客未知"} · {rule.period ?? "時段未知"}</>}</p>
-      <p>{penaltyText(rule)}</p>
-    </div>)}
+    {(!defer || open) && <>
+      {!offer.baggage?.length && <p className="muted">行李明細未知</p>}
+      {offer.baggage?.map((bag,i) => <div key={i}>
+        <p className="muted">航段 {bag.segment} · {passenger[bag.passenger]}{bag.sequence != null && " · 序號 " + bag.sequence}</p>
+        <p>{checked(bag)} · 手提 {bag.carry_on ?? "未知"} · 個人物品 {bag.personal ?? "未知"}</p>
+        {bag.combined_kg != null && <p>手提與個人物品合計上限 {bag.combined_kg} kg</p>}
+      </div>)}
+      {!offer.penalties?.length && <p className="muted">退改明細未知</p>}
+      {offer.penalties?.map((rule,i) => <div key={i}>
+        <p className="muted">{rule.usage ?? "使用狀態未知"}{rule.kind !== "service" &&
+          <> · {rule.passenger ? passenger[rule.passenger] : "旅客未知"} · {rule.period ?? "時段未知"}</>}</p>
+        <p>{penaltyText(rule)}</p>
+      </div>)}
+    </>}
   </details>
 }
 
@@ -109,23 +116,22 @@ function FareTerms({offer}: {offer:Offer | Models["QuoteOffer"]}) {
   </div>
 }
 
-export function FareSummary({offer}: {offer:Models["RankedOffer"]}) {
+export function FareSummary({offer, deferDetails=false}: {offer:Offer | Models["QuoteOffer"]; deferDetails?:boolean}) {
+  const minutes = offer.ticketing_minutes
+  const duration = minutes && minutes % 60 === 0 ? minutes / 60 + " 小時" : minutes + " 分鐘"
   return <>
-    <Itinerary offer={offer}/>
+    {"observed_at" in offer && <Itinerary offer={offer}/>}
     <FareTerms offer={offer}/>
-    <FareConditions offer={offer}/>
+    {offer.penalties_status && <small className="muted">退改補查 · {!("observed_at" in offer) && offer.penalties_status === "unavailable" ? "供應商無詳細規定" : penaltySources[offer.penalties_status]}</small>}
+    <FareConditions offer={offer} defer={deferDetails}/>
+    <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
   </>
 }
 
 export function Conditions({offer}: {offer:Offer | Models["QuoteOffer"]}) {
-  const minutes = offer.ticketing_minutes
-  const duration = minutes && minutes % 60 === 0 ? minutes / 60 + " 小時" : minutes + " 分鐘"
   const { unknown } = baggageIsUnknown(offer)
   return <>
-    {"observed_at" in offer ? <FareSummary offer={offer}/> : <FareTerms offer={offer}/>}
-    {offer.penalties_status && <small className="muted">退改補查 · {!("observed_at" in offer) && offer.penalties_status === "unavailable" ? "供應商無詳細規定" : penaltySources[offer.penalties_status]}</small>}
-    {!("observed_at" in offer) && <FareConditions offer={offer}/>}
-    <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
+    <FareSummary offer={offer}/>
     <details className="fare-source">
       <summary>來源與查價資訊</summary>
       <p>來源 · {offer.source ?? "來源未知"}</p>
@@ -140,7 +146,7 @@ const association = {
   unavailable:"無法取得", new:"展開新增", unknown_source:"來源不明",
 }
 const states = {
-  queued:"排隊中", running:"展開中", complete:"展開完成", partial:"部分失敗", unavailable:"無法展開，配對可能已過期或撤銷", failed:"展開失敗",
+  queued:"排隊中", running:"展開中", complete:"展開完成", partial:"部分失敗", unavailable:"結果可能暫時無法讀取，或配對可能已過期或撤銷。請稍後按「重新檢查狀態」，不會再次查價。", failed:"展開失敗",
 }
 const coverage = {
   full:"完整", partial:"部分", truncated:"已截斷", summary_only:"僅摘要", pruned:"已清理", missing:"缺漏",
@@ -161,6 +167,10 @@ function ResultRow({row}: {row:Models["Candidate"] | Models["Quote"]}) {
 
 function pending(job:Job | null | undefined) {
   return job?.status === "queued" || job?.status === "running"
+}
+
+function canBeRevoked(job:Job | null | undefined) {
+  return job?.status === "complete" || job?.status === "partial"
 }
 
 const CANDIDATE_PAGE_SIZE = 20
@@ -196,8 +206,12 @@ function Expand({task,run,day,target,offerLabel}:Props & {target:Target, offerLa
     gcTime:0,
     retry:false,
     queryFn:({signal}) => api.expansion(task.id,params(page),signal),
-    refetchOnWindowFocus:q => q.state.data?.status === "complete" || q.state.data?.status === "partial",
-    refetchInterval:q => !q.state.error && pending(q.state.data) ? 2000 : false,
+    refetchOnWindowFocus:q => canBeRevoked(q.state.data),
+    refetchInterval:q => {
+      if (q.state.error) return false
+      if (pending(q.state.data)) return 2000
+      return canBeRevoked(q.state.data) ? 30_000 : false
+    },
   })
   const {source,ordinal} = target
   const job = lookup.data

@@ -257,6 +257,8 @@ def _revocation_lock(directory, *, allow_missing_dir_files=False):
 
 
 def lookup(data_dir, task_id, run_id, day, version, source, ordinal, page, now):
+    from .revocations import guard_pending
+
     key = _key(_new(task_id, run_id, day, version, source, ordinal, page, now))
     # Global lock order: .pending-revocations.json.lock -> .expansion-jobs.json.lock.
     with _revocation_lock(data_dir, allow_missing_dir_files=True) as rev_path:
@@ -264,7 +266,10 @@ def lookup(data_dir, task_id, run_id, day, version, source, ordinal, page, now):
             return None
         with _queue(data_dir, now, readonly=True) as rows:
             row = rows.get(key)
-        if row and row["result"] is not None and _has_pending_mailbox_revocation_locked(rev_path, key[:4]):
+        if row and row["result"] is not None and (
+            guard_pending(Path(data_dir))
+            or _has_pending_mailbox_revocation_locked(rev_path, key[:4])
+        ):
             return dict(row, status="unavailable", result=None)
         return row
 
@@ -273,18 +278,19 @@ def enqueue(
     data_dir, task_id, run_id, day, version, source, ordinal, page, now,
     *, retry_unsent=False, require_previous=False,
 ):
+    from .revocations import guard_pending
+
     job = _new(task_id, run_id, day, version, source, ordinal, page, now)
     key = _key(job)
     # Global lock order: .pending-revocations.json.lock -> .expansion-jobs.json.lock.
     with _revocation_lock(data_dir) as rev_path:
-        revoked = (
-            _has_pending_mailbox_revocation_locked(rev_path, key[:4])
-            if retry_unsent or (require_previous and page > 0)
-            else False
-        )
+        revoked = (guard_pending(Path(data_dir))
+                   or _has_pending_mailbox_revocation_locked(rev_path, key[:4]))
         with _queue(data_dir, now) as rows:
             if key in rows:
                 existing = rows[key]
+                if revoked and existing["result"] is not None:
+                    return dict(existing, status="unavailable", result=None)
                 if retry_unsent and is_retryable_unsent(existing) and not revoked:
                     if require_previous and page > 0 and not _previous_page_ok(rows, key):
                         raise Conflict("previous expansion page not completed")
@@ -385,6 +391,12 @@ class Revocation(_Strict):
         if any(len(pair) != 2 for pair in value):
             raise ValueError("expected offer pairs")
         return value
+
+    @model_validator(mode="after")
+    def pending_evidence(self):
+        if self.db_pending != bool(self.offers) or (self.db_pending and not self.db_gen):
+            raise ValueError("inconsistent database revocation")
+        return self
 
 
 def _revocation_scope(row):

@@ -1,6 +1,7 @@
 """Single-process persistent worker. Network access is opt-in."""
 
 import argparse
+import fcntl
 from contextlib import contextmanager
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
@@ -17,6 +18,9 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
+import state_util
+
+from . import stops
 from .calendar import ExportCache, OfflineCalendar
 from .channels import Channels, ConfigUnavailable
 from .contracts import TaskSpec
@@ -54,6 +58,16 @@ def _log(event, **fields):
         pass  # A broken log stream must not interrupt a run.
 
 
+def _denial(run_id, exc, requests, completed):
+    if exc.detail in ("http_401", "http_403") and exc.origin in ("response", "local_guard"):
+        _log(
+            "access_denied", run_id=run_id, source=exc.source, origin=exc.origin,
+            requests=requests, completed=completed, stop_detail=exc.detail,
+            http_status=int(exc.detail[-3:]) if exc.origin == "response" else None,
+            response_facts=exc.response_facts, persistence_failed=exc.reason == "provider",
+        )
+
+
 def _enrich_combined(
     rows, post, expansion, matching, *, penalties=True, targets=(), allow_budget_retry=False
 ):
@@ -67,22 +81,16 @@ def _enrich_combined(
     ]
     if expansion is not None and matching is not None and matching.legacy_only:
         chosen = [o for o in select_offers(offers, targets) if "condition_status" not in o]
-        flat = [o for o in chosen if matching.is_legacy_offer(o) and not expansion.resolve(o)]
-        flat_ids = {id(o) for o in flat}
-        sector = [o for o in chosen if id(o) not in flat_ids]
-        if sector:
-            expansion.enrich(
-                rows, post, penalties=penalties, only=sector,
-                allow_budget_retry=allow_budget_retry,
-            )
-        if flat:
-            matching.enrich(rows, post, penalties=penalties, only=flat)
+        expansion.enrich(
+            rows, post, penalties=penalties, only=chosen, matching=matching,
+            allow_budget_retry=allow_budget_retry,
+        )
     elif expansion is not None:
         expansion.enrich(
             rows, post, penalties=penalties, targets=targets,
             allow_budget_retry=allow_budget_retry,
         )
-    elif matching is not None:
+    elif matching is not None and not matching.legacy_only:
         matching.enrich(rows, post, penalties=penalties, targets=targets)
 
 
@@ -117,7 +125,9 @@ class Worker:
         self._interrupted = None
         self._fares = PendingFares()
         self._expansions = PendingExpansions()
-        self._mem_revocations = {}
+        self._mem_revocations = self.store.local_revocations = {}
+        from .revocations import open_guard
+        self._revocation_guard = open_guard(self.data_dir, create=True)
         self._exports = ExportCache()
         self._next_report = 0
         self._manual_error = False
@@ -244,7 +254,7 @@ class Worker:
 
         run_id = run["id"]
         completed = requests = good = errors = prices = gaps = 0
-        error = None
+        error = stop_detail = stop_source = stop_origin = None
         deadline = time.monotonic() + self.timeout
         pending = {}
 
@@ -347,20 +357,23 @@ class Worker:
                     self.store.progress(run_id, completed=completed, requests=requests)
                     if collect_matches and len(rows) == len(spec.sources):
                         del pending[day]
-                        # Legacy direct searches can prove a ranked offer without
-                        # detailed legs. Choose one join per offer class: never
-                        # retry a failed or ambiguous expansion via legacy handles.
-                        if expansion and not expansion.has_itinerary and expansion.fresh(self.now()):
-                            expansion.clear()
-                            expansion = None
+                        # Choose the join before any prices request. A storage
+                        # cap or a flat-only list does not prevent the original
+                        # bounded summary join. Never retry a failed expansion.
+                        if expansion:
+                            has_cached = any(
+                                row.get("diagnostic", {}).get("cached") for row in rows.values()
+                            )
+                            if (expansion.catalog_capped and not has_cached) or (
+                                not expansion.has_itinerary and expansion.fresh(self.now())
+                            ):
+                                expansion.clear()
+                                expansion = None
                         if expansion:
                             has_legacy = any(
                                 matching.is_legacy_offer(offer)
                                 for row in rows.values()
                                 for offer in row.get("offers") or ()
-                            )
-                            has_cached = any(
-                                row.get("diagnostic", {}).get("cached") for row in rows.values()
                             )
                             if has_legacy and not matching.disabled and not has_cached:
                                 matching.compact(rows, legacy_only=True)
@@ -385,9 +398,12 @@ class Worker:
                             # The callback counted this attempt. A supplementary
                             # stop cannot invalidate a complete base comparison.
                             reason = exc.reason if exc.reason in _STOP_REASONS else "provider"
-                            _log("conditions_stopped", run_id=run_id, error=reason)
+                            _log("conditions_stopped", run_id=run_id, error=reason,
+                                 stop_detail=exc.detail, response_facts=exc.response_facts)
                             if completed < run["planned"]:
-                                raise StopQuery(reason) from None
+                                exc.requests = 0  # post() already counted the attempt
+                                raise
+                            _denial(run_id, exc, requests, completed)
                             break
                         finally:
                             if expansion:
@@ -396,6 +412,9 @@ class Worker:
                                 self._expansions.expire(self.now())
         except StopQuery as exc:
             requests += exc.requests
+            if exc.reason == "rate_limited":
+                stop_detail, stop_source, stop_origin = exc.detail, exc.source, exc.origin
+            _denial(run_id, exc, requests, completed)
             error = exc.reason if exc.reason in _STOP_REASONS else "provider"
             # StopQuery counts only this fetch. Two POSTs mean the retry
             # was sent but stopped before an observation could be recorded.
@@ -433,6 +452,9 @@ class Worker:
             completed=completed,
             requests=requests,
             error=error,
+            stop_detail=stop_detail,
+            stop_source=stop_source,
+            stop_origin=stop_origin,
         )
         if finished["status"] in ("succeeded", "partial", "scope_gap"):
             self._heartbeat("evaluating")
@@ -470,6 +492,17 @@ class Worker:
                     _log("revocation_retry_pending", run_id=run_id)
             else:
                 self._mem_revocations.pop(scope, None)
+
+        if not self._mem_revocations:
+            try:
+                fcntl.flock(self._revocation_guard, fcntl.LOCK_UN)
+            except OSError:
+                _log("revocation_guard_unavailable")
+        else:
+            try:
+                fcntl.flock(self._revocation_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                _log("revocation_guard_unavailable")
 
         try:
             pending = expansion_jobs.list_revocations(self.data_dir)
@@ -529,6 +562,18 @@ class Worker:
 
                 scope = (task_id, run_id, day.isoformat(), version)
                 pairs = list(entry.revoked_offers)
+                for attempt in range(100):
+                    try:
+                        fcntl.flock(self._revocation_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if attempt == 99:
+                            _log("revocation_guard_unavailable", run_id=run_id)
+                        else:
+                            time.sleep(0.001)
+                    except OSError:
+                        _log("revocation_guard_unavailable", run_id=run_id)
+                        break
                 try:
                     expansion_jobs.record_revocation(
                         self.data_dir, task_id, run_id, day.isoformat(), version, pairs
@@ -640,7 +685,8 @@ class Worker:
                 before = provider.extra_requests
                 try:
                     result = entry.expand(offer, provider.post_matched, page=page)
-                except StopQuery:
+                except StopQuery as exc:
+                    _denial(run_id, exc, provider.extra_requests - before, None)
                     result = entry.expand(offer, provider.post_matched, page=page, penalties=False)
                 finally:
                     requests = provider.extra_requests - before
@@ -656,11 +702,16 @@ class Worker:
         """Consume one volatile join after a manual claim or a delivery preflight."""
         from .fare_matching import FareMatching
         from .offers import comparison
+        from .detail import StopQuery
+        from .revocations import pending_db
 
         self._flush_revocations()
         requests = 0
         preflight = True
         try:
+            pending = pending_db(self.store, task_id)
+            if pending is None or (run_id, day.isoformat()) in pending:
+                return "unavailable", 0
             mode = "manual" if version is not None else "notify"
             if mode == "notify" and guard is None:
                 return "unavailable", 0
@@ -766,6 +817,9 @@ class Worker:
                             targets=valid_targets,
                             allow_budget_retry=(mode == "notify"),
                         )
+                except StopQuery as exc:
+                    _log("supplement_stopped", run_id=run_id, stop_detail=exc.detail, origin=exc.origin)
+                    _denial(run_id, exc, requests, run["completed"])
                 except Exception:
                     # Preserve partial trustworthy evidence even on a stop.
                     _log("supplement_stopped", run_id=run_id)
@@ -926,11 +980,45 @@ class Worker:
             _log("heartbeat_error")
         return now
 
-    def _warn(self, finished):
+    def _notify_orphan(self, status):
+        # The provider holds this same lock throughout a normal detail round.
+        # Keep it until the state has been rechecked and the alert reserved.
+        if status.kind != "in_flight" or not isinstance(self.channels, Channels):
+            return
+        if state_util.fcntl is None:
+            return
+        try:
+            fd = state_util.try_acquire_lock(self.data_dir / stops.STATE)
+            if fd is None:
+                return
+            try:
+                current = stops.current(self.data_dir)
+                if current.kind != "in_flight":
+                    return
+                _, recipient = self.channels.reserve_operational(current.now, "orphan")
+            finally:
+                os.close(fd)
+            if recipient:
+                self.channels.send_operational("orphan", recipient)
+        except (ConfigUnavailable, *DATA_ERRORS, *STORAGE_ERRORS):
+            _log("orphan_warning_error")
+
+    def _notify_stop(self, status):
+        if status.kind not in ("blocked", "cooldown", "unknown") or not isinstance(self.channels, Channels):
+            return
+        try:
+            return self.channels.warn_stop(status)
+        except (ConfigUnavailable, *DATA_ERRORS, *STORAGE_ERRORS):
+            _log("stop_warning_error")
+
+    def _warn(self, finished, stop_covered=False):
         try:
             if finished["status"] in ("failed", "config_error"):
                 self._heartbeat("warning")
-                self.channels.warn_failure(finished, self.now())
+                if isinstance(self.channels, Channels):
+                    self.channels.warn_failure(finished, self.now(), stop_covered=bool(stop_covered))
+                else:
+                    self.channels.warn_failure(finished, self.now())
             elif finished["status"] == "partial" and self.partial_warning_threshold:
                 warn = getattr(self.channels, "warn_partial", None)
                 threshold = self.partial_warning_threshold
@@ -948,7 +1036,10 @@ class Worker:
                     if not spec.enabled or spec.expired(self.now()):
                         return
                     self._heartbeat("warning")
-                    warn(finished, self.now(), threshold)
+                    if isinstance(self.channels, Channels):
+                        warn(finished, self.now(), threshold, stop_covered=bool(stop_covered))
+                    else:
+                        warn(finished, self.now(), threshold)
         except (Conflict, NotFound):
             # A newer version or deletion superseded the completed run.
             return
@@ -988,7 +1079,13 @@ class Worker:
             self._heartbeat("evaluating")
             self.evaluate(run_id)
         try:
-            self.store.enqueue_due(self.now())
+            status = stops.current(self.data_dir)
+            self._notify_stop(status)
+            self._notify_orphan(status)
+            if status.kind == "clear":
+                self.store.enqueue_due(self.now())
+            else:
+                self.store.enqueue_due(self.now(), pause_detail=True)
         except STORAGE_ERRORS:
             _log("schedule_error")
         try:
@@ -1004,7 +1101,11 @@ class Worker:
                 if self.store.get_run(self._interrupted)["status"] == "running":
                     self.store.finish(self._interrupted, "interrupted", self.now())
                 self._interrupted = None
-            run = self.store.claim(self._heartbeat())
+            status = stops.current(self.data_dir)
+            if status.kind == "clear":
+                run = self.store.claim(self._heartbeat())
+            else:
+                run = self.store.claim(self._heartbeat(), pause_detail=True)
         except STORAGE_ERRORS:
             _log("claim_error")
         finished = None
@@ -1021,12 +1122,17 @@ class Worker:
                 run_id=run["id"],
                 status=finished["status"],
                 error=finished["error"],
+                stop_detail=finished.get("stop_detail"),
+                stop_origin=finished.get("stop_origin"),
+                stop_source=finished.get("stop_source"),
                 completed=finished["completed"],
                 requests=finished["requests"],
             )
         if not self.stop.is_set():
             if finished:
-                self._warn(finished)
+                status = stops.current(self.data_dir)
+                covered = self._notify_stop(status)
+                self._warn(finished, covered)
             sender = (
                 self.channels
                 if isinstance(self.channels, Channels)

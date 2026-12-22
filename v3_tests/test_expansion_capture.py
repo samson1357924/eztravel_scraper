@@ -83,18 +83,42 @@ def test_real_expansion_resolves_fourth_offer(post, options):
 
 
 @pytest.mark.parametrize("legacy_first", [False, True])
-def test_legacy_collision_only_blocks_summary_alias(post, legacy_first):
+@pytest.mark.parametrize("destination", ["KUL", "TPE"])
+def test_legacy_collision_only_blocks_summary_alias(post, legacy_first, destination):
     from backend.expansion import Expansion
 
     verified = direct()
     verified["prices"] = [dict(price=4099, routeSearchToken="token-a", remarkId="fake-a")]
     leg = verified["sectors"][0]
+    leg.update(arrivalCityCode=destination, arrivalAirportCode=destination)
     legacy = dict(leg, departureTime=leg["goTime"], arrivalTime=leg["toTime"],
                   prices=[dict(price=4099, routeSearchToken="token-b", remarkId="fake-b")])
     routes = [legacy, verified] if legacy_first else [verified, legacy]
     expansion = Expansion()
-    result = query(post, routes, expansion=expansion)
+    result = query(post, routes, destination=destination, expansion=expansion)
     assert len(result.offers) == 1 and len(result.catalog["offers"]) == 2
     exact = next(row for row in result.catalog["offers"] if "itinerary" in row)
     assert expansion.resolve(exact)
-    assert expansion.resolve(result.offers[0]) is None
+    if destination == "KUL":
+        assert expansion.resolve(result.offers[0]) is None
+        return
+    assert result.offers[0] == exact
+    # The winning summary now carries verified legs. Its stripped lookup
+    # remains ambiguous, even when the legacy copy was seen first.
+    alias = {k: v for k, v in result.offers[0].items() if k != "itinerary"}
+    assert alias in result.catalog["offers"]
+    assert expansion.resolve(alias) is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_verified_tie_can_upgrade_last_summary_slot_without_matching(post, enabled):
+    verified = direct()
+    verified["prices"] = [dict(price=4099)]
+    leg = verified["sectors"][0]
+    legacy = dict(leg, departureTime=leg["goTime"], arrivalTime=leg["toTime"],
+                  prices=[dict(price=4099)])
+    cheaper = dict(verified, prices=[dict(price=4000), dict(price=4050)])
+    result = query(post, [cheaper, legacy, verified], enabled=enabled)
+    assert [offer["price_minor"] for offer in result.offers] == [400000, 405000, 409900]
+    assert result.offers[-1]["itinerary"]["legs"][0]["arrival_airport"] == "TPE"
+    assert post.call_count == 1

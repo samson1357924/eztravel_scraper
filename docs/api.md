@@ -254,11 +254,16 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 ### 明細查詢診斷
 
+Worker 在清單與補查的 401、403 拒絕事件各寫一次 `access_denied`，以 `origin` 區分實際回應和本機保護。補查沒有清單來源。基礎比較完成後的補查停止保留原始結果，請按執行 ID 查 `conditions_stopped`（自動）或 `supplement_stopped`（手動或通知）。補查日誌中的請求數只包含該次延後補查的請求。
+
+執行紀錄沿用 `error=rate_limited`。可用 `stop_detail` 區分拒絕存取（`http_401`、`http_403`）、限制回應（`http_429`、`http_503`）、冷卻（`cooldown`）、前次請求未確認結束（`detail_in_flight`）及其他停查保護（`blocked`）。401、403 會持續停查，即使冷卻已過。`stop_origin` 的 `response` 代表收到限制回應，`local_guard` 代表本機攔截，未記錄時保持空值。請勿依整輪請求數推斷發生位置。本機攔截可能發生在其他請求之後。`blocked` 包含無法驗證的請求間隔時間與時鐘回撥。僅在清單請求收到限制回應時記錄當時查詢的 `stop_source`，不代表該來源決定拒絕。舊輪次缺少診斷時，三欄皆為空。若發生位置不明，不顯示來源。一般 429、503 冷卻期滿後可再查詢。若本機保護仍標示這些 HTTP 代碼，代表持續停查，須核對共用狀態及服務方要求。`blocked_http_status` 僅供診斷，不能用於授權解除。若 401、403 停查寫入失敗，執行仍按來源或帳本錯誤處理，`access_denied` 事件以 `persistence_failed=true` 記錄該次回應。
+
 `prices`、`price-trend` 和 `calendar` 的觀測可附帶 `diagnostic`。請依 `run_id`、`departure_date` 和 `source` 對應各筆結果。舊資料或未提供診斷時為 `null`。不要從輪次總秒數推定某來源逾時。
 
 | 欄位 | 意義 |
 | --- | --- |
 | `reason` | `connect_timeout` 連線逾時、`read_timeout` 讀取逾時、`network_error` 其他網路錯誤、`http_error` HTTP 錯誤、`invalid_response` 回應內容解碼、格式或驗證失敗、`unknown` 未知。請一併檢查觀測的狀態與完整性。 |
+| `parse_issue` | `invalid_response` 的解析階段，可為 `json`、`body`、`head`、`code`、`data` 或 `routings`。只記錄固定分類，不保留回應原文。 |
 | `http_status` | 僅在取得 HTTP 回應狀態時提供。即使為 200，資料也可能未通過驗證。 |
 | `coverage` | 多範圍清單的驗證統計，分為 `all`、`direct`、`connecting`。舊資料、專查或未取得可解析清單時可能省略，缺少統計代表未知。 |
 | `duration_ms` | 原始清單請求以單調時鐘量測的毫秒數。 |
@@ -304,13 +309,21 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 `missing` 表示沒有可供查閱的觀測，例如輪次未完成或出發日不在查詢範圍內。篩選任務沒有使用的來源也可能得到空頁。請核對 `sources`，勿將空頁當成售罄。`summary_only` 表示只有摘要，`pruned` 表示已清理明細，`truncated` 表示目錄被截斷。若有無法確認航程分類的報價，來源會標示為 `partial` 或 `truncated`。時間比較依 UTC 時刻判斷，來源與報價的 `observed_at` 統一以 UTC 回傳。
 
-篩選與分頁前會核對各來源的報價筆數、來源、價格、航程分類及去重後的排序。若索引與已保存的內容不符，或任一頁的報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。`offers[]` 的金額欄位採 `MoneyMinor`（`price_minor` 為 `integer | string`，`change_fee_minor` 為可省略或 `null` 的 `integer | string | null`），超過 JavaScript 安全整數（9007199254740991）時以十進位字串回傳。
+篩選與分頁前會核對各來源的報價筆數、來源、價格、航程分類及去重後的排序。完成輪次或相關觀測的時間若無法解析或缺少時區、索引與已保存的內容不符，或任一頁的報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。時間有效但晚於該輪結束的觀測則排除在結果之外。`offers[]` 的金額欄位採 `MoneyMinor`（`price_minor` 為 `integer | string`，`change_fee_minor` 為可省略或 `null` 的 `integer | string | null`），超過 JavaScript 安全整數（9007199254740991）時以十進位字串回傳。
 
 ## 票價目錄留存 API
 
-`GET /api/v1/catalog-retention` 回傳政策及容量（於同一讀取交易內取得）；`PUT /api/v1/catalog-retention` 接受 `version`（1–9007199254740990）與 `days`（1–3650，`null` 停用），版本不符回傳 409 `retention_conflict`，若 `days` 與目前設定相同則直接回傳原政策且不增加 `version`。`POST /api/v1/catalog-retention/preview` 回傳截止時間、`eligible_catalogs`、`not_eligible_catalogs` 與單批 token；未符合數是未清理總數減符合數，亦包含未到期、空清單、政策停用及無效／未選取等情況，不僅是受保護工作。`POST /api/v1/catalog-retention/prune` 須提交預覽的 `version`、`cutoff`、`batch_token` 和 `confirm: true`。衝突時重新預覽；若遇到資料損壞、無法解碼或無歸屬紀錄，preview 與 prune 皆回傳 503 `catalog_retention_blocked`（僅含安全代碼與可選觀測 ID，不含原始內容），請勿重試並檢查資料庫完整性與已驗證備份。參數驗證錯誤仍回傳 422。清理不會自動執行，資格與備份程序見[維護說明](maintenance.md#票價目錄保留與清理)。
+`GET /api/v1/catalog-retention` 回傳政策及容量（邏輯計數與政策在同一交易讀取，檔案大小與可用空間另行量測）；`PUT /api/v1/catalog-retention` 接受 `version`（1–9007199254740990）與 `days`（1–3650，`null` 停用），版本不符回傳 409 `retention_conflict`，若 `days` 與目前設定相同則直接回傳原政策且不增加 `version`。`POST /api/v1/catalog-retention/preview` 回傳截止時間、`eligible_catalogs`、`not_eligible_catalogs` 與單批 token；未符合數是未清理總數減符合數，亦包含未到期、空清單、政策停用及無效／未選取等情況，不僅是受保護工作。`POST /api/v1/catalog-retention/prune` 須提交預覽的 `version`、`cutoff`、`batch_token` 和 `confirm: true`。衝突時重新預覽。遇到暫時鎖定時回傳 503 `catalog_retention_busy`，本批清理可能已部分完成，待鎖定解除後核對已清理的目錄、重新讀取政策並預覽。遇到 503 `catalog_retention_storage` 時請暫停操作，檢查磁碟與權限，並核對先前已提交的清單。若遇到資料損壞、無法解碼或無歸屬紀錄，preview 與 prune 皆回傳 503 `catalog_retention_blocked`（僅含安全代碼與可選觀測 ID，不含原始內容），請勿重試並檢查資料庫完整性與已驗證備份。截止時間不存在、格式與預覽不符或晚於政策允許的時間，皆回傳 422。請重新預覽，勿自行推算截止時間。清理不會自動執行，資格與備份程序見[維護說明](maintenance.md#票價目錄保留與清理)。
 
 歷史價格的 `catalog_status` 為 `available`、`pruned` 或 `summary_only`，分別表示可查目錄、明細已清理或只有摘要。無法對應目錄狀態時為 `null`。
+
+## 共用停查管理
+
+管理員透過 `GET /api/v1/stop` 讀取 `kind`（`clear`、`cooldown`、`blocked`、`in_flight` 或 `unknown`）、可用的 `reason`、`source`、`issued`、`until`、伺服器時間 `now`、版本 `revision` 和最近操作 `actions`。不回傳備份內容或原始狀態檔。
+
+`POST /api/v1/stop/release` 需要管理員登入、同源 CSRF 驗證、剛讀取的 `revision` 和布林值 `permission_confirmed: true`。僅支援已完成等待且可驗證的 HTTP 401、403。若有工作程序、版本已變或未符合條件，回傳 409。儲存錯誤時回傳 503，請重新讀取狀態與操作紀錄，不要自動重送。詳見[人工恢復流程](detail.md#停查管理與人工恢復)。
+
+`wait_verified` 表示等待證據與本次事件相符。`wait_source` 為 `provider` 表示已解析服務方指定的期限，`local` 表示確認未提供 Retry-After，採本機預設 300 秒。證據不足時回傳空值。`history_available=false` 表示操作紀錄無法驗證，此時保留目前狀態的唯讀顯示。只有 `releasable=true` 才提供解除入口，送出後仍須通過伺服器鎖內檢查。舊版無事件證據的限制不可線上解除。
 
 ## 按航班展開報價
 

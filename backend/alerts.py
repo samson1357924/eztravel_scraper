@@ -669,10 +669,26 @@ class FareView:
         return "\n".join((self.route_date, self.price, "", *self.details, "", self.disclaimer, self.url))
 
 
+def _matches_observation(row, payload):
+    return (
+        row["source"] == payload["source"]
+        and row["price_minor"] == payload["price_minor"]
+        and utc(datetime.fromisoformat(row["observed_at"])) == utc(datetime.fromisoformat(payload["observed_at"]))
+    )
+
+
+def _detail_cities(mode, origin, destination):
+    if mode != "detail":
+        return set()
+    from scraper import _SCOPED_CITY_ALTERNATES
+
+    return {origin, destination}.intersection(_SCOPED_CITY_ALTERNATES)
+
+
 def _actual_airports(store, event, spec):
     """The alerted source may not be in the three cheapest combined offers."""
     payload = event["payload"]
-    if spec.mode != "detail" or "TPE" not in (spec.origin, spec.destination):
+    if not _detail_cities(spec.mode, spec.origin, spec.destination):
         return None
     try:
         day = date.fromisoformat(payload["departure_date"])
@@ -682,8 +698,7 @@ def _actual_airports(store, event, spec):
         )
         if (
             row["scope"] != spec.fare_scope or not row["complete"]
-            or utc(datetime.fromisoformat(row["observed_at"])) != utc(datetime.fromisoformat(payload["observed_at"]))
-            or row["price_minor"] != payload["price_minor"] or not row["offers"]
+            or not _matches_observation(row, payload) or not row["offers"]
         ):
             return None
         projection = {k: row[k] for k in ("status", "complete", "price_minor", "flight")}
@@ -710,10 +725,10 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
     elif connecting_only:
         mode = "轉機明細價"
     route_date = f"{origin} → {destination}　{day.isoformat()} 出發"
-    taipei_detail = payload["mode"] == "detail" and "TPE" in (origin, destination)
+    cities = _detail_cities(payload["mode"], origin, destination)
     if airports:
         route_date = f"{airports[0]} → {airports[1]}　{day.isoformat()} 出發"
-    elif taipei_detail:
+    elif cities:
         route_date = "城市搜尋 " + route_date
     source_mode = mode
     labels = _LABELS | {"relative_drop": "達降價門檻"} if configurable else _LABELS
@@ -752,8 +767,10 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
         if payload["verified"]
         else "尚未驗證，票價未保證可下單，請以訂購頁為準。"
     )
-    if taipei_detail:
+    if cities == {"TPE"}:
         disclaimer += " 台北城市搜尋可能包含桃園與松山，請確認機場。"
+    elif cities:
+        disclaimer += " 城市搜尋可能包含多個機場，請確認機場。"
     if connecting_only:
         disclaimer += " 訂購頁含直飛，請核對轉機航段。"
     url = (
@@ -793,16 +810,14 @@ def _effective_notify_baggage(store, task_id, spec):
         with store.engine.connect() as conn:
             raw = conn.scalar(select(tasks.c.spec.cast(LargeBinary)).where(tasks.c.id == task_id))
         if raw is None:
-            return True
+            return False
         current_spec = TaskSpec.model_validate_json(raw)
     except (
         OSError, sqlite3.OperationalError, OperationalError,
         ValueError, TypeError, OverflowError, RecursionError,
     ):
-        return True
-    if not current_spec.notify_baggage and current_spec.enrichment_policy == "never":
         return False
-    return True
+    return current_spec.notify_baggage
 
 
 def _bag_summary(item, detailed):
@@ -953,9 +968,7 @@ def _winner_view(store, event, current, view, *, legacy=False, detailed=False):
                 and len(group["offers"]) == 3
                 and all(o["price_minor"] < payload["price_minor"] for o in group["offers"])):
             return unknown("本來源報價未列入同輪前三名")
-        if (not winner or winner["price_minor"] != payload["price_minor"]
-                or utc(datetime.fromisoformat(winner["observed_at"]))
-                != utc(datetime.fromisoformat(payload["observed_at"]))):
+        if not winner or not _matches_observation(winner, payload):
             return unknown()
         baggage, rules, status = _condition_summary(winner, detailed)
         lines = [status.strip() or "購票條件 · 尚未補查或無補查紀錄", baggage, rules]
@@ -965,7 +978,7 @@ def _winner_view(store, event, current, view, *, legacy=False, detailed=False):
             if len(details) > 8:
                 lines.append("其餘購票條件請至 WebUI 查看。")
         return replace(view, details=(*_flight_lines(winner), _supplier(winner), *lines, *view.details))
-    except (NotFound, ValueError, TypeError, LookupError, OverflowError, RecursionError,
+    except (NotFound, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError,
             OSError, sqlite3.OperationalError, OperationalError):
         return unknown()
 
@@ -977,15 +990,12 @@ def _supplier(item):
 def _flight_lines(item):
     legs = (item.get("itinerary") or {}).get("legs") or []
     for index, flight in enumerate(legs or [item.get("flight") or {}]):
-        raw_number = flight.get("flight_number")
-        number = raw_number if isinstance(raw_number, str) and re.fullmatch(r"[A-Z0-9]{1,8}", raw_number) else "班號未知"
+        number = flight.get("flight_number")
         airline = flight.get("airline")
-        if (
-            number != "班號未知"
-            and isinstance(airline, str)
-            and re.fullmatch(r"[A-Z0-9]{2,3}", airline)
-            and not number.startswith(airline)
-        ):
+        carrier = isinstance(airline, str) and re.fullmatch(r"[A-Z0-9]{2,3}", airline)
+        if not isinstance(number, str) or not re.fullmatch(r"(?:[A-Z0-9]{2,3})?[0-9]{1,4}[A-Z]?", number):
+            number = f"航空公司 {airline} · 班號未知" if carrier else "班號未知"
+        elif carrier and not number.startswith(airline):
             number = f"{airline} {number}"
 
         def endpoint(key):
@@ -1038,6 +1048,13 @@ def _telegram_variants(store, event, current, text, notify_baggage=False, *, win
         rows = group["offers"]
         if not rows:
             return (), []
+        displaced = False
+        if winner_text:
+            ranked = next((item for item in rows if item["source"] == payload["source"]), None)
+            displaced = ranked is None
+            if ranked is not None and not _matches_observation(ranked, payload):
+                # Do not replace the alert with a ranking for a different observation.
+                return (), []
         title = "同輪最低方案" if group["complete"] else "同輪方案（資料不完整）"
         lines = [_offer_line(i, item, notify_baggage) for i, item in enumerate(rows, 1)]
         detailed = [
@@ -1050,10 +1067,7 @@ def _telegram_variants(store, event, current, text, notify_baggage=False, *, win
             for summary, item in zip(lines, rows)
         ] if notify_baggage else lines
         coverage = group["coverage"]
-        displaced = bool(
-            winner_text and not any(item.get("source") == payload.get("source") for item in rows)
-        )
-    except (NotFound, ValueError, TypeError, LookupError, OverflowError, RecursionError):
+    except (NotFound, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError):
         # Historical observations may have been pruned or malformed. The original
         # alert still carries its own validated payload and expiry.
         return (), []
@@ -1265,9 +1279,24 @@ def deliver_due(
                         targets = [(payload["source"], payload["price_minor"])]
                         seen_targets = set(targets)
                         scope_key = (payload["task_id"], event["run_id"], payload["departure_date"])
-                        for other_index, other_raw in enumerate(due):
-                            if other_index == index or len(targets) >= len(spec.sources):
-                                continue
+                        # Look beyond this dispatch batch before consuming the
+                        # one-shot expansion for the run. Bound the read and fail
+                        # closed if its scope cannot be fully enumerated.
+                        # Detail runs combine reasons per selected fare: at most
+                        # 62 days × 2 sources × 3 channels = 372 deliveries.
+                        # Decode the date after bounding even damaged JSON rows.
+                        scoped_query = delivery_query().where(
+                            d.status.in_(("pending", "retry")), due_time <= utc(now),
+                            events.c.task_id == payload["task_id"],
+                            events.c.run_id == event["run_id"],
+                        ).order_by(due_time, d.id).limit(501)
+                        with store.engine.connect() as conn:
+                            scoped_due = conn.execute(scoped_query).mappings().all()
+                        if len(scoped_due) > 500:
+                            raise ValueError("too many scoped deliveries")
+                        for other_raw in scoped_due:
+                            if len(targets) >= len(spec.sources):
+                                break
                             try:
                                 other_row = decode_delivery(other_raw)
                                 other_event, other_spec = decode_event(other_raw)

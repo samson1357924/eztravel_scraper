@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
-from . import catalog_policy, catalog_retention, dto, enrichment_jobs, expansion_jobs
+from . import catalog_policy, catalog_retention, dto, enrichment_jobs, expansion_jobs, stops
 from .catalog_read import StaleCatalog
 import request_ledger
 from .auth import Auth, AuthError, validate_bind
@@ -255,7 +255,24 @@ def create_app(
     def health(service: Service, task_id: str | None = None):
         return service.health(task_id)
 
-    def _retention_blocked(exc: catalog_retention.RetentionBlocked):
+    @app.exception_handler(catalog_retention.RetentionBusy)
+    async def retention_busy(request, exc):
+        return _error(
+            503,
+            "catalog_retention_busy",
+            "資料庫忙碌。若正在清理，本批可能已部分完成。請稍後重新讀取設定、核對已清理的清單並重新預覽。",
+        )
+
+    @app.exception_handler(catalog_retention.RetentionStorageError)
+    async def retention_storage_error(request, exc):
+        return _error(
+            503,
+            "catalog_retention_storage",
+            "儲存裝置異常，部分操作可能已完成。請暫停清理，檢查磁碟空間、權限與備份，並核對已完成的變更。",
+        )
+
+    @app.exception_handler(catalog_retention.RetentionBlocked)
+    async def retention_blocked(request, exc):
         logging.getLogger(__name__).error(
             "Catalog retention blocked (%s, observation_id=%s)",
             exc.reason,
@@ -272,7 +289,7 @@ def create_app(
 
     @routes.get("/catalog-retention", response_model=dto.CatalogRetention)
     def retention_status(service: Service):
-        with service.engine.connect() as conn:
+        with catalog_retention.database_errors(), service.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
             policy = catalog_policy.read_policy(conn)
             cap = catalog_policy.capacity(service, datetime.now(UTC), conn=conn)
@@ -281,16 +298,14 @@ def create_app(
     @routes.put("/catalog-retention", response_model=dto.CatalogPolicy)
     def update_retention(body: dto.CatalogPolicyUpdate, service: Service):
         try:
-            return catalog_policy.update_policy(service, **body.model_dump())
+            with catalog_retention.database_errors():
+                return catalog_policy.update_policy(service, **body.model_dump())
         except Conflict:
             return _error(409, "retention_conflict", "保留設定已變更，請重新讀取。")
 
     @routes.post("/catalog-retention/preview", response_model=dto.CatalogPreview)
     def preview_retention(service: Service):
-        try:
-            return catalog_retention.preview(service, datetime.now(UTC))
-        except catalog_retention.RetentionBlocked as exc:
-            return _retention_blocked(exc)
+        return catalog_retention.preview(service, datetime.now(UTC))
 
     @routes.post("/catalog-retention/prune", response_model=dto.CatalogPruned)
     def prune_catalogs(body: dto.CatalogPrune, service: Service):
@@ -298,10 +313,31 @@ def create_app(
             return catalog_retention.prune(
                 service, datetime.now(UTC), **body.model_dump(exclude={"confirm"})
             )
-        except catalog_retention.RetentionBlocked as exc:
-            return _retention_blocked(exc)
         except Conflict:
             return _error(409, "retention_conflict", "設定或清理範圍已變更，請重新預覽。")
+
+    @routes.get("/stop", response_model=stops.Status)
+    def stop_status(service: Service):
+        try:
+            return stops.report(service.path.parent)
+        except (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError):
+            return _error(503, "stop_unavailable", "無法讀取停查狀態與操作紀錄。")
+
+    @routes.post("/stop/release", response_model=dto.OK)
+    def release_stop(body: stops.Release, service: Service):
+        try:
+            stops.release(service.path.parent, body)
+        except stops.Refused as exc:
+            message = {
+                "busy": "請先停止 Worker 和所有查價程序，再重新確認。",
+                "changed": "停查狀態已變更，請重新確認。",
+                "unconfirmed": "請先確認服務方允許存取。",
+                "backup_failed": "備份驗證失敗，維持停查。",
+            }.get(exc.args[0], "等待期尚未結束或限制無法安全解除。")
+            return _error(409, "stop_conflict", message)
+        except (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError):
+            return _error(503, "stop_unavailable", "無法確認操作結果，請重新讀取狀態與紀錄。")
+        return dto.OK(ok=True)
 
     @routes.get("/budget", response_model=dto.BudgetPolicy)
     def budget(service: Service):

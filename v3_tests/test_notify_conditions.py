@@ -17,7 +17,7 @@ from v3_tests.test_worker_conditions import (
 )
 
 
-@pytest.mark.parametrize("case", ["silent", "observe", "disabled", "eligible", "no_budget", "partial"])
+@pytest.mark.parametrize("case", ["silent", "observe", "disabled", "eligible", "malformed", "no_budget", "partial"])
 def test_notification_only_transport_and_accounting(tmp_path, monkeypatch, case):
     migrate(tmp_path / "monitor.sqlite3")
     monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
@@ -25,7 +25,9 @@ def test_notification_only_transport_and_accounting(tmp_path, monkeypatch, case)
     rows = [offer(n) for n in (100, 150, 170, 200)]
     http = Mock(side_effect=[
         *listings(rows), prices(rows), result({"rebookTag": "TWD30起"}),
-        result(None), result({"rebookTag": "TWD20起"}),
+        result(None),
+        # The second source is a prices call. A penalties object here is invalid.
+        result({"rebookTag": "TWD20起"} if case == "malformed" else []),
     ])
     monkeypatch.setattr(requests, "post", http)
     if case in ("no_budget", "partial"):
@@ -54,7 +56,7 @@ def test_notification_only_transport_and_accounting(tmp_path, monkeypatch, case)
     worker.tick()
     done = worker.store.get_run(run["id"])
     assert done["status"] == "succeeded"
-    expected = {"eligible": 6, "partial": 4}.get(case, 2)
+    expected = {"eligible": 6, "malformed": 6, "partial": 4}.get(case, 2)
     check_count(tmp_path, http, done, expected)
     if case in ("silent", "observe", "disabled"):
         assert not sent
@@ -62,7 +64,13 @@ def test_notification_only_transport_and_accounting(tmp_path, monkeypatch, case)
     assert len(sent) == 2
     assert len(worker.store.list_events(task["id"])) == 1
     if expected > 2:
-        assert ranked(worker, done)[2]["baggage_kg"] == 15
+        endpoints = ["list", "list", "prices", "penalties", "penalties", "prices"]
+        assert [call.args[0].split("/")[-1] for call in http.call_args_list] == endpoints[:expected]
+        third = ranked(worker, done)[2]
+        if case == "malformed":
+            assert "baggage_kg" not in third and third["condition_status"] == "unmatched"
+        else:
+            assert third["baggage_kg"] == 15
     now += timedelta(minutes=2)
     worker.tick()
     assert len(sent) == 3

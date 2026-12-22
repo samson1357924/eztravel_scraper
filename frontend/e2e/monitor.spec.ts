@@ -1282,10 +1282,12 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
 
   await page.goto("/runs?task=" + task);
   const runs = page.locator("li.run");
-  await expect(runs).toHaveCount(4);
+  await expect(runs).toHaveCount(6);
+  await expect(runs.filter({hasText:"本次回應 · EzTravel · HTTP 403"})).toContainText("人工解除");
+  await expect(runs.filter({hasText:"本機保護 · 未送出請求 · HTTP 403"})).toContainText("已停查");
   await expect(runs.filter({hasText:originalRun!.slice(0,8)})).toHaveCount(1);
   await expect(runs.filter({hasText:hitRun!.slice(0,8)})).toHaveCount(1);
-  await expect(runs.filter({hasText:"查詢頻率受限"})).toContainText("本輪停止");
+  await expect(runs.filter({hasText:"查詢受限，未記錄具體原因"})).toContainText("本輪停止");
   await expect(runs.filter({hasText:"失敗"}).filter({hasNotText:"本輪停止"})).toContainText("各來源結果請見票價歷史");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(writes).toEqual([]);
@@ -1332,7 +1334,7 @@ test("detail reliability compares adjacent windows without writes", async ({page
   await expect(ct).toContainText("可確認嘗試 3 次");
   await expect(ez).toContainText("有觀測紀錄的重試恢復率0% (0/1)");
   await expect(ez).toContainText("快取命中 1 · 無法辨識 1");
-  await expect(panel).toContainText("來源停查 1");
+  await expect(panel).toContainText("來源停查 3");
   await expect(panel).toContainText("進行中或排隊 0");
   await expect(panel).toContainText("已送出但在寫入觀測前中止的重試不計入，可能高估恢復率");
   await expect(panel).toContainText("包含此任務歷次設定，可能涵蓋不同航線");
@@ -2022,9 +2024,41 @@ test("browse every saved journey and filter actual airports and baggage without 
   expect(unexpected).toEqual([]);
 });
 
+test("admin confirms an offline denial without starting a query", async ({page,baseURL}) => {
+  execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "stop-fixture"], {cwd:".."});
+  const writes: string[] = [];
+  await page.route("**/*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (request.method() !== "GET" && url.pathname !== "/api/v1/login") writes.push(url.pathname);
+    if (url.origin !== baseURL) return route.abort();
+    return route.continue();
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入",exact:true}).click();
+  const panel = page.getByRole("region", {name:"停查管理"});
+  await expect(panel).toContainText("HTTP 403 拒絕存取 · 查詢來源 Ct");
+  await expect(panel).toContainText("等待期已滿");
+  await panel.getByRole("button", {name:"人工解除停查"}).click();
+  const confirm = page.getByRole("button", {name:"備份並解除"});
+  await expect(confirm).toBeDisabled();
+  await page.getByLabel(/我已確認服務方允許存取/).check();
+  await confirm.click();
+  await expect(panel).toContainText("已解除停查，未啟動排程");
+  await page.reload();
+  await page.getByText(/停查操作紀錄/).click();
+  await expect(panel).toContainText("管理員 · HTTP 403 拒絕存取 · 已備份並解除停查");
+  await expect(panel.getByRole("button", {name:"人工解除停查"})).toHaveCount(0);
+  expect(writes).toEqual(["/api/v1/stop/release"]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 test("catalog browsing is passive and each expanded page requires a click", async ({page,baseURL}) => {
   const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "manual"],
     {cwd:"..", encoding:"utf8"}).trim();
+  await page.clock.install();
+  let revoked = false;
   const posts:number[] = [];
   const reads:number[] = [];
   const requestedSources:string[] = [];
@@ -2061,6 +2095,7 @@ test("catalog browsing is passive and each expanded page requires a click", asyn
     const index = Number(params.page);
     (isPost ? posts : reads).push(index);
     if (!isPost && reads.length === 1) return route.fulfill({status:503, json:{detail:"unavailable"}});
+    if (revoked) return route.fulfill({json:{...params, status:"unavailable", requests:1, result:null}});
     if (!posts.includes(index)) return route.fulfill({contentType:"application/json", body:"null"});
     const quotes = [
       {status:"verified", offer:{...first, penalties_status:"unavailable", refundable:false}},
@@ -2127,6 +2162,15 @@ test("catalog browsing is passive and each expanded page requires a click", asyn
   await section.getByRole("button", {name:"下一頁報價"}).click();
   await expect(section).toContainText("5,999");
   expect(reads.slice(beforePaging)).toEqual([0,1]);
+  revoked = true;
+  await page.clock.fastForward(31_000);
+  await expect(section).toContainText("配對可能已過期或撤銷");
+  await expect(section).not.toContainText("5,999");
+  await expect(section).toContainText("暫時無法讀取");
+  revoked = false;
+  await section.getByRole("button", {name:"重新檢查狀態"}).click();
+  await expect(section).toContainText("5,999");
+  await page.unrouteAll({ behavior: "wait" });
   expect(posts).toEqual([0,1]);
 });
 
@@ -2421,4 +2465,28 @@ test("catalog explorer does not poll or reset state and supports manual refresh 
   await expect(page.getByText(/Ct · 已清理/)).toBeVisible();
   await expect(page.getByText("沒有符合條件的候選")).toBeVisible();
   expect(catalogFetches).toBe(2);
+});
+
+test("conflicting adult baggage stays unknown in comparison and deferred trend details", async ({page, baseURL}) => {
+  const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "conflict"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  await page.route("**/*", route => new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/"+task);
+  const trend = page.waitForResponse(r => r.url().includes("/price-trend?"));
+  await page.getByLabel("歷史觀測範圍").selectOption("trend");
+  expect((await trend).ok()).toBe(true);
+  const history = page.getByRole("table", {name:"票價歷史"}).locator("tbody tr").filter({hasText:"4,200"});
+  const card = page.getByRole("list", {name:"票價方案"}).locator(":scope > li").first();
+  await expect(history.getByText("行李與退改明細")).toBeVisible();
+  await expect(history.getByText(/手提 7KG/)).toHaveCount(0);
+  for (const view of [history, card]) {
+    await view.getByText("行李與退改明細").press("Enter");
+    await expect(view.getByText(/託運行李額度衝突／未知 · 手提 7KG/)).toBeVisible();
+    await expect(view.getByText(/託運 10KG/)).toBeVisible();
+    await expect(view).not.toContainText("託運 20KG");
+  }
 });

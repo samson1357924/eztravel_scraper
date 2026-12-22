@@ -7,6 +7,7 @@ import { api, ApiError, type Health } from "./api"
 import { useHealth } from "./useHealth"
 import { stamp } from "./format"
 import { Feedback } from "./ui"
+import StopManagement from "./StopManagement"
 import Dashboard from "./Dashboard"
 import Runs from "./Runs"
 import Notifications from "./Notifications"
@@ -202,6 +203,7 @@ function Workspace({ signOut }: { signOut: () => void }) {
     </header>
     <main id="main-content" className="frame" tabIndex={-1}>
       <Feedback error={logout.error}/>
+      <StopManagement/>
       <Routes>
         <Route index element={<Dashboard/>}/>
         <Route path="/tasks/:id" element={<Dashboard/>}/>

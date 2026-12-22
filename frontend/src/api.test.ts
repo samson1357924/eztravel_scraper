@@ -349,3 +349,31 @@ test("catalog passes options limit, snapshot, and scope with default limit 20", 
     expect.objectContaining({ method: "GET", signal }),
   );
 });
+
+test("unrelated errors do not wait for a stalled body", async () => {
+  const body = new ReadableStream({ pull() { return new Promise(() => {}); } });
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 503 })));
+  await expect(api.health()).rejects.toMatchObject({ status: 503, code: undefined });
+});
+
+test("retention error body reads have time and size limits", async () => {
+  vi.useFakeTimers();
+  try {
+    const body = new ReadableStream({ pull() { return new Promise(() => {}); } });
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(new Response(body, { status: 503 }))
+      .mockResolvedValueOnce(new Response("x".repeat(4097), { status: 503 })));
+    const pending = api.previewRetention().catch(error => error);
+    await vi.advanceTimersByTimeAsync(501);
+    expect(await pending).toMatchObject({ status: 503, code: undefined });
+    await expect(api.previewRetention()).rejects.toMatchObject({ status: 503, code: undefined });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each(["catalog_snapshot_changed", "task_version_changed"])("catalog preserves conflict code %s", async code => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: { code } }, { status: 409 })));
+  await expect(api.catalog("t", "r", "2030-01-01", 1, 20, new AbortController().signal, { snapshot: "abc" }))
+    .rejects.toMatchObject({ status: 409, code });
+});

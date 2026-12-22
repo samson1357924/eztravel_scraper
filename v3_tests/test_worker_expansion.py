@@ -143,8 +143,12 @@ def test_durable_revocation_survives_db_failure_and_restart(worker, http, tmp_pa
     import sqlite3
     from unittest.mock import Mock
     from backend import expansion_jobs as jobs
+    from backend.alerts import deliver_due, evaluate_run
+    from backend.catalog_retention import _original_offers
+    from v3_tests.test_catalog_store import stored
+    from backend.services import MonitorService
 
-    key = task(worker, enrichment="manual")
+    key = task(worker, enrichment="manual", notify_first=True, target_price_minor=500000)
     a, a2, a3, b = offer(4200), offer(4210), offer(4220), offer(4300)
     first = dict(direct(), prices=[a, a2, a3])
     second = dict(direct(), prices=[b])
@@ -159,6 +163,8 @@ def test_durable_revocation_survives_db_failure_and_restart(worker, http, tmp_pa
     result, count = worker.expand(key, rid, DAY, version=1, source="Ct", ordinal=0)
     jobs.finish(tmp_path, job, "complete", count, NOW, result)
     # Persist offer enrichment in SQLite via supplement (all top-3 are in first segment).
+    original = worker.store.list_prices(key)[0]["offers"]
+    proof = stored(worker.store)[0][0]["summary_proof"]
     worker.supplement(key, rid, DAY, version=1)
     assert worker.store.list_prices(key)[0]["offers"][0]["checked_baggage"] is False
 
@@ -171,13 +177,38 @@ def test_durable_revocation_survives_db_failure_and_restart(worker, http, tmp_pa
     assert (tombstone.stat().st_mode & 0o777) == 0o600
     text = tombstone.read_text()
     assert a["remarkId"] not in text and a["routeSearchToken"] not in text
-    assert worker.store.list_prices(key)[0]["offers"][0]["checked_baggage"] is False
+    worker._flush_revocations()
+    entry, = jobs.list_revocations(tmp_path)
+    assert entry["db_pending"] and not entry["mailbox_pending"]
+    assert worker.supplement(key, rid, DAY, version=1) == ("unavailable", 0)
+    service = MonitorService(tmp_path)
+    for row in (
+        worker.store.list_prices(key)[0],
+        service.prices(key, DAY, DAY, None, 50, 0)[0],
+        service.calendar(key, DAY, DAY)[0],
+        service.offers(key, rid, DAY),
+    ):
+        winner, sibling, _ = row["offers"]
+        assert winner["price_minor"] == 420000
+        assert winner.get("checked_baggage") is winner.get("refundable") is None
+        assert sibling["condition_status"] == "unmatched"
+
+    evaluate_run(worker.store, rid, NOW, ["line", "telegram"])
+    sent = {}
+    deliver_due(worker.store, NOW, lambda channel, body: sent.setdefault(channel, body) and True)
+    assert set(sent) == {"line", "telegram"}
+    for message in sent.values():
+        assert "4,200" in message and "退票未知" in message
+        assert "不可退票" not in message and "無免費託運" not in message
     # Simulated restart with fresh Worker retries pending revocation without re-sending supplier requests.
     monkeypatch.setattr(worker.store, "revoke_enrichment", orig_revoke)
     restarted = Worker(tmp_path, channels=worker.channels, now=lambda: NOW)
     restarted._flush_revocations()
     assert not tombstone.exists()
-    assert worker.store.list_prices(key)[0]["offers"][0].get("checked_baggage") is None
+    recovered = worker.store.list_prices(key)[0]["offers"]
+    assert recovered[0] == original[0]
+    assert stored(worker.store)[0][0]["summary_proof"] == proof
+    assert _original_offers(proof, recovered) == original
     assert jobs.lookup(*args)["result"] is None
     assert http.call_count == 4
 
@@ -270,7 +301,11 @@ def test_dual_source_per_source_winner_outside_top3_gets_baggage(worker, http, t
     sent = {}
     deliver_due(
         worker.store, NOW, lambda ch, text: sent.setdefault(ch + ":" + str(len(sent)), text) or True,
-        supplement=worker.supplement,
+        supplement=worker.supplement, limit=1,
+    )
+    deliver_due(
+        worker.store, NOW, lambda ch, text: sent.setdefault(ch + ":" + str(len(sent)), text) or True,
+        supplement=worker.supplement, limit=1,
     )
     ez_msgs = [body for body in sent.values() if "EzTravel" in body]
     assert ez_msgs and "20 kg" in ez_msgs[0]

@@ -13,8 +13,9 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from io import BufferedIOBase
+from uuid import uuid4
 
 import requests
 
@@ -250,7 +251,7 @@ LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS = cli_policy.LEGACY_RATE_LIMIT_MAX_COOLDO
 # 可自動恢復的最長等待時間；超過時落盤 request_blocked，禁止到上限就重試。
 RATE_LIMIT_MAX_COOLDOWN_SECONDS = cli_policy.RATE_LIMIT_MAX_COOLDOWN_SECONDS
 # 429/503 缺少或無法解析 Retry-After 時的預設冷卻。
-RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS = 300
+RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS = cli_policy.RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS
 
 
 _RETRY_AFTER_UNSET = object()
@@ -271,6 +272,28 @@ def _coerce_verified_retry_after_seconds(value):
             return None
         return min(RATE_LIMIT_MAX_COOLDOWN_SECONDS, int(math.ceil(value)))
     return None
+
+
+def _stop_facts(headers, started_ns):
+    """Bounded response evidence only. Diagnostics must never prevent a stop."""
+    facts = {}
+    try:
+        elapsed = (time.monotonic_ns() - started_ns) // 1_000_000
+        if type(elapsed) is int and 0 <= elapsed <= 2147483647:
+            facts["duration_ms"] = elapsed
+    except Exception:
+        pass
+    try:
+        facts["retry_after_present"] = "Retry-After" in headers
+        mime = headers.get("Content-Type")
+        if type(mime) is str:
+            mime = mime.partition(";")[0].strip().lower()
+            facts["content_type"] = mime if mime in (
+                "application/json", "application/problem+json", "text/html", "text/plain"
+            ) else "other"
+    except Exception:
+        pass
+    return facts
 
 
 class _RateLimitedError(Exception):
@@ -298,7 +321,10 @@ class _RateLimitedError(Exception):
                  retry_after_deadline=_RETRY_AFTER_UNSET,
                  retry_after_issued_at=_RETRY_AFTER_UNSET,
                  retry_after_clamped=_RETRY_AFTER_UNSET, clock_unavailable=False,
-                 redact=sanitize_truncated):
+                 retry_after_evidence=None,
+                 redact=sanitize_truncated, list_source=None):
+        self.list_source = list_source if type(list_source) is str and list_source in ("Ct", "EzTravel") else None
+        self.retry_after_evidence = retry_after_evidence
         self.clock_unavailable = clock_unavailable is True
         try:
             _status = int(status_code)
@@ -383,7 +409,7 @@ def _retry_after_cooldown_info(raw, now):
     """Retry-After 解析核心：以呼叫端單次取樣的 now（epoch 秒）換算已驗證資訊。
 
     回傳 dict {'seconds': int[0, MAX], 'deadline': float epoch,
-    'issued_at': now(float), 'clamped': bool}；now 非有限數值（或型別錯誤）時
+    'issued_at': now(float), 'clamped': bool, 'evidence': str}；now 非有限數值（或型別錯誤）時
     回傳 None，由呼叫端走保守預設（不得以顯示字串重解析原始值）。語意：
     - 缺失（None）/bool/無法轉型/空字串/不可解析 → 預設 300 秒（deadline=now+300）；
       過長的非數字字串視為無效，純數字先去前導零再做位數檢查。
@@ -406,19 +432,26 @@ def _retry_after_cooldown_info(raw, now):
     if not math.isfinite(_now):
         return None
 
+    # Keep legacy cooldown parsing, but require a complete HTTP field for release.
+    evidence = 'invalid'
+
     def _result(seconds, deadline, clamped=False):
         return {
             'seconds': int(seconds),
             'deadline': float(deadline),
             'issued_at': _now,
             'clamped': bool(clamped),
+            'evidence': evidence,
         }
 
     def _default_result():
         return _result(RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS,
                        _now + RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS, False)
 
-    if raw is None or isinstance(raw, bool):
+    if raw is None:
+        evidence = 'absent'
+        return _default_result()
+    if isinstance(raw, bool):
         return _default_result()
     if isinstance(raw, int):
         # 超大整數（如 10**400）先以整數大小比較夾限，避免 float 溢位誤套預設值
@@ -454,6 +487,8 @@ def _retry_after_cooldown_info(raw, now):
             return _default_result()  # 負非零 delta 無效（見 docstring）
         return _result(0, _now, False)
     if re.fullmatch(r'\+?[0-9]+', _text):
+        if type(raw) is str and re.fullmatch(r'[0-9]+', raw.strip(' \t')):
+            evidence = 'parsed'
         _digits = _text.lstrip('+').lstrip('0')
         if not _digits:
             return _result(0, _now, False)
@@ -481,6 +516,9 @@ def _retry_after_cooldown_info(raw, now):
         return _default_result()
     if not math.isfinite(_deadline):
         return _default_result()
+    # email.utils accepts trailing junk, including a second combined field.
+    if type(raw) is str and _dt.tzinfo is timezone.utc and raw.strip(' \t') == format_datetime(_dt, usegmt=True):
+        evidence = 'parsed'
     if _deadline <= _now:
         return _result(0, _now, False)
     if _deadline > _now + RATE_LIMIT_MAX_COOLDOWN_SECONDS:
@@ -1374,13 +1412,30 @@ def _unverified_direct(reason):
     return None
 
 
-# Only these city queries can be confirmed by a different airport code.
+# These city groups also constrain intermediate legs and stored itinerary data.
 # Require an explicit city field as well. Never infer a city from an airport.
 _DIRECT_CITY_AIRPORTS = {
     'SPK': {'CTS', 'OKD'},
     'TYO': {'NRT', 'HND'},
     'OSA': {'KIX', 'ITM'},
 }
+
+
+# These observed pairs authorize city queries only. They are not exhaustive
+# airport inventories for validating unrelated connections or airport searches.
+_OBSERVED_CITY_AIRPORTS = {
+    'SEL': {'ICN', 'GMP'},
+    'LON': {'LHR', 'LGW', 'STN', 'LCY'},
+}
+_SCOPED_CITY_ALTERNATES = {'TPE': 'TSA', 'BKK': 'DMK', 'LAX': 'ONT', 'SYD': 'WSI'}
+
+
+def _uses_city_alternate(routing, origin, destination):
+    return any(
+        expected in _SCOPED_CITY_ALTERNATES
+        and routing.get(key) == _SCOPED_CITY_ALTERNATES[expected]
+        for expected, key in ((origin, 'departureAirportCode'), (destination, 'arrivalAirportCode'))
+    )
 
 
 def _matches_direct_endpoint(fields, prefix, expected, *, scoped=False, stored=False):
@@ -1407,10 +1462,10 @@ def _matches_direct_endpoint(fields, prefix, expected, *, scoped=False, stored=F
             and all(city_key in obj and airport_key in obj for obj in fields)):
         # Both header and leg explicitly identify a different city/airport.
         return False
-    # TPE is both an airport code and a city search. Require a full
+    # Dual-use codes identify both an airport and a city search. Require a full
     # itinerary that retains the actual airport for display and comparison.
     # A stored projection has already passed the raw two-sided check.
-    if city == expected == 'TPE' and airport == 'TSA':
+    if city == expected and airport and airport == _SCOPED_CITY_ALTERNATES.get(city):
         if stored or (scoped and len(fields) > 1 and all(
             obj.get(city_key) == city and obj.get(airport_key) == airport for obj in fields
         )):
@@ -1418,7 +1473,9 @@ def _matches_direct_endpoint(fields, prefix, expected, *, scoped=False, stored=F
         return None
     if city == expected:
         # A city echo cannot override a different airport for an unknown code.
-        if not airport or airport == expected or airport in _DIRECT_CITY_AIRPORTS.get(city, ()):
+        if (not airport or airport == expected
+                or airport in _DIRECT_CITY_AIRPORTS.get(city, ())
+                or airport in _OBSERVED_CITY_AIRPORTS.get(city, ())):
             return True
         return None
     if city in _DIRECT_CITY_AIRPORTS and expected not in _DIRECT_CITY_AIRPORTS[city]:
@@ -1914,44 +1971,76 @@ def _legacy_times_match(obj, prefix, local, *, header=False):
     return _itinerary_times_match(filtered, prefix, local, header=header)
 
 
-def _legacy_sector_claims_match(route, sectors):
+def _legacy_timestamps(obj):
+    """Read full timestamps from either label, leaving clock-only claims for validation."""
+    times = _flight_info({'sectors': [obj]}) or {}
+    if 'departureTime' in obj or 'arrivalTime' in obj:
+        times.update(_flight_info({key: obj.get(key) for key in ('departureTime', 'arrivalTime')}) or {})
+    return {key: datetime.fromisoformat(times[key]) for key in ('departure', 'arrival') if key in times}
+
+
+def _legacy_time_order_valid(times):
+    # Local clocks at different airports cannot establish elapsed time.
+    start, end = times.get('departure'), times.get('arrival')
+    return not (start and end and start.tzinfo and end.tzinfo and end <= start)
+
+
+def _legacy_sector_claims_match(route, sectors, deadline, header):
     """Check explicit claims even when other labels needed for classification are absent."""
-    waits = [s.get('transferStayMinutes') for s in sectors]
-    if type(waits[0]) is int and waits[0] == 0:
-        waits = waits[1:]
-    elif type(waits[-1]) is int and waits[-1] == 0:
-        waits = waits[:-1]
-    else:
-        waits = []  # No supported convention for assigning waits to connections.
-    previous = None
+    # A zero on an endpoint indicates which adjacent leg owns each wait.
+    # Independent claim and chronology checks still apply without this signal.
+    first = sectors[0].get('transferStayMinutes')
+    last = sectors[-1].get('transferStayMinutes')
+    previous = previous_wait = None
     for index, sector in enumerate(sectors):
+        if not isinstance(sector, dict) or (index % 64 == 0 and _deadline_reached(deadline)):
+            return False
+        minutes = sector.get('transferStayMinutes')
+        if not _optional_present(minutes):
+            minutes = None
+        elif type(minutes) is not int or minutes < 0:
+            return False
         stops = sector.get('stopList')
         stop_count = sector.get('stopCount')
         if isinstance(stops, list) and _optional_present(stop_count) and (
             type(stop_count) is not int or stop_count != len(stops)
         ):
             return False
-        times = _flight_info({'sectors': [sector]}) or {}
+        times = _legacy_timestamps(sector)
         for key, endpoint in (('departure', 0), ('arrival', len(sectors) - 1)):
+            if index == endpoint and key in header:
+                times.setdefault(key, header[key])
             if key not in times:
                 continue
-            local = datetime.fromisoformat(times[key])
-            if not _legacy_times_match(sector, key, local):
+            if not _legacy_times_match(sector, key, times[key]):
                 return False
-            if index == endpoint and not _legacy_times_match(route, key, local, header=True):
+            if index == endpoint and not _legacy_times_match(route, key, times[key], header=True):
                 return False
-        if previous and 'departure' in times and waits:
-            wait = waits[index - 1]
-            start = datetime.fromisoformat(times['departure'])
-            if (type(wait) is int and wait != 0 and (start.tzinfo is None) == (previous.tzinfo is None)
-                    and (start - previous).total_seconds() != wait * 60):
-                return False
-        previous = datetime.fromisoformat(times['arrival']) if 'arrival' in times else None
+        if not _legacy_time_order_valid(times):
+            return False
+        if previous and 'departure' in times:
+            start = times['departure']
+            # Offsets establish absolute order. Local clocks are comparable
+            # only at the same airport, even if no wait was supplied.
+            airport = sector.get('departureAirportCode')
+            same_airport = airport and airport == sectors[index - 1].get('arrivalAirportCode')
+            if ((start.tzinfo is not None and previous.tzinfo is not None)
+                    or (start.tzinfo is previous.tzinfo is None and same_airport)):
+                wait = minutes if first == 0 else previous_wait if last == 0 else None
+                if start < previous or (wait and (start - previous).total_seconds() != wait * 60):
+                    return False
+        previous = times.get('arrival')
+        previous_wait = minutes
     return True
 
 
-def _legacy_route_matches(route, origin, destination, day, *, scoped=False):
-    """Check only the outer endpoints and the first local departure of a connection."""
+def _legacy_route_matches(route, origin, destination, day, *, deadline, scoped=False):
+    """Check explicit times and endpoints without requiring a complete itinerary."""
+    header = _legacy_timestamps(route)
+    if not _legacy_time_order_valid(header) or any(
+        not _legacy_times_match(route, key, local, header=True) for key, local in header.items()
+    ):
+        return False
     departures, arrivals = [route], [route]
     for key in ('sectors', 'segments'):
         legs = route.get(key)
@@ -1961,11 +2050,12 @@ def _legacy_route_matches(route, origin, destination, day, *, scoped=False):
             return False
         departures.append(legs[0])
         arrivals.append(legs[-1])
-        if key == 'sectors' and len(legs) <= 4:
-            if not all(isinstance(leg, dict) for leg in legs) or not _legacy_sector_claims_match(route, legs):
-                return False
+        if not _legacy_sector_claims_match(route, legs, deadline, header):
+            return False
     for fields, prefix, expected in ((departures, 'departure', origin), (arrivals, 'arrival', destination)):
-        if _matches_direct_endpoint(fields, prefix, expected, scoped=scoped) is not True:
+        # Preserve the existing Taipei fallback. New dual-use city searches
+        # require a classified itinerary, even with consistent legacy fields.
+        if _matches_direct_endpoint(fields, prefix, expected, scoped=scoped and expected == 'TPE') is not True:
             return False
     for obj in departures:
         dep_date = obj.get('departureDate')
@@ -1986,6 +2076,21 @@ def _legacy_route_matches(route, origin, destination, day, *, scoped=False):
 
 def catalog_sort_key(offer):
     return offer['price_minor'], json.dumps(offer, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def _rank_summary(offers, offer, *, collapse_legacy):
+    """Keep the first supplier slot for an alias, upgrading it to verified legs."""
+    for index, current in enumerate(offers):
+        if current == offer:
+            return
+        if collapse_legacy and ('itinerary' in current) != ('itinerary' in offer):
+            verified, legacy = (current, offer) if 'itinerary' in current else (offer, current)
+            if legacy == {key: value for key, value in verified.items() if key != 'itinerary'}:
+                offers[index] = verified
+                return
+    offers.append(offer)
+    offers.sort(key=lambda item: item['price_minor'])
+    del offers[3:]
 
 
 def _deadline_reached(deadline):
@@ -2237,6 +2342,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             _discard_expansion(expansion)
         return outcome
 
+    def invalid_payload(issue, error=None):
+        # Record only a fixed stage, never provider values or exception text.
+        if to_minor is not None:
+            diagnostic["parse_issue"] = issue
+        return result(False, None, error, {_CAUSE_STRUCT} if error else {_CAUSE_OTHER})
+
     # Keep worker deadline failures outside the HTTP error conversion below.
     timeout = API_TIMEOUT if get_timeout is None else get_timeout()
     clamped = get_timeout is not None and timeout < API_TIMEOUT
@@ -2280,11 +2391,16 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         # stdout 或通知，顯示字串絕不回餵 parser。
         _headers = None
         _raw_retry_after = None
+        _headers_failed = False
         try:
             _headers = getattr(response, 'headers', None)
-            _raw_retry_after = _headers.get('Retry-After') if _headers is not None else None
+            _raw_retry_after = _headers.get('Retry-After')
+            has_header = _raw_retry_after is not None or 'Retry-After' in _headers
+            _headers_failed = has_header and _raw_retry_after is None
         except Exception:
             _raw_retry_after = None
+            has_header = False
+            _headers_failed = True
         # 已驗證資訊以原始值 + 單次取樣 now 計算（time.time() 失敗/非有限時
         # 核心回 None，四欄位全 None，停用自動查詢並預設冷卻 300 秒）。
         try:
@@ -2302,8 +2418,9 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             _verified_seconds = _cooldown_info['seconds']
             _verified_deadline = _cooldown_info['deadline']
             _verified_issued_at = _cooldown_info['issued_at']
-            _verified_clamped = _cooldown_info['clamped']
-        has_header = (_raw_retry_after is not None)
+            # Keep the default cooldown but never treat unreadable headers
+            # as proof of the complete wait for a manual release.
+            _verified_clamped = None if _headers_failed else _cooldown_info['clamped']
         if _cooldown_info is not None:
             secs = _verified_seconds
             if has_header:
@@ -2315,21 +2432,27 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         else:
             secs = None
             _retry_after = '有標頭，無法驗證' if has_header else '無標頭，無法驗證'
+        _evidence = 'unreadable' if _headers_failed else (_cooldown_info or {}).get('evidence')
         _stop_message = f'HTTP {_status} 限流/拒絕停止（Retry-After: {_retry_after}，片段: ***）'
         _close_quietly(response)
         # raise 前刪除原始標頭與 response 等區域參考，避免原始值進 traceback frame locals
+        stop_facts = _stop_facts(_headers, started) if to_minor is not None else None
         del has_header, secs, _raw_retry_after, _headers, headers, response, _cooldown_info, _issued_now, payload
-        raise _RateLimitedError(
+        refusal = _RateLimitedError(
             _stop_message,
             _status,
             _retry_after,
+            list_source=resource_type,
             retry_after_seconds=_verified_seconds,
             retry_after_deadline=_verified_deadline,
             retry_after_issued_at=_verified_issued_at,
             retry_after_clamped=_verified_clamped,
+            retry_after_evidence=_evidence,
             clock_unavailable=_clock_unavailable,
             redact=redact,
         )
+        refusal.stop_facts = stop_facts
+        raise refusal
 
     if deadline is not None and time.monotonic() >= deadline:
         _close_quietly(response)
@@ -2365,7 +2488,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         if to_minor is not None:
             _close_quietly(response)
-            return result(False, None, None, {_CAUSE_OTHER})
+            return invalid_payload("json")
         try:
             body_snippet = _one_line(redact(response.text, 200), 200)
         except Exception:
@@ -2379,7 +2502,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         if to_minor is not None:
             if isinstance(e, (InvalidOperation, RecursionError)):
-                return result(False, None, None, {_CAUSE_OTHER})
+                return invalid_payload("json")
             return result(False, None, None, {_CAUSE_OTHER}, reason=_request_failure(e))
         return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
 
@@ -2398,11 +2521,11 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return _QueryResult(False, None, f"HTTP {_status}，回應狀態非 2xx（前 200 字: {_body_snippet}）", {_CAUSE_OTHER})
 
     if not isinstance(body, dict):
-        return result(False, None, f"HTTP {_status}，回應不是 JSON 物件（型別 {type(body).__name__}）", {_CAUSE_STRUCT})
+        return invalid_payload("body", f"HTTP {_status}，回應不是 JSON 物件（型別 {type(body).__name__}）")
 
     head = body.get('head')
     if not isinstance(head, dict):
-        return result(False, None, f"回應結構異常：head 型別 {type(head).__name__}", {_CAUSE_STRUCT})
+        return invalid_payload("head", f"回應結構異常：head 型別 {type(head).__name__}")
     code = head.get('code')
     try:
         # Check a zero significand directly, independent of exponent magnitude.
@@ -2412,7 +2535,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     if not code_ok:
         # 400405 = 參數無效（程式 bug，不應重試）；其他錯誤也一律回報
         if to_minor is not None:
-            return result(False, None, None, {_CAUSE_OTHER})
+            return invalid_payload("code")
         code_display = _one_line(redact(code, 50), 50)
         msg_display = _one_line(redact(head.get('message', ''), 200), 200)
         return result(False, None, f"HTTP {_status}，head.code={code_display}，message={msg_display}", {_CAUSE_OTHER})
@@ -2420,7 +2543,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     _missing = object()
     data = body.get('data', _missing)
     if data is _missing:
-        return result(False, None, "回應結構異常：缺少 data 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+        return invalid_payload("data", "回應結構異常：缺少 data 欄位（ezTravel 回應格式可能已變更）")
     # Normalize only documented null responses, retaining pagination signals
     # for coverage checks. Missing keys and malformed values remain errors.
     if to_minor is not None:
@@ -2433,16 +2556,16 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         # 過去日期 / 無航班時 ezTravel 回 code:0 且 data:null，屬「當日無票」而非錯誤
         return result(True, None, None, frozenset())
     if not isinstance(data, dict):
-        return result(False, None, f"回應結構異常：data 型別 {type(data).__name__}", {_CAUSE_STRUCT})
+        return invalid_payload("data", f"回應結構異常：data 型別 {type(data).__name__}")
     if 'routings' not in data:
-        return result(False, None, "回應結構異常：data 缺少 routings 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+        return invalid_payload("routings", "回應結構異常：data 缺少 routings 欄位（ezTravel 回應格式可能已變更）")
 
     routings = data.get('routings')
     if routings is None:
         # 線上驗證（2026-12-15）：code=0 且 data 存在時 routings 可為 null（該來源當日無航班），屬合法空回應
         return result(True, None, None, frozenset())
     if not isinstance(routings, list):
-        return result(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
+        return invalid_payload("routings", f"回應結構異常：routings 型別 {type(routings).__name__}")
 
     if catalog is not None and (len(routings) > _MAX_LIST_ROUTES or sum(
         len(route['prices']) for route in routings
@@ -2475,6 +2598,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     min_price = None
     offers = []
     had_routings = False
+    rejected_prices = None
     saw_prices_list = False
     malformed_routings = 0
     currency_excluded = 0
@@ -2482,6 +2606,9 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     parse_failed = 0
     malformed_prices = False
     unverified_direct = False
+    city_summary = to_minor is not None and not direct_only and (
+        origin in _SCOPED_CITY_ALTERNATES or destination in _SCOPED_CITY_ALTERNATES
+    )
     for routing in routings:
         if _deadline_reached(deadline):
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
@@ -2495,19 +2622,16 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if direct_only:
             # Only V3 can retain the actual airport. Require both the normal
             # direct checks and a fully verified itinerary for city expansion.
-            taipei_city = to_minor is not None and (
-                (origin == 'TPE' and routing.get('departureAirportCode') == 'TSA')
-                or (destination == 'TPE' and routing.get('arrivalAirportCode') == 'TSA')
-            )
+            city_expansion = to_minor is not None and _uses_city_alternate(routing, origin, destination)
             day = date_obj.strftime('%Y-%m-%d')
-            direct = _direct_status(routing, origin, destination, day, scoped=taipei_city)
+            direct = _direct_status(routing, origin, destination, day, scoped=city_expansion)
             if direct and to_minor is not None:
                 # Retain verified legs for incomplete direct-search candidates.
                 # Only the city expansion requires more than legacy direct proof.
                 route = classify_itinerary(routing, origin, destination, day)
                 if route['kind'] == 'direct':
                     itinerary = route
-                elif taipei_city or not _legacy_route_matches(routing, origin, destination, day):
+                elif city_expansion or not _legacy_route_matches(routing, origin, destination, day, deadline=deadline):
                     direct = _unverified_direct("itinerary")
             if direct is None:
                 if catalog is None:
@@ -2529,11 +2653,16 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             route = classify_itinerary(routing, origin, destination, day)
             if route['kind'] != 'unknown':
                 catalog_itinerary = route
-            elif not _legacy_route_matches(routing, origin, destination, day, scoped=True):
+                # Keep verified primary and alternate legs alike so summary
+                # identities match catalog rows before deduplication and ranking.
+                if city_summary:
+                    itinerary = route
+            elif not _legacy_route_matches(routing, origin, destination, day, deadline=deadline, scoped=True):
                 if (matching is not None and not matching.disabled and to_minor is not None
                         and price_list):
                     matching.route(payload['data'], routing, eligible=False, itinerary=None)
                 _expansion_route(expansion, payload['data'], routing, None)
+                rejected_prices = rejected_prices or bool(price_list)
                 malformed_routings += 1
                 continue
         if (matching is not None and not matching.disabled and to_minor is not None
@@ -2575,10 +2704,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                     min_price = price
                 # Stable ties follow supplier order. Retain at most three distinct
                 # public projections, never tokens or full upstream objects.
-                # Equal-price projections can still disqualify a retained match.
+                # A late tie may invalidate a match or upgrade a legacy alias.
                 capture = matching is not None and not matching.disabled
-                rank = to_minor is not None and (len(offers) < 3 or price < offers[-1]['price_minor']
-                                                 or (capture and price == offers[-1]['price_minor']))
+                rank = to_minor is not None and (
+                    len(offers) < 3 or price < offers[-1]['price_minor']
+                    or ((capture or city_summary) and price == offers[-1]['price_minor'])
+                )
                 if rank or catalog is not None:
                     offer = _fare_offer(price_info, routing, resource_type, price, to_minor)
                     if catalog is not None:
@@ -2594,10 +2725,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                             segment, offer, price_info,
                             itinerary=catalog_itinerary,
                         )
-                    if offer not in offers:
-                        offers.append(offer)
-                        offers.sort(key=lambda item: item['price_minor'])
-                        del offers[3:]
+                    _rank_summary(offers, offer, collapse_legacy=city_summary)
                 continue
             # 無效價格：字串含明確外幣標記者歸幣別排除，其餘歸解析失敗
             if isinstance(raw_price, str):
@@ -2667,6 +2795,11 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     if direct_only and routings and not saw_prices_list:
         _unverified_direct("structure" if malformed_routings else "no_matching_route")
         return result(False, None, "查無可驗證的直飛票價", {_CAUSE_STRUCT})
+    if rejected_prices is not None:
+        reason = "有 prices 清單" if rejected_prices else "prices 清單為空"
+        error = f"回應結構異常：部分 routings {reason}但無法驗證行程"
+        _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {error}")
+        return result(False, None, error, {_CAUSE_STRUCT})
     if routings and not saw_prices_list:
         _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")
         return result(False, None, "回應結構異常：routings 無任何 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
@@ -2759,6 +2892,17 @@ def _run_scraper_core(start_date_str, end_date_str, *, lock_held=False):
         _round_settings.reset(token)
 
 
+def _stop_event(error, fields):
+    """Bind the restriction to the actual response, never a fallback clock sample."""
+    return dict(
+        id=uuid4().hex, reason=f"http_{error.status_code}", source=error.list_source,
+        issued=error.retry_after_issued_at,
+        until=fields.get("rate_limit_until") if error.retry_after_deadline is not None else None,
+        retry_after_evidence=error.retry_after_evidence,
+        clamped=error.retry_after_clamped, clock_unavailable=error.clock_unavailable,
+    )
+
+
 def _persist_http_stop(error, stop_date):
     """先保存拒絕或冷卻，再輸出當日結果。僅重試本機寫入，不重送查詢。"""
     stop_status = error.status_code
@@ -2793,12 +2937,15 @@ def _persist_http_stop(error, stop_date):
         payload['request_blocked'] = 'retry_after_out_of_range'
     elif deadline is None or error.clock_unavailable:
         payload['request_blocked'] = 'clock_unavailable'
+    if 'request_blocked' in payload:
+        payload['blocked_http_status'] = stop_status
     if deadline is not None and math.isfinite(deadline):
         payload['rate_limit_until'] = deadline
         if issued is not None and issued <= deadline <= issued + RATE_LIMIT_MAX_COOLDOWN_SECONDS:
             payload['rate_limit_issued_at'] = issued
             if deadline > issued + LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS:
                 payload['rate_limit_extended'] = True
+    payload['detail_stop'] = _stop_event(error, payload)
     saved = save_state(payload) or save_state(payload)
     if not saved:
         _emit_stop_reason(STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED)

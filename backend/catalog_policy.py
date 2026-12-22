@@ -5,21 +5,35 @@ from .database import Conflict
 from .schema import catalog_policy
 
 
+class InvalidPolicy(ValueError):
+    """A missing or malformed singleton must never enable retention."""
+
+
+def _valid_days(days):
+    return days is None or (type(days) is int and 1 <= days <= 3650)
+
+
 def read_policy(conn):
-    row = conn.execute(
-        select(catalog_policy.c.version, catalog_policy.c.days).where(
-            catalog_policy.c.id == 1
-        )
-    ).one()
+    rows = conn.execute(select(catalog_policy).limit(2)).all()
+    if len(rows) != 1:
+        raise InvalidPolicy("invalid catalog policy")
+    row = rows[0]
+    if (
+        row.id != 1
+        or type(row.version) is not int
+        or not 1 <= row.version <= 9007199254740991
+        or not _valid_days(row.days)
+    ):
+        raise InvalidPolicy("invalid catalog policy")
     return {"version": row.version, "days": row.days}
 
 
 def update_policy(store, *, version, days):
     if type(version) is not int or not 1 <= version < 9007199254740991:
         raise ValueError("invalid policy version")
-    if days is not None and (type(days) is not int or not 1 <= days <= 3650):
+    if not _valid_days(days):
         raise ValueError("invalid retention days")
-    with store.engine.begin() as conn:
+    with store.write() as conn:
         current = read_policy(conn)
         if current["version"] != version:
             raise Conflict("catalog policy version mismatch")

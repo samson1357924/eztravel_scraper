@@ -38,7 +38,7 @@ class TestChannels(Channels):
         return True
 
 
-def seed_offers(root, *, manual=False):
+def seed_offers(root, *, manual=False, conflict=False):
     """One task with legacy, partial and complete results, without provider I/O."""
     store = Store(root / "monitor.sqlite3")
     now = datetime.now(UTC) - timedelta(minutes=5)
@@ -71,7 +71,19 @@ def seed_offers(root, *, manual=False):
         ],
     )
     other = dict(source="EzTravel", price_minor=450000, flight=flight)
-    for kind in ("legacy", "partial", "full"):
+    if conflict:
+        from backend.conditions import merge_conditions
+
+        cheap.pop("checked_baggage")
+        cheap = merge_conditions(cheap, {
+            "baggageTag": "無免費託運行李",
+            "baggageFormats": [
+                dict(segmentNo=1, passengerType="成人", checkIn={"text": "20KG"}, carryOn={"text": "7KG"}),
+                dict(segmentNo=1, passengerType="兒童", checkIn={"text": "10KG"}),
+            ],
+        }, None, penalties_status="unavailable")
+        assert cheap["baggage_evidence"] == "conflict"
+    for kind in (("full",) if conflict else ("legacy", "partial", "full")):
         now += timedelta(minutes=1)
         rid = store.enqueue(key, now)["id"]
         assert store.claim(now)["id"] == rid
@@ -176,6 +188,13 @@ def seed_diagnostics(root):
         return rid
 
     store.finish(begin(now), "failed", now, error="rate_limited", completed=0, requests=1)
+    for attempts in (1, 0):
+        now += timedelta(seconds=10)
+        store.finish(
+            begin(now), "failed", now, error="rate_limited", completed=0, requests=attempts,
+            stop_origin="response" if attempts else "local_guard",
+            stop_detail="http_403", stop_source="EzTravel" if attempts else None,
+        )
     now += timedelta(minutes=1)
     rid = begin(now)
     store.record_price(rid, day, "EzTravel", now, "sold_out")
@@ -253,6 +272,17 @@ def main():
     name = UUID(os.environ["WEB_TEST_ID"])
     port = int(sys.argv[1])
     root = Path(gettempdir()) / f"monitor-e2e-{name}-{port}"
+    if sys.argv[2:] == ["stop-fixture"]:
+        from state_util import atomic_write_json
+
+        now = datetime.now(UTC).timestamp()
+        atomic_write_json(root / ".scraper_state.json", {
+            "request_blocked": "http_403", "rate_limit_issued_at": now - 350,
+            "rate_limit_until": now - 50, "rate_limit_extended": False,
+            "detail_stop": {"issued": now - 350, "reason": "http_403", "source": "Ct",
+                            "id": "a"*32, "until": now - 50, "retry_after_evidence": "parsed", "clamped": False, "clock_unavailable": False},
+        })
+        return
     if sys.argv[2:] == ["report-due"]:
         now = datetime.now(UTC) - timedelta(minutes=5)
         day = now.date() + timedelta(days=30)
@@ -274,6 +304,9 @@ def main():
         return
     if sys.argv[2:] == ["manual"]:
         print(seed_offers(root, manual=True))
+        return
+    if sys.argv[2:] == ["conflict"]:
+        print(seed_offers(root, conflict=True))
         return
     if sys.argv[2:] == ["offers"]:
         print(seed_offers(root))

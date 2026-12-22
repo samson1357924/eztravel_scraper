@@ -290,6 +290,17 @@ ul.fare-cards strong { color: inherit; }
 .source-card dd { margin-left: auto; }
 .source-card p { color: var(--secondary); }
 
+.stop-management {
+  border-inline-start: 3px solid var(--warning);
+  padding: .75rem 1rem;
+  margin-block: 1rem;
+  background: color-mix(in srgb, var(--warning) 6%, transparent);
+  overflow-wrap: anywhere;
+}
+.stop-management strong { color: var(--warning); }
+.stop-management summary { cursor: pointer; }
+.stop-management > * + * { margin-top: .45rem; }
+
 .fare-catalog { margin-block: 1rem; overflow-wrap: anywhere; }
 .fare-catalog :is(button, h4) { margin-block: .5rem; }
 .fare-catalog ul > li { border-top: 1px solid var(--line); padding-block: .75rem; }
