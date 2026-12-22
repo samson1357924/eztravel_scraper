@@ -208,7 +208,47 @@ it("does not tell a live calendar user to inspect offline imports", () => {
   expect(render(null)).not.toContain("檢查日曆匯入狀態")
   expect(render("provider")).toContain("易遊網日曆")
   expect(render("provider")).toContain("access_page")
+  expect(render("provider")).toContain("停查狀態")
   expect(render("config")).toContain("連線查價開關")
   expect(render("config")).toContain("台北當月往後第 13 個月")
   expect(render("budget")).toContain("請求額度受限")
+})
+
+it("labels the HTTP 200 verification page separately from an ordinary provider error", () => {
+  const run = {id:"sample", snapshot:{mode:"calendar",live_calendar:true}, status:"failed", requests:1,
+    error:"rate_limited", stop_detail:"access_page", stop_origin:"response", stop_source:"EzTravel"} as Run
+  const html = renderToStaticMarkup(<RunStatus run={run}/>)
+  expect(html).toContain("本次回應 · EzTravel · 即時日曆收到存取驗證頁（HTTP 200）")
+  expect(html).toContain("人工解除")
+  expect(html).not.toContain("403")
+  expect(html).not.toContain("Retry-After")
+  const local = renderToStaticMarkup(<RunStatus run={{...run, stop_origin:"local_guard", requests:0}}/>)
+  expect(local).toContain("本機保護 · 未送出請求 · 先前即時日曆收到存取驗證頁（HTTP 200），持續停查。須確認存取權限並人工解除")
+  expect(local).not.toContain("EzTravel")
+  expect(local).not.toContain("本次回應")
+  const detailLocalUnsent = renderToStaticMarkup(<RunStatus run={{
+    ...run, snapshot:{...run.snapshot, mode:"detail", live_calendar:false}, stop_origin:"local_guard", stop_source:"EzTravel", requests:0,
+  }}/>)
+  expect(detailLocalUnsent).toContain("本機保護 · 未送出請求 · 先前即時日曆收到存取驗證頁（HTTP 200），持續停查")
+  expect(detailLocalUnsent).not.toContain("EzTravel")
+  const detailLocalSent = renderToStaticMarkup(<RunStatus run={{
+    ...run, snapshot:{...run.snapshot, mode:"detail", live_calendar:false}, stop_origin:"local_guard", stop_source:"EzTravel", requests:1,
+  }}/>)
+  expect(detailLocalSent).toContain("本機保護 · 先前即時日曆收到存取驗證頁（HTTP 200），持續停查")
+  expect(detailLocalSent).not.toContain("未送出請求")
+  expect(detailLocalSent).not.toContain("EzTravel")
+  const unknownOrigin = renderToStaticMarkup(<RunStatus run={{...run, stop_origin:null, requests:0}}/>)
+  expect(unknownOrigin).toContain("發生位置未記錄 · 未送出請求 · 存取驗證頁（HTTP 200）停查，請核對共用停查狀態。須確認存取權限並人工解除")
+  expect(unknownOrigin).not.toContain("即時日曆收到存取驗證頁")
+  expect(unknownOrigin).not.toContain("本次回應")
+  expect(unknownOrigin).not.toContain("EzTravel")
+  const partial = renderToStaticMarkup(<RunStatus run={{...run, status:"partial"}}/>)
+  expect(partial).toContain("本次回應 · EzTravel · 即時日曆收到存取驗證頁（HTTP 200）")
+  expect(partial).toContain("即時日曆只採用本輪可確認的網站參考價")
+  const providerWithStop = renderToStaticMarkup(<RunStatus run={{
+    ...run, error:"provider", stop_detail:null, stop_origin:null, stop_source:null, requests:1,
+  }}/>)
+  expect(providerWithStop).toContain("可能未成功寫入或已被其他停查取代")
+  expect(providerWithStop).toContain("請先確認停查狀態與存取許可")
+  expect(providerWithStop).not.toContain("已停查。須確認存取權限並人工解除")
 })

@@ -59,11 +59,12 @@ def _log(event, **fields):
 
 
 def _denial(run_id, exc, requests, completed):
-    if exc.detail in ("http_401", "http_403") and exc.origin in ("response", "local_guard"):
+    if exc.detail in stops.DENIALS and exc.origin in ("response", "local_guard"):
+        status = 200 if exc.detail == "access_page" else int(exc.detail[-3:])
         _log(
             "access_denied", run_id=run_id, source=exc.source, origin=exc.origin,
             requests=requests, completed=completed, stop_detail=exc.detail,
-            http_status=int(exc.detail[-3:]) if exc.origin == "response" else None,
+            http_status=status if exc.origin == "response" else None,
             response_facts=exc.response_facts, persistence_failed=exc.reason == "provider",
         )
 

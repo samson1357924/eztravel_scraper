@@ -1,5 +1,6 @@
 """Serialized calendar requests sharing the detail worker's durable safety boundary."""
 
+from collections.abc import Mapping
 import os
 from pathlib import Path
 import time
@@ -9,6 +10,22 @@ from requests.structures import CaseInsensitiveDict
 
 import scraper
 from . import detail
+
+
+def _normalize_headers(headers):
+    try:
+        if headers is None:
+            return CaseInsensitiveDict()
+        if isinstance(headers, Mapping):
+            items = list(headers.items())
+            if any(type(k) is not str for k, _ in items):
+                raise TypeError("non-string header name")
+            if sum(k.lower() == "retry-after" for k, _ in items) > 1:
+                raise ValueError("ambiguous Retry-After header")
+            return CaseInsensitiveDict(items)
+        raise TypeError("headers must be a mapping")
+    except Exception:
+        return None
 
 
 class CalendarGuard:
@@ -68,6 +85,27 @@ class CalendarGuard:
         self._started = time.monotonic_ns()
         self._phase = "pending"
 
+    def access_page(self, headers=None):
+        """Replace the live reservation with a denial, even though HTTP succeeded."""
+        if self._phase != "pending":
+            raise detail.StopQuery("provider", self.requests)
+        self._phase = "stopped"
+        response = SimpleNamespace(status_code=200, headers=_normalize_headers(headers))
+        refusal = detail._stop_response(response, self._started)
+        refusal.list_source = "EzTravel"
+        try:
+            detail._save_cooldown(self._provider._state, refusal, access_page=True)
+        except (Exception, SystemExit):
+            # The in-flight marker or a newer restriction remains authoritative.
+            raise detail.StopQuery(
+                "provider", self.requests, detail="access_page", source="EzTravel",
+                origin="response", response_facts=refusal.stop_facts,
+            ) from None
+        raise detail.StopQuery(
+            "rate_limited", self.requests, detail="access_page", source="EzTravel",
+            origin="response", response_facts=refusal.stop_facts,
+        )
+
     def complete(self, status: int, headers: dict):
         if self._phase != "pending":
             raise detail.StopQuery("provider", self.requests)
@@ -76,7 +114,7 @@ class CalendarGuard:
         if type(status) is not int or not 200 <= status < 600:
             raise detail.StopQuery("provider", self.requests)
         if status in scraper.STOP_STATUSES:
-            response = SimpleNamespace(status_code=status, headers=CaseInsensitiveDict(headers))
+            response = SimpleNamespace(status_code=status, headers=_normalize_headers(headers))
             refusal = detail._stop_response(response, self._started)
             refusal.list_source = "EzTravel"
             detail._save_cooldown(self._provider._state, refusal)

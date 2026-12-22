@@ -59,7 +59,7 @@ class ScopeCoverage(BaseModel):
 
 StopOrigin = Literal["response", "local_guard"]
 StopDetail = Literal[
-    "http_401", "http_403", "http_429", "http_503", "cooldown", "detail_in_flight", "blocked"
+    "http_401", "http_403", "access_page", "http_429", "http_503", "cooldown", "detail_in_flight", "blocked"
 ]
 
 

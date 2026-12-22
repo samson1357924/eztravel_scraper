@@ -6,6 +6,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 import time
@@ -25,6 +26,10 @@ class CaptureError(Exception):
 
 
 URL = "https://flight.eztravel.com.tw/www/api/flightLowPrice"
+
+
+_HTML_START = re.compile(rb"(?:\xef\xbb\xbf)?\s*<", re.ASCII)
+_INCAPSULA = re.compile(rb"incapsula", re.IGNORECASE)
 
 
 def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None):
@@ -52,6 +57,9 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
             if checkpoint:
                 checkpoint()
             data.extend(chunk)
+    if status == 200 and _HTML_START.match(data) and _INCAPSULA.search(data):
+        guard.access_page(headers)
+        raise CaptureError()
     guard.complete(status, headers)
     if status != 200:
         raise CaptureError()
@@ -117,15 +125,19 @@ def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None):
             raw = request_prices(guard, session, criteria, checkpoint=checkpoint, on_attempt=on_attempt)
             stage = "response"
             # Classify a 200 interstitial without logging vendor HTML, IDs or cookies.
-            prefix = raw[:4096].lstrip().lower()
-            if prefix.startswith(b"<"):
-                stage = "access_page" if b"incapsula" in prefix else "unexpected_html"
+            if _HTML_START.match(raw):
+                stage = "unexpected_html"
                 raise CaptureError()
             return parse_prices(raw, criteria, month, datetime.now(UTC)), guard.requests
-        except Exception:
-            print(json.dumps(dict(event="calendar_capture_failed", stage=stage,
-                                  http_status=None if stage == "request" else 200,
-                                  requests=guard.requests)), file=sys.stderr)
+        except Exception as exc:
+            if isinstance(exc, StopQuery) and exc.detail == "access_page" and exc.origin == "response":
+                stage = "access_page"
+            try:
+                print(json.dumps(dict(event="calendar_capture_failed", stage=stage,
+                                      http_status=None if stage == "request" else 200,
+                                      requests=guard.requests)), file=sys.stderr)
+            except (OSError, ValueError):
+                pass
             raise
 
 

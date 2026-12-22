@@ -24,7 +24,8 @@
               {
                 "enum": [
                   "http_401",
-                  "http_403"
+                  "http_403",
+                  "access_page"
                 ],
                 "type": "string"
               },
@@ -4966,6 +4967,7 @@
                 "enum": [
                   "http_401",
                   "http_403",
+                  "access_page",
                   "http_429",
                   "http_503",
                   "cooldown",
@@ -5331,6 +5333,7 @@
                 "enum": [
                   "http_401",
                   "http_403",
+                  "access_page",
                   "http_429",
                   "http_503",
                   "clock_unavailable",

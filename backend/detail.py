@@ -66,7 +66,7 @@ def _check_cooldown(state):
     now = time.time()
     if "request_blocked" in state:
         marker = state["request_blocked"]
-        detail = marker if marker in ("http_401", "http_403", _IN_FLIGHT) else "blocked"
+        detail = marker if marker in ("http_401", "http_403", "access_page", _IN_FLIGHT) else "blocked"
         if marker in ("clock_unavailable", "retry_after_out_of_range"):
             code = state.get("blocked_http_status")
             if type(code) is int and code in (429, 503):
@@ -99,9 +99,13 @@ def _finish_request(path, **fields):
         )
 
 
-def _save_cooldown(path, error):
+def _save_cooldown(path, error, *, access_page=False):
+    if access_page and (type(error.status_code) is not int or error.status_code != 200):
+        raise ValueError("access_page requires HTTP 200")
     fields = {}
-    if error.status_code in scraper.ACCESS_DENIED_STATUSES:
+    if access_page:
+        fields["request_blocked"] = "access_page"
+    elif error.status_code in scraper.ACCESS_DENIED_STATUSES:
         fields["request_blocked"] = f"http_{error.status_code}"
     elif error.retry_after_clamped:
         fields["request_blocked"] = "retry_after_out_of_range"
@@ -122,6 +126,8 @@ def _save_cooldown(path, error):
             ),
         )
     fields["detail_stop"] = scraper._stop_event(error, fields)
+    if access_page:
+        fields["detail_stop"]["reason"] = "access_page"
     _finish_request(path, **fields)
 
 

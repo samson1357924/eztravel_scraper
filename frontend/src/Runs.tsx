@@ -9,6 +9,7 @@ const errors: Record<string, string> = {
   provider: "來源無法使用", config: "請檢查日期與來源設定", internal: "服務發生錯誤",
 }
 const stopLabels: Record<string, string> = {
+  access_page: "即時日曆收到存取驗證頁（HTTP 200），已停查。須確認存取權限並人工解除",
   http_401: "HTTP 401 驗證失敗，已停查。須確認存取權限並人工解除",
   http_403: "HTTP 403 拒絕存取，已停查。須確認存取權限並人工解除",
   http_429: "HTTP 429 查詢頻率受限",
@@ -20,7 +21,7 @@ const stopLabels: Record<string, string> = {
 
 function runReason(run: Run) {
   if (!run.error) return null
-  if (run.snapshot.live_calendar && run.error === "provider") return "無法取得或確認易遊網日曆，請核對查詢條件與服務設定。若 Worker 紀錄出現 access_page，代表網站回傳存取驗證頁，請先確認存取許可。"
+  if (run.snapshot.live_calendar && run.error === "provider") return "無法取得或確認易遊網日曆，請核對查詢條件、服務設定與停查狀態。若本輪 Worker 紀錄出現 access_page，代表網站回傳存取驗證頁，且停查狀態可能未成功寫入或已被其他停查取代；請先確認停查狀態與存取許可。"
   if (run.snapshot.live_calendar && run.error === "config") return "請核對連線查價開關及即時日曆日期，結束月最晚為台北當月往後第 13 個月"
   if (run.error === "provider" && run.snapshot.mode === "detail") return "查價來源或本機帳本無法使用"
   if (run.error === "rate_limited" && run.stop_detail && Object.hasOwn(stopLabels, run.stop_detail)) {
@@ -30,6 +31,12 @@ function runReason(run: Run) {
       : run.stop_origin === "local_guard" ? "本機保護 · " : "發生位置未記錄 · "
     if (run.stop_origin === "local_guard" && (run.stop_detail === "http_429" || run.stop_detail === "http_503")) {
       return origin + local + "HTTP " + run.stop_detail.slice(-3) + " 持續停查，請核對共用停查狀態及服務方要求"
+    }
+    if (run.stop_origin === "local_guard" && run.stop_detail === "access_page") {
+      return origin + local + "先前即時日曆收到存取驗證頁（HTTP 200），持續停查。須確認存取權限並人工解除"
+    }
+    if (run.stop_detail === "access_page" && run.stop_origin !== "response") {
+      return origin + local + "存取驗證頁（HTTP 200）停查，請核對共用停查狀態。須確認存取權限並人工解除"
     }
     return origin + local + source + stopLabels[run.stop_detail]
   }

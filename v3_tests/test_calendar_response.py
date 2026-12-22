@@ -5,7 +5,9 @@ import json
 
 import pytest
 
+from backend import stops
 from backend.calendar import Criteria
+from backend.detail import StopQuery
 from scripts.live_calendar import CaptureError, parse_prices
 
 SPEC = Criteria(origin="SPK", destination="TPE", direct_only=True)
@@ -46,7 +48,9 @@ def test_no_carryover_from_another_response_even_when_prices_match():
 
 
 @pytest.mark.parametrize("raw,stage", [
+    (b"<html>" + b" " * 5000 + b"Incapsula PRIVATE", "access_page"),
     (b"<html>Incapsula PRIVATE</html>", "access_page"),
+    (b"\xef\xbb\xbf <HTML>INCAPSULA PRIVATE", "access_page"),
     (b"  <html>PRIVATE</html>", "unexpected_html"),
     (b'{"error":"PRIVATE"}', "response"),
 ])
@@ -57,9 +61,14 @@ def test_response_diagnostic_does_not_leak_or_publish(tmp_path, monkeypatch, cap
     (tmp_path / "monitor.sqlite3").touch()
     monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
     monkeypatch.setattr("requests.Session.request", lambda *a, **kw: response(200, raw))
-    with pytest.raises(CaptureError):
+    with pytest.raises(StopQuery if stage == "access_page" else CaptureError):
         live_calendar.run(tmp_path, SPEC, True, MONTH)
     assert json.loads(capsys.readouterr().err) == dict(
         event="calendar_capture_failed", stage=stage, http_status=200, requests=1,
     )
+    assert stops.current(tmp_path).kind == ("blocked" if stage == "access_page" else "clear")
+    if stage == "access_page":
+        current = stops.current(tmp_path)
+        assert current.reason == "access_page" and current.source == "EzTravel"
+        assert b"PRIVATE" not in (tmp_path / stops.STATE).read_bytes()
     assert not (tmp_path / "calendar").exists()
