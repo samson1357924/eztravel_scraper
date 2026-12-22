@@ -15,9 +15,13 @@ class DayExpansion(Expansion):
         self.oldest = None
         self.snapshots = {}
         self.has_itinerary = False
+        self.catalog_capped = False
 
     def observe(self, source, observed, row):
         catalog = row.get("catalog")
+        # Only storage was truncated. The summary join saw the full source list.
+        if catalog and catalog["truncated"] and row.get("complete"):
+            self.catalog_capped = True
         if (not catalog or catalog["truncated"] or row.get("diagnostic", {}).get("cached")
                 or source in self.snapshots):
             self._disable()

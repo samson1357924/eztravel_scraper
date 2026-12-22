@@ -341,20 +341,23 @@ class Worker:
                     self.store.progress(run_id, completed=completed, requests=requests)
                     if collect_matches and len(rows) == len(spec.sources):
                         del pending[day]
-                        # Legacy direct searches can prove a ranked offer without
-                        # detailed legs. Choose one join per offer class: never
-                        # retry a failed or ambiguous expansion via legacy handles.
-                        if expansion and not expansion.has_itinerary and expansion.fresh(self.now()):
-                            expansion.clear()
-                            expansion = None
+                        # Choose the join before any prices request. A storage
+                        # cap or a flat-only list does not prevent the original
+                        # bounded summary join. Never retry a failed expansion.
+                        if expansion:
+                            has_cached = any(
+                                row.get("diagnostic", {}).get("cached") for row in rows.values()
+                            )
+                            if (expansion.catalog_capped and not has_cached) or (
+                                not expansion.has_itinerary and expansion.fresh(self.now())
+                            ):
+                                expansion.clear()
+                                expansion = None
                         if expansion:
                             has_legacy = any(
                                 matching.is_legacy_offer(offer)
                                 for row in rows.values()
                                 for offer in row.get("offers") or ()
-                            )
-                            has_cached = any(
-                                row.get("diagnostic", {}).get("cached") for row in rows.values()
                             )
                             if has_legacy and not matching.disabled and not has_cached:
                                 matching.compact(rows, legacy_only=True)
