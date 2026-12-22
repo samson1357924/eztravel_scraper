@@ -3786,6 +3786,10 @@
             "title": "At",
             "type": "string"
           },
+          "budget_applicable": {
+            "title": "Budget Applicable",
+            "type": "boolean"
+          },
           "daily_remaining": {
             "anyOf": [
               {
@@ -3853,6 +3857,39 @@
             "title": "Status",
             "type": "string"
           },
+          "today_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Today Demand"
+          },
+          "today_manual_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Today Manual Demand"
+          },
+          "today_notify_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Today Notify Demand"
+          },
           "window": {
             "anyOf": [
               {
@@ -3873,6 +3910,10 @@
           "window",
           "daily_remaining",
           "general_remaining",
+          "budget_applicable",
+          "today_demand",
+          "today_notify_demand",
+          "today_manual_demand",
           "additional_demand",
           "additional_notify_demand",
           "additional_manual_demand",

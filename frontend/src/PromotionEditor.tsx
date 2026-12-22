@@ -75,6 +75,9 @@ const states = {
 export function PromotionResult({data}: {data: PromotionPreview}) {
   const {window:w, overlap_count:count, general_remaining:general, daily_remaining:daily,
     additional_demand:auto, additional_notify_demand:notify, additional_manual_demand:manual} = data
+  const {today_demand:base, today_manual_demand:manualToday, today_notify_demand:notifyToday} = data
+  const generalNeed = base != null && manualToday != null ? base + manualToday : null
+  const totalNeed = generalNeed != null && notifyToday != null ? generalNeed + notifyToday : null
   const zone = w?.timezone ?? "UTC"
   const format = new Intl.DateTimeFormat("zh-TW", {timeZone:zone, year:"numeric", month:"2-digit", day:"2-digit",
     hour:"2-digit", minute:"2-digit", second:"2-digit", hourCycle:"h23", timeZoneName:"shortOffset"})
@@ -90,8 +93,13 @@ export function PromotionResult({data}: {data: PromotionPreview}) {
     <p className="muted">以剩餘時段起點的可查日期，假設兩種頻率同時起跑，比較最多 24 小時。估算並非上限，短時段即使估算為零，也可能因排程提前多查一輪。實際仍受快取、停查與共享額度限制。</p>
     {count == null ? <p className="warning">無法確認時段重疊，請留意共享額度。</p> :
       count > 0 && <p className="warning">另有 {count} 個任務時段重疊，可能耗盡共享額度。</p>}
-    {(general == null || daily == null) && <p className="warning">剩餘額度資訊不完整。</p>}
-    {((general != null && auto + manual > general) || (daily != null && auto + notify + manual > daily)) &&
-      <p className="warning">促銷可能超出今日剩餘額度。</p>}
+    {data.budget_applicable ? <>
+      <p>從現在至今日額度重設，所有任務合計（含促銷）預估自動查價 {base ?? "未知"} 筆、手動補查 {manualToday ?? "未知"} 筆、通知補查 {notifyToday ?? "未知"} 筆。</p>
+      {(totalNeed == null || general == null || daily == null) &&
+        <p className="warning">今日需求或剩餘額度資訊不完整。</p>}
+      {((general != null && generalNeed != null && generalNeed > general) ||
+        (daily != null && totalNeed != null && totalNeed > daily)) &&
+        <p className="warning">促銷可能超出今日剩餘額度。</p>}
+    </> : <p className="muted">今日沒有適用的明細加速時段，不以今日餘額判斷其他日期的需求。</p>}
   </section>
 }

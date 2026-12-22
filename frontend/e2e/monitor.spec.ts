@@ -2689,7 +2689,9 @@ test("promotion preview is read-only and warns about overlaps and budget across 
   await page.route(endpoint, async route => {
     const response = await route.fetch();
     await route.fulfill({ response, json: {
-      ...await response.json(), overlap_count: 2, general_remaining: 0, daily_remaining: 0,
+      ...await response.json(), overlap_count: 2, general_remaining: 30, daily_remaining: 30,
+      budget_applicable: true, today_demand: 46, today_manual_demand: 0, today_notify_demand: 0,
+      additional_demand: 22, additional_manual_demand: 0, additional_notify_demand: 0,
     } });
   });
   for (const [preset, minutes] of [["節省", 30], ["一般", 15], ["積極", 10], ["限時搶票", 5]] as const) {
@@ -2726,6 +2728,8 @@ test("promotion survives unrelated edits and disabled copy and can be cleared", 
   await field("間隔（分鐘）").fill("90");
   await preview.click();
   await expect(result).toContainText("一般 90 分鐘");
+  await expect(result).toContainText("不以今日餘額判斷其他日期");
+  await expect(result).not.toContainText("促銷可能超出今日剩餘額度");
   await save.click();
   await expect(save).toBeHidden();
   expect(await read()).toMatchObject({ interval_minutes: 90, promotion: original });
@@ -2741,6 +2745,26 @@ test("promotion survives unrelated edits and disabled copy and can be cleared", 
   await save.click();
   await expect(save).toBeHidden();
   expect(await read()).not.toHaveProperty("promotion");
+});
+
+test("enabling a promotion previews combined demand without saving", async ({page}) => {
+  const { field, button, result } = await promotionDraft(page);
+  await field("啟用排程").uncheck();
+  await button("建立任務").click();
+  await expect(page).toHaveURL(/\/tasks\//);
+  await page.route("**/api/v1/promotion-preview", async route => {
+    const response = await route.fetch();
+    expect(route.request().postDataJSON().spec.enabled).toBe(true);
+    await route.fulfill({response, json:{
+      ...await response.json(), budget_applicable:true, general_remaining:30, daily_remaining:40,
+      today_demand:24, today_manual_demand:5, today_notify_demand:12,
+    }});
+  });
+  await button("啟用").click();
+  await expect(result).toContainText("促銷可能超出今日剩餘額度");
+  await expect(result).toContainText("通知補查 12 筆");
+  await button("返回").click();
+  await expect(button("啟用")).toBeVisible();
 });
 
 test("promotion rejects skipped DST times and discards late previews", async ({ page }) => {

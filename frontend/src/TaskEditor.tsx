@@ -18,7 +18,19 @@ export function ScopeHistoryTime({ firstAt, total }: { firstAt: string | null, t
 
 function EnableEstimate({task}: {task: Task}) {
   const {current, now} = useHealth(task.id)
-  return <DetailEstimate spec={{...task.spec, enabled:true}} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>
+  const enabledSpec = {...task.spec, enabled:true}
+  const preview = useQuery({
+    queryKey:["enable-promotion", task.id, task.version, task.next_run_at],
+    queryFn:() => api.previewPromotion(enabledSpec, task),
+    enabled:!!task.spec.promotion,
+    retry:false,
+    gcTime:0,
+  })
+  return <>
+    <DetailEstimate spec={enabledSpec} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>
+    {task.spec.promotion && (preview.error ? <p role="alert">無法確認啟用後的促銷需求，請先核對共享額度。</p> :
+      preview.data ? <PromotionResult data={preview.data}/> : <p role="status">正在估算促銷需求…</p>)}
+  </>
 }
 
 export function TaskAction({ task, close, remove = false, done, blocked }: Required<Props> & {

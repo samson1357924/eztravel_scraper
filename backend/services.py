@@ -158,25 +158,56 @@ def _runs(duration, minutes):
     return slots + bool(remainder)
 
 
-def _overlaps(conn, spec, task_id, start):
+def _accelerated(spec):
+    return (spec.mode == "detail" and spec.promotion is not None
+            and spec.promotion.interval_minutes < spec.interval_minutes)
+
+
+def _forecast(spec, now, duration, scheduled):
+    """Configured cadence plus only the incremental runs inside this horizon."""
+    # Manual-only and naturally retired tasks both lack an automatic slot.
+    # Keep them in the metrics scan for version matching and run history.
+    if not scheduled or not spec.enabled or spec.mode != "detail" or spec.expired(now):
+        return _request_costs(spec, 0, 0)
+    first, last = spec.run_dates(now, now)
+    costs = _request_costs(spec, (last - first).days + 1, _runs(duration, spec.interval_minutes))
+    if _accelerated(spec):
+        window = spec.promotion
+        start = max(window.start_at, now)
+        span = min(window.end_at - start, duration - (start - now))
+        if span > timedelta(0) and not spec.expired(start):
+            first, last = spec.run_dates(start, start)
+            extra = _runs(span, window.interval_minutes) - _runs(span, spec.interval_minutes)
+            for key, value in _request_costs(spec, (last - first).days + 1, extra).items():
+                costs[key] += value
+    return costs
+
+
+def _preview_totals(conn, spec, task_id, now, duration, scheduled, start):
+    """Replace the edited task once. Unknown peer costs must not become zero."""
+    totals = _forecast(spec, now, duration, scheduled)
     t = tasks.c
-    query = select(t.spec.cast(LargeBinary)).where(~t.deleted, t.next_run_at.is_not(None))
+    query = select(t.spec.cast(LargeBinary), t.next_run_at.is_not(None)).where(~t.deleted)
     if task_id is not None:
         query = query.where(t.id != task_id)
     count = 0
-    for raw in conn.scalars(query):
+    for index, (raw, peer_scheduled) in enumerate(conn.execute(query.limit(1001))):
+        if index == 1000:
+            return None, None
         try:
             other = TaskSpec.model_validate_json(raw)
-            window = other.promotion
-            if not other.enabled or not window:
+            for key, value in _forecast(other, now, duration, peer_scheduled).items():
+                totals[key] += value
+            if start is None or not peer_scheduled or not other.enabled or not _accelerated(other):
                 continue
+            window = other.promotion
             shared = max(start, window.start_at)
             if (shared < min(spec.promotion.end_at, window.end_at)
                     and not other.expired(shared) and not spec.expired(shared)):
                 count += 1
         except (ValueError, TypeError, OverflowError, RecursionError):
-            return None
-    return count
+            return None, None
+    return totals, count
 
 
 def _preview_status(spec, due, now):
@@ -216,16 +247,10 @@ def _task_metrics(conn, now, demand_task_id=None):
                 if selected and selected_version is not None:
                     selected_demand = 0
                 continue
-            start, end = spec.run_dates(now, now)
+            demand = _forecast(spec, now, timedelta(days=1), scheduled)
         except (ValueError, TypeError, OverflowError, RecursionError):
             valid = False
             continue
-        runs_per_day = _runs(timedelta(days=1), spec.effective_interval(now))
-        # Legacy tasks without a promotion retain their configured daily estimate.
-        # A promotion cannot start a manual task. Still report its run history.
-        if spec.promotion and not scheduled:
-            runs_per_day = 0
-        demand = _request_costs(spec, (end - start).days + 1, runs_per_day)
         if selected and selected_version is not None:
             selected_demand = _automatic(demand)
         for key, value in demand.items():
@@ -310,10 +335,12 @@ class MonitorService(Store):
                 due = _updated_schedule(
                     previous, spec, normalized_due(row["raw_due"]),
                     now, normalized_due(row["raw_normal_due"]),
+                    schedule_retired=row["schedule_retired"],
                 )
             status = _preview_status(spec, due, now)
             window = spec.promotion
-            overlaps = days = extra = 0
+            days = extra = 0
+            overlap_start = None
             if status in ("scheduled", "active"):
                 start = max(now, window.start_at)
                 # Compare two cadences starting together, freezing the departure
@@ -326,9 +353,16 @@ class MonitorService(Store):
                 days = max(0, (last - first).days + 1)
                 if days:
                     extra = _runs(duration, window.interval_minutes) - _runs(duration, spec.interval_minutes)
-                    overlaps = _overlaps(conn, spec, task_id, start)
+                    if _accelerated(spec):
+                        overlap_start = start
                 else:
                     status = "outside"
+            # The ledger resets at host-local midnight, including on DST days.
+            tomorrow = now.astimezone().date() + timedelta(days=1)
+            reset = datetime.combine(tomorrow, datetime.min.time()).astimezone(UTC)
+            totals, overlaps = _preview_totals(
+                conn, spec, task_id, now, reset - now, due is not None, overlap_start,
+            )
         costs = _request_costs(spec, days, extra)
         budget = _request_status(self.path.parent, now)
         return dict(
@@ -337,6 +371,10 @@ class MonitorService(Store):
             effective_interval_minutes=spec.effective_interval(now) if due else spec.interval_minutes,
             daily_remaining=budget["daily_remaining"],
             general_remaining=budget["general_remaining"],
+            budget_applicable=overlap_start is not None and overlap_start < reset,
+            today_demand=_automatic(totals) if totals is not None else None,
+            today_notify_demand=totals["notify"] if totals is not None else None,
+            today_manual_demand=totals["manual"] if totals is not None else None,
             additional_demand=_automatic(costs),
             additional_notify_demand=costs["notify"],
             additional_manual_demand=costs["manual"],

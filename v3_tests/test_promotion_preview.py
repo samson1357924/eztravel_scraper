@@ -1,6 +1,8 @@
 """Offline HTTP checks for promotion preview."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from v3_tests.test_api import API, SPEC, browser, login
 from v3_tests.test_api import client as api_client
@@ -95,7 +97,7 @@ def test_manual_task_stays_manual(client, data, monkeypatch):
     spec = {**SPEC, "promotion": WINDOW}
     task = client.post(API + "/tasks", json=spec).json()
     url = API + "/health?task_id=" + task["id"]
-    assert client.get(url).json()["task_daily_demand"] == 288 * 4
+    assert client.get(url).json()["task_daily_demand"] == (24 + 22) * 4
     with sqlite3.connect(data / "monitor.sqlite3") as conn:
         conn.execute("UPDATE monitor_tasks SET next_run_at = NULL WHERE id = ?", (task["id"],))
     response = client.post(API + "/promotion-preview", json={
@@ -164,3 +166,163 @@ def test_preview_matches_editor_when_stored_slot_is_invalid(client, data):
     saved = client.put(url, json={**edit, "expected_next_run_at": None})
     assert saved.status_code == 200, saved.text
     assert saved.json()["next_run_at"] == preview.json()["next_run_at"] is None
+
+
+@pytest.fixture
+def midnight(monkeypatch):
+    # Use the ledger host's local midnight, independent of the test runner TZ.
+    base = datetime(2031, 4, 1).astimezone(UTC)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return base.astimezone(tz)
+
+    monkeypatch.setattr("backend.services.datetime", Clock)
+    from backend.services import _request_status
+
+    monkeypatch.setattr("backend.services._request_status", lambda *args: dict(
+        _request_status(*args), daily_remaining=30, general_remaining=30,
+    ))
+    return base
+
+
+def promotion_at(start, hours=2):
+    return dict(SPEC, rolling_days=1, sources=["Ct"], enrichment="never",
+                interval_minutes=60, promotion=dict(
+                    WINDOW, start_at=start.isoformat(), end_at=(start + timedelta(hours=hours)).isoformat(),
+                ))
+
+
+def test_preview_combines_baseline_and_promotion_once(client, midnight):
+    spec = promotion_at(midnight)
+    preview = client.post(API + "/promotion-preview", json={"spec": spec}).json()
+    assert preview["additional_demand"] == 22
+    assert preview["budget_applicable"]
+    assert preview["today_demand"] == 46 > preview["general_remaining"]
+    created = client.post(API + "/tasks", json=spec).json()
+    other = dict(spec, promotion=None, enrichment="notify")
+    assert client.post(API + "/tasks", json=other).status_code == 200
+    edited = client.post(API + "/promotion-preview", json={
+        "spec": promotion_at(midnight, 1), "task_id": created["id"], "version": created["version"],
+    }).json()
+    assert edited["today_demand"] == 24 + 11 + 24
+    assert edited["today_notify_demand"] == 24 * 6
+    assert edited["today_manual_demand"] == 0
+
+
+def test_preview_limits_budget_to_ledger_day(client, midnight):
+    for hours, applies, demand in [(23, True, 35), (24, False, 24)]:
+        spec = promotion_at(midnight + timedelta(hours=hours))
+        preview = client.post(API + "/promotion-preview", json={"spec": spec}).json()
+        assert preview["additional_demand"] == 22
+        assert preview["budget_applicable"] is applies
+        assert preview["today_demand"] == demand
+
+
+def test_only_accelerated_detail_promotions_overlap(client, midnight):
+    spec = promotion_at(midnight)
+    same = dict(spec, interval_minutes=5)
+    calendar = dict(SPEC, mode="calendar", interval_minutes=120,
+                    promotion=dict(spec["promotion"], interval_minutes=60))
+    for task in (same, calendar, spec):
+        assert client.post(API + "/tasks", json=task).status_code == 200
+    for task, count in [(same, 0), (calendar, 0), (spec, 1)]:
+        preview = client.post(API + "/promotion-preview", json={"spec": task}).json()
+        assert preview["overlap_count"] == count
+
+
+def test_health_counts_only_remaining_promotion_inside_24_hours(client, midnight):
+    for offset, expected in [(-2, 24), (-1, 35), (1, 46), (23, 35), (24, 24)]:
+        spec = promotion_at(midnight + timedelta(hours=offset))
+        task = client.post(API + "/tasks", json=spec).json()
+        health = client.get(API + "/health?task_id=" + task["id"]).json()
+        assert health["task_daily_demand"] == expected
+
+
+def test_unknown_peer_demand_is_not_zero(client, data, midnight):
+    import sqlite3
+
+    spec = promotion_at(midnight)
+    assert client.post(API + "/tasks", json=spec).status_code == 200
+    with sqlite3.connect(data / "monitor.sqlite3") as conn:
+        conn.execute("UPDATE monitor_tasks SET spec='{}'")
+    preview = client.post(API + "/promotion-preview", json={"spec": spec}).json()
+    assert preview["additional_demand"] == 22
+    assert preview["today_demand"] is preview["overlap_count"] is None
+    assert preview["today_notify_demand"] is preview["today_manual_demand"] is None
+
+
+def test_preview_enabling_paused_task_counts_new_cost(client, midnight):
+    spec = promotion_at(midnight)
+    paused = client.post(API + "/tasks", json=dict(spec, enabled=False)).json()
+    preview = client.post(API + "/promotion-preview", json={
+        "spec": dict(spec, enrichment="manual"), "task_id": paused["id"], "version": paused["version"],
+    }).json()
+    assert preview["status"] == "active" and preview["budget_applicable"]
+    assert preview["today_demand"] == 46
+    assert preview["today_manual_demand"] == 46 * 6
+    assert preview["today_notify_demand"] == 0
+
+
+@pytest.mark.parametrize("retired", [True, False])
+def test_preview_extension_distinguishes_naturally_retired_from_manual(client, data, midnight, retired):
+    import sqlite3
+
+    spec = promotion_at(midnight)
+    del spec["rolling_days"]
+    day = midnight.date()
+    spec.update(timezone="UTC", start_date=day.isoformat(), end_date=day.isoformat())
+    task = client.post(API + "/tasks", json=spec).json()
+    with sqlite3.connect(data / "monitor.sqlite3") as conn:
+        conn.execute(
+            "UPDATE monitor_tasks SET next_run_at=NULL, schedule_retired=? WHERE id=?",
+            (retired, task["id"]),
+        )
+    edit = dict(spec, end_date=(day + timedelta(days=1)).isoformat())
+    preview = client.post(API + "/promotion-preview", json={
+        "spec": edit, "task_id": task["id"], "version": task["version"],
+    }).json()
+    assert preview["status"] == ("active" if retired else "manual")
+    assert preview["budget_applicable"] is retired
+    assert preview["today_demand"] == (92 if retired else 0)
+
+
+def test_preview_and_health_restore_same_due_at_end_without_sweep(client, data, midnight):
+    import sqlite3
+
+    spec = promotion_at(midnight - timedelta(hours=2))
+    task = client.post(API + "/tasks", json=spec).json()
+    accelerated = (midnight - timedelta(minutes=10)).isoformat()
+    normal = midnight + timedelta(minutes=40)
+    with sqlite3.connect(data / "monitor.sqlite3") as conn:
+        conn.execute(
+            "UPDATE monitor_tasks SET next_run_at=?, normal_due_at=? WHERE id=?",
+            (accelerated, normal.isoformat(), task["id"]),
+        )
+    preview = client.post(API + "/promotion-preview", json={
+        "spec": spec, "task_id": task["id"], "version": task["version"],
+    }).json()
+    assert preview["status"] == "ended"
+    assert datetime.fromisoformat(preview["next_run_at"]) == normal
+    assert client.get(API + "/health").json()["next_run_at"] == preview["next_run_at"]
+    with sqlite3.connect(data / "monitor.sqlite3") as conn:
+        assert conn.execute("SELECT next_run_at FROM monitor_tasks").fetchone() == (accelerated,)
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_unscheduled_peer_without_promotion_has_no_scheduled_cost(client, data, midnight, retired):
+    import sqlite3
+
+    peer = client.post(API + "/tasks", json=dict(SPEC, retry_timeouts=True, enrichment="always")).json()
+    with sqlite3.connect(data / "monitor.sqlite3") as conn:
+        conn.execute(
+            "UPDATE monitor_tasks SET next_run_at=NULL, schedule_retired=? WHERE id=?",
+            (retired, peer["id"]),
+        )
+    health = client.get(API + "/health?task_id=" + peer["id"]).json()
+    assert health["demand_task_version"] == peer["version"]
+    assert health["task_daily_demand"] == health["daily_demand"] == 0
+    assert health["daily_base_demand"] == health["daily_retry_demand"] == health["daily_always_demand"] == 0
+    preview = client.post(API + "/promotion-preview", json={"spec": promotion_at(midnight)}).json()
+    assert preview["today_demand"] == 46

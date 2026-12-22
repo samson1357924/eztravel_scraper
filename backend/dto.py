@@ -242,6 +242,10 @@ class PromotionPreview(BaseModel):
     window: PromotionWindow | None
     daily_remaining: int | None
     general_remaining: int | None
+    budget_applicable: bool
+    today_demand: int | None
+    today_notify_demand: int | None
+    today_manual_demand: int | None
     additional_demand: int
     additional_notify_demand: int
     additional_manual_demand: int

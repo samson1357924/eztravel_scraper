@@ -1736,6 +1736,8 @@ export interface components {
              * Format: date-time
              */
             at: string;
+            /** Budget Applicable */
+            budget_applicable: boolean;
             /** Daily Remaining */
             daily_remaining: number | null;
             /** Effective Interval Minutes */
@@ -1753,6 +1755,12 @@ export interface components {
              * @enum {string}
              */
             status: "none" | "manual" | "disabled" | "expired" | "scheduled" | "active" | "ended" | "outside";
+            /** Today Demand */
+            today_demand: number | null;
+            /** Today Manual Demand */
+            today_manual_demand: number | null;
+            /** Today Notify Demand */
+            today_notify_demand: number | null;
             window: components["schemas"]["PromotionWindow"] | null;
         };
         /** PromotionPreviewRequest */
