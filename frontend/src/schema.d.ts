@@ -5064,7 +5064,9 @@ export interface operations {
                 source?: ("Ct" | "EzTravel") | null;
                 kind?: ("direct" | "connecting" | "stopover" | "unknown") | null;
                 limit?: number;
+                /** @description Page offset. Any offset > 0 requires the snapshot returned from offset=0. */
                 offset?: number;
+                /** @description Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing. */
                 snapshot?: string | null;
             };
             header?: never;

@@ -7,6 +7,7 @@ from threading import Lock
 import time
 
 from sqlalchemy import LargeBinary, func, select
+from sqlalchemy.exc import OperationalError
 
 import cli_policy
 import request_ledger
@@ -395,12 +396,15 @@ class MonitorService(Store):
     def fare_catalog(
         self, task_id, run_id, departure_date, *, version=None, source=None, kind=None, limit=50, offset=0, snapshot=None
     ):
-        task, run, original, _ = self._offer_search(task_id, run_id, version, None)
-        result = catalog_page(
-            self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset, snapshot=snapshot,
-        )
-        self.get_task(task_id, version=task["version"])
-        return result
+        try:
+            task, run, original, _ = self._offer_search(task_id, run_id, version, None)
+            result = catalog_page(
+                self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset, snapshot=snapshot,
+            )
+            self.get_task(task_id, version=task["version"])
+            return result
+        except OperationalError as exc:
+            raise OSError("invalid stored run") from exc
 
     def offers(self, task_id, run_id, departure_date, *, version=None, scope=None):
         task, _, _, scope = self._offer_search(task_id, run_id, version, scope)

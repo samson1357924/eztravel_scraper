@@ -8445,11 +8445,13 @@
             }
           },
           {
+            "description": "Page offset. Any offset > 0 requires the snapshot returned from offset=0.",
             "in": "query",
             "name": "offset",
             "required": false,
             "schema": {
               "default": 0,
+              "description": "Page offset. Any offset > 0 requires the snapshot returned from offset=0.",
               "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
@@ -8457,6 +8459,7 @@
             }
           },
           {
+            "description": "Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing.",
             "in": "query",
             "name": "snapshot",
             "required": false,
@@ -8470,6 +8473,7 @@
                   "type": "null"
                 }
               ],
+              "description": "Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing.",
               "title": "Snapshot"
             }
           }

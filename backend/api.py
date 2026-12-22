@@ -380,8 +380,25 @@ def create_app(
         source: dto.Source | None = None,
         kind: dto.CatalogKind | None = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
-        offset: Offset = 0,
-        snapshot: Annotated[str | None, Query(pattern="^[0-9a-f]{64}$")] = None,
+        offset: Annotated[
+            int,
+            Query(
+                ge=0,
+                le=2**63 - 1,
+                description="Page offset. Any offset > 0 requires the snapshot returned from offset=0.",
+            ),
+        ] = 0,
+        snapshot: Annotated[
+            str | None,
+            Query(
+                pattern="^[0-9a-f]{64}$",
+                description=(
+                    "Snapshot token returned by offset=0. Required whenever offset > 0; "
+                    "any supplied snapshot (including at offset=0) is validated and returns "
+                    "409 catalog_snapshot_changed when stale or missing."
+                ),
+            ),
+        ] = None,
     ):
         """Browse stored list candidates by price, source and ordinal. No comparison or enrichment."""
         try:

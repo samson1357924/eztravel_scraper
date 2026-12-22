@@ -292,7 +292,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 登入後以 `GET /api/v1/tasks/{id}/fare-catalog` 查詢已保存目錄，必填 `run_id` 與 `departure_date`；可帶任務 `version`、`source`、`kind`、`limit`（1–100，預設 50）及 `offset`。結果按價格、來源及序號排序；序號從零開始，於標準排序與去重後產生，並非供應商順序。`kind` 可為 `direct`、`connecting`、`stopover` 或 `unknown`。`sources` 不受篩選條件影響，`total` 則是篩選後的筆數；完整也僅指供應商實際回傳清單的涵蓋。此唯讀分頁不執行比較或補查。目錄是否完整須參考覆蓋與截斷資訊，舊紀錄可能只有摘要。啟用方式和限制見[票價目錄](detail.md#選用票價目錄)。
 
-每個請求在獨立的讀取交易內取得一致資料。翻頁時沿用首頁回傳的 `snapshot` 作為查詢參數，保持相同的任務、輪次、日期與篩選條件，僅調整 `offset` 或 `limit`。若兩頁之間發生清理而收到 409 `catalog_snapshot_changed`，請捨棄舊頁，從第一頁重新查詢。不傳 `snapshot` 時，固定排序仍可能因資料變動而漏列。
+每個請求在獨立的讀取交易內取得一致資料。`offset=0` 可省略 `snapshot`；若提供 `snapshot`（包含 `offset=0`），伺服器會驗證其一致性。任何 `offset > 0` 都必須傳入 `offset=0` 回傳的 `snapshot`，缺少時回傳 409 `catalog_snapshot_changed`。翻頁時保持相同的任務、輪次、日期與篩選條件，僅調整 `offset` 或 `limit`。無論因何原因收到 409 `catalog_snapshot_changed`（包含清理、內容替換、狀態或完整性變更、參與來源 `observed_at` 變更或缺少 `snapshot`），都必須捨棄舊頁並從 `offset=0` 重新查詢。有指定 `source` 篩選時，其他未參與來源的 `sources` 中繼資料仍可能在兩頁間更新而不觸發 409。
 
 `missing` 表示沒有可供查閱的觀測，例如輪次未完成或出發日不在查詢範圍內。篩選任務沒有使用的來源也可能得到空頁。請核對 `sources`，勿將空頁當成售罄。`summary_only` 表示只有摘要，`pruned` 表示已清理明細，`truncated` 表示目錄被截斷。若有無法確認航程分類的報價，來源會標示為 `partial` 或 `truncated`。時間比較依 UTC 時刻判斷，來源與報價的 `observed_at` 統一以 UTC 回傳。
 
