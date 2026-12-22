@@ -720,17 +720,14 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
     reasons = payload["reasons"]
     amount = payload["price_minor"]
     mode = "日曆參考價" if payload["mode"] == "calendar" else "明細價"
-    if direct_only:
-        mode = "直飛明細價"
-    elif connecting_only:
-        mode = "轉機明細價"
+    scope = "直飛" if direct_only else "轉機" if connecting_only else ""
     route_date = f"{origin} → {destination}　{day.isoformat()} 出發"
     cities = _detail_cities(payload["mode"], origin, destination)
     if airports:
         route_date = f"{airports[0]} → {airports[1]}　{day.isoformat()} 出發"
     elif cities:
         route_date = "城市搜尋 " + route_date
-    source_mode = mode
+    source_mode = scope + mode
     labels = _LABELS | {"relative_drop": "達降價門檻"} if configurable else _LABELS
     lines = ["、".join(labels[r] for r in reasons)]
     if payload.get("summary_count"):
