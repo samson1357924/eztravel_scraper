@@ -8,6 +8,7 @@ from threading import Lock
 import time
 
 from sqlalchemy import LargeBinary, func, select, text
+from sqlalchemy.exc import OperationalError
 
 import cli_policy
 import request_ledger
@@ -396,12 +397,15 @@ class MonitorService(Store):
     def fare_catalog(
         self, task_id, run_id, departure_date, *, version=None, source=None, kind=None, limit=50, offset=0, snapshot=None
     ):
-        task, run, original, _ = self._offer_search(task_id, run_id, version, None)
-        result = catalog_page(
-            self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset, snapshot=snapshot,
-        )
-        self.get_task(task_id, version=task["version"])
-        return result
+        try:
+            task, run, original, _ = self._offer_search(task_id, run_id, version, None)
+            result = catalog_page(
+                self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset, snapshot=snapshot,
+            )
+            self.get_task(task_id, version=task["version"])
+            return result
+        except OperationalError as exc:
+            raise OSError("invalid stored run") from exc
 
     def offers(self, task_id, run_id, departure_date, *, version=None, scope=None):
         task, _, _, scope = self._offer_search(task_id, run_id, version, scope)
@@ -527,7 +531,7 @@ class MonitorService(Store):
                       AND p.departure_date = json_extract(k.value, '$[2]')
                       AND p.selected = 1 AND p.task_id = :task_id
                       AND p.mode = 'detail' AND p.origin = :origin
-                      AND p.destination = :destination
+                      AND p.destination = :destination AND p.currency = 'TWD'
                 """), dict(keys=json.dumps(keys), task_id=task_id,
                            origin=spec["origin"], destination=spec["destination"]))
                 for owner in owners:
@@ -535,7 +539,7 @@ class MonitorService(Store):
         for row in rows:
             owner = catalogs.get((row["run_id"], row["source"], row["departure_date"]))
             status = None
-            if owner and owner.observed_at == row["observed_at"]:
+            if row["status"] != "missing" and owner and owner.observed_at == row["observed_at"]:
                 if owner.observation_id is not None:
                     status = "pruned" if owner.pruned else "available"
                 elif owner.status in ("price", "sold_out", "scope_gap"):

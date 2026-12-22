@@ -151,10 +151,22 @@ def test_history_catalog_owner_time_is_bytes_safe_and_utc_normalized(tmp_path, m
     service = MonitorService(tmp_path)
     history_rows = [
         dict(run_id=run_ids[0], source="Ct", departure_date=HISTORY_DAY.isoformat(),
-             observed_at="2020-01-01T00:00:00+00:00"),
+             observed_at="2020-01-01T00:00:00+00:00", status="price"),
         dict(run_id=run_ids[1], source="Ct", departure_date=(HISTORY_DAY + timedelta(days=1)).isoformat(),
-             observed_at="2020-01-01T01:00:00+00:00"),
+             observed_at="2020-01-01T01:00:00+00:00", status="price"),
+        dict(run_id=run_ids[1], source="Ct", departure_date=(HISTORY_DAY + timedelta(days=2)).isoformat(),
+             observed_at="2020-01-01T01:00:00+00:00", status="missing"),
     ]
+    with source.engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO price_observations "
+            "(id, run_id, task_id, origin, destination, source, mode, departure_date, "
+            " observed_at, status, complete, verified, price_minor, currency, scope, selected) "
+            "SELECT 'usd-owner', run_id, task_id, origin, destination, source, mode, ?, "
+            " '2020-01-01T01:00:00+00:00', 'price', 1, 0, 100, 'USD', scope, 1 "
+            "FROM price_observations WHERE id=?",
+            ((HISTORY_DAY + timedelta(days=2)).isoformat(), ids[1]),
+        )
     # The selected-owner lookup is tested with a valid sibling history row even
     # though an invalid UTF-8 owner cannot itself be displayed by history_query.
     monkeypatch.setattr(service, "list_prices", lambda *args, **kwargs: history_rows)
@@ -163,3 +175,8 @@ def test_history_catalog_owner_time_is_bytes_safe_and_utc_normalized(tmp_path, m
     days = sorted(by_day)
     assert by_day[days[0]]["catalog_status"] is None
     assert by_day[days[1]]["catalog_status"] == "available"
+    assert by_day[days[2]]["catalog_status"] is None
+    # Non-TWD owner rows are ignored even when status is not 'missing'.
+    history_rows[2]["status"] = "price"
+    rows = service.prices(key, None, None, None, 50, 0)
+    assert {r["departure_date"]: r["catalog_status"] for r in rows}[days[2]] is None

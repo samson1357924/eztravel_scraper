@@ -49,6 +49,12 @@ class CatalogPolicy(BaseModel):
     days: int | None = Field(ge=1, le=3650)
 
 
+class CatalogPolicyUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=1, le=2**53 - 2)
+    days: int | None = Field(ge=1, le=3650)
+
+
 class CatalogCapacity(BaseModel):
     active_catalogs: int
     active_offers: int

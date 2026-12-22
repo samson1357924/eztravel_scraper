@@ -34,6 +34,19 @@ def test_policy_and_capacity(tmp_path):
         downgrade(store)
     with store.engine.connect() as conn:
         assert read_policy(conn) == {"version": 2, "days": 30}
+    assert update_policy(store, version=2, days=30) == {"version": 2, "days": 30}
+    with pytest.raises(Conflict):
+        update_policy(store, version=1, days=30)
+
+
+def test_noop_default_policy_save_does_not_block_downgrade(tmp_path):
+    path = tmp_path / "db"
+    migrate(path)
+    store = Database(path)
+    assert update_policy(store, version=1, days=None) == {"version": 1, "days": None}
+    with pytest.raises(Conflict):
+        update_policy(store, version=2, days=None)
+    downgrade(store)
 
 
 def test_schema_enforces_singleton_and_valid_values(tmp_path):

@@ -20,6 +20,11 @@ def update_policy(store, *, version, days):
     if days is not None and (type(days) is not int or not 1 <= days <= 3650):
         raise ValueError("invalid retention days")
     with store.engine.begin() as conn:
+        current = read_policy(conn)
+        if current["version"] != version:
+            raise Conflict("catalog policy version mismatch")
+        if current["days"] == days:
+            return current
         result = conn.execute(
             update(catalog_policy)
             .where(catalog_policy.c.id == 1, catalog_policy.c.version == version)
@@ -30,7 +35,28 @@ def update_policy(store, *, version, days):
         return read_policy(conn)
 
 
-def capacity(store, now):
+def _capacity_rows(conn):
+    from sqlalchemy import text
+
+    row = conn.execute(
+        text("""SELECT
+        COUNT(CASE WHEN c.pruned = 0 THEN 1 END),
+        COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.offer_count ELSE 0 END), 0),
+        COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.detail_bytes ELSE 0 END), 0),
+        COUNT(CASE WHEN c.pruned = 1 THEN 1 END),
+        MIN(CASE WHEN c.pruned = 0 AND c.detail_bytes > 0
+            THEN normalized_due(CAST(o.observed_at AS BLOB)) END)
+        FROM fare_catalogs c JOIN price_observations o ON o.id = c.observation_id""")
+    ).one()
+    summary_only = conn.execute(
+        text("""SELECT COUNT(*) FROM price_observations o
+        WHERE o.selected = 1 AND o.mode = 'detail' AND o.status IN ('price', 'sold_out', 'scope_gap')
+        AND NOT EXISTS (SELECT 1 FROM fare_catalogs c WHERE c.observation_id = o.id)""")
+    ).scalar_one()
+    return row, summary_only
+
+
+def capacity(store, now, *, conn=None):
     """Return logical detail usage and physical disk usage without reading payloads.
 
     Growth is current active logical bytes divided by elapsed days since the
@@ -42,27 +68,15 @@ def capacity(store, now):
     from datetime import UTC, datetime
     from pathlib import Path
     import shutil
-    from sqlalchemy import text
 
     if not isinstance(now, datetime) or now.utcoffset() is None:
         raise ValueError("now must be an aware datetime")
-    with store.engine.connect() as conn:
-        conn.exec_driver_sql("BEGIN")
-        row = conn.execute(
-            text("""SELECT
-            COUNT(CASE WHEN c.pruned = 0 THEN 1 END),
-            COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.offer_count ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.detail_bytes ELSE 0 END), 0),
-            COUNT(CASE WHEN c.pruned = 1 THEN 1 END),
-            MIN(CASE WHEN c.pruned = 0 AND c.detail_bytes > 0
-                THEN normalized_due(CAST(o.observed_at AS BLOB)) END)
-            FROM fare_catalogs c JOIN price_observations o ON o.id = c.observation_id""")
-        ).one()
-        summary_only = conn.execute(
-            text("""SELECT COUNT(*) FROM price_observations o
-            WHERE o.selected = 1 AND o.mode = 'detail' AND o.status IN ('price', 'sold_out', 'scope_gap')
-            AND NOT EXISTS (SELECT 1 FROM fare_catalogs c WHERE c.observation_id = o.id)""")
-        ).scalar_one()
+    if conn is not None:
+        row, summary_only = _capacity_rows(conn)
+    else:
+        with store.engine.connect() as reader:
+            reader.exec_driver_sql("BEGIN")
+            row, summary_only = _capacity_rows(reader)
     earliest = row[4]
     age_days = None
     if earliest is not None:

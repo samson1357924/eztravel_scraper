@@ -299,3 +299,35 @@ test("budget writes with an uncertain outcome prompt a reread", async () => {
       .rejects.toMatchObject({ status, message: "無法確認請求額度是否已更新，請重新讀取設定與用量。" });
   }
 });
+
+test("parses bounded error codes without exposing server messages", async () => {
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(Response.json({ error: { code: "catalog_retention_blocked", message: "private" } }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ error: { code: "INVALID-CODE", message: "private" } }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ error: { code: "a".repeat(65), message: "private" } }, { status: 503 })));
+  await expect(api.previewRetention()).rejects.toMatchObject({
+    status: 503,
+    code: "catalog_retention_blocked",
+    message: "暫時無法完成操作，請稍後再試",
+  });
+  await expect(api.previewRetention()).rejects.toMatchObject({
+    status: 503,
+    code: undefined,
+    message: "暫時無法完成操作，請稍後再試",
+  });
+  await expect(api.previewRetention()).rejects.toMatchObject({
+    status: 503,
+    code: undefined,
+    message: "暫時無法完成操作，請稍後再試",
+  });
+});
+
+test.each([401, 403])("expires session on %i without awaiting response.json()", async status => {
+  const dispatchEvent = vi.fn();
+  vi.stubGlobal("window", { dispatchEvent });
+  const json = vi.fn(async () => ({ error: { code: "auth_error" } }));
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status, json }) as unknown as Response));
+  await expect(api.health()).rejects.toMatchObject({ status, code: undefined });
+  expect(json).not.toHaveBeenCalled();
+  expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "session-expired" }));
+});

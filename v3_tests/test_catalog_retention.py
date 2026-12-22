@@ -576,3 +576,186 @@ def test_dedicated_truncated_cutoff_rejects_wrong_source_summary(dedicated):
 
     with pytest.raises(ValueError, match="damaged"):
         retention.preview(store, LATER)
+
+
+def test_equal_byte_valid_payload_replacement_invalidates_batch_token(dedicated):
+    store, _, run = dedicated
+    items = [offer(100 + n, ticketing_minutes=1) for n in range(4)]
+    owner = store.record_price(
+        run, DAY, "Ct", NOW, "price", 100, offers=items[:3], catalog=catalog(*items)
+    )
+    store.finish(run, "partial", NOW, completed=1, requests=1)
+    store.evaluation_complete(run)
+    update_policy(store, version=1, days=30)
+    args = approve(store)
+
+    with store.write() as conn:
+        raw = conn.exec_driver_sql(
+            "SELECT payload FROM fare_catalog_entries WHERE observation_id=? AND ordinal=3",
+            (owner["id"],),
+        ).scalar_one()
+        replacement = raw.replace(b'"ticketing_minutes":1', b'"ticketing_minutes":2')
+        assert replacement != raw and len(replacement) == len(raw)
+        conn.exec_driver_sql(
+            "UPDATE fare_catalog_entries SET payload=? WHERE observation_id=? AND ordinal=3",
+            (replacement, owner["id"]),
+        )
+    before = stored(store)
+    with pytest.raises(Conflict):
+        retention.prune(store, LATER, **args)
+    assert stored(store) == before
+    fresh = approve(store)
+    assert fresh["batch_token"] != args["batch_token"]
+    assert retention.prune(store, LATER, **fresh)["pruned_catalogs"] == 1
+
+
+def test_dedicated_truncated_cutoff_rejects_corrupt_summary_itinerary(dedicated):
+    from backend.catalog import _json
+
+    store, _, run = dedicated
+    candidates = [
+        offer(100, ticketing_minutes=minute, itinerary=classify(via()))
+        for minute in range(100, 600)
+    ]
+    # Keep summary offer sorting strictly after the 500th catalog entry so
+    # _check_ranking's cutoff bypass would skip identity matching.
+    summary_offer = offer(
+        100,
+        ticketing_minutes=999,
+        itinerary=classify(via()),
+    )
+    assert _json(summary_offer) > _json(candidates[-1])
+    owner = store.record_price(
+        run,
+        DAY,
+        "Ct",
+        NOW,
+        "price",
+        100,
+        complete=False,
+        offers=[summary_offer],
+        catalog=catalog(*candidates, truncated=True),
+    )
+    store.finish(run, "partial", NOW, completed=1, requests=1)
+    store.evaluation_complete(run)
+    update_policy(store, version=1, days=30)
+    corrupt = dict(summary_offer)
+    corrupt["itinerary"] = dict(
+        kind="connecting",
+        legs=[
+            dict(leg, departure_city="KUL", departure_airport="KUL")
+            if idx == 0
+            else leg
+            for idx, leg in enumerate(summary_offer["itinerary"]["legs"])
+        ],
+    )
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET offers=? WHERE id=?",
+            (json.dumps([corrupt], separators=(",", ":")).encode(), owner["id"]),
+        )
+    before = stored(store)
+    with pytest.raises(retention.RetentionBlocked) as exc_info:
+        retention.preview(store, LATER)
+    assert exc_info.value.reason == "damaged_catalog_batch"
+    assert exc_info.value.observation_id == owner["id"]
+    assert stored(store) == before
+
+
+@pytest.mark.parametrize("tamper", ["complete", "scope_gap_with_reason", "corrupt_diagnostic_blob", "null_diagnostic_json"])
+def test_paginated_coverage_blocks_tampered_complete_or_scope_gap(active, tamper):
+    store, _, run = active
+    direct = others(383400)["all"]["offers"][1]
+    price = direct["price_minor"]
+    candidates = [dict(direct, ticketing_minutes=minute) for minute in range(1, 501)]
+    coverage = {
+        "all": dict(
+            routes=500, offers=500, affected_routes=0, affected_offers=0,
+            issues={"truncated": 1},
+        ),
+        "direct": dict(
+            routes=500, offers=500, affected_routes=0, affected_offers=0,
+            issues={"truncated": 1},
+        ),
+        "connecting": dict(
+            routes=0, offers=0, affected_routes=0, affected_offers=0,
+            issues={"truncated": 1},
+        ),
+    }
+    siblings = {
+        "all": dict(status="price", complete=False, price_minor=price, offers=candidates[:3]),
+        "connecting": dict(status="error", complete=False),
+    }
+    owner = store.record_price(
+        run,
+        DAY,
+        "Ct",
+        NOW,
+        "price",
+        price,
+        complete=False,
+        offers=candidates[:3],
+        diagnostic=dict(cached=False, reason="invalid_response", coverage=coverage),
+        other_scopes=siblings,
+        catalog=catalog(*candidates, truncated=True),
+    )
+    store.finish(run, "partial", NOW, completed=1, requests=1)
+    store.evaluation_complete(run)
+    update_policy(store, version=1, days=30)
+    args = approve(store)
+    with store.write() as conn:
+        if tamper == "complete":
+            conn.exec_driver_sql(
+                "UPDATE price_observations SET complete=1 WHERE id=?",
+                (owner["id"],),
+            )
+        elif tamper == "corrupt_diagnostic_blob":
+            conn.exec_driver_sql(
+                "UPDATE price_observations SET complete=1, diagnostic=x'ff' WHERE id=?",
+                (owner["id"],),
+            )
+        elif tamper == "null_diagnostic_json":
+            conn.exec_driver_sql(
+                "UPDATE price_observations SET complete=1, diagnostic='null' WHERE id=?",
+                (owner["id"],),
+            )
+        else:
+            conn.exec_driver_sql(
+                "UPDATE price_observations SET status='scope_gap', price_minor=NULL, "
+                "offers=NULL, flight=NULL WHERE id=?",
+                (owner["id"],),
+            )
+    before = stored(store)
+    for fn in (
+        lambda: retention.preview(store, LATER),
+        lambda: retention.prune(store, LATER, **args),
+    ):
+        with pytest.raises(retention.RetentionBlocked) as exc_info:
+            fn()
+        assert exc_info.value.reason == "damaged_catalog_batch"
+        assert exc_info.value.observation_id == owner["id"]
+    assert stored(store) == before
+
+
+@pytest.mark.parametrize("target", ["run_snapshot", "obs_source"])
+def test_invalid_utf8_in_retention_maps_to_blocked(ready, target):
+    store, _, run = ready
+    args = approve(store)
+    with store.write() as conn:
+        if target == "run_snapshot":
+            conn.exec_driver_sql(
+                "UPDATE runs SET snapshot=CAST(x'ff' AS TEXT) WHERE id=?", (run,)
+            )
+        else:
+            conn.exec_driver_sql(
+                "UPDATE price_observations SET source=CAST(x'ff' AS TEXT) WHERE selected=1"
+            )
+    before = stored(store)
+    for fn in (
+        lambda: retention.preview(store, LATER),
+        lambda: retention.prune(store, LATER, **args),
+    ):
+        with pytest.raises(retention.RetentionBlocked) as exc_info:
+            fn()
+        assert exc_info.value.reason in ("damaged_catalog_batch", "unreadable_catalog_row")
+    assert stored(store) == before

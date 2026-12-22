@@ -65,17 +65,26 @@ def test_indexed_pages_preserve_large_ties_money_and_source_identity(client, mon
     assert first["total"] == 1000 and first["offset"] == 0 and first["limit"] == 100
     assert [item["status"] for item in first["sources"]] == ["partial", "partial"]
     assert first["offers"][0]["price_minor"] == first["offers"][0]["change_fee_minor"] == str(amount)
-    assert read(client, path(key), offset=1000, **args)["offers"] == []
+    assert read(client, path(key), offset=1000, snapshot=first["snapshot"], **args)["offers"] == []
     assert len(calls) == 2100
-    assert read(client, path(key), offset=498, **args)["offers"][1]["observed_at"] == "2029-12-31T23:59:59Z"
+    assert read(
+        client, path(key), offset=498, snapshot=first["snapshot"], **args
+    )["offers"][1]["observed_at"] == "2029-12-31T23:59:59Z"
     with ThreadPoolExecutor(max_workers=4) as pool:
-        pages = list(pool.map(lambda n: read(client, path(key), **args, offset=n), range(0, 1000, 100)))
+        pages = list(pool.map(
+            lambda n: read(client, path(key), **args, offset=n, **({"snapshot": first["snapshot"]} if n else {})),
+            range(0, 1000, 100),
+        ))
     assert pages[0] == first
     result = [(item["source"], item["ordinal"]) for page in pages for item in page["offers"]]
     assert result == [(name, n) for name in ("Ct", "EzTravel") for n in range(499)] + [
         ("Ct", 499), ("EzTravel", 499),
     ]
-    filtered = read(client, path(key), **args, source="EzTravel", kind="unknown", offset=499)
+    filtered_first = read(client, path(key), **args, source="EzTravel", kind="unknown")
+    filtered = read(
+        client, path(key), **args, source="EzTravel", kind="unknown", offset=499,
+        snapshot=filtered_first["snapshot"],
+    )
     assert filtered["total"] == 500 and filtered["sources"] == first["sources"]
     last, = filtered["offers"]
     assert last["kind"] == "unknown" and last["checked_baggage"] is None
@@ -205,7 +214,7 @@ def test_damage_cannot_expose_invalid_payload_or_claim_clean_page(client, damage
         error(client.get(path(key), params=params(run, kind="direct")), 503)
     if damage == "price":
         # Raising the second price moves the damaged row onto the next page.
-        error(client.get(path(key), params=params(run, limit=1, offset=1)), 503)
+        error(client.get(path(key), params=params(run, limit=1, offset=1, snapshot="0" * 64)), 503)
     if damage in ("malformed", "real", "source", "itinerary", "route", "duplicate"):
         error(client.get(path(key), params=params(run, limit=1)), 503)
     response = client.get(path(key), params=params(run))
@@ -262,7 +271,7 @@ def test_snapshot_rejects_same_owner_content_replacement_between_pages(client):
         assert replacement != payload and len(replacement) == len(payload)
         conn.execute(entries.update().where(entries.c.observation_id == row["id"]).values(payload=replacement))
 
-    current = read(client, path(key), **params(run, limit=1, offset=1))
+    current = read(client, path(key), **params(run, limit=1))
     assert current["sources"] == first["sources"] and current["total"] == first["total"]
     error(
         client.get(path(key), params=params(run, limit=1, offset=1, snapshot=first["snapshot"])),
@@ -393,7 +402,7 @@ def test_source_filtered_snapshot_rejects_requested_source_content_replacement(c
         assert replacement != payload and len(replacement) == len(payload)
         conn.execute(entries.update().where(entries.c.observation_id == row["id"]).values(payload=replacement))
 
-    current = read(client, path(key), **(args | {"offset": 1}))
+    current = read(client, path(key), **args)
     assert current["sources"] == first["sources"] and current["total"] == first["total"]
     error(
         client.get(path(key), params=args | {"offset": 1, "snapshot": first["snapshot"]}), 409,
@@ -451,3 +460,93 @@ def test_catalog_observation_uses_utc_instants(client, compact):
         conn.execute(price_observations.update().where(price_observations.c.id == row["id"]).values(
             observed_at=(NOW + timedelta(seconds=1)).isoformat()))
     assert read(client, path(key), **params(run))["total"] == 0
+
+
+def test_nonzero_catalog_offset_requires_the_first_page_snapshot(client):
+    store, key, run = start(client, sources=("Ct",))
+    items = [offer(100), offer(200)]
+    store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=items, catalog=catalog(*items))
+    store.finish(run, "succeeded", NOW, completed=1)
+    args = params(run, limit=1)
+    first = read(client, path(key), **args)
+    assert [row["price_minor"] for row in first["offers"]] == [100]
+    missing = client.get(path(key), params=args | {"offset": 1})
+    error(missing, 409)
+    assert missing.json()["error"]["code"] == "catalog_snapshot_changed"
+    stale = client.get(path(key), params=args | {"snapshot": "0" * 64})
+    error(stale, 409)
+    assert stale.json()["error"]["code"] == "catalog_snapshot_changed"
+    error(client.get(path(key), params=args | {"snapshot": "not-hex"}), 422)
+    wrong_source = client.get(path(key), params=args | {"source": "Ct", "snapshot": first["snapshot"]})
+    error(wrong_source, 409)
+    assert wrong_source.json()["error"]["code"] == "catalog_snapshot_changed"
+    wrong_kind = client.get(path(key), params=args | {"kind": "unknown", "snapshot": first["snapshot"]})
+    error(wrong_kind, 409)
+    assert wrong_kind.json()["error"]["code"] == "catalog_snapshot_changed"
+    second = read(client, path(key), **args, offset=1, snapshot=first["snapshot"])
+    assert [row["price_minor"] for row in second["offers"]] == [200]
+    assert second["snapshot"] == first["snapshot"]
+
+
+def test_snapshot_binds_normalized_utc_observed_at(client):
+    from backend.schema import price_observations
+
+    store, key, run = start(client, sources=("Ct", "EzTravel"))
+    ct = offer(100)
+    ez = dict(source="EzTravel", price_minor=200)
+    ct_row = store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[ct], catalog=catalog(ct))
+    store.record_price(run, DAY, "EzTravel", NOW, "price", 200, offers=[ez], catalog=catalog(ez))
+    store.finish(run, "succeeded", NOW, completed=2)
+    args = params(run, limit=1)
+    first = read(client, path(key), **args)
+    filtered = read(client, path(key), **args, source="EzTravel")
+
+    local = NOW.astimezone(timezone(timedelta(hours=8)))
+    for value in (local.isoformat(), local.strftime("%Y%m%dT%H%M%S%z")):
+        with store.write() as conn:
+            conn.execute(price_observations.update().where(price_observations.c.id == ct_row["id"]).values(
+                observed_at=value,
+            ))
+        same = read(client, path(key), **args, offset=1, snapshot=first["snapshot"])
+        assert same["snapshot"] == first["snapshot"]
+
+    with store.write() as conn:
+        conn.execute(price_observations.update().where(price_observations.c.id == ct_row["id"]).values(
+            observed_at=(NOW - timedelta(seconds=1)).isoformat(),
+        ))
+    changed = client.get(path(key), params=args | {"offset": 1, "snapshot": first["snapshot"]})
+    error(changed, 409)
+    assert changed.json()["error"]["code"] == "catalog_snapshot_changed"
+    unrelated = read(client, path(key), **args, source="EzTravel", snapshot=filtered["snapshot"])
+    assert unrelated["snapshot"] == filtered["snapshot"]
+
+
+@pytest.mark.parametrize("target", ["run_finished_at", "obs_status", "obs_id", "obs_status_blob"])
+def test_invalid_utf8_in_run_or_observation_returns_503(client, target):
+    store, key, run = start(client, sources=("Ct",))
+    if target in ("obs_status", "obs_status_blob"):
+        row = store.record_price(run, DAY, "Ct", NOW, "sold_out", catalog=catalog())
+    elif target == "obs_id":
+        # Omit catalog rows so the primary key update does not trip foreign keys.
+        row = store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[offer(100)])
+    else:
+        row = store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[offer(100)], catalog=catalog(offer(100)))
+    store.finish(run, "succeeded" if target not in ("obs_status", "obs_status_blob") else "empty", NOW, completed=1)
+    with store.write() as conn:
+        if target == "run_finished_at":
+            conn.exec_driver_sql("UPDATE runs SET finished_at = CAST(X'ff' AS TEXT) WHERE id = ?", (run,))
+        elif target == "obs_status":
+            conn.exec_driver_sql(
+                "UPDATE price_observations SET status = CAST(X'ff' AS TEXT) WHERE id = ?", (row["id"],)
+            )
+        elif target == "obs_status_blob":
+            conn.exec_driver_sql(
+                "UPDATE price_observations SET status = X'ff' WHERE id = ?", (row["id"],)
+            )
+        else:
+            conn.exec_driver_sql(
+                "UPDATE price_observations SET id = CAST(X'ff' AS TEXT) WHERE id = ?", (row["id"],)
+            )
+    response = client.get(path(key), params=params(run))
+    error(response, 503)
+    assert response.json()["error"]["code"] == "catalog_unavailable"

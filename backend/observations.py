@@ -47,6 +47,11 @@ RULES = {
     "summary",
 }
 CHANNELS = {"line", "telegram", "email"}
+ENRICHMENT_FIELDS = frozenset({
+    "checked_baggage", "baggage_kg", "refundable", "change_fee_minor",
+    "condition_status", "baggage_evidence", "penalties_status",
+    "change_currency", "baggage", "penalties", "refund_tag", "change_tag",
+})
 
 
 def _positive(value):
@@ -444,11 +449,7 @@ class Observations(Database):
                 self._enrich_offers(conn, run_id, day, source, offers, deferred=deferred)
 
     def _enrich_offers(self, conn, run_id, day, source, offers, *, deferred):
-        allowed = {
-            "checked_baggage", "baggage_kg", "refundable", "change_fee_minor",
-            "condition_status", "baggage_evidence", "penalties_status",
-            "change_currency", "baggage", "penalties", "refund_tag", "change_tag",
-        }
+        allowed = ENRICHMENT_FIELDS
         run = _get(conn, runs, run_id)
         spec = TaskSpec.model_validate(run["snapshot"])
         if deferred is None:

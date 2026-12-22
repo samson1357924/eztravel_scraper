@@ -1745,9 +1745,14 @@ def _request_failure(exc):
     timeout = _timeout_reason(exc)
     if timeout is not None:
         return timeout
-    if isinstance(exc, requests.exceptions.ContentDecodingError):
+    if isinstance(exc, requests.exceptions.ContentDecodingError) or (
+        _urllib3_exceptions is not None and isinstance(exc, _urllib3_exceptions.DecodeError)
+    ):
         return "invalid_response"
-    if isinstance(exc, requests.RequestException):
+    if isinstance(exc, requests.RequestException) or (
+        _urllib3_exceptions is not None
+        and isinstance(exc, (_urllib3_exceptions.ProtocolError, _urllib3_exceptions.SSLError))
+    ):
         return "network_error"
     return "unknown"
 
@@ -1898,40 +1903,54 @@ def _bounded_listing(response, deadline):
                       object_pairs_hook=_object_pairs_no_duplicates)
 
 
+def _optional_present(value):
+    return value is not None and not (isinstance(value, str) and not value.strip())
+
+
+def _legacy_times_match(obj, prefix, local, *, header=False):
+    """Ignore absent or blank optional claims while rejecting contradictions."""
+    keys = (prefix + 'Date', prefix + 'Time', 'goTime' if prefix == 'departure' else 'toTime')
+    filtered = {key: obj[key] for key in keys if key in obj and _optional_present(obj[key])}
+    return _itinerary_times_match(filtered, prefix, local, header=header)
+
+
 def _legacy_sector_claims_match(route, sectors):
     """Check explicit claims even when other labels needed for classification are absent."""
     waits = [s.get('transferStayMinutes') for s in sectors]
-    if waits[0] == 0:
+    if type(waits[0]) is int and waits[0] == 0:
         waits = waits[1:]
-    elif waits[-1] == 0:
+    elif type(waits[-1]) is int and waits[-1] == 0:
         waits = waits[:-1]
     else:
         waits = []  # No supported convention for assigning waits to connections.
     previous = None
     for index, sector in enumerate(sectors):
         stops = sector.get('stopList')
-        if isinstance(stops, list) and sector.get('stopCount', len(stops)) != len(stops):
+        stop_count = sector.get('stopCount')
+        if isinstance(stops, list) and _optional_present(stop_count) and (
+            type(stop_count) is not int or stop_count != len(stops)
+        ):
             return False
         times = _flight_info({'sectors': [sector]}) or {}
         for key, endpoint in (('departure', 0), ('arrival', len(sectors) - 1)):
             if key not in times:
                 continue
             local = datetime.fromisoformat(times[key])
-            if not _itinerary_times_match(sector, key, local):
+            if not _legacy_times_match(sector, key, local):
                 return False
-            if index == endpoint and not _itinerary_times_match(route, key, local, header=True):
+            if index == endpoint and not _legacy_times_match(route, key, local, header=True):
                 return False
         if previous and 'departure' in times and waits:
             wait = waits[index - 1]
             start = datetime.fromisoformat(times['departure'])
-            if (type(wait) is int and (start.tzinfo is None) == (previous.tzinfo is None)
+            if (type(wait) is int and wait != 0 and (start.tzinfo is None) == (previous.tzinfo is None)
                     and (start - previous).total_seconds() != wait * 60):
                 return False
         previous = datetime.fromisoformat(times['arrival']) if 'arrival' in times else None
     return True
 
 
-def _legacy_route_matches(route, origin, destination, day):
+def _legacy_route_matches(route, origin, destination, day, *, scoped=False):
     """Check only the outer endpoints and the first local departure of a connection."""
     departures, arrivals = [route], [route]
     for key in ('sectors', 'segments'):
@@ -1946,13 +1965,14 @@ def _legacy_route_matches(route, origin, destination, day):
             if not all(isinstance(leg, dict) for leg in legs) or not _legacy_sector_claims_match(route, legs):
                 return False
     for fields, prefix, expected in ((departures, 'departure', origin), (arrivals, 'arrival', destination)):
-        if _matches_direct_endpoint(fields, prefix, expected) is not True:
+        if _matches_direct_endpoint(fields, prefix, expected, scoped=scoped) is not True:
             return False
     for obj in departures:
-        if obj.get('departureDate', day) != day:
+        dep_date = obj.get('departureDate')
+        if _optional_present(dep_date) and dep_date != day:
             month, date = day.split('-')[1:]
             if not (obj is route and 'sectors' in route
-                    and obj['departureDate'] == f'{int(month)}月{int(date)}日'):
+                    and dep_date == f'{int(month)}月{int(date)}日'):
                 return False
         for key in ('departureTime', 'goTime'):
             value = obj.get(key)
@@ -1975,10 +1995,9 @@ def _deadline_reached(deadline):
 class _OfferCatalog:
     """Keep only the 500 cheapest distinct public rows, even with late ties."""
 
-    def __init__(self, deadline):
+    def __init__(self):
         self.keys = []
         self.truncated = False
-        self.deadline = deadline
 
     def add(self, offer):
         key = catalog_sort_key(offer)
@@ -2160,7 +2179,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         'User-Agent': USER_AGENT,
     }
     diagnostic = {}
-    catalog = _OfferCatalog(deadline) if collect_catalog and to_minor is not None else None
+    catalog = _OfferCatalog() if collect_catalog and to_minor is not None else None
     if catalog is not None:
         headers['Accept-Encoding'] = 'identity'
     pagination = 'complete'
@@ -2480,7 +2499,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             route = classify_itinerary(routing, origin, destination, day)
             if route['kind'] != 'unknown':
                 catalog_itinerary = route
-            elif not _legacy_route_matches(routing, origin, destination, day):
+            elif not _legacy_route_matches(routing, origin, destination, day, scoped=True):
                 malformed_routings += 1
                 continue
         saw_prices_list = True

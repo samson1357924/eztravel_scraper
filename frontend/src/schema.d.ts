@@ -765,6 +765,13 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** CatalogPolicyUpdate */
+        CatalogPolicyUpdate: {
+            /** Days */
+            days: number | null;
+            /** Version */
+            version: number;
+        };
         /** CatalogPreview */
         CatalogPreview: {
             /** Batch Bytes */
@@ -2373,7 +2380,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CatalogPolicy"];
+                "application/json": components["schemas"]["CatalogPolicyUpdate"];
             };
         };
         responses: {
@@ -5765,7 +5772,9 @@ export interface operations {
                 source?: ("Ct" | "EzTravel") | null;
                 kind?: ("direct" | "connecting" | "stopover" | "unknown") | null;
                 limit?: number;
+                /** @description Page offset. Any offset > 0 requires the snapshot returned from offset=0. */
                 offset?: number;
+                /** @description Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing. */
                 snapshot?: string | null;
             };
             header?: never;

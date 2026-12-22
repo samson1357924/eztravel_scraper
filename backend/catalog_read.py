@@ -1,10 +1,11 @@
 """Read immutable list candidates without using or changing alert rankings."""
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 import json
 import hashlib
 
 from sqlalchemy import Text, and_, case, func, literal, select, union_all
+from sqlalchemy.exc import OperationalError
 
 from .catalog import MAX_CATALOG_OFFERS, MAX_OFFER_BYTES, catalog_rows, validate_catalog
 from .contracts import iso_date
@@ -20,6 +21,8 @@ def _observations(conn, run, spec, day):
         or run["cancel_requested"] or not run["started_at"] or not run["finished_at"]
     ):
         return {}
+    if not all(isinstance(run[key], str) for key in ("created_at", "started_at", "finished_at")):
+        raise ValueError("invalid run timestamp")
     start, end = spec.run_dates(
         datetime.fromisoformat(run["created_at"]), datetime.fromisoformat(run["started_at"])
     )
@@ -38,7 +41,12 @@ def _observations(conn, run, spec, day):
             (utc_stamp(p.observed_at) <= utc_stamp(literal(run["finished_at"]))).is_(True),
         )
     )
-    return {(row.source, row.scope): row for row in conn.execute(query)}
+    result = {}
+    for row in conn.execute(query):
+        if not isinstance(row.id, str) or not isinstance(row.status, str):
+            raise ValueError("invalid observation metadata")
+        result[(row.source, row.scope)] = row
+    return result
 
 
 def _index_matches(source):
@@ -193,6 +201,8 @@ def catalog_page(store, run, spec, departure_date, *, source, kind, limit, offse
         day = date.fromisoformat(day)
     if not 1 <= limit <= 100 or not 0 <= offset < 2**63:
         raise ValueError("invalid catalog page")
+    if offset > 0 and snapshot is None:
+        raise StaleCatalog("catalog snapshot required")
     try:
         with store.engine.connect() as conn:
             # SQLite's legacy transaction mode does not begin on SELECT.
@@ -216,18 +226,27 @@ def catalog_page(store, run, spec, departure_date, *, source, kind, limit, offse
             # The response exposes metadata for every configured source, but a
             # filtered snapshot identifies only the source contributing entries.
             identity_sources = (item for item in sources if source is None or item["source"] == source)
-            identity = [(item["source"], item["status"], item["offer_count"],
-                         rows[(item["source"], spec.fare_scope)].id
-                         if (item["source"], spec.fare_scope) in rows else None,
-                         rows[(item["source"], spec.fare_scope)].observed_at
-                         if (item["source"], spec.fare_scope) in rows else None,
-                         content_digests.get(item["source"])) for item in identity_sources]
+            identity = [
+                (
+                    item["source"],
+                    item["status"],
+                    item["offer_count"],
+                    item["observed_at"].astimezone(UTC).isoformat()
+                    if item["observed_at"] is not None
+                    else None,
+                    rows[(item["source"], spec.fare_scope)].id
+                    if (item["source"], spec.fare_scope) in rows
+                    else None,
+                    content_digests.get(item["source"]),
+                )
+                for item in identity_sources
+            ]
             token = hashlib.sha256(json.dumps([identity, source, kind], separators=(",", ":")).encode()).hexdigest()
             if snapshot is not None and snapshot != token:
                 raise StaleCatalog("catalog snapshot changed")
             total, page = _page(conn, owners, kind, limit, offset)
         offers = [_offer(row, spec, day, owners[row["source"]].observed_at) for row in page]
-    except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+    except (ValueError, TypeError, OverflowError, RecursionError, OperationalError) as exc:
         raise OSError("invalid stored fare catalog") from exc
     return dict(
         task_id=run["task_id"], run_id=run["id"], departure_date=day,
