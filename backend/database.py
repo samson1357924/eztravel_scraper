@@ -93,6 +93,8 @@ class Database:
                 )
                 if len(versions) != 1 or versions[0] not in _revisions(MIGRATIONS):
                     raise ValueError("unsupported application revision")
+                if versions[0] < "0017":
+                    self.engine.update_execution_options(legacy_schedule=True)
                 if versions[0] < "0016":
                     self.engine.update_execution_options(legacy_runs=True)
 
@@ -208,7 +210,7 @@ def task_query():
             else column
             for column in tasks.c
             # Internal report and scheduling metadata may be absent before migration.
-            if column.name not in ("scope_changed_at", "initial_scope", "normal_due_at")
+            if column.name not in ("scope_changed_at", "initial_scope", "normal_due_at", "schedule_retired")
         )
     )
 
@@ -235,7 +237,7 @@ def run_query(conn):
     # stores, filter damaged TEXT in SQLite before the driver decodes UTF-8.
     legacy = conn.get_execution_options().get("legacy_runs")
     return select(
-        *(c for c in runs.c if c.name not in STOP_FIELDS),
+        *(c for c in runs.c if c.name not in STOP_FIELDS and c.name != "promotion_normal_due_at"),
         *(
             (null() if legacy else case((runs.c[k].in_(allowed), runs.c[k]))).label(k)
             for k, allowed in STOP_FIELDS.items()
