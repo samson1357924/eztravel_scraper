@@ -22,6 +22,8 @@ def test_daily_probe_requires_explicit_upstream_opt_in():
     check = '[[ "$GITHUB_REF" == refs/heads/main && "$ENABLED" == true ]] || exit 1'
     assert probe.index(check) < probe.index("actions/checkout") < probe.index("PROBE_STATE_TOKEN")
     assert "needs: [authorize, probe]" in report
+    assert "environment:\n      name: daily-flight-state\n      deployment: false" in probe
+    assert "environment:" not in report
     assert "issues: write" not in probe
     assert "PROBE_STATE_TOKEN" not in report
     assert "cancel-in-progress: false" in invalid

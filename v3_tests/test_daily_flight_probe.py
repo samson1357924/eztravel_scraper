@@ -98,6 +98,15 @@ def test_deadline(monkeypatch, offline):
     assert output.read_text().startswith("summary=TPE-SYD EzTravel timeout\n")
 
 
+def test_deadline_expired_before_post(monkeypatch, offline):
+    guard, output, post = offline
+    monkeypatch.setattr(daily, "time", Mock(monotonic=Mock(side_effect=[10, 70])))
+    assert daily.main() == 1
+    post.assert_not_called()
+    guard.finish.assert_called_once_with(None)
+    assert output.read_text().startswith("summary=TPE-SYD EzTravel timeout\n")
+
+
 def test_blocked(offline):
     guard, output, post = offline
     guard.reserve.side_effect = daily.StateError("private")
@@ -107,9 +116,10 @@ def test_blocked(offline):
     assert output.read_text().startswith("summary=TPE-SYD EzTravel state-error\n")
 
 
-def test_unexpected_error_preserves_reservation(monkeypatch, offline, capsys):
+@pytest.mark.parametrize("error", [RuntimeError, TimeoutError])
+def test_unexpected_error_preserves_reservation(monkeypatch, offline, capsys, error):
     guard, output, _ = offline
-    monkeypatch.setattr(daily.scraper, "query_detail", Mock(side_effect=RuntimeError("private")))
+    monkeypatch.setattr(daily.scraper, "query_detail", Mock(side_effect=error("private")))
     assert daily.main() == 1
     guard.finish.assert_not_called()
     assert output.read_text().startswith("summary=TPE-SYD EzTravel probe-error\n")

@@ -39,13 +39,17 @@ def classify(result):
     return "ok" if result[0] else "invalid-response"
 
 
+class _BeforePostTimeout(TimeoutError):
+    """The pre-request timeout callback prevented the POST."""
+
+
 def probe(day, destination, source):
     deadline = time.monotonic() + 60
 
     def remaining():
         seconds = deadline - time.monotonic()
         if seconds <= 0:
-            raise TimeoutError
+            raise _BeforePostTimeout
         return min(scraper.API_TIMEOUT, seconds)
 
     try:
@@ -54,6 +58,8 @@ def probe(day, destination, source):
             to_minor=lambda value: legacy_price_minor(value, 2**63 - 1),
             collect_catalog=True, deadline=deadline, get_timeout=remaining,
         )
+    except _BeforePostTimeout:
+        return "timeout", None
     except scraper._RateLimitedError as exc:
         if type(exc.status_code) is not int or exc.status_code not in (401, 403, 429, 503):
             raise

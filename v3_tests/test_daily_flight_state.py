@@ -77,7 +77,7 @@ def invoke(guard, error=None):
 def test_denial_blocks_next_invocation(env, status):
     store, now, guard = env
     assert invoke(guard(), refusal(status, now[0])) == 1
-    assert store.state == {"status": "blocked"}
+    assert store.state["status"] == "blocked"
     assert invoke(guard()) == 0
 
 
@@ -174,3 +174,25 @@ def test_actual_probe_respects_previous_restriction(env, monkeypatch, tmp_path, 
     monkeypatch.setenv("PROBE_STATE_TOKEN", "synthetic")
     assert daily.main() == 1
     post.assert_not_called()
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_verified_denial_metadata_never_auto_releases(env, status):
+    store, now, guard = env
+    issued = now[0]
+    assert invoke(guard(), refusal(status, issued, until=issued + 172800)) == 1
+    assert store.state == {"status": "blocked", "http_status": status, "issued": issued,
+                           "until": issued + 172800, "evidence": "parsed"}
+    now[0] += 172801
+    assert invoke(guard()) == 0
+
+
+@pytest.mark.parametrize("overrides", [
+    {"retry_after_clamped": True}, {"clock_unavailable": True},
+    {"retry_after_evidence": "invalid"}, {"retry_after_deadline": None},
+])
+def test_unverified_denial_has_no_deadline(env, overrides):
+    store, now, guard = env
+    assert invoke(guard(), refusal(403, now[0], **overrides)) == 1
+    assert store.state == {"status": "blocked"}
+    assert invoke(guard()) == 0

@@ -91,11 +91,16 @@ class Guard:
             if error is not None:
                 state = {"status": "blocked"}
                 issued, until = error.retry_after_issued_at, error.retry_after_deadline
-                if (error.status_code in (429, 503) and error.clock_unavailable is False
-                        and error.retry_after_clamped is False
-                        and error.retry_after_evidence in ("absent", "parsed")
-                        and _epoch(issued) and _epoch(until) and self.started <= issued <= now
-                        and issued <= until <= issued + RATE_LIMIT_MAX_COOLDOWN_SECONDS):
+                verified = (error.clock_unavailable is False
+                            and error.retry_after_clamped is False
+                            and error.retry_after_evidence in ("absent", "parsed")
+                            and _epoch(issued) and _epoch(until) and self.started <= issued <= now
+                            and issued <= until <= issued + RATE_LIMIT_MAX_COOLDOWN_SECONDS)
+                if verified and error.status_code in (401, 403):
+                    state = {"status": "blocked", "http_status": error.status_code,
+                             "issued": issued, "until": until,
+                             "evidence": error.retry_after_evidence}
+                elif verified and error.status_code in (429, 503):
                     state = {"status": "cooldown", "issued": issued,
                              "until": max(until, issued + RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS)}
             self._save(state, self.sha)
