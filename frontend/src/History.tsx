@@ -168,7 +168,9 @@ function ManualConditions({task, run, day, processed}: {task:Task, run:string, d
   </div>
 }
 
-function CompareRuns({task,day,data,revision,scope}: {scope?:FareScope, task:Task, day:string, data:Price[], revision:string}) {
+function CompareRuns({task,day,data,revision,scope}: {
+  scope?:FareScope, task:Task, day:string, data:Price[], revision:string
+}) {
   const [selected,setSelected] = useState("")
   const runs = new Map<string,Price>()
   for (const row of data) if (!runs.has(row.run_id)) runs.set(row.run_id,row)
@@ -196,9 +198,11 @@ function CompareRuns({task,day,data,revision,scope}: {scope?:FareScope, task:Tas
       && <ManualConditions key={[task.id,task.version,run,day].join()} task={task} run={run} day={day}
         processed={comparison.offers.some(offer => !!offer.condition_status)}/>}
     {!result.error && comparison && <OfferCards comparison={comparison}/>}
-    {data.some(row => row.run_id === run && row.catalog_status === "available") &&
+    {!result.error && comparison?.catalog_summary_only &&
+      <p className="muted">部分或全部來源僅保存前三筆摘要，無法列出這些來源的其他方案。</p>}
+    {!result.error && comparison?.catalog_available &&
       <FareExpansion key={[task.id,task.version,run,day,scope].join()} task={task} run={run} day={day} scope={scope}
-        reliable={!result.error && !!comparison?.complete && !data.some(row => row.run_id === run && row.diagnostic?.cached)}/>}
+        reliable={!result.error && !!comparison?.complete && comparison.catalog_cached === false && comparison.catalog_current_version === true}/>}
   </section>
 }
 
@@ -284,7 +288,8 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
   })
   const today = taskToday(spec.timezone)
   const sources = source ? [source] : spec.sources
-  const data = (history.error ? undefined : history.data)?.filter(row => sources.includes(row.source))
+  const rawRows = history.error ? undefined : history.data
+  const data = rawRows?.filter(row => sources.includes(row.source))
   return <section className="section">
     <div className="row">
       <h2>票價歷史</h2>

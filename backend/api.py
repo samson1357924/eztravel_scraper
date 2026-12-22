@@ -465,6 +465,15 @@ def create_app(
         version: Version = None,
         source: dto.Source | None = None,
         kind: dto.CatalogKind | None = None,
+        scope: Annotated[
+            FareScope | None,
+            Query(
+                description=(
+                    "Optional history scope for compatible legacy runs and filtering multi-scope catalogs. "
+                    "Read-only; does not relax expansion eligibility."
+                ),
+            ),
+        ] = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 50,
         offset: Annotated[
             int,
@@ -490,7 +499,7 @@ def create_app(
         try:
             return service.fare_catalog(
                 id, run_id, departure_date, version=version, source=source,
-                kind=kind, limit=limit, offset=offset, snapshot=snapshot,
+                kind=kind, scope=scope, limit=limit, offset=offset, snapshot=snapshot,
             )
         except StaleCatalog:
             return _error(409, "catalog_snapshot_changed", "報價清單已變更，請重新讀取。")

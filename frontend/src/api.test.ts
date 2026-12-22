@@ -332,12 +332,12 @@ test.each([401, 403])("expires session on %i without awaiting response.json()", 
   expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "session-expired" }));
 });
 
-test("catalog passes options limit and snapshot with default limit 20", async () => {
+test("catalog passes options limit, snapshot, and scope with default limit 20", async () => {
   const fetch = vi.fn(async () => Response.json({ offers: [] }));
   vi.stubGlobal("fetch", fetch);
   const { signal } = new AbortController();
   await api.catalog("t/1", "r1", "2030-01-01", 2, 0, signal);
-  await api.catalog("t/1", "r1", "2030-01-01", 2, 20, signal, { limit: 10, snapshot: "abc" });
+  await api.catalog("t/1", "r1", "2030-01-01", 2, 20, signal, { limit: 10, snapshot: "abc", scope: "direct" });
   expect(fetch).toHaveBeenNthCalledWith(
     1,
     "/api/v1/tasks/t%2F1/fare-catalog?run_id=r1&departure_date=2030-01-01&version=2&offset=0&limit=20",
@@ -345,7 +345,7 @@ test("catalog passes options limit and snapshot with default limit 20", async ()
   );
   expect(fetch).toHaveBeenNthCalledWith(
     2,
-    "/api/v1/tasks/t%2F1/fare-catalog?run_id=r1&departure_date=2030-01-01&version=2&offset=20&limit=10&snapshot=abc",
+    "/api/v1/tasks/t%2F1/fare-catalog?run_id=r1&departure_date=2030-01-01&version=2&offset=20&limit=10&snapshot=abc&scope=direct",
     expect.objectContaining({ method: "GET", signal }),
   );
 });

@@ -893,3 +893,48 @@ it("reuses verified airports only for the exact same observation in History and 
     client.clear()
   }
 })
+
+it("keeps companion source catalog entry visible when filtering History by a summary-only source", () => {
+  const client = new QueryClient()
+  const day = "2028-02-01"
+  const revision = "1,r1,"
+  const task = {
+    id: "task-companion",
+    version: 1,
+    spec: {
+      origin: "TPE",
+      destination: "KIX",
+      mode: "detail",
+      sources: ["Ct", "EzTravel"],
+      timezone: "Asia/Taipei",
+      interval_minutes: 60,
+    },
+  } as Task
+  const ezRow = makePrice({ id: "ez1", run_id: "r1", source: "EzTravel", catalog_status: "summary_only" })
+  try {
+    client.setQueryData(["prices", task.id, day, "EzTravel", 0, revision, false, undefined], [ezRow])
+    client.setQueryData(["offers", task.id, task.version, "r1", day, revision], {
+      sources:["Ct", "EzTravel"], received_sources:["Ct", "EzTravel"], covered_sources:["Ct", "EzTravel"],
+      source_status:{}, offers:[], candidates:[], complete:true, catalog_available:true,
+      catalog_summary_only:true, catalog_cached:true, catalog_current_version:true,
+    })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[]} source="EzTravel" revision={revision}/>
+      </QueryClientProvider>,
+    )
+    expect(html).toContain("查看清單候選")
+    expect(html).toContain("部分或全部來源僅保存前三筆摘要")
+    const query = client.getQueryCache().find({queryKey:["offers", task.id, task.version, "r1", day, revision]})!
+    query.setState({error:new Error("unavailable"), status:"error"})
+    const staleHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[]} source="EzTravel" revision={revision}/>
+      </QueryClientProvider>,
+    )
+    expect(staleHtml).not.toContain("查看清單候選")
+    expect(staleHtml).not.toContain("部分或全部來源僅保存前三筆摘要")
+  } finally {
+    client.clear()
+  }
+})

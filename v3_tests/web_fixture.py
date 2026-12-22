@@ -227,6 +227,48 @@ def seed_diagnostics(root):
     return key
 
 
+def seed_explorer(root, *, summary_only=False):
+    """Large deterministic TPE/KIX catalog for the offline fare explorer."""
+    store = Store(root / "monitor.sqlite3")
+    now = datetime.now(UTC) - timedelta(minutes=5)
+    day = now.date() + timedelta(days=30)
+    spec = TaskSpec(
+        name="航班探索器", origin="TPE", destination="KIX", direct_only=True,
+        start_date=day, end_date=day, enabled=False, sources=("Ct", "EzTravel"),
+    )
+    key = store.create_task(spec, now)["id"]
+    rid = store.enqueue(key, now)["id"]
+    assert store.claim(now)["id"] == rid
+    offers = {"Ct": [], "EzTravel": []}
+    for i in range(52):
+        origin = "TSA" if i % 3 == 0 else "TPE"
+        flight = dict(
+            departure_city="TPE", departure_airport=origin,
+            arrival_city="KIX", arrival_airport="KIX", airline="XA",
+            flight_number=f"XA{i + 101}",
+            departure=f"{day}T{6 + i % 12:02}:00:00",
+            arrival=f"{day}T{9 + i % 12:02}:30:00", stop_count=0,
+        )
+        itinerary = dict(kind="direct", legs=[flight])
+        # Two source fares for each journey, plus a second price from Ct.
+        baggage = (True, False, None)[i % 3]
+        common = dict(itinerary=itinerary, checked_baggage=baggage)
+        base = 720000 + i * 11300
+        offers["Ct"].append(dict(source="Ct", price_minor=base, **common))
+        offers["Ct"].append(dict(source="Ct", price_minor=base + 4500, **common))
+        offers["EzTravel"].append(dict(source="EzTravel", price_minor=base + 2500, **common))
+    for source in ("Ct", "EzTravel"):
+        items = offers[source]
+        store.record_price(
+            rid, day, source, now, "price", min(item["price_minor"] for item in items),
+            complete=True, offers=items[:3],
+            catalog=None if summary_only and source == "EzTravel" else dict(offers=items, truncated=False),
+        )
+    store.finish(rid, "succeeded", now, completed=2, requests=0)
+    store.evaluation_complete(rid)
+    return key
+
+
 def main():
     name = UUID(os.environ["WEB_TEST_ID"])
     port = int(sys.argv[1])
@@ -257,6 +299,9 @@ def main():
         return
     if sys.argv[2:] == ["diagnostics"]:
         print(seed_diagnostics(root))
+        return
+    if sys.argv[2:] in (["explorer"], ["explorer-summary"]):
+        print(seed_explorer(root, summary_only=sys.argv[2] == "explorer-summary"))
         return
     if sys.argv[2:] == ["manual"]:
         print(seed_offers(root, manual=True))

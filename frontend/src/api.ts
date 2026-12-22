@@ -260,7 +260,7 @@ export const api = {
     version: number,
     offset: number,
     signal: AbortSignal,
-    options?: { limit?: number; snapshot?: string },
+    options?: { limit?: number; snapshot?: string; scope?: FareScope },
   ) =>
     request<Models["FareCatalogPage"]>(
       query("/tasks/" + key(id) + "/fare-catalog", {
@@ -270,6 +270,7 @@ export const api = {
         offset,
         limit: options?.limit ?? 20,
         snapshot: options?.snapshot,
+        scope: options?.scope,
       }),
       "GET",
       undefined,

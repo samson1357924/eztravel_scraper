@@ -1431,10 +1431,24 @@ export interface components {
              */
             ok: true;
         };
-        /** OfferComparison */
+        /**
+         * OfferComparison
+         * @description Catalog flags describe the entire run and day, independently of history filters.
+         */
         OfferComparison: {
             /** Candidates */
             candidates: components["schemas"]["RankedOffer"][];
+            /** Catalog Available */
+            catalog_available?: boolean | null;
+            /**
+             * Catalog Cached
+             * @description Any cached source. Null if no cache hit is known but evidence is incomplete.
+             */
+            catalog_cached?: boolean | null;
+            /** Catalog Current Version */
+            catalog_current_version?: boolean | null;
+            /** Catalog Summary Only */
+            catalog_summary_only?: boolean | null;
             /** Complete */
             complete: boolean;
             /** Covered Sources */
@@ -6374,6 +6388,8 @@ export interface operations {
                 version?: number | null;
                 source?: ("Ct" | "EzTravel") | null;
                 kind?: ("direct" | "connecting" | "stopover" | "unknown") | null;
+                /** @description Optional history scope for compatible legacy runs and filtering multi-scope catalogs. Read-only; does not relax expansion eligibility. */
+                scope?: ("all" | "direct" | "connecting") | null;
                 limit?: number;
                 /** @description Page offset. Any offset > 0 requires the snapshot returned from offset=0. */
                 offset?: number;
