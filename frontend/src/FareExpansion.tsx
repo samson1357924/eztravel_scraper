@@ -111,7 +111,7 @@ const association = {
   unavailable:"無法取得", new:"展開新增", unknown_source:"來源不明",
 }
 const states = {
-  queued:"排隊中", running:"展開中", complete:"展開完成", partial:"部分失敗", unavailable:"無法展開，配對可能已過期或撤銷", failed:"展開失敗",
+  queued:"排隊中", running:"展開中", complete:"展開完成", partial:"部分失敗", unavailable:"結果可能暫時無法讀取，或配對可能已過期或撤銷。請稍後按「重新檢查狀態」，不會再次查價。", failed:"展開失敗",
 }
 const coverage = {
   full:"完整", partial:"部分", truncated:"已截斷", summary_only:"僅摘要", pruned:"已清理", missing:"缺漏",

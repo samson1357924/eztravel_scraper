@@ -1987,6 +1987,10 @@ test("catalog browsing is passive and each expanded page requires a click", asyn
   await page.clock.fastForward(31_000);
   await expect(section).toContainText("配對可能已過期或撤銷");
   await expect(section).not.toContainText("5,999");
+  await expect(section).toContainText("暫時無法讀取");
+  revoked = false;
+  await section.getByRole("button", {name:"重新檢查狀態"}).click();
+  await expect(section).toContainText("5,999");
   await page.unrouteAll({ behavior: "wait" });
   expect(posts).toEqual([0,1]);
 });
