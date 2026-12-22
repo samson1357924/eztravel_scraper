@@ -1050,10 +1050,8 @@ def _telegram_variants(store, event, current, text, notify_baggage=False, *, win
         rows = group["offers"]
         if not rows:
             return (), []
-        displaced = False
         if winner_text:
             ranked = next((item for item in rows if item["source"] == payload["source"]), None)
-            displaced = ranked is None
             if ranked is not None and not _matches_observation(ranked, payload):
                 # Do not replace the alert with a ranking for a different observation.
                 return (), []

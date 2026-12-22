@@ -85,8 +85,10 @@ def test_utf16_truncation_keeps_whole_prefix(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("count", [1, 2])
 def test_displaced_winner_kept_on_count_or_size_limit(monkeypatch, count):
-    rows = [dict(source="Ct"), dict(source="EzTravel")]
-    event = dict(payload=dict(task_id="trip", departure_date=DAY, source="EzTravel"), run_id="run")
+    observed = NOW.isoformat()
+    rows = [dict(source="Ct"), dict(source="EzTravel", price_minor=41000, observed_at=observed)]
+    event = dict(payload=dict(task_id="trip", departure_date=DAY, source="EzTravel",
+                              price_minor=41000, observed_at=observed), run_id="run")
     group = dict(offers=rows[:count], complete=True, coverage=["Ct", "EzTravel"])
     monkeypatch.setattr(alerts, "comparison", lambda *a, **kw: group)
     monkeypatch.setattr(alerts, "_offer_line", lambda rank, *_: "#1" if rank == 1 else "#2" * 2100)
