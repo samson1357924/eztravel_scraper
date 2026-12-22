@@ -17,7 +17,7 @@ export function ScopeHistoryTime({ firstAt, total }: { firstAt: string | null, t
 }
 
 function LiveCalendarNotice() {
-  return <p className="warning">每次執行會連線易遊網，逐個雙月視窗查詢，每個視窗最多 60 筆請求。與明細共用額度及停查限制，查詢失敗不會改讀匯入檔。同一任務會沿用相同航線與範圍的日曆歷史，若要分開比價請複製為新任務。</p>
+  return <p className="warning">每次執行會連線易遊網，每個雙月視窗一筆請求。與明細共用額度及停查限制，查詢失敗不會改讀匯入檔。同一任務會沿用相同航線與範圍的日曆歷史，若要分開比價請複製為新任務。</p>
 }
 
 function EnableEstimate({task}: {task: Task}) {
@@ -507,6 +507,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             <option value="offline">本機匯入</option>
             <option value="live">即時查詢易遊網</option>
           </select></label>
+          {!liveCalendar && <p className="muted">切換日曆來源會沿用這個任務的歷史比較基準。若要分開比較，請複製任務。</p>}
           {liveCalendar ? <>
             <LiveCalendarNotice/>
             {health?.live_enabled === false && <p className="warning">背景服務未啟用連線查價，請先核對服務設定。</p>}
@@ -530,7 +531,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
           {calendar && <>
             {liveCalendar
-              ? <p className="muted">{directOnly ? "只採用網站套用直飛條件後的價格，無法逐段驗證。" : "不限直飛或轉機。"}日曆顯示未驗證的每位成人參考價。</p>
+              ? <p className="muted">{directOnly ? "查詢時指定僅限直飛，無法逐段驗證。" : "不限直飛或轉機。"}以城市查詢，不指定機場。日曆顯示未驗證的每位成人參考價。</p>
               : <p className="muted">{directOnly ? "只讀取標示為直飛的日曆，缺少資料時不會改用不限票價。" : "不限直飛或轉機。勾選後需另外匯入直飛日曆。"}</p>}
             {lock && <p className="muted">{filterReasons[lock]}</p>}
           </>}
@@ -638,7 +639,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           {preview && <p aria-live="polite">排程預覽 · {preview}
             {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
           </p>}
-          最多 {limit} 天。{liveCalendar ? "實際可查日期依網站日曆顯示範圍而定。" : calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
+          最多 {limit} 天。{liveCalendar ? "結束月最晚為台北當月往後第 13 個月。實際可查日期依易遊網回應而定。" : calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
             <DetailEstimate health={health} now={new Date(now)} previous={task?.spec} previousVersion={task?.version} spec={{
               interval_minutes:interval, timezone:timezone.trim(), enabled, sources, retry_timeouts:retry,
               enrichment, enrich_conditions:enrichment === "always", notify_baggage:notifyBaggage,

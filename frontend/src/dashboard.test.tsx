@@ -944,11 +944,13 @@ it("keeps imported calendars offline and labels live read costs on edit, copy, a
   const spec = {...editorTask.spec, mode:"calendar" as const, interval_minutes:60, direct_only:true, enabled:false}
   const offline = renderEditor({task:{...editorTask,spec}})
   expect(offline).toContain("只讀本機日曆")
-  expect(offline).not.toContain("逐個雙月視窗")
+  expect(offline).not.toContain("每個雙月視窗一筆請求")
   const live = {...spec,live_calendar:true}
   for (const props of [{task:{...editorTask,spec:live}},{initialSpec:copyTaskSpec(live)}]) {
     const html = renderEditor(props)
-    expect(html).toContain("每個視窗最多 60 筆請求")
+    expect(html).toContain("每個雙月視窗一筆請求")
+    expect(html).toContain("以城市查詢，不指定機場")
+    expect(html).toContain("台北當月往後第 13 個月")
     expect(html).toContain("未驗證的每位成人參考價")
     expect(html).not.toContain("import-calendar")
     expect(html).not.toContain("日曆匯入資料可顯示七日")

@@ -148,7 +148,7 @@ function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
     <Feedback error={runs.error || enqueue.error}/>
     {runs.error && <button onClick={() => runs.refetch()}>重新載入執行紀錄</button>}
     {spec.mode === "calendar" && (spec.live_calendar
-      ? <p className="muted">連線易遊網查詢未驗證的日曆參考價。每個雙月視窗最多 60 筆請求，不會回退至本機匯入檔。</p>
+      ? <p className="muted">連線易遊網查詢未驗證的日曆參考價。每個雙月視窗一筆請求，不會回退至本機匯入檔。</p>
       : <CalendarCheck key={task.version} task={task}/>)}
     {spec.mode === "detail" && <ReliabilityPanel key={task.version} task={task}/>}
     {!start ? <p role="alert">瀏覽器無法辨識時區「{spec.timezone}」，無法顯示票價。請編輯任務並選用支援的時區。</p>

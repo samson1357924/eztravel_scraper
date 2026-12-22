@@ -2936,11 +2936,14 @@ test("explicit live calendar choice survives save and clears when switching to d
   await label("目的地").fill("TPE");
   await label("啟用排程").uncheck();
   await label("日期區間").selectOption("fixed");
-  await label("開始日期").fill("2099-03-01");
-  await label("結束日期").fill("2099-03-31");
+  const now = new Date();
+  const monthDay = (day: number) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, day)).toISOString().slice(0, 10);
+  const start = monthDay(1), end = monthDay(28);
+  await label("開始日期").fill(start);
+  await label("結束日期").fill(end);
   await label("僅限直飛").check();
   await source.selectOption("live");
-  await expect(page.getByText(/每個視窗最多 60 筆/)).toBeVisible();
+  await expect(page.getByText(/每個雙月視窗一筆請求/)).toBeVisible();
   await mode.selectOption("detail");
   await expect(source).toHaveCount(0);
   await mode.selectOption("calendar");
@@ -2951,7 +2954,7 @@ test("explicit live calendar choice survives save and clears when switching to d
   await expect(page.getByRole("button",{name:"檢查日曆匯入狀態"})).toHaveCount(0);
   const saved = async () => (await (await page.request.get("/api/v1" + new URL(page.url()).pathname)).json()).spec;
   expect(await saved()).toMatchObject({mode:"calendar", live_calendar:true, direct_only:true,
-    sources:["EzTravel"], start_date:"2099-03-01", end_date:"2099-03-31", enabled:false});
+    sources:["EzTravel"], start_date:start, end_date:end, enabled:false});
   await page.reload();
   await click("編輯任務");
   await expect(source).toHaveValue("live");
