@@ -217,6 +217,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const [to, setTo] = useState(spec?.destination ?? "")
   const [custom,setCustom] = useState(!!spec?.rules)
   const [calendar, setCalendar] = useState(spec?.mode !== "detail")
+  const [hasDetailDraft, setHasDetailDraft] = useState(spec?.mode === "detail")
   const [bestDraft, setBest] = useState(spec?.best_fare ?? false)
   const best = !calendar && bestDraft
   const [observe, setObserve] = useState(spec?.observe ?? false)
@@ -255,6 +256,13 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const end = best ? start : endDraft
   const frozenSeries = !!task?.spec.best_fare
   const lockSources = !!task && (task.custom_source_lock || (!!lock && (custom || !!task.spec.rules)))
+  const inactiveDetails = [
+    bestDraft && "跨來源最低價提醒、觀察期及配對",
+    sources.includes("Ct") && "Ct 來源",
+    retry && "明細逾時重試",
+    enrichment !== "never" && "補查購票條件",
+    notifyBaggage && "查詢託運行李額度",
+  ].filter(Boolean)
   const modeLock = lock && frozenSeries ? filterReasons[lock] + " 如需改用日曆，請複製為新任務。"
     : lockSources && task.spec.sources.includes("Ct") ? "目前來源已鎖定，請複製為新任務再切換日曆。"
     : lock === "history" && task?.spec.retain_connecting
@@ -265,6 +273,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     if (toCalendar && best && !window.confirm(
       "日曆只讀取網站匯出的參考價。儲存後會停用跨來源最低價提醒、觀察期及去回程配對，請重新核對日期與通知條件。確定切換嗎？"
     )) return
+    if (!toCalendar) setHasDetailDraft(true)
     setCalendar(toCalendar)
     setMessage("")
   }
@@ -361,6 +370,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     setFrom(origin)
     setTo(destination)
     setName(origin + " → " + destination + " " + day)
+    setHasDetailDraft(true)
     setCalendar(false)
     setSources(["Ct","EzTravel"])
     setConnecting(false)
@@ -389,7 +399,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     save.reset()
   }
 
-  const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || (calendar && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
+  const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
   function submit(element: HTMLFormElement, previewOnly = false) {
     if (cannotSave) return
     const form = new FormData(element)
@@ -437,7 +447,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       retain_connecting: !calendar && retain,
       connecting_only: !calendar && connecting,
       retry_timeouts: !calendar && retry,
-      notify_baggage: notifyBaggage,
+      notify_baggage: !calendar && notifyBaggage,
       telegram_offer_count: calendar ? (spec?.telegram_offer_count ?? 3) : Number(field("telegramOfferCount")),
       enrich_conditions: !calendar && enrichment === "always",
       ...(!calendar && {enrichment}),
@@ -488,7 +498,9 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         {calendar ? <div>
           <p>易遊網日曆參考價</p>
           <p className="muted">網站日曆不提供來源選擇，無法確認每筆價格都已比對 Ct 和 EzTravel。可在通知條件勾選「歷史新低」。</p>
-          {bestDraft && <p className="warning">儲存日曆任務會停用跨來源最低價提醒、觀察期及配對。儲存前切回明細可還原設定。</p>}
+          {hasDetailDraft && inactiveDetails.length > 0 && <p className="warning" role="status">
+            儲存日曆任務會停用{inactiveDetails.join("、")}。儲存前切回明細可還原設定。
+          </p>}
         </div> : <fieldset><legend>票價來源</legend>
           <div className="checks">
             {(["Ct", "EzTravel"] as const).map(source => <label key={source}>
@@ -674,7 +686,6 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <button type="button" disabled={save.isPending} onClick={restoreFilters}>還原直飛與最低價設定</button>
       </>
         : blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
-      {calendar && notifyBaggage && <p role="alert">日曆模式不支援查詢託運行李額度，請先切回明細模式取消勾選。</p>}
       <div className="actions">
         {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending || !!blocked} onClick={() => setRemove(true)}>刪除任務</button>}
         <button type="button" onClick={close}>取消</button>

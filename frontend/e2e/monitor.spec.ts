@@ -917,6 +917,52 @@ test("direct-only task retains its filter in the editor and booking link", async
   await expect(retry).not.toBeChecked();
 })
 
+test("calendar warns before disabling an existing detail task's baggage and source options", async ({page}) => {
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  const mode = page.getByLabel("查詢模式");
+  const baggage = page.getByLabel("查詢託運行李額度");
+  const retry = page.getByLabel("明細逾時重試");
+  const enrich = page.getByLabel("補查購票條件");
+  const warning = page.getByText(/儲存日曆任務會停用/);
+  await expect(mode).toHaveValue("calendar");
+  await expect(warning).toHaveCount(0);
+  await mode.selectOption("detail");
+  await page.getByLabel("任務名稱").fill("直飛日曆行李草稿");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("BKI");
+  await page.getByLabel("啟用排程").uncheck();
+  await page.getByLabel("僅限直飛").check();
+  await enrich.selectOption("always");
+  await retry.check();
+  await baggage.check();
+  await click("建立任務");
+  await expect(page.locator("article")).toContainText("明細票價 · 僅直飛");
+  await click("編輯任務");
+  await mode.selectOption("calendar");
+  await expect(warning).toContainText("Ct 來源、明細逾時重試、補查購票條件、查詢託運行李額度");
+  await mode.selectOption("detail");
+  await expect(baggage).toBeChecked();
+  await expect(retry).toBeChecked();
+  await expect(enrich).toHaveValue("always");
+  await expect(page.getByLabel("Ct", {exact:true})).toBeChecked();
+  await mode.selectOption("calendar");
+  await click("儲存變更");
+  await expect(page.locator("article")).toContainText("日曆參考價 · 僅直飛");
+  const saved = await (await page.request.get("/api/v1" + new URL(page.url()).pathname)).json();
+  expect(saved.spec).toMatchObject({
+    mode:"calendar", direct_only:true, sources:["EzTravel"], retry_timeouts:false,
+    enrich_conditions:false, notify_baggage:false, best_fare:false,
+  });
+  await page.reload();
+  await click("編輯任務");
+  await expect(mode).toHaveValue("calendar");
+  await expect(warning).toHaveCount(0);
+});
+
 test("calendar preserves direct scope and confirms leaving best fare", async ({page}) => {
   const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
   await page.goto("/");
