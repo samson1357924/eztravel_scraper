@@ -255,9 +255,11 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const end = best ? start : endDraft
   const frozenSeries = !!task?.spec.best_fare
   const lockSources = !!task && (task.custom_source_lock || (!!lock && (custom || !!task.spec.rules)))
-  const modeLock = retain ? "請先關閉「同時保留轉機票價紀錄」才能切換日曆。"
-    : lock && frozenSeries ? filterReasons[lock] + " 如需改用日曆，請複製為新任務。"
+  const modeLock = lock && frozenSeries ? filterReasons[lock] + " 如需改用日曆，請複製為新任務。"
     : lockSources && task.spec.sources.includes("Ct") ? "目前來源已鎖定，請複製為新任務再切換日曆。"
+    : lock === "history" && task?.spec.retain_connecting
+      ? "已有歷史紀錄，請先關閉「同時保留轉機票價紀錄」並儲存，再重新編輯切換日曆。"
+    : retain ? "請先關閉「同時保留轉機票價紀錄」才能切換日曆。"
     : null
   function switchMode(toCalendar: boolean) {
     if (toCalendar && best && !window.confirm(

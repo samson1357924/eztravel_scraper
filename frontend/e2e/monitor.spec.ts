@@ -1495,6 +1495,39 @@ test.describe("reliability local time transitions", () => {
   });
 });
 
+test("retained direct history requires saving before switching to calendar", async ({page,baseURL}) => {
+  const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "calendar-scopes"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/" + key);
+  const mode = page.getByLabel("查詢模式");
+  const retain = page.getByLabel("同時保留轉機票價紀錄");
+  await click("編輯任務");
+  await expect(mode).toBeDisabled();
+  await retain.uncheck();
+  await expect(mode).toBeDisabled();
+  await expect(page.getByText(/並儲存，再重新編輯切換日曆/)).toBeVisible();
+  await click("儲存變更");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.reload();
+  await click("編輯任務");
+  await expect(retain).not.toBeChecked();
+  await expect(mode).toBeEnabled();
+  await retain.check();
+  await expect(mode).toBeDisabled();
+  await retain.uncheck();
+  await mode.selectOption("calendar");
+  await expect(page.getByLabel("僅限直飛")).toBeChecked();
+  await click("儲存變更");
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator("article")).toContainText("日曆參考價 · 僅直飛");
+});
+
 test("retained itinerary browsing is read-only and notification changes are reversible", async ({page,baseURL}) => {
   const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "scopes"],
     {cwd:"..", encoding:"utf8"}).trim();

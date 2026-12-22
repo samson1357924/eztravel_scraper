@@ -102,7 +102,7 @@ def seed_offers(root, *, manual=False, conflict=False):
     return key
 
 
-def seed_scopes(root, *, mixed=False, incomplete=False):
+def seed_scopes(root, *, mixed=False, incomplete=False, source="Ct"):
     """Include the same connection in two rankings and optionally switch scope."""
     store = Store(root / "monitor.sqlite3")
     now = datetime.now(UTC) - timedelta(minutes=5)
@@ -110,7 +110,7 @@ def seed_scopes(root, *, mixed=False, incomplete=False):
     tomorrow = day + timedelta(days=1)
     spec = TaskSpec(
         name="航程範圍", origin="BKI", destination="TPE", start_date=day, end_date=day,
-        enabled=False, direct_only=True, retain_connecting=True, sources=("Ct",),
+        enabled=False, direct_only=True, retain_connecting=True, sources=(source,),
     )
     key = store.create_task(spec, now)["id"]
     rid = store.enqueue(key, now)["id"]
@@ -123,7 +123,7 @@ def seed_scopes(root, *, mixed=False, incomplete=False):
         )
 
     def fare(amount, kind, *legs):
-        return dict(price_minor=amount, source="Ct", itinerary=dict(kind=kind, legs=list(legs)))
+        return dict(price_minor=amount, source=source, itinerary=dict(kind=kind, legs=list(legs)))
 
     direct = fare(408200, "direct", leg("BKI", "TPE", "XA101", f"{day}T12:00:00", f"{day}T15:00:00"))
     connecting = fare(
@@ -141,7 +141,7 @@ def seed_scopes(root, *, mixed=False, incomplete=False):
         bad = dict(routes=1, offers=2, affected_routes=1, affected_offers=1, issues={"currency": 1})
         evidence = dict(direct=bad, connecting=good, all=dict(bad, routes=2, offers=3))
         store.record_price(
-            rid, day, "Ct", now, **dict(projection(direct), complete=False),
+            rid, day, source, now, **dict(projection(direct), complete=False),
             diagnostic=dict(cached=False, http_status=200, reason="invalid_response", coverage=evidence),
             other_scopes={
                 "all": dict(projection(connecting, direct), complete=False),
@@ -153,7 +153,7 @@ def seed_scopes(root, *, mixed=False, incomplete=False):
         return key
 
     store.record_price(
-        rid, day, "Ct", now, **projection(direct), diagnostic=dict(cached=False),
+        rid, day, source, now, **projection(direct), diagnostic=dict(cached=False),
         other_scopes={"all": projection(connecting, direct), "connecting": projection(connecting)},
     )
     store.finish(rid, "succeeded", now, completed=1, requests=1)
@@ -164,7 +164,7 @@ def seed_scopes(root, *, mixed=False, incomplete=False):
         rid = store.enqueue(key, later)["id"]
         assert store.claim(later)["id"] == rid
         store.record_price(
-            rid, day, "Ct", later, **projection(connecting, direct), diagnostic=dict(cached=False),
+            rid, day, source, later, **projection(connecting, direct), diagnostic=dict(cached=False),
             other_scopes={"direct": projection(direct), "connecting": projection(connecting)},
         )
         store.finish(rid, "succeeded", later, completed=1, requests=1)
@@ -293,6 +293,9 @@ def main():
             observe=True, observe_until=now + timedelta(minutes=4), direct_only=True,
         )
         print(Store(root / "monitor.sqlite3").create_task(spec, now)["id"])
+        return
+    if sys.argv[2:] == ["calendar-scopes"]:
+        print(seed_scopes(root, source="EzTravel"))
         return
     if sys.argv[2:] in (["scopes"], ["mixed"], ["candidate"]):
         print(seed_scopes(root, mixed=sys.argv[2] == "mixed", incomplete=sys.argv[2] == "candidate"))
