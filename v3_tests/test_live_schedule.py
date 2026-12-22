@@ -22,7 +22,7 @@ def test_live_opt_in_and_budget():
     with pytest.raises(ValueError):
         task(mode="calendar", live_calendar=1)
     live = task(mode="calendar", live_calendar=True)
-    assert _forecast(live, NOW, timedelta(hours=1), True)["base"] == 60
+    assert _forecast(live, NOW, timedelta(hours=1), True)["base"] == 1
     assert _forecast(task(mode="calendar"), NOW, timedelta(hours=1), True)["base"] == 0
 
 

@@ -78,8 +78,6 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-audit.txt
-            requirements-browser.txt
-            requirements-browser.lock.txt
             requirements.lock.txt
             requirements-audit.lock.txt
       # Pre-install static checks (before any pip install, incl. the
@@ -107,10 +105,6 @@ jobs:
         run: /tmp/audit-venv/bin/python scripts/check_lock.py --manifest requirements-audit.txt --lock requirements-audit.lock.txt
       - name: Audit runtime dependencies
         run: /tmp/audit-venv/bin/pip-audit --strict -r requirements.lock.txt -r requirements-v3.lock.txt
-      # These wheels target CPython 3.15. Audit the complete pins here and
-      # verify their installed closure on the matching interpreter below.
-      - name: Audit live calendar runtime dependencies
-        run: /tmp/audit-venv/bin/pip-audit --strict --require-hashes --disable-pip -r requirements-browser.lock.txt
       - name: Audit development dependencies
         run: /tmp/audit-venv/bin/pip-audit --strict -r requirements-dev.lock.txt -r requirements-v3-test.lock.txt
       - name: Check the audit tool and its dependencies
@@ -138,14 +132,6 @@ jobs:
           python scripts/check_lock.py --manifest requirements-v3-test.txt --lock requirements-v3-test.lock.txt
           python scripts/check_lock.py --manifest requirements-v3.txt --lock requirements-v3.lock.txt
           python -m pip check
-      - name: Check the isolated browser lock against installed dependencies
-        if: matrix.python-version == '3.15'
-        run: |
-          python scripts/check_lock.py --static --manifest requirements-browser.txt --lock requirements-browser.lock.txt
-          python -m venv /tmp/browser-venv
-          /tmp/browser-venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-browser.lock.txt
-          /tmp/browser-venv/bin/python scripts/check_lock.py --manifest requirements-browser.txt --lock requirements-browser.lock.txt
-          /tmp/browser-venv/bin/python -m pip check
       - name: Run offline monitor tests
         run: python -m pytest v3_tests -q -rs
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -219,7 +205,8 @@ jobs:
           docker build --pull --platform "linux/$ARCH" --provenance=false -t "$MONITOR_IMAGE" .
           python3 scripts/image_policy.py --arch "$ARCH" --image "$MONITOR_IMAGE"
           python3 scripts/smoke_compose.py --no-build
-      - name: Verify the offline calendar browser in the final image
+
+      - name: Verify the public calendar contract offline in the final image
         run: |
           docker run --rm -i --network none --read-only --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
             --cap-drop ALL --security-opt no-new-privileges:true --memory 512m \

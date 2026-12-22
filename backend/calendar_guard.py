@@ -1,4 +1,4 @@
-"""Serialized browser requests sharing the detail worker's durable safety boundary."""
+"""Serialized calendar requests sharing the detail worker's durable safety boundary."""
 
 import os
 from pathlib import Path

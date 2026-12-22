@@ -17,7 +17,7 @@ from state_util import _object_pairs_no_duplicates
 
 from .contracts import iso_date
 
-MAX_CALENDAR_NEXT_CLICKS = 12
+MAX_LIVE_MONTH_OFFSET = 13
 
 
 class Criteria(BaseModel):

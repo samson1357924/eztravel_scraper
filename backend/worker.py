@@ -274,7 +274,7 @@ class Worker:
         pending = {}
 
         def calendar_attempt():
-            # Persist the count per browser request, even if capture later fails.
+            # Persist the count per calendar request, even if capture later fails.
             nonlocal requests
             requests += 1
             self.store.progress(run_id, completed=completed, requests=requests)

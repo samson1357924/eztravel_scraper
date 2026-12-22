@@ -99,7 +99,7 @@ def test_months_share_window_and_partial_survives_second_window_stop(tmp_path, m
     assert result["stop_origin"] == "response" and result["stop_source"] == "EzTravel"
 
 
-@pytest.mark.parametrize("case", ["stale", "future", "scope", "verified", "month", "browser", "incomplete"])
+@pytest.mark.parametrize("case", ["stale", "future", "scope", "verified", "month", "transport", "incomplete"])
 def test_worker_fails_closed_without_fallback(tmp_path, monkeypatch, case, capsys):
     worker, run = setup_run(tmp_path, monkeypatch)
     offline = tmp_path / "calendar"
@@ -108,8 +108,8 @@ def test_worker_fails_closed_without_fallback(tmp_path, monkeypatch, case, capsy
 
     def capture(root, criteria, month, *, checkpoint, on_attempt):
         on_attempt()
-        if case == "browser":
-            raise RuntimeError("private browser URL")
+        if case == "transport":
+            raise RuntimeError("private transport URL")
         bad = {
             "stale": window(observed_at=NOW - timedelta(seconds=1)),
             "future": window(observed_at=NOW + timedelta(seconds=1)),
@@ -124,7 +124,7 @@ def test_worker_fails_closed_without_fallback(tmp_path, monkeypatch, case, capsy
     result = worker.run_one(run)
     assert result["status"] == "failed" and result["error"] == "provider"
     assert result["requests"] == 1 and not prices(worker, run)
-    assert "private browser" not in capsys.readouterr().err
+    assert "private transport" not in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("cause,expected", [
@@ -189,12 +189,11 @@ def test_checkpoint_after_slow_capture_prevents_recording(tmp_path, monkeypatch)
     assert result["requests"] == 1 and not prices(worker, run)
 
 
-def test_worker_with_offline_chromium_and_actual_guard(tmp_path, monkeypatch):
-    """Exercise the March picker, guard, worker and SQLite using fake responses only."""
-    pytest.importorskip("playwright.sync_api")
+def test_worker_with_calendar_response_and_actual_guard(tmp_path, monkeypatch):
+    import json
     from unittest.mock import MagicMock
+
     import request_ledger
-    from v3_tests.test_calendar_picker import later_window
     from v3_tests.test_live_calendar import response
 
     worker, run = setup_run(tmp_path, monkeypatch)
@@ -204,27 +203,11 @@ def test_worker_with_offline_chromium_and_actual_guard(tmp_path, monkeypatch):
         def now(cls, tz=None):
             return NOW
 
-    monkeypatch.setattr("scripts.calendar_picker.datetime", Clock)
-    cells = "".join(
-        f'<div role="gridcell" aria-label="{label}">{text} 7,200</div>'
-        for label, text in later_window(MARCH)
-    )
-    html = """
-    <main>
-      <label><input type="radio">單程</label>
-      <label>出發地<input value="SPK 札幌"></label>
-      <label>目的地<input id="dest"></label>
-      <ul><li onclick="document.querySelector('#dest').value='TPE 台北(任何)'">台北(任何)</li></ul>
-      <label>日期<input onclick="document.querySelector('dialog').showModal();
-        setTimeout(()=>document.querySelectorAll('[role=gridcell]').forEach(cell=>{
-          cell.innerText=cell.innerText.replace('7,200','6,314')
-        }),1100)"></label>
-      <p>人數 1 成人・0 孩童・0 嬰兒</p>
-      <button>航空公司偏好</button><button>艙等</button>
-      <label><input type="checkbox">直飛</label>
-      <dialog aria-label="Choose Date"><span>幣別：TWD，每位成人票價</span>
-    """ + cells + "</dialog></main>"
-    relay = MagicMock(return_value=response(200, html))
+    monkeypatch.setattr("scripts.live_calendar.datetime", Clock)
+    rows = [dict(outboundDate=str(MARCH + timedelta(days=i)), inboundDate=None, price=6314)
+            for i in range(31)]
+    data = dict(fromCity=dict(code="SPK"), toCity=dict(code="TPE"), lowPriceList=rows)
+    relay = MagicMock(return_value=response(200, json.dumps(dict(status=200, data=data))))
     monkeypatch.setattr("requests.Session.request", relay)
     result = worker.run_one(run)
     assert result["status"] == "succeeded" and result["completed"] == 31
@@ -235,7 +218,7 @@ def test_worker_with_offline_chromium_and_actual_guard(tmp_path, monkeypatch):
     assert all(r["price_minor"] == 631400 and r["scope"] == "direct" and not r["verified"] for r in rows)
 
 
-def test_live_worker_obeys_existing_detail_stop_before_browser(tmp_path, monkeypatch):
+def test_live_worker_obeys_existing_detail_stop_before_transport(tmp_path, monkeypatch):
     worker, run = setup_run(tmp_path, monkeypatch)
     (tmp_path / ".scraper_state.json").write_text('{"request_blocked":"http_403"}')
 
@@ -272,7 +255,7 @@ def test_progress_failure_preserves_attempt_count(tmp_path, monkeypatch):
 ])
 def test_unreachable_range_fails_before_opening_first_window(tmp_path, monkeypatch, start, end):
     def forbidden(*args, **kwargs):
-        pytest.fail("unreachable live calendar must not open the browser")
+        pytest.fail("unreachable live calendar must not open the transport")
 
     monkeypatch.setattr("scripts.live_calendar.capture", forbidden)
     worker, run = setup_run(tmp_path, monkeypatch, start=start, length=(end - start).days + 1)
@@ -282,7 +265,7 @@ def test_unreachable_range_fails_before_opening_first_window(tmp_path, monkeypat
     assert not prices(worker, run)
 
 
-def test_second_month_after_last_click_is_reachable_in_taipei(tmp_path, monkeypatch):
+def test_last_allowed_month_is_reachable_in_taipei(tmp_path, monkeypatch):
     # Still February in UTC, already March in Taipei. The final window is March/April 2028.
     now = datetime(2027, 2, 28, 16, tzinfo=UTC)
     target = date(2028, 4, 1)

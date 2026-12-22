@@ -144,7 +144,7 @@ def _request_costs(spec, days, count):
             last = spec.end_date
             first = last - timedelta(days=days - 1)
             months = 12 * (last.year - first.year) + last.month - first.month + 1
-        costs["base"] = count * months * 60
+        costs["base"] = count * ((months + 1) // 2)
     if spec.mode == "detail":
         departures = days * count
         costs["base"] = departures * len(spec.sources)

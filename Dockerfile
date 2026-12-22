@@ -38,11 +38,9 @@ FROM python:3.15-slim-trixie@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d0
 RUN python -c "import sys; sys.exit(sys.version_info[:2] != (3, 15))"
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 WORKDIR /app
-RUN apt-get update && apt-get install -y --no-install-recommends chromium-headless-shell fonts-noto-cjk \
-    && rm -rf /var/lib/apt/lists/*
-COPY requirements.lock.txt requirements-v3.lock.txt requirements-browser.lock.txt ./
+COPY requirements.lock.txt requirements-v3.lock.txt ./
 RUN python -m pip install --no-cache-dir --require-hashes --only-binary=:all: \
-        -r requirements.lock.txt -r requirements-v3.lock.txt -r requirements-browser.lock.txt \
+        -r requirements.lock.txt -r requirements-v3.lock.txt \
     && python -m pip check \
     && python -m pip uninstall -y pip \
     && python -c "from zoneinfo import ZoneInfo; ZoneInfo('Asia/Taipei')"
@@ -56,7 +54,7 @@ RUN install -d -m 0700 -o 10001 -g 10001 /data
 COPY cli_policy.py domain_models.py notification_util.py price_rules.py request_ledger.py \
      sanitize_util.py scraper.py settings_loader.py state_util.py ./
 COPY backend/ backend/
-COPY scripts/calendar_picker.py scripts/live_calendar.py scripts/
+COPY scripts/live_calendar.py scripts/
 COPY migrations/ migrations/
 COPY deploy/worker_health.py deploy/
 COPY --from=ui /frontend/dist/ frontend/dist/

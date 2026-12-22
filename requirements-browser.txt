@@ -1,2 +1,0 @@
-# Optional live calendar runtime for CPython 3.15 on Linux amd64 and arm64.
-playwright>=1.66.0,<2

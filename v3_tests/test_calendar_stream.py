@@ -1,4 +1,4 @@
-"""The browser relay shares one durable reservation with the detail worker."""
+"""The calendar client shares one durable reservation with the detail worker."""
 
 import time
 from unittest.mock import MagicMock
@@ -10,8 +10,8 @@ import request_ledger
 from backend import stops
 from backend.calendar_guard import CalendarGuard
 from backend.detail import StopQuery
-from scripts.live_calendar import CaptureError, Transport
-from v3_tests.test_live_calendar import response, route
+from scripts.live_calendar import CaptureError, request_prices
+from v3_tests.test_live_calendar import DIRECT, response
 
 
 @pytest.fixture
@@ -28,9 +28,8 @@ def test_progress_failure_releases_only_unsent_marker(root):
     session = MagicMock()
     progress = MagicMock(side_effect=OSError("database unavailable"))
     with CalendarGuard(root) as guard:
-        relay = Transport(guard, session, on_attempt=progress)
-        relay.handle(route())
-        assert isinstance(relay.failed, OSError)
+        with pytest.raises(OSError):
+            request_prices(guard, session, DIRECT, on_attempt=progress)
         with pytest.raises(StopQuery):
             guard.reserve()
     progress.assert_called_once_with()
@@ -46,9 +45,8 @@ def test_progress_cleanup_preserves_changed_stop(root):
 
     session = MagicMock()
     with CalendarGuard(root) as guard:
-        relay = Transport(guard, session, on_attempt=progress)
-        relay.handle(route())
-        assert isinstance(relay.failed, OSError)
+        with pytest.raises(OSError):
+            request_prices(guard, session, DIRECT, on_attempt=progress)
     session.request.assert_not_called()
     assert stops.current(root).kind == "blocked"
     assert used(root) == 1
@@ -70,13 +68,9 @@ def test_incomplete_stream_preserves_reservation(root, failure):
         reply.close = MagicMock(side_effect=OSError("close"))
     session = MagicMock()
     session.request.return_value = reply
-    obj = route()
     with pytest.raises(OSError if failure == "close" else failure), CalendarGuard(root) as guard:
-        relay = Transport(guard, session)
-        relay.handle(obj)
-        assert relay.failed
-        raise relay.failed
-    obj.fulfill.assert_not_called()
+        request_prices(guard, session, DIRECT)
+    assert session.request.call_count == 1
     assert stops.current(root).kind == "in_flight"
     assert used(root) == 1
 
@@ -89,9 +83,8 @@ def test_terminal_headers_do_not_wait_for_body(root, status, kind):
     session = MagicMock()
     session.request.return_value = reply
     with CalendarGuard(root) as guard:
-        relay = Transport(guard, session)
-        relay.handle(route())
-        assert isinstance(relay.failed, StopQuery)
+        with pytest.raises(StopQuery):
+            request_prices(guard, session, DIRECT)
     reply.iter_content.assert_not_called()
     state = stops.current(root)
     assert state.kind == kind
@@ -116,11 +109,31 @@ def test_pacing_starts_after_successful_stream_close(root, monkeypatch):
     session = MagicMock()
     session.request.return_value = reply
     with CalendarGuard(root) as guard:
-        relay = Transport(guard, session)
-        relay.handle(route())
-        assert not relay.failed
+        assert request_prices(guard, session, DIRECT) == b"ok"
         assert stops.current(root).kind == "clear"
         guard.reserve()
         guard.complete(200, {})
     assert waits == [1]
     assert used(root) == 2
+
+
+def test_cancel_during_body_preserves_reservation(root):
+    reading = False
+
+    def checkpoint():
+        if reading:
+            raise InterruptedError()
+
+    def stream(size):
+        nonlocal reading
+        reading = True
+        yield b"partial"
+
+    reply = response()
+    reply.iter_content = stream
+    session = MagicMock()
+    session.request.return_value = reply
+    with pytest.raises(InterruptedError), CalendarGuard(root, checkpoint=checkpoint) as guard:
+        request_prices(guard, session, DIRECT, checkpoint=checkpoint)
+    assert stops.current(root).kind == "in_flight"
+    assert used(root) == 1
