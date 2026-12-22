@@ -838,6 +838,13 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** CatalogPolicyUpdate */
+        CatalogPolicyUpdate: {
+            /** Days */
+            days: number | null;
+            /** Version */
+            version: number;
+        };
         /** CatalogPreview */
         CatalogPreview: {
             /** Batch Bytes */
@@ -858,8 +865,8 @@ export interface components {
             eligible_catalogs: number;
             /** Eligible Offers */
             eligible_offers: number;
-            /** Protected Catalogs */
-            protected_catalogs: number;
+            /** Not Eligible Catalogs */
+            not_eligible_catalogs: number;
             /** Version */
             version: number;
         };
@@ -1138,6 +1145,8 @@ export interface components {
             offset: number;
             /** Run Id */
             run_id: string;
+            /** Snapshot */
+            snapshot: string;
             /** Sources */
             sources: components["schemas"]["CatalogSource"][];
             /** Task Id */
@@ -1315,6 +1324,8 @@ export interface components {
         };
         /** Job */
         Job: {
+            /** Claimed */
+            claimed?: boolean | null;
             /** Created At */
             created_at: string;
             /** Departure Date */
@@ -2134,6 +2145,7 @@ export interface components {
             target_price_minor?: number | null;
             /**
              * Telegram Offer Count
+             * @description Telegram-only same-round comparison count (1–10, default 3). PUT omission preserves the existing value. Values >3 require EZTRAVEL_FARE_CATALOG=1 and verified complete local catalogs (otherwise falls back to 3). Ignored by calendar tasks.
              * @default 3
              */
             telegram_offer_count: number;
@@ -2588,7 +2600,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CatalogPolicy"];
+                "application/json": components["schemas"]["CatalogPolicyUpdate"];
             };
         };
         responses: {
@@ -5980,7 +5992,10 @@ export interface operations {
                 source?: ("Ct" | "EzTravel") | null;
                 kind?: ("direct" | "connecting" | "stopover" | "unknown") | null;
                 limit?: number;
+                /** @description Page offset. Any offset > 0 requires the snapshot returned from offset=0. */
                 offset?: number;
+                /** @description Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing. */
+                snapshot?: string | null;
             };
             header?: never;
             path: {

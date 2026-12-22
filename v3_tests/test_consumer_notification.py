@@ -84,3 +84,127 @@ def test_email_price_appears_once_above_multiple_details():
     box, details = html.split("</div>", 1)
     assert box.index(view.amount) < box.index(view.source_mode)
     assert all(item in details for item in view.details)
+
+
+def test_line_flex_amount_precedes_source_mode():
+    view = FareView("TSA → HND", "直飛明細價", "TWD 410.00", ("XA234",),
+                    "以訂購頁為準", "https://example.invalid/booking")
+    flex = render_alert("line", view, view.plain_text()).line_flex
+    price_box = flex["contents"]["body"]["contents"][1]
+    assert price_box["type"] == "box"
+    assert [item["text"] for item in price_box["contents"]] == [view.amount, view.source_mode]
+
+
+def test_flight_lines_legacy_fallback_missing_number_and_missing_keys():
+    from backend.alerts import _flight_lines
+
+    legacy, = _flight_lines({})
+    assert legacy == "班號未知 · 航段與機場未知 · 時間未知 → 時間未知"
+
+    missing_num, = _flight_lines({"flight": {"airline": "XA"}})
+    assert missing_num.startswith("班號未知 · ")
+    assert "XA 班號未知" not in missing_num
+
+    prefixed, = _flight_lines({"flight": {"airline": "XA", "flight_number": "123"}})
+    assert prefixed.startswith("XA 123 · ")
+
+    malformed = list(_flight_lines({
+        "itinerary": {
+            "legs": [
+                {"flight_number": "XA100"},
+                {"flight_number": "XA101", "airline": "XA", "transfer_minutes": 0},
+            ]
+        }
+    }))
+    assert "轉機 第 1 段" in malformed[0] and "機場未知 → 機場未知" in malformed[0]
+    assert "轉機 第 2 段（轉機 0 分鐘）" in malformed[1]
+    assert "None" not in malformed[1] and "機場未知 → 機場未知" in malformed[1]
+
+
+def test_telegram_variants_degrade_cleanly_on_malformed_record(monkeypatch):
+    from backend import alerts
+
+    event = dict(payload=dict(task_id="trip", departure_date=DAY, source="Ct", observed_at=NOW.isoformat()), run_id="run")
+    group = dict(offers=[{"source": "Ct"}], complete=True, coverage=["Ct"])
+    monkeypatch.setattr(alerts, "comparison", lambda *a, **kw: group)
+    original = "票價提醒\n\n來源 Ct · 觀測時間 2027-01-01\n\n未保證可下單\nhttps://example.invalid/booking"
+    assert alerts._telegram_variants(None, event, NOW, original, winner_text=original) == ((), [])
+
+
+def test_telegram_ordering_for_in_top_3_and_displaced_winner(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import backend.channels as channels
+    from backend.alerts import evaluate_run
+    from backend.contracts import TaskSpec
+    from backend.store import Store, migrate
+    import notification_util
+    from v3_tests.test_offer_telegram import MINUTE
+
+    for displaced in (False, True):
+        for rich in (False, True):
+            case_dir = tmp_path / f"d{int(displaced)}-r{int(rich)}"
+            case_dir.mkdir(mode=0o700)
+            path = case_dir / "db"
+            migrate(path)
+            store = Store(path)
+            spec = TaskSpec(
+                name="trip", origin="TPE", destination="NRT", start_date=DAY, end_date=DAY,
+                direct_only=True, notify_first=True,
+                target_price_minor=52000 if displaced else 42000,
+                alert_ttl_minutes=10, best_fare=False,
+            )
+            key = store.create_task(spec, NOW)["id"]
+            rid = store.enqueue(key, NOW)["id"]
+            store.claim(NOW)
+            if displaced:
+                store.record_price(rid, DAY, "Ct", NOW - MINUTE, "price", 41000, offers=[
+                    dict(source="Ct", price_minor=n, baggage_code=1) for n in (41000, 42000, 43000)
+                ])
+                store.record_price(rid, DAY, "EzTravel", NOW, "price", 51000, offers=[
+                    dict(source="EzTravel", price_minor=51000, baggage_code=3)
+                ])
+            else:
+                store.record_price(rid, DAY, "Ct", NOW, "price", 41000, offers=[
+                    dict(source="Ct", price_minor=41000, baggage_code=1)
+                ])
+                store.record_price(rid, DAY, "EzTravel", NOW - MINUTE, "price", 45000, offers=[
+                    dict(source="EzTravel", price_minor=45000, baggage_code=3)
+                ])
+            store.finish(rid, "succeeded", NOW, completed=2)
+            target_source = "EzTravel" if displaced else "Ct"
+
+            if not rich:
+                events = evaluate_run(store, rid, NOW, ["telegram"])
+                assert len(events) == (2 if displaced else 1)
+                plain_sent = []
+                deliver_due(store, NOW, lambda _, text: plain_sent.append(text) or True)
+                body = next(item for item in plain_sent if target_source in item and "同輪最低方案" in item)
+            else:
+                rich_channels = channels.Channels(case_dir)
+                rich_channels.update(
+                    "telegram", True,
+                    dict(TELEGRAM_BOT_TOKEN="123456:fixture_token", TELEGRAM_CHAT_ID="123"),
+                )
+                events = evaluate_run(store, rid, NOW, rich_channels.enabled_revisions())
+                assert len(events) == (2 if displaced else 1)
+                post = Mock(return_value=SimpleNamespace(status_code=200, json=lambda: {"ok": True}))
+                orig_post = notification_util._http_post
+                notification_util._http_post = post
+                try:
+                    results = deliver_due(store, NOW, rich_channels)
+                finally:
+                    notification_util._http_post = orig_post
+                assert all(r["status"] == "sent" for r in results)
+                payload = next(
+                    call.kwargs["json"]
+                    for call in post.call_args_list
+                    if target_source in call.kwargs["json"]["text"]
+                )
+                body = payload["text"]
+                assert payload["entities"][-1]["type"] == "text_link"
+
+            assert body.index("同輪最低方案") < body.index("觀測時間") < body.index("未保證可下單")
+            if displaced:
+                assert body.count("清單代碼 3") == 1
+                assert body.index("清單代碼 3") < body.index("同輪最低方案")

@@ -733,14 +733,29 @@ def main(argv=None):
             from datetime import timezone
             from backend.database import Conflict
             from backend.catalog_policy import capacity
-            from backend.catalog_retention import preview, prune
+            from backend.catalog_retention import RetentionBlocked, preview, prune
+
+            def format_retention_error(exc):
+                if isinstance(exc, RetentionBlocked):
+                    suffix = f" ({exc.observation_id})" if exc.observation_id else ""
+                    return f"{exc.reason}{suffix}"
+                return str(exc)
 
             now = datetime.now(timezone.utc)
             if args.command == "catalog-preview":
-                result = preview(store, now)
+                try:
+                    with store.engine.connect() as conn:
+                        conn.exec_driver_sql("BEGIN")
+                        try:
+                            result = preview(store, now, conn=conn)
+                            cap = capacity(store, now, conn=conn)
+                        finally:
+                            conn.rollback()
+                except (Conflict, ValueError) as exc:
+                    parser.error(format_retention_error(exc))
                 print(json.dumps({
                     "policy": {"version": result["version"], "days": result["days"]},
-                    "capacity": capacity(store, now),
+                    "capacity": cap,
                     "preview": result,
                 }))
             else:
@@ -750,7 +765,7 @@ def main(argv=None):
                         batch_token=args.batch_token,
                     )
                 except (Conflict, ValueError) as exc:
-                    parser.error(str(exc))
+                    parser.error(format_retention_error(exc))
                 print(json.dumps(result))
             return
         if args.command == "import-legacy":

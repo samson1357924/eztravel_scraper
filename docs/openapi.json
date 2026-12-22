@@ -1112,6 +1112,36 @@
         "title": "CatalogPolicy",
         "type": "object"
       },
+      "CatalogPolicyUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "days": {
+            "anyOf": [
+              {
+                "maximum": 3650.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Days"
+          },
+          "version": {
+            "maximum": 9007199254740990.0,
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "days"
+        ],
+        "title": "CatalogPolicyUpdate",
+        "type": "object"
+      },
       "CatalogPreview": {
         "additionalProperties": false,
         "properties": {
@@ -1167,8 +1197,8 @@
             "title": "Eligible Offers",
             "type": "integer"
           },
-          "protected_catalogs": {
-            "title": "Protected Catalogs",
+          "not_eligible_catalogs": {
+            "title": "Not Eligible Catalogs",
             "type": "integer"
           },
           "version": {
@@ -1185,7 +1215,7 @@
           "eligible_catalogs",
           "eligible_offers",
           "eligible_bytes",
-          "protected_catalogs",
+          "not_eligible_catalogs",
           "batch_token",
           "batch_catalogs",
           "batch_offers",
@@ -2027,6 +2057,10 @@
             "title": "Run Id",
             "type": "string"
           },
+          "snapshot": {
+            "title": "Snapshot",
+            "type": "string"
+          },
           "sources": {
             "items": {
               "$ref": "#/components/schemas/CatalogSource"
@@ -2052,7 +2086,8 @@
           "total",
           "limit",
           "offset",
-          "offers"
+          "offers",
+          "snapshot"
         ],
         "title": "FareCatalogPage",
         "type": "object"
@@ -2755,6 +2790,17 @@
       "Job": {
         "additionalProperties": false,
         "properties": {
+          "claimed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -5276,6 +5322,7 @@
           },
           "telegram_offer_count": {
             "default": 3,
+            "description": "Telegram-only same-round comparison count (1–10, default 3). PUT omission preserves the existing value. Values >3 require EZTRAVEL_FARE_CATALOG=1 and verified complete local catalogs (otherwise falls back to 3). Ignored by calendar tasks.",
             "maximum": 10.0,
             "minimum": 1.0,
             "title": "Telegram Offer Count",
@@ -5834,7 +5881,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CatalogPolicy"
+                "$ref": "#/components/schemas/CatalogPolicyUpdate"
               }
             }
           },
@@ -10208,15 +10255,36 @@
             }
           },
           {
+            "description": "Page offset. Any offset > 0 requires the snapshot returned from offset=0.",
             "in": "query",
             "name": "offset",
             "required": false,
             "schema": {
               "default": 0,
+              "description": "Page offset. Any offset > 0 requires the snapshot returned from offset=0.",
               "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing.",
+            "in": "query",
+            "name": "snapshot",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing.",
+              "title": "Snapshot"
             }
           }
         ],

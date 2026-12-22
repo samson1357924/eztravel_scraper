@@ -408,6 +408,7 @@ class DetailProvider:
         if self._fd is None:
             raise StopQuery("provider")
         self._stop = None
+        self._budget_deferred = False
         self.extra_requests = 0
         self._retried = False
         self._referer = None
@@ -476,14 +477,17 @@ class DetailProvider:
 
     def post_matched(self, endpoint, data):
         """Preserve the distinction between data=null and a failed exchange."""
-        from .fare_matching import NO_REQUEST, REQUEST_FAILED
+        from .fare_matching import BUDGET_DEFERRED, NO_REQUEST, REQUEST_FAILED
 
         before = self.extra_requests
         self._valid_reply = False
+        self._budget_deferred = False
         value = self.post(endpoint, data)
         if value is not None or self._valid_reply:
             return value
-        return NO_REQUEST if self.extra_requests == before else REQUEST_FAILED
+        if self.extra_requests == before:
+            return BUDGET_DEFERRED if self._budget_deferred else NO_REQUEST
+        return REQUEST_FAILED
 
     def post(self, endpoint, data):
         """Only for in-memory matches from this live provider, never replayed."""
@@ -630,6 +634,8 @@ class DetailProvider:
             )
         except request_ledger.BudgetExhausted:
             _finish_request(self._state)
+            if not notification:
+                self._budget_deferred = True
             if optional:
                 raise _SkipOptionalRequest() from None
             raise StopQuery("budget") from None

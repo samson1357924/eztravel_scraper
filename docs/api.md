@@ -97,7 +97,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 `comparison_eligible=true` 表示可用於歷史低價與提醒基準的完整票價。每一出發日、來源、航線、航程範圍、模式與幣別各自按輪次建立順序判定。成功、部分成功或航程缺價（`scope_gap`）輪次的完整票價及有效售罄紀錄會推進觀測時間，只有時間嚴格前進的票價可比較。重讀相同匯出仍可作為日曆當前資料，不會再次建立低點。進行中、已取消、中斷或觀測時間回退的紀錄均不能建立新基準。若所有來源都已處理，整輪沒有停查錯誤，但因通知範圍缺價而失敗，其他範圍的完整價格仍可建立各自的基準。先判斷資格，再套用觀測時間與分頁條件。資格不代表目前仍可購買或符合即時通知期限，請另查 `verified`、`observed_at` 及[提醒規則](alerts.md)。
 
-`price-trend` 只回傳可比較的實際觀測，格式與排序同 `prices`。從最新可比較觀測所在的 UTC 月份往前共 120 個月，各月每來源保留最低與最高各一筆。更早的資料合併為一個時段。相同金額取最早觀測，最低與最高為同筆時只回傳一次。雙來源最多 484 筆，無資料的月份不補值。需要查核個別候選價或完整資料時，請使用 `prices` 分頁查閱。
+`price-trend` 只回傳可比較的實際觀測，格式與排序同 `prices`。從最新可比較觀測所在的 UTC 月份往前共 120 個月，各月每來源保留最低與最高各一筆。更早的資料合併為一個時段。相同金額取最早觀測，最低與最高為同筆時只回傳一次。雙來源最多 484 筆（保留 `summary_offer` 摘要欄位，供與走勢圖並陳的歷史明細表使用，非走勢圖 SVG 本身使用），無資料的月份不補值。需要查核個別候選價或完整資料時，請使用 `prices` 分頁查閱。
 
 回應中的票價及比較基準以分計。金額不超過 9007199254740991 時為 JSON 整數，超過時以十進位字串表示。JavaScript 用戶端應使用 `BigInt` 或保留原始字串，避免轉成浮點數造成精度損失。
 
@@ -242,7 +242,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 明細任務使用 `enrichment` 選擇[購票條件補查](detail.md#購票條件補查)，可選 `never`、`notify`、`always` 或 `manual`。新建明細任務省略此欄與 `enrich_conditions` 時預設 `notify`。舊快照缺少策略時沿用布林值，true 為每輪，false 或缺欄為不補查。更新請明確指定策略，僅省略欄位不會關閉原設定。舊開關為 true 時不可同時指定非 always 策略。日曆只允許不補查。`planned` 與 `completed` 按日期和來源計算，`requests` 含重試及補查，結算後仍可能增加。
 
-明細任務可用 `telegram_offer_count` 設定 Telegram 通知附加的同輪方案數，接受嚴格整數 1–10，預設 3。建立任務時省略採用預設值，編輯時省略保留原值。每輪使用入隊時的 `TaskSpec` 快照。此欄只影響 Telegram 比較內容，不增加事件或查價，也不影響其他通知管道。若可驗證方案少於要求數量，只顯示實際可用方案。要求超過前三筆時，必須能核對完整方案目錄，否則只回傳前三筆。訊息過長時按完整方案截斷並提示至 WebUI 查看全部。
+明細任務可用 `telegram_offer_count` 設定 Telegram 通知附加的同輪方案數，接受嚴格整數 1–10，預設 3。建立任務時省略採用預設值，編輯時省略保留原值。每輪使用入隊時的 `TaskSpec` 快照。此欄只影響 Telegram 比較內容，不增加事件或查價，也不影響其他通知管道，`calendar` 任務會忽略此欄。若可驗證方案少於要求數量，只顯示實際可用方案。要求超過前三筆時，須啟用 `EZTRAVEL_FARE_CATALOG=1` 並具備完整、無歧義且未截斷的本機方案目錄才能核對排名，否則會默默退回前三筆。訊息過長時按完整方案截斷並提示至 WebUI 查看全部。
 
 明細任務的 `notify_baggage` 預設為 false。更新時省略會保留原值。設為 true 時，`never` 只對符合投遞條件的方案查行李，每輪每個出發日最多 3 次，計入 `daily_notify_demand`。`notify` 和 `always` 沿用退改補查的結果。日曆或 `manual` 與 true 不相容，切換前請明確傳入 false，否則回應 422。
 
@@ -302,11 +302,15 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 登入後以 `GET /api/v1/tasks/{id}/fare-catalog` 查詢已保存目錄，必填 `run_id` 與 `departure_date`；可帶任務 `version`、`source`、`kind`、`limit`（1–100，預設 50）及 `offset`。結果按價格、來源及序號排序；序號從零開始，於標準排序與去重後產生，並非供應商順序。`kind` 可為 `direct`、`connecting`、`stopover` 或 `unknown`。`sources` 不受篩選條件影響，`total` 則是篩選後的筆數；完整也僅指供應商實際回傳清單的涵蓋。此唯讀分頁不執行比較或補查。目錄是否完整須參考覆蓋與截斷資訊，舊紀錄可能只有摘要。啟用方式和限制見[票價目錄](detail.md#選用票價目錄)。
 
-篩選與分頁前會核對各來源的報價筆數、來源、價格與航程分類。若索引與已保存的內容不符，或當頁報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。
+每個請求在獨立的讀取交易內取得一致資料。`offset=0` 可省略 `snapshot`；若提供 `snapshot`（包含 `offset=0`），伺服器會驗證其一致性。任何 `offset > 0` 都必須傳入 `offset=0` 回傳的 `snapshot`，缺少時回傳 409 `catalog_snapshot_changed`。翻頁時保持相同的任務、輪次、日期與篩選條件，僅調整 `offset` 或 `limit`。無論因何原因收到 409 `catalog_snapshot_changed`（包含清理、內容替換、狀態或完整性變更、參與來源 `observed_at` 變更或缺少 `snapshot`），都必須捨棄舊頁並從 `offset=0` 重新查詢。有指定 `source` 篩選時，其他未參與來源的 `sources` 中繼資料仍可能在兩頁間更新而不觸發 409。
+
+`missing` 表示沒有可供查閱的觀測，例如輪次未完成或出發日不在查詢範圍內。篩選任務沒有使用的來源也可能得到空頁。請核對 `sources`，勿將空頁當成售罄。`summary_only` 表示只有摘要，`pruned` 表示已清理明細，`truncated` 表示目錄被截斷。若有無法確認航程分類的報價，來源會標示為 `partial` 或 `truncated`。時間比較依 UTC 時刻判斷，來源與報價的 `observed_at` 統一以 UTC 回傳。
+
+篩選與分頁前會核對各來源的報價筆數、來源、價格、航程分類及去重後的排序。若索引與已保存的內容不符，或任一頁的報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。`offers[]` 的金額欄位採 `MoneyMinor`（`price_minor` 為 `integer | string`，`change_fee_minor` 為可省略或 `null` 的 `integer | string | null`），超過 JavaScript 安全整數（9007199254740991）時以十進位字串回傳。
 
 ## 票價目錄留存 API
 
-`GET /api/v1/catalog-retention` 回傳政策及容量；`PUT /api/v1/catalog-retention` 接受 `version` 與 `days`（1–3650，`null` 停用），版本不符回傳 409 `retention_conflict`。`POST /api/v1/catalog-retention/preview` 回傳截止時間、符合及受保護數量與單批 token；`POST /api/v1/catalog-retention/prune` 須提交預覽的 `version`、`cutoff`、`batch_token` 和 `confirm: true`。衝突時重新預覽。清理不會自動執行，資格與備份程序見[維護說明](maintenance.md#票價目錄保留與清理)。
+`GET /api/v1/catalog-retention` 回傳政策及容量（於同一讀取交易內取得）；`PUT /api/v1/catalog-retention` 接受 `version`（1–9007199254740990）與 `days`（1–3650，`null` 停用），版本不符回傳 409 `retention_conflict`，若 `days` 與目前設定相同則直接回傳原政策且不增加 `version`。`POST /api/v1/catalog-retention/preview` 回傳截止時間、`eligible_catalogs`、`not_eligible_catalogs` 與單批 token；未符合數是未清理總數減符合數，亦包含未到期、空清單、政策停用及無效／未選取等情況，不僅是受保護工作。`POST /api/v1/catalog-retention/prune` 須提交預覽的 `version`、`cutoff`、`batch_token` 和 `confirm: true`。衝突時重新預覽；若遇到資料損壞、無法解碼或無歸屬紀錄，preview 與 prune 皆回傳 503 `catalog_retention_blocked`（僅含安全代碼與可選觀測 ID，不含原始內容），請勿重試並檢查資料庫完整性與已驗證備份。參數驗證錯誤仍回傳 422。清理不會自動執行，資格與備份程序見[維護說明](maintenance.md#票價目錄保留與清理)。
 
 歷史價格的 `catalog_status` 為 `available`、`pruned` 或 `summary_only`，分別表示可查目錄、明細已清理或只有摘要。無法對應目錄狀態時為 `null`。
 
@@ -325,7 +329,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 }
 ```
 
-`GET` 同一路徑，以相同六欄作查詢參數，只讀取工作或回傳 null。重複提交相同參數會沿用尚在佇列的工作。每頁三筆，依 `result.has_more` 決定是否讓使用者要求下一頁。首次每航程最多 1 次 prices，每頁最多 3 次 penalties，另計一般額度。`requests` 為本工作實際請求數，無法確認時為 null。狀態從 queued、running 到 complete、partial、unavailable 或 failed。請一併檢查 result 和每筆條件。
+`GET` 同一路徑，以相同六欄作查詢參數，只讀取工作或回傳 null。重複提交相同參數會沿用尚在佇列的工作；若工作已結束且未被撤銷，即使任務版本更新、目錄清理或配對期限已過，`GET` 仍可讀回該筆結果（`POST` 亦直接回傳不可重試的已結束工作；排隊中、執行中或可重試的未認領逾時工作仍會先透過 `lookup_offer` 重新核對目錄與版本），但任務不存在仍回傳 404。若排隊中的工作從未被認領且在未發出任何請求下逾時（`status="unavailable"`、`requests=0`、`claimed=false`），在 15 分鐘配對期限內且通過完整資格檢查時，可再次 `POST` 重新排隊。新增 `page > 0` 時須先完成 `page - 1`（`complete` 或 `partial` 且 `result.has_more=true`），否則回傳 409。每頁三筆，依 `result.has_more` 決定是否讓使用者要求下一頁。首次每航程最多 1 次 prices，每頁最多 3 次 penalties，另計一般額度。`requests` 為本工作實際請求數，無法確認時為 null。狀態從 queued、running 到 complete、partial、unavailable 或 failed。`result.candidates[].offer` 與 `result.quotes[].offer` 的金額採 `MoneyMinor`（`price_minor` 為 `integer | string`，`change_fee_minor` 為可省略或 `null` 的 `integer | string | null`），與方案比較一致，超過 JavaScript 安全整數（9007199254740991）時以十進位字串回傳。請一併檢查 result 和每筆條件。
 
 - `result.candidates` 保留清單報價。verified 表示同輪核對成功，missing 表示未返回，changed 表示價格或關聯變更，ambiguous 表示無法唯一核對，unavailable 表示無法取得。
 - `result.quotes` 為當頁展開報價。new 表示展開新增，unknown_source 表示來源不明。只有 verified 能對照原方案，只有 verified 和來源明確的 new 才可能另查退改。未取得詳細規定時仍可保留已知欄位。

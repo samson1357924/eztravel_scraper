@@ -2,22 +2,71 @@
 
 import hashlib
 import json
+import re
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, timedelta
 from itertools import islice
 
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from .catalog_policy import read_policy
 from .catalog import matches_original, validate_observation_catalog
 from .catalog_read import _observations, _source
-from .contracts import TaskSpec, validate_scope
+from .contracts import (
+    DetailDiagnostic,
+    TaskSpec,
+    checked_itineraries,
+    validate_offers,
+    validate_scope,
+)
 from .database import Conflict, utc, _get
 from .enrichment_jobs import _queue
 from .maintenance import _check_retention_schema
 from .schema import fare_catalog_entries as entries, price_observations, runs
 
 _BATCH = 10
+_SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+def _safe_id(value):
+    return value if isinstance(value, str) and _SAFE_ID.fullmatch(value) else None
+
+
+class RetentionBlocked(ValueError):
+    """Persistent corruption or unowned data prevents safe catalog cleanup."""
+
+    def __init__(
+        self,
+        reason: str,
+        message: str | None = None,
+        *,
+        observation_id: str | None = None,
+    ):
+        self.reason = reason
+        self.observation_id = _safe_id(observation_id)
+        detail = message or reason
+        if self.observation_id:
+            detail = f"{detail}: {self.observation_id}"
+        super().__init__(detail)
+
+
+def _verify_schema(conn):
+    try:
+        _check_retention_schema(conn)
+    except ValueError as exc:
+        msg = str(exc)
+        if "foreign keys" in msg:
+            reason = "foreign_keys_disabled"
+        elif "trigger" in msg:
+            reason = "unexpected_trigger"
+        elif "dependent table" in msg:
+            reason = "unexpected_dependency"
+        elif "cascade" in msg:
+            reason = "missing_cascade"
+        else:
+            reason = "schema_incompatible"
+        raise RetentionBlocked(reason, msg) from exc
 
 
 def _cutoff(now, days):
@@ -39,19 +88,43 @@ def _manual(store, now, *, lock_missing=False):
 
 def _protected(conn):
     # Both the old task and the run owner are protected on inconsistent events.
-    return set(
-        conn.exec_driver_sql("""
-        WITH waiting AS (
-            SELECT e.task_id, r.task_id AS owner
-            FROM deliveries d JOIN notification_events e ON e.id=d.event_id
-            JOIN runs r ON r.id=e.run_id
-            WHERE d.status NOT IN ('sent','failed')
+    waiting = conn.exec_driver_sql("""
+        SELECT e.id AS event_id, event_task.id AS event_task_id,
+               run_task.id AS run_task_id
+        FROM deliveries d LEFT JOIN notification_events e ON e.id=d.event_id
+        LEFT JOIN runs r ON r.id=e.run_id
+        LEFT JOIN monitor_tasks event_task ON event_task.id=e.task_id
+        LEFT JOIN monitor_tasks run_task ON run_task.id=r.task_id
+        WHERE d.status IS NULL OR d.status NOT IN ('sent','failed')
+    """).all()
+    if any(row.event_id is None for row in waiting):
+        raise RetentionBlocked("unmapped_pending_delivery", "unmapped pending delivery")
+    if any(row.event_task_id is None and row.run_task_id is None for row in waiting):
+        raise RetentionBlocked(
+            "unowned_pending_notification", "unowned pending notification"
         )
-        SELECT task_id FROM waiting UNION SELECT owner FROM waiting
-        UNION SELECT task_id FROM runs WHERE status IN ('queued','running')
-        UNION SELECT r.task_id FROM pending_evaluations p JOIN runs r ON r.id=p.run_id
-    """).scalars()
+    protected = {
+        task_id
+        for row in waiting
+        for task_id in (row.event_task_id, row.run_task_id)
+        if task_id is not None
+    }
+    protected.update(
+        conn.exec_driver_sql(
+            "SELECT t.id FROM runs r JOIN monitor_tasks t ON t.id=r.task_id "
+            "WHERE r.status IN ('queued','running')"
+        ).scalars()
     )
+    evaluations = conn.exec_driver_sql("""
+        SELECT t.id AS task_id
+        FROM pending_evaluations p
+        LEFT JOIN runs r ON r.id=p.run_id
+        LEFT JOIN monitor_tasks t ON t.id=r.task_id
+    """).scalars().all()
+    if any(task_id is None for task_id in evaluations):
+        raise RetentionBlocked("unowned_pending_evaluation", "unowned pending evaluation")
+    protected.update(evaluations)
+    return protected
 
 
 def _original_offer(offer, candidates):
@@ -67,7 +140,8 @@ def _validate_batch_item(conn, row):
     spec = TaskSpec.model_validate(run["snapshot"])
     day = date.fromisoformat(row.departure_date)
     rows = _observations(conn, run, spec, day)
-    info = _source(conn, rows, spec, row.source)
+    content_digests = {}
+    info = _source(conn, rows, spec, row.source, day.isoformat(), content_digests)
     owner = rows.get((row.source, spec.fare_scope))
     if (
         not owner
@@ -79,10 +153,13 @@ def _validate_batch_item(conn, row):
     candidates = [
         json.loads(raw)
         for raw in conn.scalars(
-            select(entries.c.payload).where(entries.c.observation_id == owner.id)
+            select(entries.c.payload)
+            .where(entries.c.observation_id == owner.id)
+            .order_by(entries.c.ordinal)
         )
     ]
     projections = {}
+    coverage = None
     scopes = (
         ("all", "direct", "connecting")
         if spec.retain_connecting
@@ -93,19 +170,39 @@ def _validate_batch_item(conn, row):
         if not summary or summary.observed_at != owner.observed_at:
             raise ValueError("missing catalog summary")
         p = price_observations.c
-        offers, flight, has_offers, has_flight = conn.execute(
+        offers, flight, diagnostic, has_offers, has_flight, has_diagnostic = conn.execute(
             select(
-                p.offers, p.flight, p.offers.is_not(None), p.flight.is_not(None)
+                p.offers,
+                p.flight,
+                p.diagnostic,
+                p.offers.is_not(None),
+                p.flight.is_not(None),
+                p.diagnostic.is_not(None),
             ).where(p.id == summary.id)
         ).one()
-        if (has_offers and not offers) or (has_flight and not flight):
+        if (
+            (has_offers and not offers)
+            or (has_flight and not flight)
+            or (has_diagnostic and diagnostic is None)
+        ):
             raise ValueError("damaged summary evidence")
+        if offers:
+            offers = validate_offers(offers, row.source, summary.price_minor)
+            if not spec.retain_connecting:
+                checked_itineraries(offers, row.source, spec, row.departure_date)
         if offers and (
             summary.status != "price" or offers[0]["price_minor"] != summary.price_minor
         ):
             raise ValueError("inconsistent summary price")
         if offers and offers[0].get("flight") != flight:
             raise ValueError("inconsistent summary flight")
+        if scope == spec.fare_scope and diagnostic is not None:
+            if not isinstance(diagnostic, dict):
+                raise ValueError("damaged summary diagnostic")
+            facts = DetailDiagnostic.model_validate(diagnostic)
+            coverage = facts.model_dump(mode="json", exclude_none=True).get("coverage")
+            if coverage is not None and not spec.retain_connecting:
+                raise ValueError("unexpected scope evidence")
         matching = candidates
         # Dedicated all-flight summaries can omit catalog legs (see _check_ranking).
         if (
@@ -137,49 +234,75 @@ def _validate_batch_item(conn, row):
         spec,
         row.departure_date,
         projections,
+        coverage=coverage,
     )
+    return content_digests[row.source]
 
 
 def _candidates(conn, cutoff, manual):
     # Matching handles live only 15 minutes. Even the shortest policy is
     # one day, measured from BOTH the export and the end of collection.
-    blocked = _protected(conn) | manual
-    rows = conn.exec_driver_sql(
-        """
-        SELECT h.*, p.task_id, p.source, p.run_id, p.departure_date
-        FROM fare_catalogs h JOIN price_observations p ON p.id=h.observation_id
-        JOIN runs r ON r.id=p.run_id AND r.task_id=p.task_id
-        JOIN monitor_tasks t ON t.id=p.task_id
-        WHERE h.pruned=0 AND h.offer_count BETWEEN 1 AND 500
-          AND h.detail_bytes BETWEEN 1 AND 4194304 AND h.truncated IN (0,1)
-          AND p.selected=1 AND p.mode='detail'
-          AND r.status IN ('succeeded','empty','scope_gap','partial','failed')
-          AND r.cancel_requested=0
-          AND p.observed_at=normalized_due(CAST(p.observed_at AS BLOB))
-          AND r.finished_at=normalized_due(CAST(r.finished_at AS BLOB))
-          AND p.observed_at<=r.finished_at AND r.finished_at<?
-        ORDER BY h.observation_id
-    """,
-        (cutoff,),
-    )
+    try:
+        blocked = _protected(conn) | manual
+        rows = conn.exec_driver_sql(
+            """
+            SELECT h.*, p.task_id, p.source, p.run_id, p.departure_date
+            FROM fare_catalogs h JOIN price_observations p ON p.id=h.observation_id
+            JOIN runs r ON r.id=p.run_id AND r.task_id=p.task_id
+            JOIN monitor_tasks t ON t.id=p.task_id
+            WHERE h.pruned=0 AND h.offer_count BETWEEN 1 AND 500
+              AND h.detail_bytes BETWEEN 1 AND 4194304 AND h.truncated IN (0,1)
+              AND p.selected=1 AND p.mode='detail'
+              AND r.status IN ('succeeded','empty','scope_gap','partial','failed')
+              AND r.cancel_requested=0
+              AND p.observed_at=normalized_due(CAST(p.observed_at AS BLOB))
+              AND r.finished_at=normalized_due(CAST(r.finished_at AS BLOB))
+              AND p.observed_at<=r.finished_at AND r.finished_at<?
+            ORDER BY h.observation_id
+        """,
+            (cutoff,),
+        )
+    except OperationalError as exc:
+        raise RetentionBlocked("unreadable_catalog_row", "damaged catalog batch") from exc
     checked = 0
-    for row in rows:
+    cursor = iter(rows)
+    while True:
+        try:
+            row = next(cursor)
+        except StopIteration:
+            break
+        except OperationalError as exc:
+            raise RetentionBlocked(
+                "unreadable_catalog_row", "damaged catalog batch"
+            ) from exc
         if row.task_id in blocked:
             continue
         # Estimates beyond this confirmation use immutable header accounting.
+        digest = None
         if checked < _BATCH:
             try:
-                _validate_batch_item(conn, row)
+                digest = _validate_batch_item(conn, row)
             except (
                 ValueError,
                 TypeError,
                 OverflowError,
                 RecursionError,
                 AttributeError,
+                OperationalError,
             ) as exc:
-                raise ValueError("damaged catalog batch") from exc
+                raise RetentionBlocked(
+                    "damaged_catalog_batch",
+                    "damaged catalog batch",
+                    observation_id=row.observation_id,
+                ) from exc
             checked += 1
-        yield (row.observation_id, row.offer_count, row.detail_bytes, row.truncated)
+        yield (
+            row.observation_id,
+            row.offer_count,
+            row.detail_bytes,
+            row.truncated,
+            digest,
+        )
 
 
 def _token(policy, cutoff, batch):
@@ -187,38 +310,47 @@ def _token(policy, cutoff, batch):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def preview(store, now):
+def _preview(conn, now, manual):
+    _verify_schema(conn)
+    policy = read_policy(conn)
+    cutoff = _cutoff(now, policy["days"])
+    total = conn.exec_driver_sql(
+        "SELECT count(*) FROM fare_catalogs WHERE pruned=0"
+    ).scalar_one()
+    batch = []
+    catalogs = offers = size = 0
+    if cutoff:
+        for item in _candidates(conn, cutoff, manual):
+            if len(batch) < _BATCH:
+                batch.append(item)
+            catalogs += 1
+            offers += item[1]
+            size += item[2]
+    return dict(
+        **policy,
+        cutoff=cutoff,
+        eligible_catalogs=catalogs,
+        eligible_offers=offers,
+        eligible_bytes=size,
+        not_eligible_catalogs=total - catalogs,
+        batch_token=_token(policy, cutoff, batch),
+        batch_catalogs=len(batch),
+        batch_offers=sum(x[1] for x in batch),
+        batch_bytes=sum(x[2] for x in batch),
+    )
+
+
+def preview(store, now, *, conn=None):
     with _manual(store, now) as active:
         manual = active
-    with store.engine.connect() as conn:
-        conn.exec_driver_sql("BEGIN")
-        _check_retention_schema(conn)
-        policy = read_policy(conn)
-        cutoff = _cutoff(now, policy["days"])
-        total = conn.exec_driver_sql(
-            "SELECT count(*) FROM fare_catalogs WHERE pruned=0"
-        ).scalar_one()
-        batch = []
-        catalogs = offers = size = 0
-        if cutoff:
-            for item in _candidates(conn, cutoff, manual):
-                if len(batch) < _BATCH:
-                    batch.append(item)
-                catalogs += 1
-                offers += item[1]
-                size += item[2]
-        return dict(
-            **policy,
-            cutoff=cutoff,
-            eligible_catalogs=catalogs,
-            eligible_offers=offers,
-            eligible_bytes=size,
-            protected_catalogs=total - catalogs,
-            batch_token=_token(policy, cutoff, batch),
-            batch_catalogs=len(batch),
-            batch_offers=sum(x[1] for x in batch),
-            batch_bytes=sum(x[2] for x in batch),
-        )
+    if conn is not None:
+        return _preview(conn, now, manual)
+    with store.engine.connect() as reader:
+        reader.exec_driver_sql("BEGIN")
+        try:
+            return _preview(reader, now, manual)
+        finally:
+            reader.rollback()
 
 
 def _generation(conn):
@@ -226,7 +358,7 @@ def _generation(conn):
 
 
 def _delete(conn, item):
-    key, count, size, truncated = item
+    key, count, size, truncated = item[:4]
     deleted = conn.exec_driver_sql(
         "DELETE FROM fare_catalog_entries WHERE observation_id=?", (key,)
     )
@@ -249,7 +381,7 @@ def prune(store, now, *, version, cutoff, batch_token, limit=_BATCH):
     with store.engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
         generation = _generation(conn)
-        _check_retention_schema(conn)
+        _verify_schema(conn)
         policy = read_policy(conn)
         latest = _cutoff(now, policy["days"])
         if latest is None or version != policy["version"]:
