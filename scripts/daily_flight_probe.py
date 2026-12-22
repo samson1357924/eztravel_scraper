@@ -43,7 +43,7 @@ class _BeforePostTimeout(TimeoutError):
     """The pre-request timeout callback prevented the POST."""
 
 
-def probe(day, destination, source):
+def probe(day, destination, source, guard):
     deadline = time.monotonic() + 60
 
     def remaining():
@@ -59,12 +59,21 @@ def probe(day, destination, source):
             collect_catalog=True, deadline=deadline, get_timeout=remaining,
         )
     except _BeforePostTimeout:
-        return "timeout", None
+        guard.finish(None)
+        return "timeout"
     except scraper._RateLimitedError as exc:
         if type(exc.status_code) is not int or exc.status_code not in (401, 403, 429, 503):
             raise
-        return f"http-{exc.status_code}", exc
-    return classify(result), None
+        guard.finish(exc)
+        return f"http-{exc.status_code}"
+
+    outcome = classify(result)
+    status = result.diagnostic.get("http_status")
+    # Missing or provisional status cannot rule out a provider stop. Keep
+    # in_flight even when the local deadline expired after dispatch.
+    if type(status) is int and 200 <= status <= 599 and status not in (401, 403, 429, 503):
+        guard.finish(None)
+    return outcome
 
 
 def main():
@@ -75,8 +84,7 @@ def main():
         try:
             guard = Guard()
             guard.reserve()
-            outcome, refusal = probe(day, destination, source)
-            guard.finish(refusal)
+            outcome = probe(day, destination, source, guard)
         except StateError:
             outcome = "state-error"
         except Exception:

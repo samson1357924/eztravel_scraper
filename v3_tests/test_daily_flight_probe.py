@@ -83,16 +83,41 @@ def test_transport_error(offline, stream):
         post.side_effect = requests.Timeout("private")
     assert daily.main() == 1
     assert output.read_text().startswith("summary=TPE-SYD EzTravel transport-error\n")
-    guard.finish.assert_called_once_with(None)
+    if stream:
+        guard.finish.assert_called_once_with(None)
+    else:
+        guard.finish.assert_not_called()
+
+
+def test_unknown_post_result_blocks_next_run(monkeypatch, tmp_path, capsys):
+    from v3_tests.test_daily_flight_state import Store
+
+    store = Store()
+    monkeypatch.setenv("PROBE_STATE_REPO", "test/private")
+    monkeypatch.setenv("GITHUB_OUTPUT", str(tmp_path / "output"))
+    monkeypatch.setattr(daily.Guard, "_api", lambda self, *args: store.api(*args))
+    post = Mock(side_effect=requests.ReadTimeout("private"))
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setenv("PROBE_STATE_TOKEN", "synthetic")
+    assert daily.main() == 1
+    assert capsys.readouterr().out.endswith(" transport-error\n")
+    assert store.state["status"] == "in_flight"
+    post.assert_called_once()
+    post.reset_mock()
+    monkeypatch.setenv("PROBE_STATE_TOKEN", "synthetic")
+    assert daily.main() == 1
+    assert capsys.readouterr().out.endswith(" state-error\n")
+    post.assert_not_called()
 
 
 def test_deadline(monkeypatch, offline):
-    _, output, _ = offline
+    guard, output, _ = offline
     clock = Mock(side_effect=[10, 67])
     monkeypatch.setattr(daily, "time", Mock(monotonic=clock))
     query = Mock(return_value=daily.scraper._QueryResult(False, None, deadline_timed_out=True))
     monkeypatch.setattr(daily.scraper, "query_detail", query)
     assert daily.main() == 1
+    guard.finish.assert_not_called()
     assert query.call_args.kwargs["deadline"] == 70
     assert query.call_args.kwargs["get_timeout"]() == 3
     assert output.read_text().startswith("summary=TPE-SYD EzTravel timeout\n")
@@ -136,7 +161,9 @@ def test_finish_failure_never_retries(monkeypatch, offline, capsys):
     guard, output, post = offline
     monkeypatch.setattr(daily.secrets, "choice", lambda options: options[0])
     guard.finish.side_effect = daily.StateError("private")
-    post.side_effect = requests.Timeout("private")
+    response = requests.Response()
+    response.status_code = 500
+    post.return_value = response
     assert daily.main() == 1
     post.assert_called_once()
     assert post.call_args.kwargs["json"]["data"]["resourceType"] == "Ct"
