@@ -26,7 +26,8 @@ const pageSize = 10
 function Results({data}: {data: Simulation}) {
   const [page, setPage] = useState(0)
   const pages = Math.ceil(data.rows.length / pageSize)
-  const start = page * pageSize
+  const safePage = Math.min(page, Math.max(0, pages - 1))
+  const start = safePage * pageSize
   return <div className="simulation-results">
     <p role="status"><strong>模擬命中 {data.hit_count} 筆</strong> · 重播 {data.run_count} 輪 · {data.rows.length} 筆結果</p>
     {data.truncated && <p role="alert">已截斷，僅計入已重播的部分。請縮短區間或縮小查價範圍後重試。</p>}
@@ -34,9 +35,9 @@ function Results({data}: {data: Simulation}) {
     {!!data.rows.length && <>
       <p className="muted">每筆有提醒理由的結果計一次。即時提醒受到抑制時，每日摘要仍可能命中。金額為新台幣，時間為輪次完成時間。</p>
       {pages > 1 && <div className="checks">
-        <button type="button" disabled={!page} onClick={() => setPage(page - 1)}>上一頁</button>
-        <span aria-live="polite">第 {page+1} / {pages} 頁</span>
-        <button type="button" disabled={page+1 >= pages} onClick={() => setPage(page + 1)}>下一頁</button>
+        <button type="button" disabled={!safePage} onClick={() => setPage(safePage - 1)}>上一頁</button>
+        <span aria-live="polite">第 {safePage+1} / {pages} 頁</span>
+        <button type="button" disabled={safePage+1 >= pages} onClick={() => setPage(safePage + 1)}>下一頁</button>
       </div>}
       <ol start={start+1}>
         {data.rows.slice(start, start+pageSize).map((row, index) =>

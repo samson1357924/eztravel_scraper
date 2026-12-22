@@ -66,7 +66,7 @@ def _rounds(conn, task_id, version, start, end):
             r.error.is_(None).label("clean"),
         )
         .where(r.task_id == task_id, finished >= start, finished < end)
-        .order_by(finished, RUN_SEQUENCE)
+        .order_by(RUN_SEQUENCE)
     )
     return conn.execute(query.limit(MAX_RUNS + 1)).mappings().all()
 
@@ -108,6 +108,7 @@ def _prices(conn, task_id, run_id, spec, remaining):
             p.currency == "TWD",
             p.scope == spec.fare_scope,
         )
+        .order_by(p.source, p.departure_date, p.id)
         .limit(remaining + 1)
     )
     return conn.execute(query).mappings().all()
@@ -274,6 +275,11 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
 
     if alternate and status == "partial" and len(records) == len(results):
         status = "succeeded"
+    # A narrowed draft may exclude the source/slot that made the original run
+    # partial; when every required draft slot has usable evidence, replay the
+    # same complete outcome a same-scope task would have produced.
+    if status == "partial" and len(records) == len(results):
+        status = "succeeded"
     # A missing or out-of-window source must not create a cross-source winner.
     if spec.best_fare and len(records) < len(results) and status == "succeeded":
         status = "partial"
@@ -315,7 +321,7 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
 
 
 def simulate(store, task_id, version, spec, start, end):
-    """Replay [start, end) by UTC completion, breaking ties by insertion order.
+    """Replay [start, end) by UTC completion, in causal run order.
 
     Cold-start automatic observation at start. Explicit observe_until stays absolute.
     """
@@ -352,9 +358,11 @@ def simulate(store, task_id, version, spec, start, end):
                 try:
                     run_id = (raw["id"] or b"").decode()
                 except UnicodeError:
-                    break
+                    count += 1
+                    continue
                 if not run_id:
-                    break
+                    count += 1
+                    continue
                 batch = _prices(conn, task_id, run_id, spec, remaining)
                 if len(batch) > remaining:
                     break

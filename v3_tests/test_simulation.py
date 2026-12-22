@@ -226,14 +226,22 @@ def test_empty_history_and_interval_limits(store):
 
 def test_clock_rollback_preserves_earlier_hits(store, monkeypatch):
     key = task(store, sources=("EzTravel",), rules={}, notify_first=True)
-    collect(store, key, 2, 400000)
-    collect(store, key, 1, 500000)
-    prefix = replay(store, key, end=NOW + 2 * HOUR)
-    assert prefix["hit_count"] == 1
-    extended = replay(store, key)
-    assert extended["rows"][:1] == prefix["rows"]
+    collect(store, key, 2, 400000)  # causal first, later finished_at
+    collect(store, key, 1, 500000)  # causal second, clock rolled back
+    result = replay(store, key)
+    # Causal order: first-collected run is replayed first despite later finished_at.
+    assert [row["price_minor"] for row in result["rows"]] == [400000, 500000]
+    assert result["rows"][0]["reasons"] == ["first"]
+    # The later-collected rolled-back run must not become baseline before it existed.
+    assert result["rows"][1]["reasons"] == []
+    # A finished_at window containing only the rolled-back run replays that run alone.
+    rolled_back_only = replay(store, key, end=NOW + 2 * HOUR)
+    assert [row["price_minor"] for row in rolled_back_only["rows"]] == [500000]
+    assert rolled_back_only["rows"][0]["reasons"] == ["first"]
     monkeypatch.setattr(simulation, "MAX_RUNS", 1)
-    assert replay(store, key) == dict(prefix, truncated=True)
+    truncated = replay(store, key)
+    assert truncated["truncated"]
+    assert truncated["rows"] == result["rows"][:1]
 
 
 @pytest.mark.parametrize("status", ["failed", "scope_gap", "partial"])
@@ -255,3 +263,84 @@ def test_complete_alternate_scope_survives_selected_failure(store, status):
     assert not higher["reasons"]
     assert lower["reasons"] == ["history_low"]
     assert lower["baseline_minor"] == 200000
+
+def test_narrowed_sources_promote_complete_subset(store):
+    spec = test_best_fare.SPEC.model_copy(update=dict(
+        start_date=test_alerts.DAY, end_date=test_alerts.DAY,
+        sources=("Ct", "EzTravel"), history_low=True, notify_first=False,
+        rules=dict(low_drop_minor=10000),
+    ))
+    key = store.create_task(spec, NOW)["id"]
+
+    def run(hour, ct=None, ez=None):
+        t = NOW + hour * HOUR
+        rid = store.enqueue(key, t)["id"]
+        assert store.claim(t)["id"] == rid
+        completed = 0
+        if ct is not None:
+            store.record_price(rid, test_alerts.DAY, "Ct", t, "price", ct, complete=True)
+            completed += 1
+        if ez is not None:
+            store.record_price(rid, test_alerts.DAY, "EzTravel", t, "price", ez, complete=True)
+            completed += 1
+        store.finish(rid, "partial", t, completed=completed)
+        test_alerts.evaluate_run(store, rid, t, ["telegram"])
+        store.evaluation_complete(rid)
+
+    # Original dual-source task: Ct missing each round, EzTravel complete.
+    run(0, ez=650000)
+    run(1, ez=600000)
+
+    dual = replay(store, key)
+    assert dual["hit_count"] == 0
+    assert any("incomplete" in row["suppressed"] for row in dual["rows"])
+
+    narrowed = replay(store, key, sources=("EzTravel",))
+    single = task(store, sources=("EzTravel",), history_low=True,
+                  rules=dict(low_drop_minor=10000))
+    for hour, amount in enumerate([650000, 600000]):
+        collect(store, single, hour, amount)
+    expected = replay(store, single)
+    assert narrowed["hit_count"] == expected["hit_count"] == 1
+    pick = lambda rows: [(r["departure_date"], r["price_minor"], r["reasons"], r["baseline_minor"])
+                         for r in rows if r["reasons"]]
+    assert pick(narrowed["rows"]) == pick(expected["rows"])
+
+def test_narrowed_sources_do_not_promote_missing_required_source(store):
+    spec = test_best_fare.SPEC.model_copy(update=dict(
+        start_date=test_alerts.DAY, end_date=test_alerts.DAY,
+        sources=("Ct", "EzTravel"), history_low=True, notify_first=False,
+        rules=dict(low_drop_minor=10000),
+    ))
+    key = store.create_task(spec, NOW)["id"]
+    t = NOW + 2 * HOUR
+    rid = store.enqueue(key, t)["id"]
+    assert store.claim(t)["id"] == rid
+    store.record_price(rid, test_alerts.DAY, "EzTravel", t, "price", 500000, complete=True)
+    store.finish(rid, "partial", t, completed=1)
+    test_alerts.evaluate_run(store, rid, t, ["telegram"])
+    store.evaluation_complete(rid)
+
+    narrowed = replay(store, key, sources=("Ct",))
+    assert narrowed["hit_count"] == 0
+    assert any("uncollected" in row["suppressed"] or "incomplete" in row["suppressed"] for row in narrowed["rows"])
+
+
+def test_narrowed_sources_do_not_promote_incomplete_evidence(store):
+    spec = test_best_fare.SPEC.model_copy(update=dict(
+        start_date=test_alerts.DAY, end_date=test_alerts.DAY,
+        sources=("Ct", "EzTravel"), history_low=True, notify_first=False,
+        rules=dict(low_drop_minor=10000),
+    ))
+    key = store.create_task(spec, NOW)["id"]
+    t = NOW + 2 * HOUR
+    rid = store.enqueue(key, t)["id"]
+    assert store.claim(t)["id"] == rid
+    store.record_price(rid, test_alerts.DAY, "EzTravel", t, "price", 500000, complete=False)
+    store.finish(rid, "partial", t, completed=1)
+    test_alerts.evaluate_run(store, rid, t, ["telegram"])
+    store.evaluation_complete(rid)
+
+    narrowed = replay(store, key, sources=("EzTravel",))
+    assert narrowed["hit_count"] == 0
+    assert any("incomplete" in row["suppressed"] for row in narrowed["rows"])
