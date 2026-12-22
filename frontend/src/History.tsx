@@ -342,7 +342,7 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
                 <strong>{money(row.price_minor)}</strong>
                 {!row.comparison_eligible && <span className="warning"> · 候選價</span>}
                 {row.mode === "detail" && (row.summary_offer
-                  ? <FareSummary offer={row.summary_offer}/>
+                  ? <FareSummary offer={row.summary_offer} deferDetails={aggregate}/>
                   : <><Flight flight={row.flight}/><small className="block muted">行李與退改條件未知</small></>)}
               </>}
             </td>

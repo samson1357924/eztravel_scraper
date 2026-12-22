@@ -2179,3 +2179,27 @@ test("catalog paging pins its snapshot and reloads page zero when stale", async 
   expect(pageZeroReads).toBe(2);
   expect(catalogReads.filter(read => read.offset === 0)).toHaveLength(2);
 });
+
+test("conflicting adult baggage stays unknown in comparison and deferred trend details", async ({page, baseURL}) => {
+  const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "conflict"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  await page.route("**/*", route => new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/"+task);
+  const trend = page.waitForResponse(r => r.url().includes("/price-trend?"));
+  await page.getByLabel("歷史觀測範圍").selectOption("trend");
+  expect((await trend).ok()).toBe(true);
+  const history = page.getByRole("table", {name:"票價歷史"}).locator("tbody tr").filter({hasText:"4,200"});
+  const card = page.getByRole("list", {name:"票價方案"}).locator(":scope > li").first();
+  await expect(history.getByText("行李與退改明細")).toBeVisible();
+  await expect(history.getByText(/手提 7KG/)).toHaveCount(0);
+  for (const view of [history, card]) {
+    await view.getByText("行李與退改明細").press("Enter");
+    await expect(view.getByText(/託運行李額度衝突／未知 · 手提 7KG/)).toBeVisible();
+    await expect(view.getByText(/託運 10KG/)).toBeVisible();
+    await expect(view).not.toContainText("託運 20KG");
+  }
+});
