@@ -131,6 +131,10 @@ function pending(job:Job | null | undefined) {
   return job?.status === "queued" || job?.status === "running"
 }
 
+function canBeRevoked(job:Job | null | undefined) {
+  return job?.status === "complete" || job?.status === "partial"
+}
+
 const CANDIDATE_PAGE_SIZE = 20
 
 function Expand({task,run,day,target}:Props & {target:Target}) {
@@ -164,8 +168,12 @@ function Expand({task,run,day,target}:Props & {target:Target}) {
     gcTime:0,
     retry:false,
     queryFn:({signal}) => api.expansion(task.id,params(page),signal),
-    refetchOnWindowFocus:q => q.state.data?.status === "complete" || q.state.data?.status === "partial",
-    refetchInterval:q => !q.state.error && pending(q.state.data) ? 2000 : false,
+    refetchOnWindowFocus:q => canBeRevoked(q.state.data),
+    refetchInterval:q => {
+      if (q.state.error) return false
+      if (pending(q.state.data)) return 2000
+      return canBeRevoked(q.state.data) ? 30_000 : false
+    },
   })
   const {source,ordinal} = target
   const job = lookup.data

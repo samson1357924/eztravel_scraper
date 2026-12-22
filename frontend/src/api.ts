@@ -110,7 +110,10 @@ async function request<T>(
   if (generation !== sessionGeneration) throw new StaleSessionError();
   if (!response.ok) {
     let code: string | undefined;
-    if (response.status === 503 && (path === "/catalog-retention" || path === "/catalog-retention/preview" || path === "/catalog-retention/prune")) {
+    const catalogConflict = response.status === 409 && path.includes("/fare-catalog?");
+    const retentionUnavailable = response.status === 503 &&
+      ["/catalog-retention", "/catalog-retention/preview", "/catalog-retention/prune"].includes(path);
+    if (catalogConflict || retentionUnavailable) {
       code = await structuredErrorCode(response);
       if (generation !== sessionGeneration) throw new StaleSessionError();
     }

@@ -371,3 +371,9 @@ test("retention error body reads have time and size limits", async () => {
     vi.useRealTimers();
   }
 });
+
+test.each(["catalog_snapshot_changed", "task_version_changed"])("catalog preserves conflict code %s", async code => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({ error: { code } }, { status: 409 })));
+  await expect(api.catalog("t", "r", "2030-01-01", 1, 20, new AbortController().signal, { snapshot: "abc" }))
+    .rejects.toMatchObject({ status: 409, code });
+});
