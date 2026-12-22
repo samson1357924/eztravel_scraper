@@ -154,8 +154,57 @@ def test_legacy_unavailable_and_outside_window_do_not_infer_full_lists(client):
     assert result["offers"] == [] and result["total"] == 0
     assert [s["status"] for s in result["sources"]] == ["summary_only", "missing"]
     assert all(s["offer_count"] is None for s in result["sources"])
+    # A source can be observed without returning any catalog or summary.
+    assert result["sources"][1]["observed_at"] == "2030-01-01T00:00:00Z"
     outside = read(client, path(key), **(args | {"departure_date": DAY + timedelta(days=1)}))
     assert all(s["status"] == "missing" for s in outside["sources"])
+
+
+def test_comparison_catalog_flags_cover_all_sources_without_reading_entries(client):
+    store, key, run = start(client)
+    item = offer(100)
+    owner = store.record_price(
+        run, DAY, "Ct", NOW, "price", 100, offers=[item], catalog=catalog(item),
+        diagnostic={"cached": False},
+    )
+    store.record_price(
+        run, DAY, "EzTravel", NOW, "price", 200,
+        offers=[dict(source="EzTravel", price_minor=200)], diagnostic={"cached": True},
+    )
+    store.finish(run, "succeeded", NOW, completed=2)
+    comparison = path(key).replace("fare-catalog", "offers")
+
+    def guard(conn, cursor, sql, *args):
+        assert "fare_catalog_entries" not in sql
+
+    event.listen(store.engine, "before_cursor_execute", guard)
+    try:
+        result = read(client, comparison, **params(run))
+        assert result["catalog_available"] and result["catalog_summary_only"]
+        assert result["catalog_cached"] and result["catalog_current_version"]
+        absent = read(client, comparison, **(params(run) | {"departure_date": DAY + timedelta(days=1)}))
+        assert not absent["catalog_available"] and not absent["catalog_summary_only"]
+        assert absent["catalog_cached"] is None
+    finally:
+        event.remove(store.engine, "before_cursor_execute", guard)
+    with store.write() as conn:
+        conn.execute(entries.delete().where(entries.c.observation_id == owner["id"]))
+        conn.execute(headers.update().where(headers.c.observation_id == owner["id"]).values(pruned=True))
+    pruned = read(client, comparison, **params(run))
+    assert not pruned["catalog_available"] and pruned["catalog_summary_only"]
+
+
+def test_damaged_catalog_owner_does_not_hide_valid_sibling_comparison(client):
+    store, key, run = start(client, direct_only=True, retain_connecting=True, sources=("Ct",))
+    owner = record((store, key, run), catalog=catalog(*others(383400)["all"]["offers"]))
+    store.finish(run, "succeeded", NOW, completed=1)
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE price_observations SET observed_at = 'invalid' WHERE id = ?", (owner["id"],))
+    args = params(run, scope="connecting")
+    result = read(client, path(key).replace("fare-catalog", "offers"), **args)
+    assert result["complete"] and result["offers"][0]["price_minor"] == 383400
+    assert result["catalog_available"] is None and result["catalog_cached"] is None
+    error(client.get(path(key), params=args), 503)
 
 
 def test_truncated_candidates_and_pruned_counts_never_fall_back_to_summary(client):
@@ -581,6 +630,10 @@ def test_optional_scope_supports_compatible_legacy_direct_run_and_filters_retain
 
     # Legacy direct-only run is readable under scope=direct, rejected under omitted or incompatible scope.
     legacy_args = dict(run_id=legacy_run, departure_date=DAY, version=3)
+    comparison = path(key).replace("fare-catalog", "offers")
+    legacy_flags = read(client, comparison, **legacy_args, scope="direct")
+    assert legacy_flags["catalog_available"] and not legacy_flags["catalog_current_version"]
+    assert legacy_flags["catalog_cached"] is None
     legacy_page = read(client, path(key), **legacy_args, scope="direct")
     assert legacy_page["total"] == 2
     assert [item["kind"] for item in legacy_page["offers"]] == ["direct", "unknown"]
@@ -601,6 +654,10 @@ def test_optional_scope_supports_compatible_legacy_direct_run_and_filters_retain
 
     # Retained multi-scope run filters cleanly when scope is requested and pins snapshot to scope.
     retained_args = dict(run_id=retained_run, departure_date=DAY, version=3)
+    # The sibling has no diagnostic or header. Both must come from the selected direct owner.
+    shared = read(client, comparison, **retained_args, scope="connecting")
+    assert shared["catalog_available"] and not shared["catalog_summary_only"]
+    assert shared["catalog_cached"] is False
     all_page = read(client, path(key), **retained_args, scope="all")
     assert all_page["total"] == 2
     direct_page = read(client, path(key), **retained_args, scope="direct")

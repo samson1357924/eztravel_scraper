@@ -18,7 +18,7 @@ import state_util
 from . import enrichment_jobs, expansion_jobs
 from .expansion_lookup import lookup_offer
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
-from .catalog_read import catalog_page
+from .catalog_read import catalog_flags, catalog_page
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
 from .database import _get
@@ -447,8 +447,10 @@ class MonitorService(Store):
             raise OSError("invalid stored run") from exc
 
     def offers(self, task_id, run_id, departure_date, *, version=None, scope=None):
-        task, _, _, scope = self._offer_search(task_id, run_id, version, scope)
+        task, run, original, scope = self._offer_search(task_id, run_id, version, scope)
         result = comparison(self, task_id, run_id, departure_date, scope=scope)
+        result.update(catalog_flags(self, run, original, date.fromisoformat(result["departure_date"])))
+        result["catalog_current_version"] = run["task_version"] == task["version"]
         self.get_task(task_id, version=task["version"])
         return result
 

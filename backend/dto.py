@@ -378,6 +378,14 @@ class FareScopes(BaseModel):
 
 
 class OfferComparison(BaseModel):
+    """Catalog flags describe the entire run and day, independently of history filters."""
+
+    catalog_available: bool | None = None
+    catalog_summary_only: bool | None = None
+    catalog_cached: bool | None = Field(
+        default=None, description="Any cached source. Null if no cache hit is known but evidence is incomplete."
+    )
+    catalog_current_version: bool | None = None
     task_id: str
     run_id: str
     departure_date: date

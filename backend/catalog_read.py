@@ -14,7 +14,7 @@ from .history import utc_stamp
 from .schema import fare_catalog_entries as entries, fare_catalogs as headers, price_observations as prices
 
 
-def _observations(conn, run, spec, day):
+def _observations(conn, run, spec, day, *, owners_only=False):
     """The selected projection owns the list, even when another scope has the only fares."""
     if (
         run["status"] not in ("succeeded", "empty", "partial", "scope_gap", "failed")
@@ -44,6 +44,8 @@ def _observations(conn, run, spec, day):
             p.departure_date == day.isoformat(), p.source.in_(spec.sources),
         )
     )
+    if owners_only:
+        query = query.add_columns(p.diagnostic).where(p.scope == spec.fare_scope, p.selected)
     result = {}
     for row in conn.execute(query):
         if row.observed_at is None:
@@ -54,6 +56,29 @@ def _observations(conn, run, spec, day):
             raise ValueError("invalid observation metadata")
         result[(row.source, row.scope)] = row
     return result
+
+
+def catalog_flags(store, run, spec, day):
+    """Describe all source owners for comparison without scanning catalog entries."""
+    try:
+        with store.engine.connect() as conn:
+            owners = _observations(conn, run, spec, day, owners_only=True).values()
+    except (ValueError, TypeError, OverflowError, RecursionError, OperationalError):
+        # Damaged catalog metadata must not block an otherwise valid summary.
+        return {}
+    cached = [row.diagnostic.get("cached") if isinstance(row.diagnostic, dict) else None for row in owners]
+    cache_hit = None
+    if any(value is True for value in cached):
+        cache_hit = True
+    elif len(cached) == len(spec.sources) and all(value is False for value in cached):
+        cache_hit = False
+    return dict(
+        catalog_available=any(row.offer_count is not None and not row.pruned for row in owners),
+        catalog_summary_only=any(
+            row.offer_count is None and row.status in ("price", "sold_out", "scope_gap") for row in owners
+        ),
+        catalog_cached=cache_hit,
+    )
 
 
 def _index_matches(source):
