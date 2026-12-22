@@ -168,8 +168,8 @@ function ManualConditions({task, run, day, processed}: {task:Task, run:string, d
   </div>
 }
 
-function CompareRuns({task,day,data,revision,scope,source,since}: {
-  scope?:FareScope, task:Task, day:string, data:Price[], revision:string, source:string, since?:string
+function CompareRuns({task,day,data,revision,scope}: {
+  scope?:FareScope, task:Task, day:string, data:Price[], revision:string
 }) {
   const [selected,setSelected] = useState("")
   const runs = new Map<string,Price>()
@@ -181,44 +181,6 @@ function CompareRuns({task,day,data,revision,scope,source,since}: {
     enabled: !!run,
     queryFn:() => api.offers(task.id,run,day,task.version,scope),
   })
-  const selectedDataRows = data.filter(row => row.run_id === run)
-  const needsAllSources = !!run && !!source && task.spec.sources.length > 1
-  const allHistory = useQuery({
-    queryKey:["prices",task.id,day,"",0,revision,false,since],
-    enabled:needsAllSources,
-    queryFn:() => api.prices(task.id,day,day,"",0,task.version,since,scope),
-  })
-  const page0Rows = (allHistory.error ? undefined : allHistory.data)?.filter(row => row.run_id === run) ?? []
-  const missingFromPage0 = needsAllSources
-    && !allHistory.isPending
-    && !allHistory.error
-    && allHistory.data?.length === 50
-    && !task.spec.sources.every(s => page0Rows.some(row => row.source === s))
-  const extraRunRows = useQuery({
-    queryKey:["run-catalog-rows",task.id,task.version,run,day,scope,revision,since],
-    enabled:missingFromPage0,
-    queryFn:async () => {
-      const matched = [...page0Rows]
-      for (let pageOffset = 50; pageOffset < 500; pageOffset += 50) {
-        const page = await api.prices(task.id,day,day,"",pageOffset,task.version,since,scope)
-        for (const row of page) if (row.run_id === run && !matched.some(item => item.id === row.id)) matched.push(row)
-        if (task.spec.sources.every(s => matched.some(row => row.source === s)) || page.length < 50) break
-      }
-      return matched
-    },
-  })
-  const companionRows = missingFromPage0
-    ? (!extraRunRows.error && extraRunRows.data?.length ? extraRunRows.data : page0Rows)
-    : page0Rows
-  const runRows = needsAllSources
-    ? (companionRows.length ? companionRows : selectedDataRows)
-    : selectedDataRows
-  const allSourcesPresent = !needsAllSources || (
-    !allHistory.isPending &&
-    !allHistory.error &&
-    (!missingFromPage0 || (!extraRunRows.isPending && !extraRunRows.error)) &&
-    task.spec.sources.every(s => companionRows.some(row => row.source === s))
-  )
   const comparison = result.data
   return <section className="mt-4">
     <div className="row flex-wrap gap-2">
@@ -236,11 +198,11 @@ function CompareRuns({task,day,data,revision,scope,source,since}: {
       && <ManualConditions key={[task.id,task.version,run,day].join()} task={task} run={run} day={day}
         processed={comparison.offers.some(offer => !!offer.condition_status)}/>}
     {!result.error && comparison && <OfferCards comparison={comparison}/>}
-    {runRows.some(row => row.catalog_status === "summary_only") &&
+    {!result.error && comparison?.catalog_summary_only &&
       <p className="muted">部分或全部來源僅保存前三筆摘要，無法列出這些來源的其他方案。</p>}
-    {runRows.some(row => row.catalog_status === "available") &&
+    {!result.error && comparison?.catalog_available &&
       <FareExpansion key={[task.id,task.version,run,day,scope].join()} task={task} run={run} day={day} scope={scope}
-        reliable={allSourcesPresent && !result.error && !!comparison?.complete && !runRows.some(row => row.diagnostic?.cached)}/>}
+        reliable={!result.error && !!comparison?.complete && comparison.catalog_cached === false && comparison.catalog_current_version === true}/>}
   </section>
 }
 
@@ -382,7 +344,7 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
       }}>重新載入票價歷史</button>}
     {data?.length === 0 && <p className="empty">{aggregate ? "尚無可比較票價" : "此範圍尚無票價紀錄"}</p>}
     {!!data?.length && <>
-      {spec.mode === "detail" && <CompareRuns scope={scope} key={[revision,range,offset].join()} task={task} day={day} revision={revision} data={data} source={source} since={aggregate ? undefined : since}/>}
+      {spec.mode === "detail" && <CompareRuns scope={scope} key={[revision,range,offset].join()} task={task} day={day} revision={revision} data={data}/>}
       <Trend rows={data} sources={sources} aggregate={aggregate} candidates={candidates && !aggregate}/>
       <div className="overflow-x-auto">
       <table aria-label="票價歷史" className="detail-history">

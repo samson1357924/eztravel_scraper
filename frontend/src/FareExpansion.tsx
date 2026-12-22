@@ -1,6 +1,6 @@
 import { useMemo, useEffect, useRef, useState } from "react"
 import { loadCatalog } from "./catalog-loader"
-import { checkedBaggage, fareGroups, fareOptions, farePage, type FareFilters, type FareSort, type FareGroup } from "./fare-groups"
+import { baggageConflict, checkedBaggage, fareGroups, fareOptions, farePage, type FareFilters, type FareSort, type FareGroup } from "./fare-groups"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { api, ApiError, type FareScope, type OfferComparison, type Price, type Task } from "./api"
 import type { components } from "./schema"
@@ -39,7 +39,7 @@ function penaltyText(rule: Rule) {
 function FareConditions({offer, defer}: {offer: Offer | Models["QuoteOffer"]; defer:boolean}) {
   const [open, setOpen] = useState(false)
   if (!offer.baggage?.length && !offer.penalties?.length) return null
-  const { conflicted } = baggageIsUnknown(offer)
+  const conflicted = baggageConflict(offer)
   // The conflict grades the adult summary. Uncontested child and infant rows remain valid.
   const checked = (bag: Models["Baggage"]) => conflicted && (bag.passenger === "adult" || !bag.check_in)
     ? "託運行李額度衝突／未知" : "託運 " + (bag.check_in ?? "未知")
@@ -301,14 +301,14 @@ function offerContext(offer: Models["CatalogOffer"]) {
   return `${airline} ${flight} · ${offer.source} · TWD ${money(offer.price_minor)}`
 }
 
-function Pager({page,pages,setPage,label}:{
-  page:number, pages:number, setPage:(page:number)=>void, label:string
+function Pager({page,pages,setPage,label,context}:{
+  page:number, pages:number, setPage:(page:number)=>void, label:string, context?:string
 }) {
   if (pages <= 1) return null
   return <div className="flex flex-wrap items-center gap-2">
-    <button disabled={page === 1} onClick={() => setPage(page-1)}>上一頁{label}</button>
+    <button aria-label={context ? `上一頁${label}：${context}` : undefined} disabled={page === 1} onClick={() => setPage(page-1)}>上一頁{label}</button>
     <span role="status">第 {page} / {pages} 頁</span>
-    <button disabled={page === pages} onClick={() => setPage(page+1)}>下一頁{label}</button>
+    <button aria-label={context ? `下一頁${label}：${context}` : undefined} disabled={page === pages} onClick={() => setPage(page+1)}>下一頁{label}</button>
   </div>
 }
 
@@ -324,7 +324,7 @@ function Journey({group,...props}:BrowserProps & {group:FareGroup}) {
   const toggleText = `${open ? "收合" : "查看"}其他方案（${count} 筆）`
   function candidate(offer:Models["CatalogOffer"], lowest=false) {
     const source = props.data.sources.find(s => s.source === offer.source)
-    const sourceLabel = source ? (source.truncated ? coverage.truncated : coverage[source.status]) : coverage.missing
+    const sourceLabel = source ? (source.truncated && source.status !== "pruned" ? coverage.truncated : coverage[source.status]) : coverage.missing
     const offerKey = `${offer.source}:${offer.ordinal}`
     const label = offerContext(offer)
     return <div key={offerKey}>
@@ -343,10 +343,10 @@ function Journey({group,...props}:BrowserProps & {group:FareGroup}) {
       {toggleText}
     </button>}
     {open && count > 0 && <>
-      <Pager label="方案" page={safeAltPage} pages={altPages} setPage={setPage}/>
+      <Pager label="方案" context={repLabel} page={safeAltPage} pages={altPages} setPage={setPage}/>
       <ul aria-label="其他方案">{group.offers.slice(start,start+pageSize).map(o =>
         <li key={`${o.source}:${o.ordinal}`}>{candidate(o)}</li>)}</ul>
-      <Pager label="方案" page={safeAltPage} pages={altPages} setPage={setPage}/>
+      <Pager label="方案" context={repLabel} page={safeAltPage} pages={altPages} setPage={setPage}/>
     </>}
   </li>
 }
@@ -447,7 +447,7 @@ function CatalogPanel(props:Props) {
       </div>
       <details className="fare-source">
         <summary>清單來源</summary>
-        <p>{data.sources.map(s => s.source+" · "+(s.truncated ? coverage.truncated : coverage[s.status])).join(" ｜ ")}</p>
+        <p>{data.sources.map(s => s.source+" · "+(s.truncated && s.status !== "pruned" ? coverage.truncated : coverage[s.status])).join(" ｜ ")}</p>
       </details>
       <p className="muted">瀏覽已保存方案不會查價或補查。清單與展開報價不會更新歷史低價或通知。</p>
       <p>{eligible ? "按下展開才會連外，首次每航程最多 1 次報價查詢，每頁最多 3 次退改查詢，使用一般額度。排隊上限 10 分鐘，配對有效 15 分鐘。" : "僅供查閱。展開需啟用補查、選擇目前提醒範圍並具備完整且可靠的清單。"}</p>
