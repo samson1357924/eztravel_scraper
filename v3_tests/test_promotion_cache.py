@@ -50,3 +50,18 @@ def test_response_completing_at_end_reports_normal_ttl(tmp_path, http):
         provider.now = lambda: END
         row = provider.fetch(promoted(), DAY, "Ct", observed)
     assert expiry(row) == observed + timedelta(minutes=15)
+
+
+def test_delayed_response_entering_window_gets_full_minimum_reuse(tmp_path, http):
+    # A successful result completed just as a faster window opened. Even
+    # when its request started 5 minutes ago, it stays fresh for 60 seconds.
+    http.side_effect = [response(), response()]
+    spec = promoted()
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.now = lambda: START
+        first = provider.fetch(spec, DAY, "Ct", NOW)
+        assert expiry(first) == START + timedelta(seconds=60)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        assert provider.fetch(spec, DAY, "Ct", START + timedelta(seconds=59))["requests"] == 0
+        assert provider.fetch(spec, DAY, "Ct", START + timedelta(seconds=60))["requests"] == 1
+    assert http.call_count == test_transient_cache.used(tmp_path) == 2

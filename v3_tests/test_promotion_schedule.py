@@ -187,3 +187,219 @@ def test_edit_before_restart_uses_persisted_normal_slot(store):
     )
     assert row["next_run_at"] == utc(at(60))
     assert store.enqueue_due(at(18)) == []
+
+
+def fixed_trip(spec):
+    return spec.model_copy(update={"rolling_days": None, "start_date": at(0).date(), "end_date": at(0).date()})
+
+
+@pytest.mark.parametrize("window", ["ended", "active", "removed", "added"])
+@pytest.mark.parametrize("manual", [False, True])
+def test_extend_fixed_final_departure_preserves_schedule_origin(store, window, manual):
+    # 23:30 in Taipei. A 60-minute normal interval has no remaining slot.
+    now = at(-20)
+    promotion = WINDOW.model_copy(update={
+        "start_at": at(-30), "end_at": at(-17) if window == "active" else at(-25),
+    })
+    spec = fixed_trip(BASE).model_copy(update={"promotion": None if window == "added" else promotion})
+    key = store.create_task(spec, now)["id"]
+    if manual:
+        with store.write() as conn:
+            conn.execute(tasks.update().where(tasks.c.id == key).values(next_run_at=None))
+    else:
+        (run,) = store.enqueue_due(now)
+        store.cancel(run["id"], now)
+    assert store.get_task(key)["next_run_at"] is None
+    store = Store(store.path)
+    rename = spec.model_copy(update={"name": "rename"})
+    assert store.update_task(key, rename, 1, now)["next_run_at"] is None
+    extended = rename.model_copy(update={
+        "end_date": spec.end_date + timedelta(days=1),
+        "promotion": None if window == "removed" else promotion,
+    })
+    edited = store.update_task(key, extended, 2, at(-19), expected_next_run_at=None)
+    assert edited["next_run_at"] == (None if manual else utc(at(-19)))
+    assert len(store.enqueue_due(at(-19))) == (0 if manual else 1)
+
+
+def queue_accelerated(store):
+    key = store.create_task(FAST, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    store.cancel(first["id"], at(0))
+    (fast,) = store.enqueue_due(at(8))
+    return key, fast["id"]
+
+
+@pytest.mark.parametrize("minute", [18, 19, 61])
+def test_restart_skips_stale_queued_promotion_and_preserves_normal_slot(store, minute):
+    key, fast = queue_accelerated(store)
+    store = Store(store.path)
+    assert store.enqueue_due(at(minute)) == []
+    assert store.claim(at(minute)) is None
+    skipped = store.get_run(fast)
+    assert skipped["status"] == "cancelled"
+    assert skipped["started_at"] is None and skipped["requests"] == 0
+    assert store.get_task(key)["next_run_at"] == utc(at(60))
+    when = at(max(60, minute))
+    (normal,) = store.enqueue_due(when)
+    assert normal["id"] != fast
+    assert store.claim(when)["id"] == normal["id"]
+
+
+def test_backlog_drops_only_promotional_work_and_keeps_claimed_runs(store):
+    _, a = queue_accelerated(store)
+    scheduled = store.create_task(FAST, at(8))["id"]
+    (normal,) = store.enqueue_due(at(8))
+    assert normal["task_id"] == scheduled
+    manual = store.create_task(FAST.model_copy(update={"enabled": False}), at(8))
+    queued = store.enqueue(manual["id"], at(9))
+    store = Store(store.path)
+    for expected in (normal, queued):
+        run = store.claim(at(18))
+        assert run["id"] == expected["id"]
+        store.finish(run["id"], "failed", at(18))
+    assert store.claim(at(18)) is None
+    assert store.get_run(a)["status"] == "cancelled"
+
+
+def test_health_discards_missed_window_without_waiting_for_sweep(store):
+    key = store.create_task(FAST, at(0))["id"]
+    store.enqueue_due(at(0))
+    assert store.health(at(17))["next_run_at"] == utc(at(8))
+    assert store.health(at(18))["next_run_at"] == utc(at(60))
+    assert store.get_task(key)["next_run_at"] == utc(at(8))
+
+
+def test_running_fast_check_survives_end_and_coalesces_with_due_slot(store):
+    key, fast = queue_accelerated(store)
+    running = store.claim(at(17))
+    assert running["id"] == fast
+    assert store.enqueue(key, at(18)) == running
+    assert Store(store.path).enqueue_due(at(70)) == [running]
+    assert store.get_run(fast)["status"] == "running"
+    store.finish(fast, "failed", at(71))
+
+
+@pytest.mark.parametrize("trigger", ["manual", "cli"])
+def test_coalesced_explicit_request_survives_window(store, trigger):
+    key, fast = queue_accelerated(store)
+    assert store.enqueue(key, at(9), trigger)["id"] == fast
+    assert Store(store.path).claim(at(18))["id"] == fast
+
+
+def test_late_manual_request_replaces_expired_schedule(store):
+    key, fast = queue_accelerated(store)
+    manual = store.enqueue(key, at(18))
+    assert manual["trigger"] == "manual"
+    assert store.get_run(fast)["status"] == "cancelled"
+    assert store.claim(at(18))["id"] == manual["id"]
+
+
+def test_delayed_normal_slot_inside_promotion_is_not_accelerated(store):
+    window = WINDOW.model_copy(update={"end_at": at(70)})
+    spec = FAST.model_copy(update={"promotion": window})
+    key = store.create_task(spec, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    store.cancel(first["id"], at(0))
+    (normal,) = store.enqueue_due(at(60))
+    assert normal["task_id"] == key
+    assert store.claim(at(70))["id"] == normal["id"]
+
+
+def test_pending_acceleration_coalesces_with_original_normal_due(store):
+    window = WINDOW.model_copy(update={"end_at": at(70)})
+    store.create_task(FAST.model_copy(update={"promotion": window}), at(0))
+    (first,) = store.enqueue_due(at(0))
+    store.cancel(first["id"], at(0))
+    (fast,) = store.enqueue_due(at(8))
+    assert store.enqueue_due(at(13)) == [fast]
+    assert store.enqueue_due(at(60)) == [fast]
+    assert store.claim(at(70))["id"] == fast["id"]
+
+
+def test_restart_after_both_due_slots_queues_one_new_normal_check(store):
+    key, fast = queue_accelerated(store)
+    (normal,) = Store(store.path).enqueue_due(at(90))
+    assert normal["id"] != fast
+    assert store.get_run(fast)["status"] == "cancelled"
+    assert store.claim(at(90))["id"] == normal["id"]
+    assert store.get_task(key)["next_run_at"] == utc(at(150))
+
+
+def test_disabled_schedule_not_restored_on_late_claim(store):
+    key, fast = queue_accelerated(store)
+    store.update_task(key, FAST.model_copy(update={"enabled": False}), 1, at(9))
+    assert store.claim(at(18)) is None
+    assert store.get_run(fast)["status"] == "cancelled"
+    assert store.get_task(key)["next_run_at"] is None
+    store.delete_task(key, 2)
+    assert store.enqueue_due(at(60)) == []
+
+
+def test_paused_sweep_keeps_normal_fallback(store):
+    key = store.create_task(FAST, at(0))["id"]
+    assert store.enqueue_due(at(0), pause_detail=True) == []
+    assert store.enqueue_due(at(18)) == []
+    assert store.get_task(key)["next_run_at"] == utc(at(60))
+
+
+def test_worker_skips_overlapping_expired_promotions_before_provider(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from backend.worker import Worker
+    from v3_tests.test_worker_run import Channels
+
+    monkeypatch.delenv("EZTRAVEL_ALLOW_LIVE", raising=False)
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    store = Store(path)
+    for _ in range(3):
+        store.create_task(FAST, at(0))
+    for run in store.enqueue_due(at(0)):
+        store.cancel(run["id"], at(0))
+    backlog = store.enqueue_due(at(8))
+    assert len(backlog) == 3
+    provider = Mock(side_effect=AssertionError("expired promotion reached provider"))
+    worker = Worker(tmp_path, provider_factory=provider, channels=Channels(), now=lambda: at(18))
+    assert worker.tick() is None
+    provider.assert_not_called()
+    assert all(store.get_run(run["id"])["status"] == "cancelled" for run in backlog)
+    assert len(store.enqueue_due(at(60))) == 3
+
+
+@pytest.mark.parametrize("revision", ["0015", "0016"])
+def test_offline_legacy_store_without_promotion_columns(tmp_path, revision):
+    path = tmp_path / "legacy.sqlite3"
+    migrate(path, revision)
+    store = Store(path)
+    key = store.create_task(BASE, at(0))["id"]
+    assert store.health(at(0))["next_run_at"] == utc(at(0))
+    assert store.update_task(key, BASE, 1, at(0))["next_run_at"] == utc(at(0))
+    (normal,) = store.enqueue_due(at(0))
+    assert store.claim(at(0))["id"] == normal["id"]
+    assert store.health(at(1))["next_run_at"] == utc(at(60))
+
+
+def test_pause_does_not_restore_an_already_skipped_normal_slot(store):
+    key, fast = queue_accelerated(store)
+    assert store.enqueue_due(at(80), pause_detail=True) == []
+    assert store.claim(at(80), pause_detail=True) is None
+    assert store.get_run(fast)["status"] == "cancelled"
+    assert store.claim(at(81)) is None
+    assert store.get_task(key)["next_run_at"] == utc(at(140))
+
+
+def test_pause_inside_window_does_not_cancel_queued_promotion(store):
+    _, fast = queue_accelerated(store)
+    assert store.claim(at(9), pause_detail=True) is None
+    assert store.get_run(fast)["status"] == "queued"
+    assert store.claim(at(10))["id"] == fast
+
+
+def test_paused_sweep_keeps_a_coalesced_manual_request(store):
+    key, fast = queue_accelerated(store)
+    assert store.enqueue(key, at(9))["id"] == fast
+    assert store.enqueue_due(at(80), pause_detail=True) == []
+    assert store.get_run(fast)["status"] == "queued"
+    assert store.claim(at(81))["id"] == fast
+    assert store.get_task(key)["next_run_at"] == utc(at(140))
