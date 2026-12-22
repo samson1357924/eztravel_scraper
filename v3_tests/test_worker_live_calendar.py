@@ -15,18 +15,18 @@ MARCH = date(2027, 3, 1)
 DIRECT = Criteria(origin="SPK", destination="TPE", direct_only=True)
 
 
-def setup_run(root, monkeypatch, *, live=True, length=31):
+def setup_run(root, monkeypatch, *, live=True, length=31, start=MARCH, now=NOW):
     monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1" if live else "0")
     migrate(root / "monitor.sqlite3")
-    worker = Worker(root, now=lambda: NOW)
+    worker = Worker(root, now=lambda: now)
     spec = TaskSpec(
         name="calendar", origin="SPK", destination="TPE", direct_only=True,
         mode="calendar", live_calendar=True, enabled=False,
-        start_date=MARCH, end_date=MARCH + timedelta(days=length - 1),
+        start_date=start, end_date=start + timedelta(days=length - 1),
     )
-    task = worker.store.create_task(spec, NOW)
-    worker.store.enqueue(task["id"], NOW)
-    return worker, worker.store.claim(NOW)
+    task = worker.store.create_task(spec, now)
+    worker.store.enqueue(task["id"], now)
+    return worker, worker.store.claim(now)
 
 
 def window(first=MARCH, *, length=31, price=570000, **changes):
@@ -264,3 +264,35 @@ def test_progress_failure_preserves_attempt_count(tmp_path, monkeypatch):
     result = worker.run_one(run)
     assert result["status"] == "failed" and result["requests"] == 1
     assert not prices(worker, run)
+
+
+@pytest.mark.parametrize("start,end", [
+    (date(2099, 1, 1), date(2099, 1, 31)),
+    (date(2028, 3, 31), date(2028, 4, 1)),
+])
+def test_unreachable_range_fails_before_opening_first_window(tmp_path, monkeypatch, start, end):
+    def forbidden(*args, **kwargs):
+        pytest.fail("unreachable live calendar must not open the browser")
+
+    monkeypatch.setattr("scripts.live_calendar.capture", forbidden)
+    worker, run = setup_run(tmp_path, monkeypatch, start=start, length=(end - start).days + 1)
+    result = worker.run_one(run)
+    assert result["status"] == "config_error" and result["error"] == "config"
+    assert result["requests"] == result["completed"] == 0
+    assert not prices(worker, run)
+
+
+def test_second_month_after_last_click_is_reachable_in_taipei(tmp_path, monkeypatch):
+    # Still February in UTC, already March in Taipei. The final window is March/April 2028.
+    now = datetime(2027, 2, 28, 16, tzinfo=UTC)
+    target = date(2028, 4, 1)
+    worker, run = setup_run(tmp_path, monkeypatch, start=target, now=now, length=1)
+
+    def capture(root, criteria, month, *, checkpoint, on_attempt):
+        assert month == target
+        on_attempt()
+        return window(first=date(2028, 3, 1), length=32, observed_at=now), 1
+
+    monkeypatch.setattr("scripts.live_calendar.capture", capture)
+    result = worker.run_one(run)
+    assert result["status"] == "succeeded" and result["requests"] == 1

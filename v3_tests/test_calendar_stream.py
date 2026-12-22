@@ -1,0 +1,126 @@
+"""The browser relay shares one durable reservation with the detail worker."""
+
+import time
+from unittest.mock import MagicMock
+
+import pytest
+import requests
+
+import request_ledger
+from backend import stops
+from backend.calendar_guard import CalendarGuard
+from backend.detail import StopQuery
+from scripts.live_calendar import CaptureError, Transport
+from v3_tests.test_live_calendar import response, route
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    return tmp_path
+
+
+def used(root):
+    return request_ledger.read_used(root / request_ledger.LEDGER_FILENAME)
+
+
+def test_progress_failure_releases_only_unsent_marker(root):
+    session = MagicMock()
+    progress = MagicMock(side_effect=OSError("database unavailable"))
+    with CalendarGuard(root) as guard:
+        relay = Transport(guard, session, on_attempt=progress)
+        relay.handle(route())
+        assert isinstance(relay.failed, OSError)
+        with pytest.raises(StopQuery):
+            guard.reserve()
+    progress.assert_called_once_with()
+    session.request.assert_not_called()
+    assert stops.current(root).kind == "clear"
+    assert used(root) == 1
+
+
+def test_progress_cleanup_preserves_changed_stop(root):
+    def progress():
+        (root / ".scraper_state.json").write_text('{"request_blocked":"http_403"}')
+        raise OSError("database unavailable")
+
+    session = MagicMock()
+    with CalendarGuard(root) as guard:
+        relay = Transport(guard, session, on_attempt=progress)
+        relay.handle(route())
+        assert isinstance(relay.failed, OSError)
+    session.request.assert_not_called()
+    assert stops.current(root).kind == "blocked"
+    assert used(root) == 1
+
+
+@pytest.mark.parametrize("failure", [requests.Timeout, OSError, SystemExit, CaptureError, "close"])
+def test_incomplete_stream_preserves_reservation(root, failure):
+    def stream(size):
+        yield b"partial"
+        assert stops.current(root).kind == "in_flight"
+        if failure is CaptureError:
+            yield bytes(8_000_000)
+        elif failure != "close":
+            raise failure()
+
+    reply = response()
+    reply.iter_content = stream
+    if failure == "close":
+        reply.close = MagicMock(side_effect=OSError("close"))
+    session = MagicMock()
+    session.request.return_value = reply
+    obj = route()
+    with pytest.raises(OSError if failure == "close" else failure), CalendarGuard(root) as guard:
+        relay = Transport(guard, session)
+        relay.handle(obj)
+        assert relay.failed
+        raise relay.failed
+    obj.fulfill.assert_not_called()
+    assert stops.current(root).kind == "in_flight"
+    assert used(root) == 1
+
+
+@pytest.mark.parametrize("status,kind", [(403, "blocked"), (429, "cooldown"), (500, "clear")])
+def test_terminal_headers_do_not_wait_for_body(root, status, kind):
+    reply = response(status)
+    reply.headers["Retry-After"] = "600"
+    reply.iter_content = MagicMock(side_effect=OSError("unreadable"))
+    session = MagicMock()
+    session.request.return_value = reply
+    with CalendarGuard(root) as guard:
+        relay = Transport(guard, session)
+        relay.handle(route())
+        assert isinstance(relay.failed, StopQuery)
+    reply.iter_content.assert_not_called()
+    state = stops.current(root)
+    assert state.kind == kind
+    if status != 500:
+        assert (state.until - state.issued).total_seconds() == 600
+    assert used(root) == 1
+
+
+def test_pacing_starts_after_successful_stream_close(root, monkeypatch):
+    now = time.time()
+    waits = []
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(time, "sleep", waits.append)
+
+    def close():
+        nonlocal now
+        assert stops.current(root).kind == "in_flight"
+        now += 10
+
+    reply = response()
+    reply.close = close
+    session = MagicMock()
+    session.request.return_value = reply
+    with CalendarGuard(root) as guard:
+        relay = Transport(guard, session)
+        relay.handle(route())
+        assert not relay.failed
+        assert stops.current(root).kind == "clear"
+        guard.reserve()
+        guard.complete(200, {})
+    assert waits == [1]
+    assert used(root) == 2

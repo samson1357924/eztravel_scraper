@@ -2,8 +2,9 @@
 
 from datetime import date, datetime
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
-from .calendar import Criteria, Export, OfflineCalendar, advance_month
+from .calendar import MAX_CALENDAR_NEXT_CLICKS, Criteria, Export, OfflineCalendar, advance_month
 from .contracts import TaskSpec
 
 
@@ -112,6 +113,12 @@ class LiveCalendarProvider:
 
         before = self._requests
         self._checkpoint()
+        # The public picker starts in the Taipei month and shows two months.
+        # Check the whole requested range before spending the first request.
+        local = started.astimezone(ZoneInfo("Asia/Taipei"))
+        distance = (self._end.year - local.year) * 12 + self._end.month - local.month
+        if distance > MAX_CALENDAR_NEXT_CLICKS + 1:
+            raise StopQuery("config")
         try:
             from scripts.live_calendar import capture
 

@@ -17,6 +17,8 @@ from state_util import _object_pairs_no_duplicates
 
 from .contracts import iso_date
 
+MAX_CALENDAR_NEXT_CLICKS = 12
+
 
 class Criteria(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")

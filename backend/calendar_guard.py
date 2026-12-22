@@ -12,7 +12,7 @@ from . import detail
 
 
 class CalendarGuard:
-    """One synchronous capture. Only a verified response may close a reservation."""
+    """One synchronous capture. Once sent, only a verified response may close a reservation."""
 
     def __init__(self, root: Path, *, checkpoint=None):
         self._provider = detail.DetailProvider(root)
@@ -47,7 +47,7 @@ class CalendarGuard:
         if pending and exc[0] is None:
             raise detail.StopQuery("provider", self.requests)
 
-    def reserve(self):
+    def reserve(self, *, on_attempt=None):
         if self._phase != "ready":
             raise detail.StopQuery("provider", self.requests)
         self._phase = "stopped"
@@ -57,6 +57,14 @@ class CalendarGuard:
         self._cache = detail._read(provider._cache)
         provider._begin_request(self._cache)
         self.requests += 1
+        # This callback persists local progress before any network I/O.
+        # Keep the ledger charge, but never strand a known-unsent reservation.
+        try:
+            if on_attempt is not None:
+                on_attempt()
+        except BaseException:
+            detail._finish_request(provider._state)
+            raise
         self._started = time.monotonic_ns()
         self._phase = "pending"
 

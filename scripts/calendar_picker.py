@@ -4,7 +4,7 @@ import re
 from datetime import UTC, date, datetime
 from time import monotonic
 
-from backend.calendar import Export, advance_month
+from backend.calendar import MAX_CALENDAR_NEXT_CLICKS, Export, advance_month
 
 HOME = "https://flight.eztravel.com.tw/"
 _DAY = re.compile(r"(Choose|Not available) (\d{4})年(\d{1,2})月(\d{1,2})日 星期[一二三四五六日]")
@@ -135,7 +135,7 @@ def _updated_grid(page, dialog, criteria, month, baseline):
         if busy or dialog.locator('[aria-busy=true], [role=progressbar]').count():
             previous_cells = None
         elif month and month >= advance_month(first, 2):
-            if clicks >= 12:
+            if clicks >= MAX_CALENDAR_NEXT_CLICKS:
                 raise PickerError("calendar navigation limit")
             # Drain this window before arming the response counter for the
             # next one. Never reuse the previous month's network activity.
@@ -185,7 +185,7 @@ def read_calendar(page, criteria, month=None):
     main = page.get_by_role("main")
     page._calendar_stage = "journey"
     one_way = main.get_by_role("radio", name="單程", exact=True)
-    if not one_way.is_checked():
+    if not one_way.is_checked(timeout=90000):
         main.get_by_text("單程", exact=True).click()
     if not one_way.is_checked():
         raise PickerError("one way not confirmed")

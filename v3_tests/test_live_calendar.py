@@ -130,3 +130,39 @@ def test_wrong_or_unpriced_target_month_cannot_publish(tmp_path, monkeypatch, mo
     with pytest.raises(live.CaptureError):
         live.run(tmp_path, DIRECT, True, date.fromisoformat(month))
     assert not (tmp_path / "calendar").exists()
+
+
+@pytest.mark.parametrize("stage,expected", [("home", 2), ("journey", 2), ("origin", 1)])
+def test_only_one_guarded_startup_reload(stage, expected):
+    guard = MagicMock(requests=0)
+    session = MagicMock()
+    session.request.side_effect = lambda *a, **kw: response()
+    relay = live.Transport(guard, session)
+    relay.main_frame = MagicMock()
+    relay.main_frame.page._calendar_stage = stage
+    child = route()
+    relay.handle(child)
+    child.abort.assert_called_once()
+    assert not relay.failed and not relay.documents
+    for _ in range(3):
+        main = route()
+        main.request.frame = relay.main_frame
+        relay.handle(main)
+    assert isinstance(relay.failed, live.CaptureError)
+    assert session.request.call_count == guard.reserve.call_count == guard.complete.call_count == expected
+
+
+def test_browser_startup_reload(tmp_path, monkeypatch):
+    pytest.importorskip("playwright.sync_api")
+    from v3_tests.test_calendar_picker import picker_html
+
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    relay = MagicMock(side_effect=[
+        response(200, "<script>setTimeout(()=>location.reload(), 50)</script>"),
+        response(200, picker_html()),
+    ])
+    monkeypatch.setattr(requests.Session, "request", relay)
+    result = live.run(tmp_path, DIRECT, False)
+    assert result["requests"] == relay.call_count == 2
+    assert result["days"][3]["price_minor"] == 631400

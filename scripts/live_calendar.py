@@ -48,7 +48,8 @@ class Transport:
         self.session = session
         self.failed = None
         self.deadline = time.monotonic() + 120
-        self.document = False
+        self.documents = 0
+        self.main_frame = None
         self.generation = 0
         self.resource = self.status = None
 
@@ -61,9 +62,16 @@ class Transport:
             self.resource = request.resource_type
             self.status = None
             if request.resource_type == "document":
-                if self.document:
+                # Only the original page may reload HOME once during startup.
+                if self.main_frame is not None and request.frame != self.main_frame:
+                    route.abort()
+                    return
+                if self.documents and (
+                    self.documents >= 2 or self.main_frame is None
+                    or getattr(self.main_frame.page, "_calendar_stage", None) not in ("home", "journey")
+                ):
                     raise CaptureError()
-                self.document = True
+                self.documents += 1
             if time.monotonic() >= self.deadline or self.guard.requests >= 60:
                 raise CaptureError()
             headers = {k: v for k, v in request.headers.items()
@@ -73,15 +81,18 @@ class Transport:
                 raise CaptureError()
             if self.checkpoint:
                 self.checkpoint()
-            self.guard.reserve()
-            if self.on_attempt:
-                self.on_attempt()
+            self.guard.reserve(on_attempt=self.on_attempt)
             with self.session.request(
                 request.method, request.url, headers=headers, data=body, timeout=(5, 10),
                 allow_redirects=False, stream=True,
             ) as response:
                 self.status = response.status_code
-                self.guard.complete(response.status_code, dict(response.headers))
+                response_headers = dict(response.headers)
+                # Refusals and other terminal HTTP failures are known at
+                # headers. Persist them immediately without reading a body.
+                if not 200 <= self.status < 300 and self.status != 304:
+                    self.guard.complete(self.status, response_headers)
+                    raise CaptureError()
                 data = bytearray()
                 for chunk in response.iter_content(65536):
                     if len(data) + len(chunk) > 8_000_000 or time.monotonic() >= self.deadline:
@@ -89,14 +100,17 @@ class Transport:
                     if self.checkpoint:
                         self.checkpoint()
                     data.extend(chunk)
-                if request.resource_type in ("xhr", "fetch") and urlsplit(request.url).hostname == urlsplit(HOME).hostname and data:
-                    self.generation += 1
-                # Decoded bytes, no provider cookies or redirect instructions in Chromium.
-                public = {k: v for k, v in response.headers.items() if k.lower() in (
-                    "content-type", "content-security-policy", "x-content-type-options",
-                    "access-control-allow-origin", "access-control-allow-credentials",
-                )}
-                route.fulfill(status=response.status_code, headers=public, body=bytes(data))
+            # Only a complete, closed stream establishes success. Lost
+            # bodies retain the durable marker, and pacing starts here.
+            self.guard.complete(self.status, response_headers)
+            if request.resource_type in ("xhr", "fetch") and urlsplit(request.url).hostname == urlsplit(HOME).hostname and data:
+                self.generation += 1
+            # Decoded bytes, no provider cookies or redirect instructions in Chromium.
+            public = {k: v for k, v in response.headers.items() if k.lower() in (
+                "content-type", "content-security-policy", "x-content-type-options",
+                "access-control-allow-origin", "access-control-allow-credentials",
+            )}
+            route.fulfill(status=response.status_code, headers=public, body=bytes(data))
         except Exception as exc:
             self.failed = self.failed or exc
             route.abort()
@@ -125,6 +139,7 @@ def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None):
             context.route("**/*", relay.handle)
             context.route_web_socket("**/*", lambda socket: socket.close())
             page = context.new_page()
+            relay.main_frame = page.main_frame
             page._calendar_generation = lambda: relay.generation
             page.set_default_timeout(20000)
             page.set_default_navigation_timeout(90000)
@@ -135,7 +150,7 @@ def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None):
                 # exception strings can contain itinerary data or credentials.
                 print(json.dumps(dict(
                     event="calendar_capture_failed", stage=getattr(page, "_calendar_stage", "start"),
-                    resource=relay.resource, http_status=relay.status, requests=guard.requests,
+                    documents=relay.documents, resource=relay.resource, http_status=relay.status, requests=guard.requests,
                 )), file=sys.stderr)
                 raise
             finally:
@@ -144,7 +159,7 @@ def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None):
                 finally:
                     if relay.failed:
                         raise relay.failed
-            if not relay.document or not guard.requests or time.monotonic() >= relay.deadline:
+            if not relay.documents or not guard.requests or time.monotonic() >= relay.deadline:
                 raise CaptureError()
             return result, guard.requests
 
