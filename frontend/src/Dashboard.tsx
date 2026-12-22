@@ -128,7 +128,7 @@ function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
       </div>
     </div>
     <p className="task-name">{spec.name}</p>
-    <p className="muted">{spec.mode === "calendar" ? "日曆參考價" : spec.direct_only ? "明細票價 · 僅直飛" : spec.connecting_only ? "明細票價 · 僅轉機" : "明細票價"}{spec.retain_connecting && " · 保留轉機紀錄"} · {spec.sources.join("、")} · {rules(spec)}</p>
+    <p className="muted">{spec.mode === "calendar" ? "日曆參考價" : "明細票價"}{spec.direct_only ? " · 僅直飛" : spec.connecting_only && " · 僅轉機"}{spec.retain_connecting && " · 保留轉機紀錄"} · {spec.sources.join("、")} · {rules(spec)}</p>
     <div className="schedule">
       <div>
         {spec.enabled && !ended && <>{intervalLabel(spec.interval_minutes)}&emsp;</>}

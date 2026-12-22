@@ -875,7 +875,7 @@ test("direct-only task retains its filter in the editor and booking link", async
   const retry = page.getByRole("checkbox", { name: "明細逾時重試" });
   await expect(retry).toHaveCount(0);
   await expect(enrich).toHaveCount(0);
-  await expect(page.getByLabel("僅限直飛")).toHaveCount(0);
+  await expect(page.getByLabel("僅限直飛")).not.toBeChecked();
   await page.getByLabel("查詢模式").selectOption("detail");
   await page.getByLabel("僅限直飛").check();
   await page.getByLabel("天數").fill("1");
@@ -901,7 +901,9 @@ test("direct-only task retains its filter in the editor and booking link", async
   await click("編輯任務");
   await expect(page.getByLabel("僅限直飛")).toBeChecked();
   await expect(page.getByLabel("僅限直飛")).toBeEnabled();
-  await expect(page.getByLabel("查詢模式")).toBeDisabled();
+  await page.getByLabel("查詢模式").selectOption("calendar");
+  await expect(page.getByLabel("僅限直飛")).toBeChecked();
+  await page.getByLabel("查詢模式").selectOption("detail");
   await expect(enrich).toHaveValue("always");
   await expect(retry).toBeChecked();
   await retry.uncheck();
@@ -913,6 +915,48 @@ test("direct-only task retains its filter in the editor and booking link", async
   await click("編輯任務");
   await expect(enrich).toHaveValue("never");
   await expect(retry).not.toBeChecked();
+})
+
+test("calendar preserves direct scope and confirms leaving best fare", async ({page}) => {
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  await page.getByLabel("易遊網單程網址").fill("https://flight.eztravel.com.tw/tickets-oneway-tpe-spk/?outbounddate=23%2F08%2F2099&adults=1&direct=true&searchbox=t");
+  await click("套用至表單");
+  const mode = page.getByLabel("查詢模式");
+  const direct = page.getByLabel("僅限直飛");
+  const best = page.getByLabel("跨來源最低價提醒");
+  page.once("dialog", dialog => dialog.dismiss());
+  await mode.selectOption("calendar");
+  await expect(mode).toHaveValue("detail");
+  await expect(best).toBeChecked();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    page.once("dialog", dialog => dialog.accept());
+    await mode.selectOption("calendar");
+    await expect(page.getByText(/網站日曆不提供來源選擇/)).toBeVisible();
+    await expect(direct).toBeChecked();
+    await expect(best).toHaveCount(0);
+    if (!attempt) {
+      await mode.selectOption("detail");
+      await expect(best).toBeChecked();
+      await expect(direct).toBeChecked();
+    }
+  }
+  await direct.uncheck();
+  await direct.check();
+  await page.getByLabel("啟用排程").uncheck();
+  const request = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/tasks"));
+  await click("建立任務");
+  expect((await request).postDataJSON()).toMatchObject({
+    mode:"calendar", direct_only:true, sources:["EzTravel"], best_fare:false,
+    observe:false, pair_with:null, enabled:false,
+  });
+  await expect(page.locator("article")).toContainText("日曆參考價 · 僅直飛");
+  await click("編輯任務");
+  await expect(mode).toHaveValue("calendar");
+  await expect(direct).toBeChecked();
 })
 
 test("preview and apply a one-way link with best fare alerts", async ({page, baseURL}) => {
@@ -1054,7 +1098,12 @@ test("copy a paired task without inheriting its schedule or cancelled run", asyn
   expect(source.flight_filter_lock).toBe("history");
   const before = await read(tasks);
   await page.goto("/tasks/" + id);
+  await click("編輯任務");
+  await expect(page.getByLabel("查詢模式")).toBeDisabled();
+  await expect(page.getByText(/如需改用日曆，請複製為新任務/)).toBeVisible();
+  await click("取消");
   await click("複製為新任務");
+  await expect(page.getByLabel("查詢模式")).toBeEnabled();
   await expect(page.getByLabel("任務名稱")).toHaveValue("BKI");
   await expect(page.getByLabel("間隔（分鐘）")).toHaveValue("240");
   await expect(page.getByLabel("啟用排程")).not.toBeChecked();
