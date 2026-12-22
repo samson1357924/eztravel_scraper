@@ -250,15 +250,16 @@ def test_summary_only_rejected_prices_preserve_only_safe_evidence(monkeypatch, c
     assert post.call_count == (2 if case == "unreadable" else 3)
 
 
-@pytest.mark.parametrize("same_id", [False, True])
-def test_mixed_day_keeps_same_flight_legacy_source_replies(tmp_path, monkeypatch, same_id):
+@pytest.mark.parametrize("catalog", [False, True])
+@pytest.mark.parametrize("case", ["distinct", "shared", "conflict_before", "conflict_after", "duplicate"])
+def test_mixed_day_same_flight_requires_consistent_source_replies(tmp_path, monkeypatch, catalog, case):
     from v3_tests.test_itinerary import leg
     from v3_tests.test_worker_conditions import DAY as day, ranked, result, setup
 
-    monkeypatch.setenv("EZTRAVEL_FARE_CATALOG", "1")
+    monkeypatch.setenv("EZTRAVEL_FARE_CATALOG", "1" if catalog else "0")
     worker, http, execute = setup(tmp_path, monkeypatch)
     a, b, c = offer(100), offer(110), offer(200)
-    if same_id:
+    if case == "shared":
         b["remarkId"] = a["remarkId"]
 
     def flight(item):
@@ -268,13 +269,30 @@ def test_mixed_day_keeps_same_flight_legacy_source_replies(tmp_path, monkeypatch
                  flightNo="CD2", airlineCode="CD")
     first = dict(expanded(a), resourceType="Ct")
     second = dict(expanded(b, "成人20KG"), resourceType="EzTravel")
+    ct = [first] if case == "shared" else [first, second]
+    ez = [second] if case == "shared" else [first, second]
+    if case == "conflict_before":
+        ct[1] = dict(second, flightNo="ZZ9999")
+    if case == "conflict_after":
+        ez[0] = dict(first, flightNo="ZZ9999")
+    if case == "duplicate":
+        ez.append(first)
+    legacy = [result(ct), result(None), result(ez)]
+    if case != "conflict_before":
+        legacy.append(result(None))
+    structured = [result([expanded(c)]), result(None)]
     http.side_effect = [
         response([flight(a), dict(sectors=[sector], prices=[c])]), response([flight(b)]),
-        result([expanded(c)]), result(None),
-        result([first] if same_id else [first, second]), result(None),
-        result([second] if same_id else [first, second]), result(None),
+        *(structured + legacy if catalog else legacy + structured),
     ]
     saved = ranked(worker, execute())
-    assert saved[0]["checked_baggage"] is False and saved[1]["baggage_kg"] == 20
+    for idx, conflict in enumerate(("conflict_after", "conflict_before")):
+        if case == conflict or (case == "duplicate" and idx == 0):
+            assert saved[idx]["condition_status"] == "unmatched"
+            assert not {"checked_baggage", "baggage_kg", "refundable"} & saved[idx].keys()
+        elif idx == 0:
+            assert saved[idx]["checked_baggage"] is False
+        else:
+            assert saved[idx]["baggage_kg"] == 20
     assert saved[2]["checked_baggage"] is False
-    assert http.call_count == 8
+    assert http.call_count == (7 if case == "conflict_before" else 8)

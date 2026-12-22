@@ -271,9 +271,14 @@ class Expansion:
             self.retained_bytes += size
             return unique
 
-    def observe_legacy(self, items, segment):
+    def observe_legacy(self, items, segment, matches_route):
         unique = self.observe_prices(items, legacy_segment=segment)
         if unique:
+            for item in items:
+                remark = _handle(item.get("remarkId")) if isinstance(item, dict) else None
+                if remark in unique and not matches_route(item):
+                    unique.remove(remark)
+                    self._revoke_remark(remark)
             self._legacy_segments.update(dict.fromkeys(unique, segment))
         return unique
 

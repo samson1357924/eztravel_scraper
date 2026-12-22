@@ -199,16 +199,21 @@ class _SummaryPrices:
         for remark in list(self.owners):
             self._revoke(remark)
 
-    def observe_legacy(self, items, segment):
+    def observe_legacy(self, items, segment, matches_route):
         # Mixed-source replies may repeat IDs on the same flight. A shared
         # list ID can retain flight-specific evidence on its listed routes,
         # never when an unrelated route also returns it.
         if not isinstance(items, list) or len(items) > _MAX_SCAN_ITEMS:
             return self.block_prices()
+        seen = set()
         for item in items:
             remark = _handle(item.get("remarkId")) if isinstance(item, dict) else None
-            if remark in self.owners and segment not in self.owners[remark]:
+            if remark not in self.owners:
+                continue
+            if (len(items) > MAX_QUOTES or remark in seen
+                    or segment not in self.owners[remark] or not matches_route(item)):
                 self._revoke(remark)
+            seen.add(remark)
         return self.owners.keys() if len(items) <= MAX_QUOTES else None
 
 
@@ -390,7 +395,15 @@ class FareMatching:
             return
         if result is REQUEST_FAILED:
             return
-        eligible = prices.observe_legacy(result, segment)
+        # Every member of this group has the same route. Check extra prices
+        # rows against it too, before accepting IDs for any supplier.
+        sample = next(iter(selected.values()))
+        group_probe = {"itinerary": itineraries.get(id(sample), sample.get("itinerary"))}
+
+        def matches_route(item):
+            return _matches_segment(item, segment, self._search, group_probe)
+
+        eligible = prices.observe_legacy(result, segment, matches_route)
         if eligible is None:
             return
         matches = {}
