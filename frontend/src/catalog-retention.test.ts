@@ -55,3 +55,10 @@ it("does not recommend retrying an unidentified retention failure", () => {
     expect(message).not.toContain("重新讀取")
   }
 })
+
+it("warns of partial completion on storage errors", () => {
+  const message = retentionErrorMessage(new ApiError(503, "fallback", "catalog_retention_storage"), "prune")
+  expect(message).toContain("磁碟空間")
+  expect(message).toContain("一部分")
+  expect(message).not.toContain("稍後重新")
+})
