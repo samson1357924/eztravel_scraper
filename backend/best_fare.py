@@ -15,7 +15,7 @@ from .database import normalized_due
 from .history import RUN_SEQUENCE, complete_observation, decoded_times, timed_prices
 from .observation_window import allows, deadline
 from .observations import UnreadableIntent, decode_event, event_query
-from .rules import decide, summary_due
+from .rules import decide, summary_due, trace_row
 from .schema import notification_events, price_observations as prices, runs, monitor_tasks as tasks
 
 
@@ -173,7 +173,7 @@ def _prior_intents(conn, run, spec, today, amount):
     return alert, seen, summarized
 
 
-def _configured(store, run, spec, now, channels):
+def _configured(store, run, spec, now, channels, *, trace=None):
     task_id = run["task_id"]
     day = spec.start_date.isoformat()
     # Validate before alert_fresh, which also returns False for bad data.
@@ -214,8 +214,12 @@ def _configured(store, run, spec, now, channels):
         not winner["selected"]
         or not spec.alert_fresh(winner, now)
         or not spec.alert_fresh(dict(winner, observed_at=winner["oldest_at"]), now)
-        or not allows(store, task_id, spec, rows, run["id"], now)
     ):
+        return []
+    entry = trace_row(trace, winner)
+    if not allows(store, task_id, spec, rows, run["id"], now):
+        if entry is not None:
+            entry["suppressed"].append("observation")
         return []
     amount = winner["price_minor"]
     today = finished.astimezone(ZoneInfo(spec.timezone)).date()
@@ -242,6 +246,7 @@ def _configured(store, run, spec, now, channels):
         notified_at=datetime.fromisoformat(alert["observed_at"]) if alert else None,
         generation=alert["generation"] if alert else 0, peak=peak, seen=seen,
         observation_mean=Fraction(sum(learning), len(learning)) if learning else None,
+        entry=entry,
     )
     reasons = set(decision.reasons)
     if not summarized and summary_due(spec, finished):
@@ -261,12 +266,12 @@ def _configured(store, run, spec, now, channels):
     return [event] if event["run_id"] == run["id"] else []
 
 
-def evaluate(store, run, spec, now, channels):
+def evaluate(store, run, spec, now, channels, *, trace=None):
     """Evaluate a single complete winner across all configured sources."""
     if run["status"] != "succeeded":
         return []
     if spec.rules is not None:
-        return _configured(store, run, spec, now, channels)
+        return _configured(store, run, spec, now, channels, trace=trace)
     with store.engine.connect() as conn:
         # Match alert history ownership even if the redundant event key
         # is damaged. Fall back to it only when no task resolves via the run.
@@ -316,15 +321,28 @@ def evaluate(store, run, spec, now, channels):
                 has_baseline = (
                     end is not None and datetime.fromisoformat(row["oldest_at"]) < end
                 )
-    if (
-        winner is None
-        or not winner["selected"]
-        or not allows(store, run["task_id"], spec, rows, run["id"], now)
-        or (has_baseline and low is not None and winner["price_minor"] >= low)
-        or not spec.alert_fresh(winner, now)
-        or not spec.alert_fresh(dict(winner, observed_at=winner["oldest_at"]), now)
-    ):
+    if winner is None or not winner["selected"]:
         return []
+    entry = trace_row(trace, winner)
+    if entry is not None and has_baseline:
+        entry["baseline_minor"] = low
+    if not allows(store, run["task_id"], spec, rows, run["id"], now):
+        if entry is not None:
+            entry["suppressed"].append("observation")
+        return []
+    if has_baseline and low is not None and winner["price_minor"] >= low:
+        if entry is not None:
+            entry["suppressed"].append("no_match")
+        return []
+    if not spec.alert_fresh(winner, now) or not spec.alert_fresh(
+        dict(winner, observed_at=winner["oldest_at"]), now
+    ):
+        if entry is not None:
+            entry["suppressed"].append("stale")
+        return []
+    reason = "first" if not has_baseline else "history_low"
+    if entry is not None:
+        entry["hits"].append(reason)
     with store.engine.connect() as conn:
         if conn.scalar(
             select(notification_events.c.id).where(
@@ -335,7 +353,7 @@ def evaluate(store, run, spec, now, channels):
     try:
         event = store.queue_event(
             winner["id"],
-            {"first" if not has_baseline else "history_low"},
+            {reason},
             channels,
             now,
             baseline_minor=low if has_baseline else None,

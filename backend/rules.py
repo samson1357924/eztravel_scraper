@@ -59,6 +59,16 @@ class Decision:
     hits: tuple[str, ...]
 
 
+def trace_row(trace, row):
+    """Reserve one entry per evaluated fare, including provisional retries."""
+    if trace is None:
+        return None
+    entry = {key: row[key] for key in ("source", "departure_date", "price_minor")}
+    entry.update(baseline_minor=None, hits=[], suppressed=[])
+    trace.append(entry)
+    return entry
+
+
 def decide(
     spec: "TaskSpec", *, amount: int, observed_at: datetime,
     previous: int | None = None, low: int | None = None,
@@ -66,6 +76,7 @@ def decide(
     peak: int = 0, generation: int = 0, seen: bool = False,
     uncertain: bool = False, is_lowest: bool = False,
     observation_mean: int | Fraction | None = None,
+    entry: dict | None = None,
 ) -> Decision:
     """Return all matching tests, plus the single resulting notification intent.
 
@@ -128,6 +139,17 @@ def decide(
     )
     if repeat and options.dedupe and not rearmed:
         blocked.append("duplicate")
+    if entry is not None:
+        # A missed threshold still has a comparison price for display.
+        comparison = reference
+        if comparison is None and not hits:
+            if spec.min_drop_minor or spec.relative_drop_pct:
+                comparison = int(baseline + Fraction(1, 2)) if baseline is not None else None
+            elif spec.history_low:
+                comparison = low
+            else:
+                comparison = spec.target_price_minor
+        entry.update(baseline_minor=comparison, hits=list(hits), suppressed=list(blocked))
     if blocked:
         return Decision(frozenset(), reference, generation, tuple(blocked), hits)
 

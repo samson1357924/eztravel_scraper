@@ -1,4 +1,4 @@
-import type { ReactNode } from "react"
+import type { ComponentProps, ReactNode } from "react"
 import { QueryClient, QueryClientProvider, type UseMutationOptions } from "@tanstack/react-query"
 import { expect, it, vi } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -393,7 +393,7 @@ it("disables TaskAction confirm button when trying to enable an expired task", (
   }
 })
 
-function renderEditor(props: {task?: Task, initialSpec?: Task["spec"]}) {
+function renderEditor(props: Omit<ComponentProps<typeof TaskEditor>, "close">) {
   const client = new QueryClient()
   try {
     return renderToStaticMarkup(
@@ -414,14 +414,32 @@ it.each([
 ] as const)("validates %s editor and copy previews at %i minutes", (mode, interval_minutes, valid) => {
   const spec = {...editorTask.spec, mode, interval_minutes}
   const minimum = mode === "detail" ? 5 : 60
-  for (const props of [{task:{...editorTask,spec}}, {initialSpec:copyTaskSpec(spec)}]) {
+  const source = {...editorTask,spec}
+  for (const props of [{task:source}, {initialSpec:copyTaskSpec(spec), copySource:source}]) {
     const html = renderEditor(props)
     expect(html).toContain(`${mode === "detail" ? "明細" : "日曆"}間隔至少 ${minimum} 分鐘`)
     expect(html).toMatch(new RegExp(`間隔（分鐘）<input [^>]*min="${minimum}"[^>]*value="${interval_minutes}"`))
     expect(html.includes("排程預覽")).toBe(valid)
     expect(html.includes("每日基礎")).toBe(valid && mode === "detail")
-    expect(/<button class="primary" disabled="">(?:建立任務|儲存變更)/.test(html)).toBe(!valid)
+    const formId = html.match(/<form [^>]*\bid="([^"]+)"/)?.[1]
+    const save = html.match(/<button ([^>]*)>(?:建立任務|儲存變更)<\/button>/)?.[1]
+    expect(formId).toBeTruthy()
+    expect(save).toContain('form="' + formId + '"')
+    expect(save?.includes('disabled=""')).toBe(!valid)
   }
+})
+
+it("offers simulation only with source history and preserves independent creation on stale copies", () => {
+  expect(renderEditor({})).not.toContain("模擬通知")
+  const copy = {copySource:editorTask, initialSpec:copyTaskSpec(editorTask.spec)}
+  for (const props of [{task:editorTask}, copy]) {
+    const html = renderEditor(props)
+    expect(html).toMatch(/<button (?![^>]*disabled)[^>]*>模擬通知<\/button>/)
+    expect(html.split("</form>")[0]).not.toContain("模擬開始時間")
+  }
+  const stale = renderEditor({...copy, copyStale:true})
+  expect(stale).toMatch(/<button [^>]*disabled[^>]*>模擬通知<\/button>/)
+  expect(stale).toMatch(/<button (?![^>]*disabled)[^>]*>建立任務<\/button>/)
 })
 
 function filterCheckboxes(html: string) {

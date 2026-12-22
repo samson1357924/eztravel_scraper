@@ -65,6 +65,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 | PUT /tasks/{id} | 以 `{"spec":{…},"version":1}` 取代完整設定。停用時將 spec.enabled 設為 false。已入隊的工作沿用原本的設定快照。 |
 | DELETE /tasks/{id}?version=1 | 以目前版本刪除任務。若仍在排隊或執行，須先取消並等待結束。歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。 |
 | POST /tasks/{id}/runs | 手動入隊。若同一任務正在排隊或執行，回傳現有工作。停用排程也可手動入隊。若沒有既有工作且任務時區的最後出發日已過，回傳 409，請先修改日期。 |
+| POST /tasks/{id}/notification-simulation | 以未儲存的 `spec` 和歷史區間模擬通知規則。僅本機讀取，不會建立正式工作或通知。 |
 | GET /runs、GET /runs/{id} | 清單可帶 task_id。單筆含狀態、completed、planned、requests 及錯誤代碼。 |
 | POST /runs/{id}/cancel | 取消排隊或要求執行中的工作在安全位置停止。請輪詢狀態確認結果。 |
 | GET /tasks/{id}/calendar | 必填 start、end，含首尾最多 366 天。依目前航線、模式與來源列出各日最新觀測。low_minor 只採計可比較的完整觀測。 |
@@ -84,6 +85,14 @@ const saved = await fetch(api + "/tasks/" + task.id)
 - `checked_at` 是本次檢查時間。`last_success_at` 是目前任務版本最近一次完整或部分取得有效結果的 Worker 結束時間，含售罄。重讀同一份匯出也能成功，請以 `windows` 的 `observed_at` 判斷各視窗資料時間。`valid_until` 為觀測後七天，超過即失效。時間戳皆為 UTC。
 - `fresh_days` 計算有效的有價及售罄日，除以 `total_days` 即為覆蓋率。已全部過期的任務會回傳零天。`missing_dates` 列出仍需匯入的所有日期，含過期的 `stale_days`。
 - `source` 為 EzTravel。本機讀取的 `http_requests` 為 0，取得原始匯出的 `source_requests` 未知，以 null 表示。
+
+### 通知模擬
+
+`POST /api/v1/tasks/{id}/notification-simulation` 需要登入、符合來源的 `Origin` 及 `X-CSRF-Token`。JSON body 必填 `version`、`spec`、`start`、`end`。`spec` 是完整的未儲存任務設定。`start` 與 `end` 為含時區的 ISO 8601 時間，區間採 `[start, end)`，必須大於零且不超過 366 天。`version` 必須符合目前任務版本，避免以舊設定模擬。
+
+回應包含 `run_count`（重播輪次數）、`hit_count`（至少有一項提醒理由的結果數）、`truncated` 及 `rows`。每列以 `run_id` 和 `finished_at` 標識輪次，並可能含 `source`、`departure_date`、`price_minor`、`baseline_minor`、`hits`、`reasons`、`suppressed`。`hits` 是符合的規則，`reasons` 是正式評估器產生的提醒理由。每日摘要理由可與同列即時提醒理由並存，即時提醒受抑制時仍可能因每日摘要而計入模擬命中。`suppressed` 說明未觸發或未納入的原因，例如缺價、資料不完整、逾期或未採集範圍。模擬命中按有提醒理由的結果列計數，實際投遞仍取決於管道與投遞時的檢查。金額以台幣分表示。
+
+版本過期回 HTTP 409，任務不存在回 404，欄位或區間無效回 422。同一 API 程序已有模擬執行時回 503，錯誤碼為 `simulation_busy`。模擬從區間起點冷啟動，沒有可用的先前歷史基準。自動觀察期以此起點計算，明確設定的 `observe_until` 維持絕對時間。模擬使用虛擬通知管道，不受實際啟用的管道影響。它只使用本機歷史與隔離的暫存資料庫，不呼叫供應商或通知管道，也不寫入正式資料庫。最多重播 100 輪、採用 1,500 筆價格，最多回傳 500 列。容量或上限可能使 `truncated=true`。資料庫讀取量可高於採用或回傳列數，請勿將列數視為掃描成本或完整歷史的保證。
 
 任務、執行、歷史觀測與事件清單回傳陣列，預設 `limit=50&offset=0`，limit 為 1 至 500。未指定的篩選條件請省略。日期使用 YYYY-MM-DD，時間戳使用 UTC，金額為新台幣的百分之一元。保留多範圍時，`scope_gap` 觀測代表有效清單中該範圍無可核對報價（`complete=false`）。該輪若只有這類缺口且其餘查詢完整，輪次也回傳 `scope_gap`。缺價不等於零元，[日曆](calendar.md)價格只供參考。
 

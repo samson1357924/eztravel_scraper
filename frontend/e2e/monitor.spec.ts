@@ -2911,3 +2911,109 @@ test("promotion rejects skipped DST times and discards late previews", async ({ 
   await expect(preview).toBeDisabled();
   await expect(result).toBeHidden();
 });
+
+test("notification simulation replays draft rules and scopes without saving edit or copy", async ({page, baseURL}, info) => {
+  if (info.project.name === "mobile") await page.setViewportSize({width:320, height:720});
+  const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "scopes"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  const path = "/api/v1/tasks/" + key;
+  const endpoint = path + "/notification-simulation";
+  const unexpected: string[] = [];
+  await page.route("**/*", route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.origin === baseURL && (req.method() === "GET" ||
+        (req.method() === "POST" && ["/api/v1/login", endpoint].includes(url.pathname))))
+      return route.continue();
+    unexpected.push(req.method() + " " + req.url());
+    return route.abort();
+  });
+  const button = (name:string) => page.getByRole("button", {name, exact:true});
+  const field = (name:string) => page.getByLabel(name, {exact:true});
+  const panel = page.getByRole("region", {name:"通知模擬", exact:true});
+  const results = panel.locator(".simulation-results");
+  const fits = async () => expect(await panel.evaluate(el =>
+    document.documentElement.scrollWidth <= innerWidth && el.scrollWidth <= el.clientWidth)).toBe(true);
+  const replay = async () => {
+    const response = page.waitForResponse(baseURL + endpoint);
+    await button("模擬通知").click();
+    const res = await response;
+    expect(res.status()).toBe(200);
+    return {spec:res.request().postDataJSON().spec, data:await res.json()};
+  };
+  const local = (minutesAgo:number) =>
+    new Date(Date.now() + (480 - minutesAgo) * 60000).toISOString().slice(0,16);
+  await page.goto("/");
+  await field("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await button("登入").click();
+  await expect(button("新增任務")).toBeVisible();
+  await page.goto("/tasks/" + key);
+  const read = async () => (await page.request.get(path)).json();
+  const original = await read();
+  await button("編輯任務").click();
+  await page.getByRole("combobox", {name:"通知範圍", exact:true}).selectOption("connecting");
+  await field("自訂通知規則").check();
+  await page.getByRole("combobox", {name:"即時條件組合", exact:true}).selectOption("and");
+  await field("首次有價").check();
+  const target = field("目標價（元）");
+  await target.fill("3900");
+  const start = field("模擬開始時間");
+  const end = field("模擬結束時間");
+  await start.fill(local(60));
+  await end.fill(local(1));
+  const edit = await replay();
+  expect(edit.spec).toMatchObject({connecting_only:true, sources:["Ct"], target_price_minor:390000, rules:{mode:"and"}});
+  expect(edit.data).toMatchObject({run_count:1, hit_count:1, truncated:false});
+  expect(edit.data.rows).toMatchObject([{source:"Ct", price_minor:383400, baseline_minor:390000, hits:["first","target"]}]);
+  await expect(results).toContainText("模擬命中 1 筆");
+  await expect(results).toContainText(/3,834/);
+  await fits();
+
+  await end.fill(local(30));
+  await expect(results).toBeHidden();
+  expect((await replay()).data.run_count).toBe(0);
+  await expect(panel).toContainText("此區間沒有可重播的歷史資料");
+  await end.fill(local(1));
+  await page.route(baseURL + endpoint, async route => {
+    const response = await route.fetch();
+    await route.fulfill({response, json:{...await response.json(), truncated:true}});
+  }, {times:1});
+  await replay();
+  await expect(panel).toContainText("已截斷");
+  await fits();
+  await target.fill("3800");
+  await expect(results).toBeHidden();
+
+  const ready = gate(), release = gate(), finished = gate();
+  await page.route(baseURL + endpoint, async route => {
+    const response = await route.fetch();
+    ready.release();
+    await release.pending;
+    await route.fulfill({response});
+    finished.release();
+  }, {times:1});
+  await button("模擬通知").click();
+  await ready.pending;
+  await target.fill("4000");
+  release.release();
+  await finished.pending;
+  await expect(button("模擬通知")).toBeEnabled();
+  await expect(results).toBeHidden();
+  await button("取消").click();
+
+  await button("複製為新任務").click();
+  await field("EzTravel").check();
+  await field("目標價（元）").fill("4500");
+  await start.fill(local(60));
+  await end.fill(local(1));
+  const copy = await replay();
+  expect(copy.spec).toMatchObject({direct_only:true, sources:["Ct","EzTravel"], target_price_minor:450000});
+  expect(copy.data.run_count).toBe(1);
+  expect(copy.data.rows).toContainEqual(expect.objectContaining({source:"EzTravel", price_minor:null, suppressed:["uncollected"]}));
+  await expect(results).toContainText(/4,082/);
+  await fits();
+  await field("EzTravel").uncheck();
+  await expect(results).toBeHidden();
+  expect(await read()).toMatchObject({version:original.version, spec:original.spec});
+  expect(unexpected).toEqual([]);
+});

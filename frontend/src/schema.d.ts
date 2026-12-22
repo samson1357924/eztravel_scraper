@@ -473,6 +473,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tasks/{id}/notification-simulation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Notification Simulation
+         * @description Replay local rounds completed in [start, end) over at most 366 UTC days.
+         *
+         *     Cold start with empty rule history and automatic observation reset at
+         *     start. Explicit observe_until remains absolute. Hits simulate decisions
+         *     without delivery. Truncated results cover only a prefix of the interval.
+         */
+        post: operations["notification_simulation_api_v1_tasks__id__notification_simulation_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tasks/{id}/offers": {
         parameters: {
             query?: never;
@@ -1582,6 +1606,57 @@ export interface components {
              * Format: password
              */
             password: string;
+        };
+        /** NotificationSimulation */
+        NotificationSimulation: {
+            /** Hit Count */
+            hit_count: number;
+            /** Rows */
+            rows: components["schemas"]["NotificationSimulationRow"][];
+            /** Run Count */
+            run_count: number;
+            /** Truncated */
+            truncated: boolean;
+        };
+        /** NotificationSimulationRequest */
+        NotificationSimulationRequest: {
+            /**
+             * End
+             * Format: date-time
+             */
+            end: string;
+            spec: components["schemas"]["TaskSpec"];
+            /**
+             * Start
+             * Format: date-time
+             */
+            start: string;
+            /** Version */
+            version: number;
+        };
+        /** NotificationSimulationRow */
+        NotificationSimulationRow: {
+            /** Baseline Minor */
+            baseline_minor: number | null;
+            /** Departure Date */
+            departure_date: string | null;
+            /**
+             * Finished At
+             * Format: date-time
+             */
+            finished_at: string;
+            /** Hits */
+            hits: string[];
+            /** Price Minor */
+            price_minor: number | null;
+            /** Reasons */
+            reasons: string[];
+            /** Run Id */
+            run_id: string;
+            /** Source */
+            source: ("Ct" | "EzTravel") | null;
+            /** Suppressed */
+            suppressed: string[];
         };
         /** OK */
         OK: {
@@ -7227,6 +7302,151 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FareScopes"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Length Required */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    notification_simulation_api_v1_tasks__id__notification_simulation_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotificationSimulationRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotificationSimulation"];
                 };
             };
             /** @description Bad Request */

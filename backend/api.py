@@ -358,6 +358,29 @@ def create_app(
             return _error(503, "budget_unavailable", "無法確認請求額度是否已更新，請重新讀取設定與用量。")
 
 
+    simulation_lock = Lock()
+
+    @routes.post(
+        "/tasks/{id}/notification-simulation", response_model=dto.NotificationSimulation
+    )
+    def notification_simulation(
+        id: str, body: dto.NotificationSimulationRequest, service: Service
+    ):
+        """Replay local rounds completed in [start, end) over at most 366 UTC days.
+
+        Cold start with empty rule history and automatic observation reset at
+        start. Explicit observe_until remains absolute. Hits simulate decisions
+        without delivery. Truncated results cover only a prefix of the interval.
+        """
+        if not simulation_lock.acquire(blocking=False):
+            return _error(503, "simulation_busy", "通知模擬進行中，請稍後再試。")
+        try:
+            return service.notification_simulation(
+                id, body.version, body.spec, body.start, body.end
+            )
+        finally:
+            simulation_lock.release()
+
     @routes.post("/promotion-preview", response_model=dto.PromotionPreview)
     def promotion_preview(body: dto.PromotionPreviewRequest, service: Service):
         return service.promotion_preview(body.spec, body.task_id, body.version)
