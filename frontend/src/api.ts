@@ -23,6 +23,7 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    public code?: string,
   ) {
     super(message);
   }
@@ -41,6 +42,17 @@ function query(path: string, params: Params) {
   }
   return search.size ? path + "?" + search : path;
 }
+async function structuredErrorCode(response: Response): Promise<string | undefined> {
+  try {
+    const payload: unknown = await response.json();
+    const raw = (payload as { error?: { code?: unknown } } | null)?.error?.code;
+    if (typeof raw === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(raw)) return raw;
+  } catch {
+    // Non-JSON or unreadable error bodies still map to local fallback messages.
+  }
+  return undefined;
+}
+
 async function request<T>(
   path: string,
   method = "GET",
@@ -74,6 +86,11 @@ async function request<T>(
   }
   if (generation !== sessionGeneration) throw new StaleSessionError();
   if (!response.ok) {
+    let code: string | undefined;
+    if (response.status !== 401 && response.status !== 403) {
+      code = await structuredErrorCode(response);
+      if (generation !== sessionGeneration) throw new StaleSessionError();
+    }
     // Logout owns session expiry while it refreshes a stale CSRF token.
     // A failed write still rejects, but cannot cancel that retry.
     if (
@@ -109,6 +126,7 @@ async function request<T>(
     throw new ApiError(
       response.status,
       budgetWrite && response.status >= 500 ? unknownBudget : fallback[response.status] ?? "暫時無法完成操作，請稍後再試",
+      code,
     );
   }
   return result!;
@@ -174,7 +192,7 @@ export const api = {
       if (logoutGeneration === generation) logoutGeneration = undefined;
     }
   },
-  health: () => request<Health>("/health"),
+  health: (taskId?: string) => request<Health>(query("/health", taskId ? {task_id:taskId} : {})),
   tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),
   task: (id: string) => request<Task>("/tasks/" + key(id)),
   createTask: (spec: TaskSpec) => request<Task>("/tasks", "POST", spec),
@@ -191,7 +209,7 @@ export const api = {
   calendarStatus: (id: string, version: number) =>
     request<CalendarStatus>(query("/tasks/" + key(id) + "/calendar-status", { version })),
   retention: () => request<Models["CatalogRetention"]>("/catalog-retention"),
-  updateRetention: (body: Models["CatalogPolicy"]) => request<Models["CatalogPolicy"]>("/catalog-retention", "PUT", body),
+  updateRetention: (body: Models["CatalogPolicyUpdate"]) => request<Models["CatalogPolicy"]>("/catalog-retention", "PUT", body),
   previewRetention: () => request<Models["CatalogPreview"]>("/catalog-retention/preview", "POST"),
   pruneCatalogs: (body: Models["CatalogPrune"]) => request<Models["CatalogPruned"]>("/catalog-retention/prune", "POST", body),
   budget: () => request<Models["BudgetPolicy"]>("/budget"),
@@ -202,8 +220,29 @@ export const api = {
     request<CalendarRow[]>(
       query("/tasks/" + key(id) + "/calendar", { start, end, version, scope }),
     ),
-  catalog: (id: string, run_id: string, departure_date: string, version: number, offset: number, signal: AbortSignal, limit = 20) =>
-    request<Models["FareCatalogPage"]>(query("/tasks/" + key(id) + "/fare-catalog", { run_id, departure_date, version, offset, limit }), "GET", undefined, signal),
+  catalog: (
+    id: string,
+    run_id: string,
+    departure_date: string,
+    version: number,
+    offset: number,
+    signal: AbortSignal,
+    options?: { limit?: number; snapshot?: string; scope?: FareScope },
+  ) =>
+    request<Models["FareCatalogPage"]>(
+      query("/tasks/" + key(id) + "/fare-catalog", {
+        run_id,
+        departure_date,
+        version,
+        offset,
+        limit: options?.limit ?? 20,
+        snapshot: options?.snapshot,
+        scope: options?.scope,
+      }),
+      "GET",
+      undefined,
+      signal,
+    ),
   expansion: (id: string, params: Models["ExpansionRequest"], signal: AbortSignal) =>
     request<Models["Job"] | null>(query("/tasks/" + key(id) + "/fare-expansion", params), "GET", undefined, signal),
   requestExpansion: (id: string, params: Models["ExpansionRequest"]) =>

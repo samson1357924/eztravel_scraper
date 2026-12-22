@@ -17,7 +17,7 @@ export interface FareGroup {
   key: string
   offers: Offer[]
   representative: Offer
-  coverage: "full" | "mixed" | "candidate"
+  coverage: "full" | "mixed" | "mixed_truncated" | "partial_truncated" | "truncated" | "candidate"
 }
 
 export function checkedBaggage(o: Pick<Offer, "baggage_evidence" | "condition_status" | "baggage_kg" | "checked_baggage">): Baggage {
@@ -33,6 +33,7 @@ function attributes(o: Offer) {
   const carriers = legs.length ? legs.map((l) => l.airline) : [o.flight?.airline]
   return {
     airlines: carriers.filter((s): s is string => !!s),
+    hasUnknownAirline: carriers.length === 0 || carriers.some((s) => !s),
     origin: legs[0]?.departure_airport,
     destination: legs.at(-1)?.arrival_airport,
   }
@@ -40,17 +41,28 @@ function attributes(o: Offer) {
 
 export function fareOptions(offers: readonly Offer[]) {
   const rows = offers.map(attributes)
-  const sorted = (items: (string | undefined)[]) => [...new Set(items.filter((s): s is string => !!s))].sort()
-  return {
-    airlines: sorted(rows.flatMap((r) => r.airlines)),
-    origins: sorted(rows.map((r) => r.origin)),
-    destinations: sorted(rows.map((r) => r.destination)),
+  const sorted = (items: (string | undefined)[], includeUnknown: boolean) => {
+    const values = [...new Set(items.filter((s): s is string => !!s))].sort()
+    return includeUnknown ? [...values, "unknown"] : values
   }
+  return {
+    airlines: sorted(rows.flatMap((r) => r.airlines), rows.some((r) => r.hasUnknownAirline)),
+    origins: sorted(rows.map((r) => r.origin), rows.some((r) => !r.origin)),
+    destinations: sorted(rows.map((r) => r.destination), rows.some((r) => !r.destination)),
+  }
+}
+
+function canonicalFlightNumber(airline: string, flightNumber: string): string {
+  if (flightNumber.startsWith(airline) && flightNumber.length > airline.length) {
+    return flightNumber.slice(airline.length)
+  }
+  return flightNumber
 }
 
 function identity(o: Offer) {
   const legs = o.itinerary?.legs
   // Source and ordinal uniquely identify an offer within this catalog.
+  // Legs with stop_count > 0 omit intermediate stop identities, so keep them separate.
   if (
     !legs?.length ||
     o.kind === "unknown" ||
@@ -64,23 +76,22 @@ function identity(o: Offer) {
         !l.departure ||
         !l.arrival ||
         l.stop_count == null ||
-        (i && l.transfer_minutes == null),
+        l.stop_count > 0 ||
+        (i > 0 && l.transfer_minutes == null),
     )
   )
     return JSON.stringify([o.source, o.ordinal])
   return JSON.stringify([
     o.kind,
-    legs.map((l) => [
-      l.departure_city,
+    legs.map((l, i) => [
       l.departure_airport,
-      l.arrival_city,
       l.arrival_airport,
       l.airline,
-      l.flight_number,
+      canonicalFlightNumber(l.airline!, l.flight_number!),
       l.departure,
       l.arrival,
-      l.transfer_minutes,
       l.stop_count,
+      ...(i > 0 ? [l.transfer_minutes] : []),
     ]),
   ])
 }
@@ -113,12 +124,27 @@ export function fareGroups(
   const buckets = new Map<string, Offer[]>()
   for (const o of offers) {
     const a = attributes(o)
+    const matchAirline = !filters.airline
+      ? true
+      : filters.airline === "unknown"
+        ? a.hasUnknownAirline
+        : a.airlines.includes(filters.airline)
+    const matchOrigin = !filters.origin
+      ? true
+      : filters.origin === "unknown"
+        ? !a.origin
+        : a.origin === filters.origin
+    const matchDestination = !filters.destination
+      ? true
+      : filters.destination === "unknown"
+        ? !a.destination
+        : a.destination === filters.destination
     if (
       (filters.kind && filters.kind !== o.kind) ||
       (filters.source && filters.source !== o.source) ||
-      (filters.airline && !a.airlines.includes(filters.airline)) ||
-      (filters.origin && a.origin !== filters.origin) ||
-      (filters.destination && a.destination !== filters.destination) ||
+      !matchAirline ||
+      !matchOrigin ||
+      !matchDestination ||
       (filters.baggage && checkedBaggage(o) !== filters.baggage)
     )
       continue
@@ -128,14 +154,29 @@ export function fareGroups(
     else buckets.set(key, [o])
   }
   const full = new Set(sources.filter((s) => s.status === "full" && !s.truncated).map((s) => s.source))
+  const truncated = new Set(sources.filter((s) => s.status === "truncated" || s.truncated).map((s) => s.source))
   const groups: FareGroup[] = Array.from(buckets, ([key, offers]) => {
     offers.sort((a, b) => price(a, b) || compare(a.source, b.source) || a.ordinal - b.ordinal)
-    const count = offers.filter((o) => full.has(o.source)).length
+    const fullCount = offers.filter((o) => full.has(o.source)).length
+    const hasTruncated = offers.some((o) => truncated.has(o.source))
+    const hasPartial = offers.some((o) => !full.has(o.source) && !truncated.has(o.source))
+    const coverage: FareGroup["coverage"] =
+      fullCount === offers.length
+        ? "full"
+        : fullCount > 0
+          ? hasTruncated
+            ? "mixed_truncated"
+            : "mixed"
+          : hasTruncated
+            ? hasPartial
+              ? "partial_truncated"
+              : "truncated"
+            : "candidate"
     return {
       key,
       offers,
       representative: offers[0],
-      coverage: count === offers.length ? "full" : count ? "mixed" : "candidate",
+      coverage,
     }
   })
   const direction = sort.endsWith("asc") ? 1 : -1

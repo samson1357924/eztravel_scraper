@@ -9,6 +9,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import LargeBinary, func, select, text
+from sqlalchemy.exc import OperationalError
 
 import cli_policy
 import request_ledger
@@ -43,16 +44,23 @@ def _history_scope(spec, scope):
     return scope or spec.fare_scope
 
 
+_REQUIRED_SUMMARY_KEYS = ("status", "departure_date", "observed_at", "source", "price_minor", "complete", "offers")
+
+
 def _summary_offer(row, original, scope):
-    if original is None or row["status"] != "price" or not row.get("offers"):
+    for key in _REQUIRED_SUMMARY_KEYS:
+        if key not in row:
+            raise KeyError(key)
+    offers = row["offers"]
+    if original is None or row["status"] != "price" or not isinstance(offers, list) or not offers:
         return None
     try:
         valid = _checked_offers(row, original, scope, date.fromisoformat(row["departure_date"]))
         # Partial legacy rows may lose unstructured quotes during validation.
         # Never promote a sibling, even if it has the same price.
-        if valid and valid[0] == row["offers"][0]:
+        if valid and valid[0] == offers[0]:
             return dict(valid[0], observed_at=row["observed_at"])
-    except (ValueError, TypeError, RecursionError, OverflowError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         return None
     return None
 
@@ -126,29 +134,42 @@ def _request_status(data_dir: Path, now: datetime):
     }
 
 
-def _task_metrics(conn, now):
+def _task_metrics(conn, now, demand_task_id=None):
     """Read only current versions. Each indexed lookup stops after 100 final runs."""
     t = tasks.c
     query = select(t.id.cast(LargeBinary), t.version, t.spec.cast(LargeBinary)).where(~t.deleted)
     costs = dict(base=0, retry=0, always=0, notify=0, manual=0)
     completed = planned = savings = longest = 0
     valid = True
+    selected_demand = selected_version = None
     for task_id, version, raw in conn.execute(query):
         try:
             task_id = task_id.decode()
+            selected = task_id == demand_task_id
+            if selected and type(version) is int and version > 0:
+                selected_version = version
             spec = TaskSpec.model_validate_json(raw)
             if not spec.enabled or spec.expired(now):
+                if selected and selected_version is not None:
+                    selected_demand = 0
                 continue
             start, end = spec.run_dates(now, now)
         except (ValueError, TypeError, OverflowError, RecursionError):
             valid = False
             continue
+        if selected and selected_version is not None:
+            selected_demand = 0
         if spec.mode == "detail":
             # At most three prices and three penalties calls per departure day,
             # shared across the chosen sources.
             runs_per_day = (1440 + spec.interval_minutes - 1) // spec.interval_minutes
             departures = ((end - start).days + 1) * runs_per_day
-            costs["base"] += departures * len(spec.sources)
+            base = departures * len(spec.sources)
+            retry = runs_per_day if spec.retry_timeouts else 0
+            always = departures * 6 if spec.enrichment_policy == "always" else 0
+            if selected and selected_version is not None:
+                selected_demand = base + retry + always
+            costs["base"] += base
             if spec.retry_timeouts:
                 costs["retry"] += runs_per_day
             if spec.enrichment_policy != "never":
@@ -175,6 +196,8 @@ def _task_metrics(conn, now):
             longest = max(longest, streak)
     return dict(
         daily_demand=sum(costs[k] for k in ("base", "retry", "always")) if valid else None,
+        daily_demand_at=now, task_daily_demand=selected_demand,
+        demand_task_version=selected_version,
         **{f"daily_{k}_demand": v if valid else None for k, v in costs.items()},
         latest_completed=completed,
         latest_planned=planned,
@@ -221,12 +244,12 @@ class MonitorService(Store):
         self._calendar_lock = Lock()
         self._exports = ExportCache()
 
-    def health(self):
+    def health(self, task_id=None):
         with self.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
             now = datetime.now(UTC)
             result = self._health(conn, now)
-            result.update(_task_metrics(conn, now))
+            result.update(_task_metrics(conn, now, task_id))
             result.update(_backlog(conn))
         # BEGIN is deferred. A heartbeat may commit before the first read.
         now = datetime.now(UTC)
@@ -399,14 +422,29 @@ class MonitorService(Store):
         return task, run, original, scope
 
     def fare_catalog(
-        self, task_id, run_id, departure_date, *, version=None, source=None, kind=None, limit=50, offset=0
+        self,
+        task_id,
+        run_id,
+        departure_date,
+        *,
+        version=None,
+        source=None,
+        kind=None,
+        scope=None,
+        limit=50,
+        offset=0,
+        snapshot=None,
     ):
-        task, run, original, _ = self._offer_search(task_id, run_id, version, None)
-        result = catalog_page(
-            self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset,
-        )
-        self.get_task(task_id, version=task["version"])
-        return result
+        try:
+            task, run, original, _ = self._offer_search(task_id, run_id, version, scope)
+            result = catalog_page(
+                self, run, original, departure_date, source=source, kind=kind,
+                scope=scope, limit=limit, offset=offset, snapshot=snapshot,
+            )
+            self.get_task(task_id, version=task["version"])
+            return result
+        except OperationalError as exc:
+            raise OSError("invalid stored run") from exc
 
     def offers(self, task_id, run_id, departure_date, *, version=None, scope=None):
         task, _, _, scope = self._offer_search(task_id, run_id, version, scope)
@@ -415,23 +453,35 @@ class MonitorService(Store):
         return result
 
     def fare_expansion(self, task_id, request, *, enqueue=False):
+        self.get_task(task_id)
         day = request.departure_date
-        spec, _, oldest = lookup_offer(
-            self, task_id, request.run_id, day, version=request.version,
-            source=request.source, ordinal=request.ordinal,
-        )
         now = datetime.now(UTC)
         key = (self.path.parent, task_id, request.run_id, day.isoformat(),
                request.version, request.source, request.ordinal, request.page, now)
         try:
             existing = expansion_jobs.lookup(*key)
-            self.get_task(task_id, version=request.version)
-            if not enqueue or existing:
+            if existing is not None and existing["status"] not in ("queued", "running"):
+                if not enqueue or not expansion_jobs.is_retryable_unsent(existing):
+                    return existing
+            spec, _, oldest = lookup_offer(
+                self, task_id, request.run_id, day, version=request.version,
+                source=request.source, ordinal=request.ordinal,
+            )
+            if not enqueue:
                 return existing
-            if (not timedelta() <= now - oldest < timedelta(minutes=15)
-                    or day < now.astimezone(ZoneInfo(spec.timezone)).date()):
+            if existing is not None and existing["status"] in ("queued", "running"):
+                return existing
+            eligible_window = (
+                timedelta() <= now - oldest < timedelta(minutes=15)
+                and day >= now.astimezone(ZoneInfo(spec.timezone)).date()
+            )
+            if existing is not None:
+                if not eligible_window:
+                    return existing
+                return expansion_jobs.enqueue(*key, retry_unsent=True, require_previous=True)
+            if not eligible_window:
                 raise Conflict("expired expansion")
-            return expansion_jobs.enqueue(*key)
+            return expansion_jobs.enqueue(*key, require_previous=True)
         except ValueError:
             raise OSError("invalid expansion queue") from None
 
@@ -543,7 +593,8 @@ class MonitorService(Store):
             with self.engine.connect() as conn:
                 keys = [[row["run_id"], row["source"], row["departure_date"]] for row in rows]
                 owners = conn.execute(text("""
-                    SELECT p.run_id, p.source, p.departure_date, p.observed_at,
+                    SELECT p.run_id, p.source, p.departure_date,
+                           normalized_due(CAST(p.observed_at AS BLOB)) AS observed_at,
                            p.status, h.observation_id, h.pruned
                     FROM json_each(:keys) AS k
                     CROSS JOIN price_observations AS p
@@ -553,7 +604,7 @@ class MonitorService(Store):
                       AND p.departure_date = json_extract(k.value, '$[2]')
                       AND p.selected = 1 AND p.task_id = :task_id
                       AND p.mode = 'detail' AND p.origin = :origin
-                      AND p.destination = :destination
+                      AND p.destination = :destination AND p.currency = 'TWD'
                 """), dict(keys=json.dumps(keys), task_id=task_id,
                            origin=spec["origin"], destination=spec["destination"]))
                 for owner in owners:
@@ -561,7 +612,7 @@ class MonitorService(Store):
         for row in rows:
             owner = catalogs.get((row["run_id"], row["source"], row["departure_date"]))
             status = None
-            if owner and owner.observed_at == row["observed_at"]:
+            if row["status"] != "missing" and owner and owner.observed_at == row["observed_at"]:
                 if owner.observation_id is not None:
                     status = "pruned" if owner.pruned else "available"
                 elif owner.status in ("price", "sold_out", "scope_gap"):

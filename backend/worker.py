@@ -54,6 +54,38 @@ def _log(event, **fields):
         pass  # A broken log stream must not interrupt a run.
 
 
+def _enrich_combined(
+    rows, post, expansion, matching, *, penalties=True, targets=(), allow_budget_retry=False
+):
+    """Dispatch sector offers via expansion and flat legacy offers via matching."""
+    from .fare_matching import select_offers
+
+    offers = [
+        item for row in rows.values()
+        if row.get("status") == "price" and row.get("complete")
+        for item in row.get("offers", ())
+    ]
+    if expansion is not None and matching is not None and matching.legacy_only:
+        chosen = [o for o in select_offers(offers, targets) if "condition_status" not in o]
+        flat = [o for o in chosen if matching.is_legacy_offer(o) and not expansion.resolve(o)]
+        flat_ids = {id(o) for o in flat}
+        sector = [o for o in chosen if id(o) not in flat_ids]
+        if sector:
+            expansion.enrich(
+                rows, post, penalties=penalties, only=sector,
+                allow_budget_retry=allow_budget_retry,
+            )
+        if flat:
+            matching.enrich(rows, post, penalties=penalties, only=flat)
+    elif expansion is not None:
+        expansion.enrich(
+            rows, post, penalties=penalties, targets=targets,
+            allow_budget_retry=allow_budget_retry,
+        )
+    elif matching is not None:
+        matching.enrich(rows, post, penalties=penalties, targets=targets)
+
+
 class SchemaNotReady(RuntimeError):
     """The worker requires the current application schema."""
 
@@ -85,6 +117,7 @@ class Worker:
         self._interrupted = None
         self._fares = PendingFares()
         self._expansions = PendingExpansions()
+        self._mem_revocations = {}
         self._exports = ExportCache()
         self._next_report = 0
         self._manual_error = False
@@ -111,7 +144,8 @@ class Worker:
                     provider.collect_catalog = self.collect_catalog
                     provider.deadline = deadline
                     provider.scheduled_at = scheduled_at
-                    provider.now = lambda: self._heartbeat("collecting")
+                    provider.now = self.now
+                    provider.retry_now = lambda: self._heartbeat("collecting")
                     provider.cancelled = lambda: (
                         self.stop.is_set() or self.store.get_run(run_id)["cancel_requested"]
                     )
@@ -167,7 +201,10 @@ class Worker:
                 return pairs[cursor:] + pairs[:cursor]
         return pairs
 
-    def _enrich_day(self, run_id, day, matching, rows, post, policy, expansion=None):
+    def _enrich_day(
+        self, run_id, day, matching, rows, post, policy, expansion=None,
+        *, task_id=None, version=None,
+    ):
         # A missing price projection could change which offers make the top three.
         if not all(
             row["complete"] and (
@@ -182,14 +219,14 @@ class Worker:
             self._fares.remember(run_id, day, matching, rows)
             return
         try:
-            if expansion:
-                if expansion.fresh(self.now()):
-                    expansion.enrich(rows, post)
-            else:
-                matching.enrich(rows, post)
+            active_expansion = expansion if expansion and expansion.fresh(self.now()) else None
+            active_matching = matching if (not active_expansion or matching.legacy_only) else None
+            if active_expansion or active_matching:
+                _enrich_combined(rows, post, active_expansion, active_matching)
         except (ValueError, TypeError, LookupError, OverflowError):
             _log("conditions_invalid", run_id=run_id)
         finally:
+            matching.clear()
             # Even a stop during penalties must retain trusted prices data.
             for source, row in rows.items():
                 if row.get("offers"):
@@ -199,6 +236,8 @@ class Worker:
                         # A failed optional update must not mask the stop reason
                         # or prevent the other source from saving its results.
                         _log("conditions_save_failed", run_id=run_id, source=source)
+            if expansion and task_id is not None and version is not None:
+                self._finish_expansion(expansion, task_id, run_id, day, version, 0)
 
     def run_one(self, run):
         from .detail import StopQuery
@@ -309,13 +348,24 @@ class Worker:
                     if collect_matches and len(rows) == len(spec.sources):
                         del pending[day]
                         # Legacy direct searches can prove a ranked offer without
-                        # detailed legs. Choose one join for the entire day, never
+                        # detailed legs. Choose one join per offer class: never
                         # retry a failed or ambiguous expansion via legacy handles.
                         if expansion and not expansion.has_itinerary and expansion.fresh(self.now()):
                             expansion.clear()
                             expansion = None
                         if expansion:
-                            matching.clear()
+                            has_legacy = any(
+                                matching.is_legacy_offer(offer)
+                                for row in rows.values()
+                                for offer in row.get("offers") or ()
+                            )
+                            has_cached = any(
+                                row.get("diagnostic", {}).get("cached") for row in rows.values()
+                            )
+                            if has_legacy and not matching.disabled and not has_cached:
+                                matching.compact(rows, legacy_only=True)
+                            else:
+                                matching.clear()
                             self._expansions.remember(
                                 (run["task_id"], run_id, run["task_version"], day), expansion, self.now()
                             )
@@ -326,7 +376,8 @@ class Worker:
                             )
                         try:
                             self._enrich_day(
-                                run_id, day, matching, rows, post, spec.enrichment_policy, expansion
+                                run_id, day, matching, rows, post, spec.enrichment_policy, expansion,
+                                task_id=run["task_id"], version=run["task_version"],
                             )
                         except StopQuery as exc:
                             if exc.reason == "cancelled":
@@ -388,27 +439,173 @@ class Worker:
             self.evaluate(run_id)
         return finished
 
+    def _flush_revocations(self):
+        from . import expansion_jobs
+
+        for scope, pairs in list(self._mem_revocations.items()):
+            task_id, run_id, day_str, version = scope
+            try:
+                expansion_jobs.record_revocation(
+                    self.data_dir, task_id, run_id, day_str, version, pairs
+                )
+            except STORAGE_ERRORS + DATA_ERRORS:
+                # Disk persistence still unavailable; attempt direct idempotent cleanup.
+                db_ok = mb_ok = True
+                if pairs:
+                    try:
+                        self.store.revoke_enrichment(run_id, date.fromisoformat(day_str), pairs)
+                    except STORAGE_ERRORS + DATA_ERRORS:
+                        db_ok = False
+                try:
+                    expansion_jobs.invalidate_day(
+                        self.data_dir, task_id, run_id, day_str, version, self.now()
+                    )
+                except STORAGE_ERRORS + DATA_ERRORS:
+                    mb_ok = False
+                if db_ok and mb_ok:
+                    self._mem_revocations.pop(scope, None)
+                else:
+                    if db_ok:
+                        self._mem_revocations[scope] = []
+                    _log("revocation_retry_pending", run_id=run_id)
+            else:
+                self._mem_revocations.pop(scope, None)
+
+        try:
+            pending = expansion_jobs.list_revocations(self.data_dir)
+        except STORAGE_ERRORS + DATA_ERRORS:
+            _log("revocation_retry_pending")
+            return
+        for entry in pending:
+            task_id = entry["task_id"]
+            run_id = entry["run_id"]
+            day_str = entry["departure_date"]
+            version = entry["version"]
+            db_ack = mb_ack = None
+            if entry["db_pending"]:
+                try:
+                    if entry["offers"]:
+                        self.store.revoke_enrichment(
+                            run_id, date.fromisoformat(day_str), entry["offers"]
+                        )
+                    db_ack = entry["db_gen"]
+                except STORAGE_ERRORS + DATA_ERRORS:
+                    _log("revocation_retry_pending", run_id=run_id)
+            if entry["mailbox_pending"]:
+                try:
+                    expansion_jobs.invalidate_day(
+                        self.data_dir, task_id, run_id, day_str, version, self.now()
+                    )
+                    mb_ack = entry["mailbox_gen"]
+                except STORAGE_ERRORS + DATA_ERRORS:
+                    _log("revocation_retry_pending", run_id=run_id)
+            if db_ack is not None or mb_ack is not None:
+                try:
+                    expansion_jobs.ack_revocation(
+                        self.data_dir, task_id, run_id, day_str, version,
+                        db_gen=db_ack, mailbox_gen=mb_ack,
+                    )
+                except STORAGE_ERRORS + DATA_ERRORS:
+                    _log("revocation_retry_pending", run_id=run_id)
+
+    def _merge_mem_revocation(self, scope, pairs):
+        from .expansion_jobs import _pair_key
+
+        existing = self._mem_revocations.setdefault(scope, [])
+        seen = {_pair_key(p) for p in existing}
+        for orig, enr in pairs:
+            if orig == enr:
+                continue
+            pair = [orig, enr]
+            key = _pair_key(pair)
+            if key not in seen:
+                seen.add(key)
+                existing.append(pair)
+
     def _finish_expansion(self, entry, task_id, run_id, day, version, requests):
         try:
             if entry and entry.revoked:
-                from .expansion_jobs import invalidate_day
+                from . import expansion_jobs
 
+                scope = (task_id, run_id, day.isoformat(), version)
+                pairs = list(entry.revoked_offers)
                 try:
-                    if entry.revoked_offers:
-                        self.store.revoke_enrichment(run_id, day, entry.revoked_offers)
-                finally:
-                    invalidate_day(self.data_dir, task_id, run_id, day.isoformat(), version, self.now())
-                entry.revoked_offers.clear()
-                entry.revoked = False
+                    expansion_jobs.record_revocation(
+                        self.data_dir, task_id, run_id, day.isoformat(), version, pairs
+                    )
+                except STORAGE_ERRORS + DATA_ERRORS:
+                    self._merge_mem_revocation(scope, pairs)
+                    _log("revocation_retry_pending", run_id=run_id)
+                    self._flush_revocations()
+                    if scope not in self._mem_revocations:
+                        try:
+                            on_disk = any(
+                                expansion_jobs._revocation_scope(row) == scope
+                                for row in expansion_jobs.list_revocations(self.data_dir)
+                            )
+                        except STORAGE_ERRORS + DATA_ERRORS:
+                            on_disk = True
+                        if not on_disk:
+                            entry.revoked_offers.clear()
+                            entry.revoked = False
+                else:
+                    entry.revoked_offers.clear()
+                    entry.revoked = False
+                    self._flush_revocations()
         finally:
             if requests:
                 self.store.count_supplements(run_id, requests)
 
+    def _expansion_state_verifiable(self):
+        """Confirm shared DB state, task versions, provider state, and budget ledger are readable."""
+        import request_ledger
+        import state_util
+        from . import expansion_jobs
+        from .schema import monitor_tasks
+
+        try:
+            with self.store.engine.connect() as conn:
+                conn.execute(
+                    monitor_tasks.select().with_only_columns(
+                        monitor_tasks.c.id, monitor_tasks.c.version
+                    ).limit(1)
+                ).all()
+            if (".." in self.data_dir.parts or self.data_dir.is_symlink()
+                    or self.data_dir.stat().st_mode & 0o077):
+                return False
+            state_path = self.data_dir / ".scraper_state.json"
+            try:
+                state_path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                state_util._read_dict_strict(state_path)
+            ledger_path = Path(request_ledger.ledger_path_for_state_file(state_path))
+            policy_path = Path(str(ledger_path) + ".policy.json")
+            has_ledger = False
+            for check_path in (ledger_path, policy_path):
+                try:
+                    check_path.lstat()
+                except FileNotFoundError:
+                    continue
+                has_ledger = True
+            if has_ledger:
+                ledger_str = str(ledger_path)
+                with state_util.state_lock(ledger_str):
+                    data = request_ledger._read_ledger(ledger_str)
+                    request_ledger._read_policy(ledger_str, data)
+            expansion_jobs.list_revocations(self.data_dir)
+            return True
+        except Exception:
+            return False
+
     def expand(self, task_id, run_id, day, *, version, source, ordinal, page=0, guard=None):
         """Explicit, serialized expansion of one verified same-run catalog entry."""
+        from . import expansion_jobs
         from .detail import StopQuery
         from .expansion_lookup import lookup_offer
 
+        self._flush_revocations()
         requests = 0
         deadline = time.monotonic() + min(20, self.timeout)
         try:
@@ -432,6 +629,11 @@ class Worker:
 
             if cancelled() or time.monotonic() >= deadline:
                 return None, 0
+            try:
+                expansion_jobs.list_revocations(self.data_dir)
+            except STORAGE_ERRORS + DATA_ERRORS:
+                _log("revocation_retry_pending", run_id=run_id)
+                return None, 0
             with self._provider(spec, day, day, run_id, deadline) as provider:
                 provider.prepare_conditions(spec)
                 provider.cancelled = cancelled
@@ -450,11 +652,12 @@ class Worker:
         finally:
             self._expansions.expire(self.now())
 
-    def supplement(self, task_id, run_id, day, *, version=None, guard=None):
+    def supplement(self, task_id, run_id, day, *, version=None, guard=None, targets=()):
         """Consume one volatile join after a manual claim or a delivery preflight."""
         from .fare_matching import FareMatching
         from .offers import comparison
 
+        self._flush_revocations()
         requests = 0
         preflight = True
         try:
@@ -530,10 +733,16 @@ class Worker:
                 return "unavailable", 0
             preflight = False
             matching = self._fares.take(run_id, day, rows)
-            if matching is None:
+            if expansion is None and matching is None:
                 # A cache hit, eviction or restart never triggers a list refresh.
                 FareMatching().enrich(rows, None)
             else:
+                valid_targets = ()
+                if mode == "notify" and targets:
+                    valid_targets = tuple(
+                        (src, price) for src, price in targets
+                        if src in spec.sources and type(price) is int and price > 0
+                    )[:len(spec.sources)]
                 try:
                     with self._provider(spec, day, day, run_id, deadline) as provider:
                         if hasattr(provider, "prepare_conditions"):
@@ -551,14 +760,18 @@ class Worker:
                             finally:
                                 requests += provider.extra_requests - before
 
-                        (expansion or matching).enrich(
-                            rows, post, penalties=spec.enrichment_policy != "never"
+                        _enrich_combined(
+                            rows, post, expansion, matching,
+                            penalties=spec.enrichment_policy != "never",
+                            targets=valid_targets,
+                            allow_budget_retry=(mode == "notify"),
                         )
                 except Exception:
                     # Preserve partial trustworthy evidence even on a stop.
                     _log("supplement_stopped", run_id=run_id)
                 finally:
-                    matching.clear()
+                    if matching is not None:
+                        matching.clear()
                     self._finish_expansion(expansion, task_id, run_id, day, task["version"], requests)
                     self._expansions.expire(self.now())
             try:
@@ -749,11 +962,12 @@ class Worker:
             self._heartbeat()
 
     def _tick(self):
-        from .alerts import DeliveryDeferError, DeliveryReadError, deliver_due
+        from .alerts import DeliveryDeferError, DeliveryMailboxError, DeliveryReadError, deliver_due
 
         self._fares.expire()
         now = self._heartbeat()
         self._expansions.expire(now)
+        self._flush_revocations()
         try:
             current = time.monotonic()
             self._deferred = {
@@ -838,9 +1052,15 @@ class Worker:
                     supplement=self.supplement,
                     on_invalid=lambda key: _log("alert_invalid_data", delivery_id=key),
                 )
-            except (DeliveryReadError, DeliveryDeferError) as exc:
-                _log("delivery_read_error" if isinstance(exc, DeliveryReadError) else "delivery_defer_error")
-                self._manual_job()
+            except (DeliveryReadError, DeliveryDeferError, DeliveryMailboxError) as exc:
+                event_name = (
+                    "delivery_read_error" if isinstance(exc, DeliveryReadError)
+                    else "delivery_defer_error" if isinstance(exc, DeliveryDeferError)
+                    else "delivery_mailbox_error"
+                )
+                _log(event_name)
+                if self._expansion_state_verifiable():
+                    self._manual_job()
                 return finished
             except STORAGE_ERRORS + DATA_ERRORS:
                 _log(
@@ -850,7 +1070,7 @@ class Worker:
                 )
                 # A known outcome is retried locally on the next tick. Manual
                 # jobs still perform their own storage, stop and budget checks.
-                if self._pending_result:
+                if self._pending_result and self._expansion_state_verifiable():
                     self._manual_job()
                 return finished
             if deliveries:

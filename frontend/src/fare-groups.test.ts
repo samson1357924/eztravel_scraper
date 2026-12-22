@@ -108,9 +108,79 @@ it("pages 1000 ties without loss under reordered input", () => {
 it("uses saved weights and respects independent checked baggage evidence", () => {
   expect(checkedBaggage(offer(1, { baggage_kg: 20 }))).toBe("yes")
   expect(checkedBaggage(offer(2, { baggage_kg: 20, baggage_evidence: "conflict" }))).toBe("unknown")
+  expect(checkedBaggage(offer(3, { checked_baggage: true, baggage_evidence: "conflict" }))).toBe("unknown")
   expect(
     checkedBaggage(
-      offer(3, { checked_baggage: false, baggage_evidence: "tag", condition_status: "conflict" }),
+      offer(4, { checked_baggage: false, baggage_evidence: "tag", condition_status: "conflict" }),
     ),
   ).toBe("no")
+})
+it("keeps offers with stop_count > 0 unmerged while grouping stop_count === 0", () => {
+  const stopover = (ordinal: number) =>
+    offer(ordinal, {
+      kind: "stopover",
+      itinerary: { kind: "stopover", legs: [{ ...first, stop_count: 1 }] },
+    })
+  const connectingWithStop = (ordinal: number) =>
+    offer(ordinal, {
+      kind: "connecting",
+      itinerary: { kind: "connecting", legs: [first, { ...second, stop_count: 1 }] },
+    })
+  expect(fareGroups([stopover(1), stopover(2)], [])).toHaveLength(2)
+  expect(fareGroups([connectingWithStop(1), connectingWithStop(2)], [])).toHaveLength(2)
+  expect(fareGroups([offer(1), offer(2)], [])).toHaveLength(1)
+})
+it("normalizes matching airline prefixes conservatively without merging different airlines", () => {
+  const withFlight = (ordinal: number, airline: string, flight_number: string) =>
+    offer(ordinal, {
+      kind: "direct",
+      itinerary: { kind: "direct", legs: [{ ...first, airline, flight_number }] },
+    })
+  expect(fareGroups([withFlight(1, "XA", "1"), withFlight(2, "XA", "XA1")], [])).toHaveLength(1)
+  expect(fareGroups([withFlight(1, "XA", "XA1"), withFlight(2, "XB", "XB1")], [])).toHaveLength(2)
+  expect(fareGroups([withFlight(1, "XA", "XA1"), withFlight(2, "XA", "XB1")], [])).toHaveLength(2)
+  expect(fareGroups([withFlight(1, "XA", "XA1"), withFlight(2, "XA", "XA 1")], [])).toHaveLength(2)
+})
+it("ignores city labels and first-leg transfer_minutes, and exposes unknown filter options", () => {
+  const a = offer(1, {
+    kind: "direct",
+    itinerary: {
+      kind: "direct",
+      legs: [{ ...first, departure_city: "TPE", arrival_city: "OSA", transfer_minutes: null }],
+    },
+  })
+  const b = offer(2, {
+    kind: "direct",
+    itinerary: {
+      kind: "direct",
+      legs: [{ ...first, departure_city: "TAIPEI", arrival_city: "KANSAI", transfer_minutes: 0 }],
+    },
+  })
+  expect(fareGroups([a, b], [])).toHaveLength(1)
+
+  const unknownOffer = offer(3, { kind: "unknown", itinerary: null, flight: null })
+  expect(fareOptions([a, unknownOffer])).toEqual({
+    airlines: ["XA", "unknown"],
+    origins: ["TSA", "unknown"],
+    destinations: ["AAA", "unknown"],
+  })
+  expect(fareGroups([a, unknownOffer], [], { origin: "unknown" }).map((g) => g.representative)).toEqual([unknownOffer])
+  expect(fareGroups([a, unknownOffer], [], { destination: "unknown" }).map((g) => g.representative)).toEqual([unknownOffer])
+  expect(fareGroups([a, unknownOffer], [], { airline: "unknown" }).map((g) => g.representative)).toEqual([unknownOffer])
+})
+it("distinguishes truncated sources in group coverage", () => {
+  const fullCt: components["schemas"]["CatalogSource"] = {
+    source: "Ct", status: "full", offer_count: 1, observed_at: null, truncated: false,
+  }
+  const truncEz: components["schemas"]["CatalogSource"] = {
+    source: "EzTravel", status: "truncated", offer_count: 1, observed_at: null, truncated: true,
+  }
+  const partialCt: components["schemas"]["CatalogSource"] = {
+    source: "Ct", status: "partial", offer_count: 1, observed_at: null, truncated: false,
+  }
+  const ctOffer = offer(1, { source: "Ct" })
+  const ezOffer = offer(1, { source: "EzTravel" })
+  expect(fareGroups([ezOffer], [truncEz])[0].coverage).toBe("truncated")
+  expect(fareGroups([ctOffer, ezOffer], [fullCt, truncEz])[0].coverage).toBe("mixed_truncated")
+  expect(fareGroups([ctOffer, ezOffer], [partialCt, truncEz])[0].coverage).toBe("partial_truncated")
 })

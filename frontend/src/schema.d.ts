@@ -838,6 +838,13 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** CatalogPolicyUpdate */
+        CatalogPolicyUpdate: {
+            /** Days */
+            days: number | null;
+            /** Version */
+            version: number;
+        };
         /** CatalogPreview */
         CatalogPreview: {
             /** Batch Bytes */
@@ -858,8 +865,8 @@ export interface components {
             eligible_catalogs: number;
             /** Eligible Offers */
             eligible_offers: number;
-            /** Protected Catalogs */
-            protected_catalogs: number;
+            /** Not Eligible Catalogs */
+            not_eligible_catalogs: number;
             /** Version */
             version: number;
         };
@@ -1138,6 +1145,8 @@ export interface components {
             offset: number;
             /** Run Id */
             run_id: string;
+            /** Snapshot */
+            snapshot: string;
             /** Sources */
             sources: components["schemas"]["CatalogSource"][];
             /** Task Id */
@@ -1199,6 +1208,11 @@ export interface components {
             daily_base_demand: number | null;
             /** Daily Demand */
             daily_demand: number | null;
+            /**
+             * Daily Demand At
+             * Format: date-time
+             */
+            daily_demand_at: string;
             /** Daily Limit */
             daily_limit: number | null;
             /** Daily Manual Demand */
@@ -1213,6 +1227,8 @@ export interface components {
             daily_used: number | null;
             /** Daily Warning Percent */
             daily_warning_percent: number | null;
+            /** Demand Task Version */
+            demand_task_version: number | null;
             /** Detail In Flight */
             detail_in_flight: boolean;
             /** General Limit */
@@ -1265,6 +1281,8 @@ export interface components {
             running_id: string | null;
             /** Running Planned */
             running_planned: number | null;
+            /** Task Daily Demand */
+            task_daily_demand: number | null;
             /**
              * Worker Status
              * @enum {string}
@@ -1306,6 +1324,8 @@ export interface components {
         };
         /** Job */
         Job: {
+            /** Claimed */
+            claimed?: boolean | null;
             /** Created At */
             created_at: string;
             /** Departure Date */
@@ -2569,7 +2589,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["CatalogPolicy"];
+                "application/json": components["schemas"]["CatalogPolicyUpdate"];
             };
         };
         responses: {
@@ -3694,7 +3714,9 @@ export interface operations {
     };
     health_api_v1_health_get: {
         parameters: {
-            query?: never;
+            query?: {
+                task_id?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -5958,8 +5980,13 @@ export interface operations {
                 version?: number | null;
                 source?: ("Ct" | "EzTravel") | null;
                 kind?: ("direct" | "connecting" | "stopover" | "unknown") | null;
+                /** @description Optional history scope for compatible legacy runs and filtering multi-scope catalogs. Read-only; does not relax expansion eligibility. */
+                scope?: ("all" | "direct" | "connecting") | null;
                 limit?: number;
+                /** @description Page offset. Any offset > 0 requires the snapshot returned from offset=0. */
                 offset?: number;
+                /** @description Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing. */
+                snapshot?: string | null;
             };
             header?: never;
             path: {

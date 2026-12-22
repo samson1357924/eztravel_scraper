@@ -6,6 +6,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from backend.catalog import validate_observation_catalog
 from backend.database import Conflict, migrate
 from backend.schema import fare_catalog_entries as entries, fare_catalogs as catalogs
 from backend.store import Store
@@ -149,21 +150,111 @@ def test_gap_owns_other_scopes_candidates(active):
     assert header[0]["observation_id"] == row["id"] and rows[0]["kind"] == "connecting"
 
 
-def test_global_cap_can_displace_every_selected_candidate(active):
+@pytest.mark.parametrize("paginated", [False, True])
+def test_global_cap_can_displace_every_selected_candidate(active, paginated):
     store, _, _ = active
     route = classify(via())
     value = catalog(*(offer(i, itinerary=route) for i in range(1, 501)), truncated=True)
-    projection = dict(status="price", price_minor=1, complete=False, offers=value["offers"][:3])
+    projection = dict(status="price", price_minor=1, complete=not paginated, offers=value["offers"][:3])
     # Both the sole direct flight and the sole stopover are above the cutoff.
     coverage = {
-        scope: dict(routes=routes, offers=count, affected_routes=0, affected_offers=0, issues={"truncated": 1})
+        scope: dict(routes=routes, offers=count, affected_routes=0, affected_offers=0,
+                    issues={"truncated": 1} if paginated else {})
         for scope, routes, count in (("all", 3, 502), ("direct", 1, 1), ("connecting", 1, 500))
     }
-    row = record(active, catalog=value, complete=False, diagnostic=dict(cached=False, coverage=coverage),
+    row = record(active, catalog=value, complete=not paginated, diagnostic=dict(cached=False, coverage=coverage),
                  other_scopes={"all": projection, "connecting": projection})
-    assert not row["complete"] and row["price_minor"] == 408200
+    assert row["complete"] is not paginated and row["price_minor"] == 408200
     header, rows = stored(store)
     assert header[0]["truncated"] and len(rows) == 500
+
+
+def test_pagination_blocks_complete_projection_even_with_storage_cutoff():
+    route = classify(via())
+    value = catalog(*(offer(i, itinerary=route) for i in range(1, 501)), truncated=True)
+    coverage = {
+        scope: dict(routes=routes, offers=count, affected_routes=0, affected_offers=0,
+                    issues={"truncated": 1})
+        for scope, routes, count in (("all", 3, 502), ("direct", 1, 1), ("connecting", 1, 500))
+    }
+    with pytest.raises(ValueError, match="truncated catalog cannot prove coverage"):
+        validate_observation_catalog(
+            value, "Ct", task_spec(retain_connecting=True), DAY.isoformat(),
+            {"direct": projection([nonstop()], 408200)}, coverage=coverage,
+        )
+
+
+def test_pagination_blocks_scope_gap_even_with_storage_cutoff():
+    route = classify(via())
+    value = catalog(*(offer(i, itinerary=route) for i in range(1, 501)), truncated=True)
+    coverage = {
+        "all": dict(routes=3, offers=501, affected_routes=0, affected_offers=0,
+                    issues={"truncated": 1}),
+        "direct": dict(routes=1, offers=0, affected_routes=0, affected_offers=0,
+                        issues={"truncated": 1, "scope_gap": 1}),
+        "connecting": dict(routes=1, offers=500, affected_routes=0, affected_offers=0,
+                           issues={"truncated": 1}),
+    }
+    with pytest.raises(ValueError, match="truncated catalog cannot prove coverage"):
+        validate_observation_catalog(
+            value, "Ct", task_spec(retain_connecting=True), DAY.isoformat(),
+            {"direct": dict(status="scope_gap", price_minor=None, complete=False)}, coverage=coverage,
+        )
+
+
+def test_storage_cap_preserves_scope_gap_for_scope_with_no_offers(active):
+    store, _, run = active
+    route = classify(via())
+    quotes = [offer(i, itinerary=route) for i in range(1, 502)]
+    retained = quotes[:500]
+    combined = dict(status="price", price_minor=1, complete=True, offers=quotes[:3])
+    coverage = {
+        "all": dict(routes=1, offers=501, affected_routes=0, affected_offers=0, issues={}),
+        "direct": dict(routes=0, offers=0, affected_routes=0, affected_offers=0,
+                        issues={"scope_gap": 1}),
+        "connecting": dict(routes=1, offers=501, affected_routes=0, affected_offers=0, issues={}),
+    }
+
+    selected = store.record_price(
+        run, DAY, "Ct", NOW, "scope_gap", complete=False,
+        other_scopes={"all": combined, "connecting": combined},
+        diagnostic=dict(cached=False, coverage=coverage),
+        catalog=catalog(*retained, truncated=True),
+    )
+
+    assert selected["status"] == "scope_gap" and not selected["complete"]
+    header, rows = stored(store)
+    assert header[0]["truncated"] and header[0]["offer_count"] == len(rows) == 500
+
+
+def test_exact_capacity_is_not_evidence_of_overflow(active):
+    route = classify([nonstop()])
+    value = catalog(*(offer(408200 + i, itinerary=route) for i in range(500)))
+    direct = dict(status="price", price_minor=408200, complete=True, offers=value["offers"][:3])
+    coverage = {
+        scope: dict(routes=int(bool(count)), offers=count, affected_routes=0, affected_offers=0,
+                    issues={} if count else {"scope_gap": 1})
+        for scope, count in (("all", 500), ("direct", 500), ("connecting", 0))
+    }
+    gap = dict(status="scope_gap", complete=False)
+    fields = dict(direct, diagnostic=dict(cached=False, coverage=coverage),
+                  other_scopes={"all": direct, "connecting": gap})
+    with pytest.raises(ValueError, match="inconsistent catalog coverage"):
+        record(active, **fields, catalog=dict(value, truncated=True))
+    assert record(active, **fields, catalog=value)["complete"]
+
+
+def test_displaced_scope_tie_must_follow_last_catalog_key(active):
+    route = classify(via())
+    value = catalog(*(offer(i, itinerary=route) for i in range(1, 500)),
+                    offer(408200, itinerary=route), truncated=True)
+    projection = dict(status="price", price_minor=1, complete=True, offers=value["offers"][:3])
+    fields = dict(catalog=value, other_scopes={"all": projection, "connecting": projection})
+    # A baggage_code would place the tied direct quote before the last
+    # connecting candidate in canonical catalog order.
+    with pytest.raises(ValueError, match="missing catalog offer"):
+        record(active, **fields, offers=[offer(408200, itinerary=classify([nonstop()]), baggage_code=1)])
+    assert record(active, **fields)["complete"]
 
 
 def test_dedicated_ties_keep_summary_order_and_deferred_updates_separate(dedicated):

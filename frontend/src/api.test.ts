@@ -299,3 +299,53 @@ test("budget writes with an uncertain outcome prompt a reread", async () => {
       .rejects.toMatchObject({ status, message: "無法確認請求額度是否已更新，請重新讀取設定與用量。" });
   }
 });
+
+test("parses bounded error codes without exposing server messages", async () => {
+  vi.stubGlobal("fetch", vi.fn()
+    .mockResolvedValueOnce(Response.json({ error: { code: "catalog_retention_blocked", message: "private" } }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ error: { code: "INVALID-CODE", message: "private" } }, { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ error: { code: "a".repeat(65), message: "private" } }, { status: 503 })));
+  await expect(api.previewRetention()).rejects.toMatchObject({
+    status: 503,
+    code: "catalog_retention_blocked",
+    message: "暫時無法完成操作，請稍後再試",
+  });
+  await expect(api.previewRetention()).rejects.toMatchObject({
+    status: 503,
+    code: undefined,
+    message: "暫時無法完成操作，請稍後再試",
+  });
+  await expect(api.previewRetention()).rejects.toMatchObject({
+    status: 503,
+    code: undefined,
+    message: "暫時無法完成操作，請稍後再試",
+  });
+});
+
+test.each([401, 403])("expires session on %i without awaiting response.json()", async status => {
+  const dispatchEvent = vi.fn();
+  vi.stubGlobal("window", { dispatchEvent });
+  const json = vi.fn(async () => ({ error: { code: "auth_error" } }));
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: false, status, json }) as unknown as Response));
+  await expect(api.health()).rejects.toMatchObject({ status, code: undefined });
+  expect(json).not.toHaveBeenCalled();
+  expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "session-expired" }));
+});
+
+test("catalog passes options limit, snapshot, and scope with default limit 20", async () => {
+  const fetch = vi.fn(async () => Response.json({ offers: [] }));
+  vi.stubGlobal("fetch", fetch);
+  const { signal } = new AbortController();
+  await api.catalog("t/1", "r1", "2030-01-01", 2, 0, signal);
+  await api.catalog("t/1", "r1", "2030-01-01", 2, 20, signal, { limit: 10, snapshot: "abc", scope: "direct" });
+  expect(fetch).toHaveBeenNthCalledWith(
+    1,
+    "/api/v1/tasks/t%2F1/fare-catalog?run_id=r1&departure_date=2030-01-01&version=2&offset=0&limit=20",
+    expect.objectContaining({ method: "GET", signal }),
+  );
+  expect(fetch).toHaveBeenNthCalledWith(
+    2,
+    "/api/v1/tasks/t%2F1/fare-catalog?run_id=r1&departure_date=2030-01-01&version=2&offset=20&limit=10&snapshot=abc&scope=direct",
+    expect.objectContaining({ method: "GET", signal }),
+  );
+});
