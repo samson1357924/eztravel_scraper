@@ -175,8 +175,8 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | `live_enabled`、`partial_warning_threshold` | Worker 最近回報的明細查詢開關與連續部分失敗告警門檻。尚未回報或個別設定損壞時為 null。未知活動也回傳 null，使用閒置期限。離線時僅代表最後一次回報。0 表示關閉部分失敗告警。 |
 | `running_id`、`running_completed`、`running_planned` | 資料庫中仍為 running 的工作與完成進度。中斷後可能要等到下次啟動才會清除。 |
 | `pause_reasons` | ledger 表示帳本或設定無法驗證，budget 為總額度用盡，general_budget 表示僅剩通知補查保留額度，in_flight 為明細請求進行中或異常中斷，restriction 為停查，cooldown 為冷卻，state 為狀態或時鐘異常，live_disabled 為 Worker 未開啟明細。最後一項獨立於共用檔案的 `blocked`。 |
-| `daily_demand` | 每個啟用且未過期的明細任務，以尚未過出發日的天數乘以每個出發日的請求上限及向上取整的每日輪數，再加總。每個出發日的上限為來源數，僅每輪補查時另加 6。啟用逾時重試時，每輪總數再加 1。忽略快取、排程相位和停查，未計通知時補查、手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
-| `daily_demand_at`、`task_daily_demand`、`demand_task_version` | 需求估算的伺服器時刻。用 `GET /api/v1/health?task_id=…` 可同時取得該任務在同一快照中的每日需求與版本。停用、過期及日曆任務計零。無法確認原需求或版本不符時，請勿自行扣除舊成本。 |
+| `daily_demand` | 每個啟用、未過期且有自動排程的明細任務，以尚未過出發日的天數乘以每個出發日的請求上限及向上取整的每日輪數，再加上未來 24 小時內各促銷時段的額外需求。每個出發日的上限為來源數，僅每輪補查時另加 6。啟用逾時重試時，每輪總數再加 1。忽略快取、排程相位和停查，未計通知時補查、手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
+| `daily_demand_at`、`task_daily_demand`、`demand_task_version` | 需求估算的伺服器時刻。用 `GET /api/v1/health?task_id=…` 可同時取得該任務在同一快照中的每日需求與版本。停用、過期、無排程及日曆任務計零。無法確認原需求或版本不符時，請勿自行扣除舊成本。 |
 | `daily_base_demand`、`daily_retry_demand`、`daily_always_demand` | 基礎查價、逾時重試與每輪補查的每日上限估算，三者合計為 `daily_demand`。 |
 | `daily_notify_demand`、`daily_manual_demand` | 若各輪每個出發日都需要通知或手動補查的額外需求上限，未計入一般估算。 |
 | `general_limit`、`general_remaining` | 扣除保留筆數後的一般額度及剩餘可用量。 |
@@ -357,3 +357,15 @@ Worker 在清單與補查的 401、403 拒絕事件各寫一次 `access_denied`�
 API 或 CLI 新建任務時，省略 `alert_ttl_minutes` 會使用 60 分鐘。已儲存的任務缺少此欄位時沿用 1440 分鐘（24 小時）。PUT 省略此欄位會保留原值，明確指定的值及複製任務的值也會保留。已入隊輪次使用原有快照。有效期從觀測時間計算，快取不會延長期限。到期或任務時區已過出發日時不再傳送。查價間隔和通知冷卻時間各自獨立。詳見[提醒時效規則](alerts.md#時效與人工補送)。
 
 離線日曆可在觀測後七天內重用，票價提醒仍受任務有效期限制。例如 10:00 觀測、10:15 匯入的日曆，使用預設 60 分鐘時，11:00 查價仍可顯示票價，但已不能傳送票價提醒。請在有效期內完成查價與投遞。
+
+## 促銷時段預覽
+
+促銷排程需要資料庫版本 0017 以上。未升級時，建立、更新或排入含促銷設定的任務會被拒絕，API 回傳 HTTP 503 `promotion_migration_required`。請先完成[升級與備份驗證](maintenance.md#升級至-0017)。
+
+任務的 `promotion` 可設定 `start_at`、`end_at`、IANA `timezone` 與 `interval_minutes`。起點包含在時段內，終點不包含。時間須含 UTC 偏移，系統以 UTC 判斷，時區用於顯示。夏令時間切換時請確認偏移及實際時間。PUT 省略 `promotion` 會保留原設定，明確傳入 `null` 則清除。
+
+`POST /api/v1/promotion-preview` 需要登入、CSRF 標頭與 JSON，請求包含完整 `spec`，編輯既有任務時可附上 `task_id` 和 `version`。回應包含狀態、預覽時間、時段、下次執行時間、正常及有效間隔、每日及一般剩餘額度、增加需求與重疊數。狀態包括 `none`、`manual`、`disabled`、`expired`、`scheduled`、`active`、`ended` 和 `outside`。版本衝突回傳 409，資料驗證失敗回傳 422，其他錯誤碼見 OpenAPI。
+
+增加需求是從同步起點比較剩餘時段最多 24 小時內的估計，使用起點時的出發日數。它不是上限，短時段即使估計為零仍可能提前一次查價。多個促銷時段重疊可能增加共用額度壓力。
+
+`today_demand`、`today_manual_demand` 和 `today_notify_demand` 分別估算從現在到帳本主機當地午夜的自動查價、手動補查及通知補查。估算包含草稿及其他任務，編輯時以草稿替換原設定。前兩項與一般剩餘額度比較，三項合計與共享剩餘額度比較。只有今天有明細查價加速時，`budget_applicable` 才為真。重疊數只計入另有排程且實際加速的明細任務。若其他任務超過 1000 個或設定無法判讀，總需求及重疊數為 `null`。

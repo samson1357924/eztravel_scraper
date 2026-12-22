@@ -23,7 +23,7 @@ from .catalog_read import StaleCatalog
 import request_ledger
 from .auth import Auth, AuthError, validate_bind
 from .contracts import CreateTaskSpec, FareScope, PreservedSettingsError, iso_date
-from .store import FlightFilterConflict, ScheduleConflict
+from .store import FlightFilterConflict, PromotionMigrationRequired, ScheduleConflict
 from .services import ChannelTestCooldown, Conflict, MonitorService, NotFound
 
 PREFIX = "/api/v1"
@@ -128,6 +128,8 @@ async def _respond(request: Request, call_next):
         return await call_next(request)
     except AuthError as exc:
         return _error(exc.status_code, exc.code, exc.message)
+    except PromotionMigrationRequired:
+        return _error(503, "promotion_migration_required", "請先將資料庫升級至 0017 或更新版本，再使用促銷排程。")
     except NotFound:
         return _http_error(404)
     except Conflict:
@@ -355,6 +357,10 @@ def create_app(
         except (OSError, ValueError):
             return _error(503, "budget_unavailable", "無法確認請求額度是否已更新，請重新讀取設定與用量。")
 
+
+    @routes.post("/promotion-preview", response_model=dto.PromotionPreview)
+    def promotion_preview(body: dto.PromotionPreviewRequest, service: Service):
+        return service.promotion_preview(body.spec, body.task_id, body.version)
 
     @routes.get("/tasks", response_model=list[dto.TaskListItem])
     def tasks(service: Service, limit: Limit = 50, offset: Offset = 0):

@@ -21,7 +21,7 @@ from .calendar import Criteria, ExportCache, OfflineCalendar, Result
 from .catalog_read import catalog_flags, catalog_page
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
-from .database import _get
+from .database import _get, normalized_due
 from .history import calendar_rows, scope_counts
 from .offers import _checked_offers, comparison
 from .reliability import summarize
@@ -33,6 +33,7 @@ from .schema import (
     price_observations,
     runs,
 )
+from .store import _editable_task, _updated_schedule
 from .store import RUN_ORDER, Conflict, NotFound, Store, recent_results, retained_history, pending_scope_change
 
 __all__ = ["ChannelTestCooldown", "Conflict", "MonitorService", "NotFound"]
@@ -134,15 +135,108 @@ def _request_status(data_dir: Path, now: datetime):
     }
 
 
+def _request_costs(spec, days, count):
+    costs = dict(base=0, retry=0, always=0, notify=0, manual=0)
+    if spec.mode == "detail":
+        departures = days * count
+        costs["base"] = departures * len(spec.sources)
+        costs["retry"] = count if spec.retry_timeouts else 0
+        # Three prices and three penalties calls per day across all sources.
+        if spec.enrichment_policy != "never":
+            costs[spec.enrichment_policy] = departures * 6
+        elif spec.notify_baggage:
+            costs["notify"] = departures * 3
+    return costs
+
+
+def _automatic(costs):
+    return costs["base"] + costs["retry"] + costs["always"]
+
+
+def _runs(duration, minutes):
+    slots, remainder = divmod(duration, timedelta(minutes=minutes))
+    return slots + bool(remainder)
+
+
+def _accelerated(spec):
+    return (spec.mode == "detail" and spec.promotion is not None
+            and spec.promotion.interval_minutes < spec.interval_minutes)
+
+
+def _forecast(spec, now, duration, scheduled):
+    """Configured cadence plus only the incremental runs inside this horizon."""
+    # Manual-only and naturally retired tasks both lack an automatic slot.
+    # Keep them in the metrics scan for version matching and run history.
+    if not scheduled or not spec.enabled or spec.mode != "detail" or spec.expired(now):
+        return _request_costs(spec, 0, 0)
+    first, last = spec.run_dates(now, now)
+    costs = _request_costs(spec, (last - first).days + 1, _runs(duration, spec.interval_minutes))
+    if _accelerated(spec):
+        window = spec.promotion
+        start = max(window.start_at, now)
+        span = min(window.end_at - start, duration - (start - now))
+        if span > timedelta(0) and not spec.expired(start):
+            first, last = spec.run_dates(start, start)
+            extra = _runs(span, window.interval_minutes) - _runs(span, spec.interval_minutes)
+            for key, value in _request_costs(spec, (last - first).days + 1, extra).items():
+                costs[key] += value
+    return costs
+
+
+def _preview_totals(conn, spec, task_id, now, duration, scheduled, start):
+    """Replace the edited task once. Unknown peer costs must not become zero."""
+    totals = _forecast(spec, now, duration, scheduled)
+    t = tasks.c
+    query = select(t.spec.cast(LargeBinary), t.next_run_at.is_not(None)).where(~t.deleted)
+    if task_id is not None:
+        query = query.where(t.id != task_id)
+    count = 0
+    for index, (raw, peer_scheduled) in enumerate(conn.execute(query.limit(1001))):
+        if index == 1000:
+            return None, None
+        try:
+            other = TaskSpec.model_validate_json(raw)
+            for key, value in _forecast(other, now, duration, peer_scheduled).items():
+                totals[key] += value
+            if start is None or not peer_scheduled or not other.enabled or not _accelerated(other):
+                continue
+            window = other.promotion
+            shared = max(start, window.start_at)
+            if (shared < min(spec.promotion.end_at, window.end_at)
+                    and not other.expired(shared) and not spec.expired(shared)):
+                count += 1
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            return None, None
+    return totals, count
+
+
+def _preview_status(spec, due, now):
+    if not spec.enabled:
+        return "disabled"
+    if spec.expired(now):
+        return "expired"
+    if due is None:
+        return "manual"
+    if not spec.promotion:
+        return "none"
+    if now >= spec.promotion.end_at:
+        return "ended"
+    if now < spec.promotion.start_at:
+        return "scheduled"
+    return "active"
+
+
 def _task_metrics(conn, now, demand_task_id=None):
     """Read only current versions. Each indexed lookup stops after 100 final runs."""
     t = tasks.c
-    query = select(t.id.cast(LargeBinary), t.version, t.spec.cast(LargeBinary)).where(~t.deleted)
+    query = select(
+        t.id.cast(LargeBinary), t.version, t.spec.cast(LargeBinary), t.next_run_at.is_not(None)
+    ).where(~t.deleted)
     costs = dict(base=0, retry=0, always=0, notify=0, manual=0)
     completed = planned = savings = longest = 0
     valid = True
     selected_demand = selected_version = None
-    for task_id, version, raw in conn.execute(query):
+    for task_id, version, raw, scheduled in conn.execute(query):
         try:
             task_id = task_id.decode()
             selected = task_id == demand_task_id
@@ -153,31 +247,14 @@ def _task_metrics(conn, now, demand_task_id=None):
                 if selected and selected_version is not None:
                     selected_demand = 0
                 continue
-            start, end = spec.run_dates(now, now)
+            demand = _forecast(spec, now, timedelta(days=1), scheduled)
         except (ValueError, TypeError, OverflowError, RecursionError):
             valid = False
             continue
         if selected and selected_version is not None:
-            selected_demand = 0
-        if spec.mode == "detail":
-            # At most three prices and three penalties calls per departure day,
-            # shared across the chosen sources.
-            runs_per_day = (1440 + spec.interval_minutes - 1) // spec.interval_minutes
-            departures = ((end - start).days + 1) * runs_per_day
-            base = departures * len(spec.sources)
-            retry = runs_per_day if spec.retry_timeouts else 0
-            always = departures * 6 if spec.enrichment_policy == "always" else 0
-            if selected and selected_version is not None:
-                selected_demand = base + retry + always
-            costs["base"] += base
-            if spec.retry_timeouts:
-                costs["retry"] += runs_per_day
-            if spec.enrichment_policy != "never":
-                costs[spec.enrichment_policy] += departures * 6
-            elif spec.notify_baggage:
-                # Only prices for the three displayed offers. Shared flights
-                # can reduce actual demand and no penalties calls are needed.
-                costs["notify"] += departures * 3
+            selected_demand = _automatic(demand)
+        for key, value in demand.items():
+            costs[key] += value
         # task_version_runs orders each task version by insertion, even if the
         # wall clock moved backwards. Stop at the first non-partial result.
         with recent_results(conn, task_id, version, 100) as recent:
@@ -195,7 +272,7 @@ def _task_metrics(conn, now, demand_task_id=None):
                 streak += 1
             longest = max(longest, streak)
     return dict(
-        daily_demand=sum(costs[k] for k in ("base", "retry", "always")) if valid else None,
+        daily_demand=_automatic(costs) if valid else None,
         daily_demand_at=now, task_daily_demand=selected_demand,
         demand_task_version=selected_version,
         **{f"daily_{k}_demand": v if valid else None for k, v in costs.items()},
@@ -243,6 +320,66 @@ class MonitorService(Store):
         self.channels = Channels(data_dir)
         self._calendar_lock = Lock()
         self._exports = ExportCache()
+
+    def promotion_preview(self, spec, task_id, version):
+        with self.engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN")
+            now = datetime.now(UTC)
+            if task_id is None:
+                spec = spec.for_creation()
+                due = now if spec.enabled and not spec.expired(now) else None
+            else:
+                row = _editable_task(conn, task_id, version)
+                previous = TaskSpec.model_validate_json(row["raw_spec"])
+                spec = spec.preserve_enrichment(previous)
+                due = _updated_schedule(
+                    previous, spec, normalized_due(row["raw_due"]),
+                    now, normalized_due(row["raw_normal_due"]),
+                    schedule_retired=row["schedule_retired"],
+                )
+            status = _preview_status(spec, due, now)
+            window = spec.promotion
+            days = extra = 0
+            overlap_start = None
+            if status in ("scheduled", "active"):
+                start = max(now, window.start_at)
+                # Compare two cadences starting together, freezing the departure
+                # set at the first instant of the remaining window.
+                duration = min(timedelta(days=1), window.end_at - start)
+                try:
+                    first, last = spec.run_dates(start, start)
+                except OverflowError as exc:
+                    raise ValueError("unsupported promotion dates") from exc
+                days = max(0, (last - first).days + 1)
+                if days:
+                    extra = _runs(duration, window.interval_minutes) - _runs(duration, spec.interval_minutes)
+                    if _accelerated(spec):
+                        overlap_start = start
+                else:
+                    status = "outside"
+            # The ledger resets at host-local midnight, including on DST days.
+            tomorrow = now.astimezone().date() + timedelta(days=1)
+            reset = datetime.combine(tomorrow, datetime.min.time()).astimezone(UTC)
+            totals, overlaps = _preview_totals(
+                conn, spec, task_id, now, reset - now, due is not None, overlap_start,
+            )
+        costs = _request_costs(spec, days, extra)
+        budget = _request_status(self.path.parent, now)
+        return dict(
+            at=now, status=status, next_run_at=due, window=window,
+            normal_interval_minutes=spec.interval_minutes,
+            effective_interval_minutes=spec.effective_interval(now) if due else spec.interval_minutes,
+            daily_remaining=budget["daily_remaining"],
+            general_remaining=budget["general_remaining"],
+            budget_applicable=overlap_start is not None and overlap_start < reset,
+            today_demand=_automatic(totals) if totals is not None else None,
+            today_notify_demand=totals["notify"] if totals is not None else None,
+            today_manual_demand=totals["manual"] if totals is not None else None,
+            additional_demand=_automatic(costs),
+            additional_notify_demand=costs["notify"],
+            additional_manual_demand=costs["manual"],
+            overlap_count=overlaps,
+        )
 
     def health(self, task_id=None):
         with self.engine.connect() as conn:

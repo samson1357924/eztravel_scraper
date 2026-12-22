@@ -104,3 +104,7 @@
 !backend/pending_expansions.py
 !backend/expansion_jobs.py
 !backend/revocations.py
+
+!migrations/versions/0017_promotion_schedule.py
+!frontend/src/promotion-time.ts
+!frontend/src/PromotionEditor.tsx

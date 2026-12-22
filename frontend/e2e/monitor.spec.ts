@@ -2652,3 +2652,134 @@ test("rule preview follows valid active inputs and legacy scope", async ({page, 
   await expect(rearm).toHaveValue("101");
   await expect(preview).toContainText("部分條件無效");
 });
+
+async function promotionDraft(page: Page) {
+  const field = (name: string) => page.getByLabel(name, { exact: true });
+  const button = (name: string) => page.getByRole("button", { name, exact: true });
+  await page.goto("/");
+  await field("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await button("登入").click();
+  await button("新增任務").click();
+  await field("任務名稱").fill("跨日促銷");
+  await field("出發地").fill("TPE");
+  await field("目的地").fill("KIX");
+  await page.getByLabel("查詢模式").selectOption("detail");
+  await field("天數").fill("1");
+  const toggle = field("設定促銷時段");
+  await toggle.press("Space");
+  await expect(toggle).toBeChecked();
+  const day = (offset: number) => new Date(Date.now() + offset * 86400000).toISOString().slice(0, 10);
+  await field("促銷時區").fill("Asia/Taipei");
+  await field("促銷開始").fill(day(2) + "T23:00");
+  await field("促銷結束").fill(day(3) + "T01:00");
+  return {
+    field, button, toggle, frequency: page.getByRole("combobox", { name: "促銷頻率", exact: true }), preview: button("預覽促銷"),
+    result: page.getByRole("region", { name: "促銷預覽" }),
+  };
+}
+
+test("promotion preview is read-only and warns about overlaps and budget across presets", async ({ page }) => {
+  const { field, button, frequency, preview, result } = await promotionDraft(page);
+  const writes: string[] = [];
+  page.on("request", request => {
+    if (request.method() !== "GET" && new URL(request.url()).pathname.startsWith("/api/v1/tasks"))
+      writes.push(request.url());
+  });
+  const endpoint = "**/api/v1/promotion-preview";
+  await page.route(endpoint, async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: {
+      ...await response.json(), overlap_count: 2, general_remaining: 30, daily_remaining: 30,
+      budget_applicable: true, today_demand: 46, today_manual_demand: 0, today_notify_demand: 0,
+      additional_demand: 22, additional_manual_demand: 0, additional_notify_demand: 0,
+    } });
+  });
+  for (const [preset, minutes] of [["節省", 30], ["一般", 15], ["積極", 10], ["限時搶票", 5]] as const) {
+    await frequency.selectOption(preset);
+    const sent = page.waitForRequest(endpoint);
+    await preview.press("Enter");
+    expect((await sent).postDataJSON().spec.promotion.interval_minutes).toBe(minutes);
+    await expect(result).toContainText("另有 2 個任務時段重疊");
+    await expect(result).toContainText("促銷可能超出今日剩餘額度");
+    await expect(result).toContainText(/預計增加 [1-9]\d* 筆/);
+  }
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await frequency.selectOption("自訂");
+  await field("自訂分鐘").fill("4");
+  await expect(button("建立任務")).toBeDisabled();
+  await expect(preview).toBeDisabled();
+  await expect(result).toBeHidden();
+  expect(writes).toEqual([]);
+});
+
+test("promotion survives unrelated edits and disabled copy and can be cleared", async ({ page }) => {
+  const { field, button, toggle, frequency, preview, result } = await promotionDraft(page);
+  await frequency.selectOption("自訂");
+  await field("自訂分鐘").fill("8");
+  await button("建立任務").click();
+  await expect(page).toHaveURL(/\/tasks\//);
+  const path = "/api/v1" + new URL(page.url()).pathname;
+  const read = async () => (await (await page.request.get(path)).json()).spec;
+  const original = (await read()).promotion;
+  expect(original).toMatchObject({ interval_minutes: 8, timezone: "Asia/Taipei" });
+  const edit = button("編輯任務");
+  const save = button("儲存變更");
+  await edit.click();
+  await field("間隔（分鐘）").fill("90");
+  await preview.click();
+  await expect(result).toContainText("一般 90 分鐘");
+  await expect(result).toContainText("不以今日餘額判斷其他日期");
+  await expect(result).not.toContainText("促銷可能超出今日剩餘額度");
+  await save.click();
+  await expect(save).toBeHidden();
+  expect(await read()).toMatchObject({ interval_minutes: 90, promotion: original });
+  await button("複製為新任務").click();
+  await expect(field("啟用排程")).not.toBeChecked();
+  await expect(toggle).toBeChecked();
+  await expect(field("自訂分鐘")).toHaveValue("8");
+  await preview.click();
+  await expect(result).toContainText("排程已停用");
+  await button("取消").click();
+  await edit.click();
+  await toggle.uncheck();
+  await save.click();
+  await expect(save).toBeHidden();
+  expect(await read()).not.toHaveProperty("promotion");
+});
+
+test("enabling a promotion previews combined demand without saving", async ({page}) => {
+  const { field, button, result } = await promotionDraft(page);
+  await field("啟用排程").uncheck();
+  await button("建立任務").click();
+  await expect(page).toHaveURL(/\/tasks\//);
+  await page.route("**/api/v1/promotion-preview", async route => {
+    const response = await route.fetch();
+    expect(route.request().postDataJSON().spec.enabled).toBe(true);
+    await route.fulfill({response, json:{
+      ...await response.json(), budget_applicable:true, general_remaining:30, daily_remaining:40,
+      today_demand:24, today_manual_demand:5, today_notify_demand:12,
+    }});
+  });
+  await button("啟用").click();
+  await expect(result).toContainText("促銷可能超出今日剩餘額度");
+  await expect(result).toContainText("通知補查 12 筆");
+  await button("返回").click();
+  await expect(button("啟用")).toBeVisible();
+});
+
+test("promotion rejects skipped DST times and discards late previews", async ({ page }) => {
+  const { field, button, preview, result } = await promotionDraft(page);
+  const pause = await pauseRequest(page, "**/api/v1/promotion-preview");
+  await preview.click();
+  await pause.started;
+  await field("促銷時區").fill("America/New_York");
+  await field("促銷結束").fill("2030-03-10T04:00");
+  await field("促銷開始").fill("2030-03-10T02:30");
+  const finished = page.waitForResponse("**/api/v1/promotion-preview");
+  pause.release();
+  await (await finished).finished();
+  await expect(page.getByText(/夏令時間/).first()).toBeVisible();
+  await expect(button("建立任務")).toBeDisabled();
+  await expect(preview).toBeDisabled();
+  await expect(result).toBeHidden();
+});

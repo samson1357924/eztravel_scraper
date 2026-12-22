@@ -29,6 +29,11 @@ export function scheduleLabel(
   if (expired(spec, now)) return "出發日已過"
   if (!spec.enabled) return "排程已停用"
   const parsed = parseDate(next_run_at)
+  const window = spec.promotion
+  if (parsed && window && Date.parse(window.start_at) <= parsed.getTime() &&
+      parsed.getTime() < Date.parse(window.end_at) && Date.parse(window.end_at) <= now.getTime()) {
+    return "促銷已結束，待背景服務核對排程"
+  }
   return parsed && !expired(spec, parsed)
     ? "下次 " + stamp(parsed.toISOString(), true)
     : "無後續排程"

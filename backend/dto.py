@@ -14,7 +14,7 @@ from pydantic import (
     model_validator,
 )
 
-from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, StopDetail, StopOrigin, TaskSpec, iso_date
+from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, PromotionWindow, StopDetail, StopOrigin, TaskSpec, iso_date
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
@@ -218,6 +218,38 @@ class EnrichmentJob(BaseModel):
     updated_at: AwareDatetime
     status: Literal["queued", "running", "complete", "partial", "unavailable", "failed"]
     requests: int | None = Field(ge=0, le=6)
+
+
+class PromotionPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    spec: TaskSpec
+    task_id: str | None = Field(default=None, min_length=1)
+    version: int | None = Field(default=None, strict=True, gt=0)
+
+    @model_validator(mode="after")
+    def paired(self):
+        if (self.task_id is None) != (self.version is None):
+            raise ValueError("task_id and version must be supplied together")
+        return self
+
+
+class PromotionPreview(BaseModel):
+    status: Literal["none", "manual", "disabled", "expired", "scheduled", "active", "ended", "outside"]
+    at: AwareDatetime
+    next_run_at: AwareDatetime | None
+    normal_interval_minutes: int
+    effective_interval_minutes: int
+    window: PromotionWindow | None
+    daily_remaining: int | None
+    general_remaining: int | None
+    budget_applicable: bool
+    today_demand: int | None
+    today_notify_demand: int | None
+    today_manual_demand: int | None
+    additional_demand: int
+    additional_notify_demand: int
+    additional_manual_demand: int
+    overlap_count: int | None
 
 
 class TaskUpdate(BaseModel):

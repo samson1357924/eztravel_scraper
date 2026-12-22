@@ -1,4 +1,5 @@
-import { type FormEvent, useState } from "react"
+import { PromotionEditor, PromotionResult, usePromotion } from "./PromotionEditor"
+import { useEffect, useState } from "react"
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { api, ApiError, type Task, type TaskListItem, type TaskSpec } from "./api"
@@ -17,7 +18,19 @@ export function ScopeHistoryTime({ firstAt, total }: { firstAt: string | null, t
 
 function EnableEstimate({task}: {task: Task}) {
   const {current, now} = useHealth(task.id)
-  return <DetailEstimate spec={{...task.spec, enabled:true}} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>
+  const enabledSpec = {...task.spec, enabled:true}
+  const preview = useQuery({
+    queryKey:["enable-promotion", task.id, task.version, task.next_run_at],
+    queryFn:() => api.previewPromotion(enabledSpec, task),
+    enabled:!!task.spec.promotion,
+    retry:false,
+    gcTime:0,
+  })
+  return <>
+    <DetailEstimate spec={enabledSpec} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>
+    {task.spec.promotion && (preview.error ? <p role="alert">無法確認啟用後的促銷需求，請先核對共享額度。</p> :
+      preview.data ? <PromotionResult data={preview.data}/> : <p role="status">正在估算促銷需求…</p>)}
+  </>
 }
 
 export function TaskAction({ task, close, remove = false, done, blocked }: Required<Props> & {
@@ -269,7 +282,17 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
   const valid = Number.isInteger(length) && length >= 1 && length <= limit && (calendar || sources.length > 0)
-  const preview = valid && intervalOK
+  const promotion = usePromotion(spec, mode, interval)
+  const showPromotion = promotion.draft.enabled || !!task?.spec.promotion
+  const scheduleKey = JSON.stringify([task?.id, task?.version, task?.next_run_at])
+  const check = useMutation({
+    mutationFn: ({data}: {data:TaskSpec, key:string}) => api.previewPromotion(data, task),
+  })
+  const {reset: resetPreview, variables: previewRequest} = check
+  useEffect(() => {
+    if (previewRequest && (blocked || previewRequest.key !== scheduleKey)) resetPreview()
+  }, [blocked, scheduleKey, previewRequest, resetPreview])
+  const preview = !showPromotion && valid && intervalOK
     ? schedulePreview({timezone:timezone.trim(), enabled, interval_minutes:interval, end_date:rolling ? null : end}, task)
     : null
   const navigate = useNavigate()
@@ -319,6 +342,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   function applyLink() {
     if (!parsed) return
     const {origin, destination, day, direct} = parsed
+    check.reset()
     setPair("")
     setFrom(origin)
     setTo(destination)
@@ -337,6 +361,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   }
 
   function restoreFilters() {
+    check.reset()
     if (!task) return
     setConnecting(task.spec.connecting_only)
     setRetain(task.spec.retain_connecting)
@@ -351,11 +376,10 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     save.reset()
   }
 
-  const cannotSave = (!calendar && enrichment === "manual" && notifyBaggage) || (calendar && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
+  const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || (calendar && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
+  function submit(element: HTMLFormElement, previewOnly = false) {
     if (cannotSave) return
-    const form = new FormData(event.currentTarget)
+    const form = new FormData(element)
     const field = (key: string) => String(form.get(key) ?? "").trim()
     const amount = (key: string) => Math.round(Number(field(key)) * 100) || null
     const origin = field("origin").toUpperCase()
@@ -391,7 +415,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       return setMessage("首次有價無歷史可比較，請取消首次有價或改用任一符合。")
     if (options?.baseline === "observation_mean" && !(best && observe))
       return setMessage("使用觀察期平均價須啟用跨來源最低價和觀察期，或請改選降價基準。")
-    save.mutate({
+    const data: TaskSpec = {
+      ...(showPromotion && {promotion:promotion.window}),
       ...(custom || spec?.rules ? {rules: options} : {}),
       observe:best && observe, observe_until:expiry ?? null, pair_with:best && pair || null,
       name: field("name"), origin, destination, timezone: field("timezone"),
@@ -410,7 +435,10 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       alert_ttl_minutes: Number(field("ttl")),
       cooldown_minutes: Number(field("cooldown")), history_low: (best && !custom) || form.has("history"),
       range_lowest: form.has("lowest"), daily_summary: form.has("summary"), notify_first: (best && !custom) || form.has("first"),
-    }, {
+    }
+    check.reset()
+    if (previewOnly) return check.mutate({data,key:scheduleKey})
+    save.mutate(data, {
       // Per-call callbacks only run if this editor is still mounted.
       onSuccess: result => {
         navigate("/tasks/" + result.id)
@@ -434,7 +462,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <button type="button" onClick={() => setLink("")}>清除網址</button>
       </div>}
     </div>}
-    <form className="task-editor" onSubmit={submit} onChange={() => { if (message && !save.error) setMessage("") }}>
+    <form className="task-editor" onSubmit={event => { event.preventDefault(); submit(event.currentTarget) }} onChange={() => { check.reset(); if (message && !save.error) setMessage("") }}>
       <h3>查價範圍與比較方式</h3>
       <div className="fields">
         <label className="col-span-full">任務名稱<input name="name" required maxLength={200} value={name} onChange={e => setName(e.target.value)}/></label>
@@ -566,6 +594,18 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             }}/>}
         </div>
       </div>
+      <h3>促銷查價</h3>
+      <PromotionEditor {...promotion}/>
+      {showPromotion && <div>
+        <button type="button" disabled={cannotSave || check.isPending} onClick={event => {
+          const form = event.currentTarget.form
+          if (form?.reportValidity()) submit(form, true)
+        }}>預覽促銷</button>
+        {!blocked && previewRequest?.key === scheduleKey && <>
+          <Feedback pending={check.isPending} error={check.error}/>
+          {check.data && <PromotionResult data={check.data}/>}
+        </>}
+      </div>}
       <h3>通知時效與觀察期</h3>
       <label>票價通知時效（分鐘）<input required name="ttl" type="number" min="1" max="10080"
         aria-describedby="ttl-help" defaultValue={spec ? spec.alert_ttl_minutes ?? 1440 : 60}/></label>

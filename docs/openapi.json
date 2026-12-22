@@ -1662,6 +1662,16 @@
             ],
             "title": "Pair With"
           },
+          "promotion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromotionWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "range_lowest": {
             "default": false,
             "title": "Range Lowest",
@@ -3757,6 +3767,232 @@
         "title": "Price",
         "type": "object"
       },
+      "PromotionPreview": {
+        "properties": {
+          "additional_demand": {
+            "title": "Additional Demand",
+            "type": "integer"
+          },
+          "additional_manual_demand": {
+            "title": "Additional Manual Demand",
+            "type": "integer"
+          },
+          "additional_notify_demand": {
+            "title": "Additional Notify Demand",
+            "type": "integer"
+          },
+          "at": {
+            "format": "date-time",
+            "title": "At",
+            "type": "string"
+          },
+          "budget_applicable": {
+            "title": "Budget Applicable",
+            "type": "boolean"
+          },
+          "daily_remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Daily Remaining"
+          },
+          "effective_interval_minutes": {
+            "title": "Effective Interval Minutes",
+            "type": "integer"
+          },
+          "general_remaining": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "General Remaining"
+          },
+          "next_run_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Run At"
+          },
+          "normal_interval_minutes": {
+            "title": "Normal Interval Minutes",
+            "type": "integer"
+          },
+          "overlap_count": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overlap Count"
+          },
+          "status": {
+            "enum": [
+              "none",
+              "manual",
+              "disabled",
+              "expired",
+              "scheduled",
+              "active",
+              "ended",
+              "outside"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "today_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Today Demand"
+          },
+          "today_manual_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Today Manual Demand"
+          },
+          "today_notify_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Today Notify Demand"
+          },
+          "window": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromotionWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "status",
+          "at",
+          "next_run_at",
+          "normal_interval_minutes",
+          "effective_interval_minutes",
+          "window",
+          "daily_remaining",
+          "general_remaining",
+          "budget_applicable",
+          "today_demand",
+          "today_notify_demand",
+          "today_manual_demand",
+          "additional_demand",
+          "additional_notify_demand",
+          "additional_manual_demand",
+          "overlap_count"
+        ],
+        "title": "PromotionPreview",
+        "type": "object"
+      },
+      "PromotionPreviewRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "spec": {
+            "$ref": "#/components/schemas/TaskSpec"
+          },
+          "task_id": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Id"
+          },
+          "version": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Version"
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "title": "PromotionPreviewRequest",
+        "type": "object"
+      },
+      "PromotionWindow": {
+        "additionalProperties": false,
+        "description": "One absolute half-open window. The IANA zone is for local display.",
+        "properties": {
+          "end_at": {
+            "format": "date-time",
+            "title": "End At",
+            "type": "string"
+          },
+          "interval_minutes": {
+            "maximum": 525600.0,
+            "minimum": 5.0,
+            "title": "Interval Minutes",
+            "type": "integer"
+          },
+          "start_at": {
+            "format": "date-time",
+            "title": "Start At",
+            "type": "string"
+          },
+          "timezone": {
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "start_at",
+          "end_at",
+          "timezone",
+          "interval_minutes"
+        ],
+        "title": "PromotionWindow",
+        "type": "object"
+      },
       "Quote": {
         "additionalProperties": false,
         "properties": {
@@ -5512,6 +5748,16 @@
             ],
             "title": "Pair With"
           },
+          "promotion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromotionWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "range_lowest": {
             "default": false,
             "title": "Range Lowest",
@@ -5832,6 +6078,16 @@
               }
             ],
             "title": "Pair With"
+          },
+          "promotion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromotionWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "range_lowest": {
             "default": false,
@@ -8384,6 +8640,179 @@
           }
         ],
         "summary": "Logout"
+      }
+    },
+    "/api/v1/promotion-preview": {
+      "post": {
+        "operationId": "promotion_preview_api_v1_promotion_preview_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromotionPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromotionPreview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "411": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Length Required"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Promotion Preview"
       }
     },
     "/api/v1/runs": {
