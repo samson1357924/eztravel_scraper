@@ -148,3 +148,57 @@ def test_streamed_list_response(tmp_path, monkeypatch, capsys, status, body, rea
     for path in tmp_path.iterdir():
         if path.is_file():
             assert private.encode() not in path.read_bytes()
+
+
+@pytest.mark.parametrize("code", [401, 403, 429, 503])
+def test_stop_origin_and_later_local_guard(tmp_path, monkeypatch, code):
+    from backend.dto import Run
+
+    worker, http, run = setup(tmp_path, monkeypatch, enabled=False)
+    http.return_value = response(status=code, retry="300")
+    for live in (True, False):
+        result = run()
+        saved = Run.model_validate(worker.store.get_run(result["id"]))
+        assert saved.error == "rate_limited"
+        assert saved.requests == int(live)
+        assert saved.stop_detail == (f"http_{code}" if live or code in (401, 403) else "cooldown")
+        assert saved.stop_source == ("Ct" if live else None)
+    assert http.call_count == 1
+
+
+def test_worker_records_safe_parse_stage(tmp_path, monkeypatch):
+    worker, http, run = setup(tmp_path, monkeypatch, enabled=False)
+    reply = response()
+    reply.json.return_value = {"head": {"code": 0}, "data": {}}
+    http.return_value = reply
+    result = run()
+    rows = worker.store.list_prices(result["task_id"], run_id=result["id"])
+    assert len(rows) == 2
+    for row in rows:
+        assert row["diagnostic"]["parse_issue"] == "routings"
+
+
+@pytest.mark.parametrize("mime,expected", [
+    ("Text/HTML; charset=private-marker", "text/html"),
+    ("application/json", "application/json"),
+    ("private-marker", "other"),
+])
+def test_403_log_separates_live_response_and_guard(tmp_path, monkeypatch, capsys, mime, expected):
+    _, http, run = setup(tmp_path, monkeypatch, enabled=False)
+    reply = response(status=403, retry="private-marker")
+    reply.headers.update({"Content-Type": mime, "Set-Cookie": "private-marker"})
+    http.return_value = reply
+    first, second = run(), run()
+    assert http.call_count == 1
+    reply.json.assert_not_called()
+    logs = capsys.readouterr().err
+    assert "private-marker" not in logs
+    live, local = [r for r in map(json.loads, logs.splitlines()) if r["event"] == "access_denied"]
+    assert live["run_id"] == first["id"] and live["origin"] == "response"
+    assert live["http_status"] == 403 and live["source"] == "Ct" and live["requests"] == 1
+    facts = live["response_facts"]
+    assert facts["duration_ms"] >= 0
+    assert facts["content_type"] == expected and facts["retry_after_present"] is True
+    assert local["run_id"] == second["id"] and local["origin"] == "local_guard"
+    assert local["http_status"] is local["source"] is local["response_facts"] is None
+    assert local["requests"] == 0

@@ -200,7 +200,7 @@ class Worker:
 
         run_id = run["id"]
         completed = requests = good = errors = prices = gaps = 0
-        error = None
+        error = stop_detail = stop_source = None
         deadline = time.monotonic() + self.timeout
         pending = {}
 
@@ -301,12 +301,26 @@ class Worker:
                             # The callback counted this attempt. A supplementary
                             # stop cannot invalidate a complete base comparison.
                             reason = exc.reason if exc.reason in _STOP_REASONS else "provider"
-                            _log("conditions_stopped", run_id=run_id, error=reason)
+                            _log("conditions_stopped", run_id=run_id, error=reason,
+                                 stop_detail=exc.detail, response_facts=exc.response_facts)
                             if completed < run["planned"]:
-                                raise StopQuery(reason) from None
+                                raise StopQuery(
+                                    reason, detail=exc.detail, source=exc.source,
+                                    response_facts=exc.response_facts,
+                                ) from None
                             break
         except StopQuery as exc:
             requests += exc.requests
+            if exc.reason == "rate_limited":
+                stop_detail, stop_source = exc.detail, exc.source
+                if exc.detail == "http_403":
+                    _log(
+                        "access_denied", run_id=run_id, source=stop_source,
+                        origin="response" if exc.response_facts is not None else "local_guard",
+                        requests=requests, completed=completed,
+                        http_status=403 if exc.response_facts is not None else None,
+                        response_facts=exc.response_facts,
+                    )
             error = exc.reason if exc.reason in _STOP_REASONS else "provider"
             # StopQuery counts only this fetch. Two POSTs mean the retry
             # was sent but stopped before an observation could be recorded.
@@ -341,6 +355,8 @@ class Worker:
             completed=completed,
             requests=requests,
             error=error,
+            stop_detail=stop_detail,
+            stop_source=stop_source,
         )
         if finished["status"] in ("succeeded", "partial", "scope_gap"):
             self._heartbeat("evaluating")
@@ -658,6 +674,8 @@ class Worker:
                 run_id=run["id"],
                 status=finished["status"],
                 error=finished["error"],
+                stop_detail=finished.get("stop_detail"),
+                stop_source=finished.get("stop_source"),
                 completed=finished["completed"],
                 requests=finished["requests"],
             )

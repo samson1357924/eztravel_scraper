@@ -57,11 +57,19 @@ class ScopeCoverage(BaseModel):
         return self
 
 
+StopDetail = Literal[
+    "http_401", "http_403", "http_429", "http_503", "cooldown", "detail_in_flight", "blocked"
+]
+
+
 class DetailDiagnostic(BaseModel):
     """Allow only bounded, structured facts about the original list request."""
 
     model_config = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
 
+    parse_issue: Literal["json", "body", "head", "code", "data", "routings"] | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
     cached: bool
     coverage: dict[FareScope, ScopeCoverage] | None = Field(
         default=None, min_length=3, max_length=3, exclude_if=lambda v: v is None,
@@ -129,7 +137,8 @@ class DetailDiagnostic(BaseModel):
         code = self.http_status
         non_success = code is not None and not 200 <= code < 300
         if (
-            (self.reason == "connect_timeout" and code is not None)
+            (self.parse_issue is not None and (status != "error" or self.reason != "invalid_response"))
+            or (self.reason == "connect_timeout" and code is not None)
             or (status != "error" and non_success)
             or (status != "error" and self.reason is not None
                 and (complete or status == "scope_gap" or self.reason != "invalid_response"))

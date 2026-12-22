@@ -502,6 +502,8 @@ it("shows expiry and reason for a recoverable partial cache", () => {
   const html = renderToStaticMarkup(<Diagnostic row={row}/>)
   expect(html).toContain("快取命中")
   expect(html).toContain("格式或驗證失敗")
+  expect(html).toContain("已取得票價，資料未通過完整性驗證")
+  expect(html).toContain("航程驗證細項未知")
   expect(html).toContain('本輪讀取所用快取到期 <time dateTime="2028-01-01T00:02:00Z">' + stamp("2028-01-01T00:02:00Z", true) + ":00</time>")
   expect(html).toContain("重新查詢仍受停查、冷卻與額度限制")
   expect(html).toContain("HTTP 200")
@@ -663,4 +665,13 @@ it("separates conditional and scheduled request estimates for the selected sourc
     expect(html).toContain("每輪另計最多 42 筆")
     expect(html).toContain(enrichment === "manual" ? "以下估算不含手動補查" : "以下估算不含通知補查")
   }
+})
+
+it("shows the failed parsing step without exposing response content", () => {
+  const diagnostic = {cached:false, http_status:200, reason:"invalid_response"} as const
+  const row = makePrice({status:"error", complete:false, diagnostic:{...diagnostic, parse_issue:"routings"}})
+  const html = renderToStaticMarkup(<Diagnostic row={row}/>)
+  expect(html).toContain("航程清單 routings 缺漏或格式異常")
+  expect(html).not.toContain("航程驗證細項未知")
+  expect(html).not.toContain("已取得票價")
 })

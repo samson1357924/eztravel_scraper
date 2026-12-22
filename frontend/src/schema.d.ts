@@ -775,6 +775,8 @@ export interface components {
             duration_ms?: number | null;
             /** Http Status */
             http_status?: number | null;
+            /** Parse Issue */
+            parse_issue?: ("json" | "body" | "head" | "code" | "data" | "routings") | null;
             /** Reason */
             reason?: ("connect_timeout" | "read_timeout" | "network_error" | "http_error" | "invalid_response" | "unknown") | null;
             /** Retry Count */
@@ -1389,6 +1391,10 @@ export interface components {
              * @enum {string}
              */
             status: "queued" | "running" | "succeeded" | "empty" | "partial" | "scope_gap" | "failed" | "cancelled" | "interrupted" | "config_error";
+            /** Stop Detail */
+            stop_detail?: ("http_401" | "http_403" | "http_429" | "http_503" | "cooldown" | "detail_in_flight" | "blocked") | null;
+            /** Stop Source */
+            stop_source?: ("Ct" | "EzTravel") | null;
             /** Task Id */
             task_id: string;
             /** Task Version */

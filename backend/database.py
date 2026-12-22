@@ -20,7 +20,7 @@ from sqlalchemy import LargeBinary, Connection, create_engine, event, select
 from sqlalchemy.pool import NullPool
 
 from .contracts import TaskSpec
-from .schema import metadata, monitor_tasks as tasks
+from .schema import metadata, monitor_tasks as tasks, runs
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
 
@@ -93,6 +93,8 @@ class Database:
                 )
                 if len(versions) != 1 or versions[0] not in _revisions(MIGRATIONS):
                     raise ValueError("unsupported application revision")
+                if versions[0] < "0015":
+                    self.engine.update_execution_options(legacy_runs=True)
 
     def schema_ready(self) -> bool:
         if not MIGRATIONS.is_dir():
@@ -225,6 +227,11 @@ def _get(conn, table, key, version=_UNSET):
     query = select(table).where(table.c.id == key)
     if table is tasks:
         query = task_query().where(tasks.c.id == key, ~tasks.c.deleted)
+    elif table is runs and conn.get_execution_options().get("legacy_runs"):
+        # Offline upgrade checks can enqueue and inspect jobs before migration.
+        query = select(*(c for c in runs.c if c.name not in {"stop_detail", "stop_source"})).where(
+            runs.c.id == key
+        )
     row = conn.execute(query).mappings().first()
     if not row:
         raise NotFound("resource not found")

@@ -14,7 +14,7 @@ from pydantic import (
     model_validator,
 )
 
-from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, TaskSpec
+from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, StopDetail, TaskSpec
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
@@ -183,6 +183,8 @@ class Run(BaseModel):
     snapshot: TaskSnapshot
     trigger: Literal["manual", "scheduled", "cli"]
     status: RunStatus
+    stop_detail: StopDetail | None = None
+    stop_source: Source | None = None
     created_at: AwareDatetime
     started_at: AwareDatetime | None
     finished_at: AwareDatetime | None

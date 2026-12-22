@@ -151,5 +151,8 @@ def test_validation_diagnostics(monkeypatch, capsys, code, direct, prices, amoun
     result = query(monkeypatch, response, direct_only=direct)
     assert result == (amount is not None, amount, "invalid_response" if amount is None else None)
     assert result.causes
-    assert result.diagnostic == dict(reason="invalid_response", http_status=200, duration_ms=52)
+    expected = dict(reason="invalid_response", http_status=200, duration_ms=52)
+    if code:
+        expected["parse_issue"] = "code"
+    assert result.diagnostic == expected
     assert "sensitive" not in str(capsys.readouterr())

@@ -130,7 +130,7 @@ it("separates run-level stops from source failures without displaying raw errors
   expect(html).toContain("舊設定或已移出目前範圍的資料可能無法顯示")
   expect(html).toContain("全部來源核對輪次")
   expect(html).not.toContain("本輪停止")
-  expect(renderToStaticMarkup(<RunStatus run={{...run,error:"rate_limited"}}/>)).toContain("本輪停止 · 查詢頻率受限")
+  expect(renderToStaticMarkup(<RunStatus run={{...run,error:"rate_limited"}}/>)).toContain("本輪停止 · 查詢受限，未記錄具體原因")
   expect(renderToStaticMarkup(<RunStatus run={{...run,error:"secret" as Run["error"]}}/>)).not.toContain("secret")
 })
 
@@ -140,4 +140,21 @@ it("distinguishes the general budget pause from a full stop", () => {
   }}/>)
   expect(html).toContain("剩餘額度僅供通知補查")
   expect(html).not.toContain("暫停對外查詢")
+})
+
+it("distinguishes access denials, cooldowns and guards without leaking unexpected diagnostics", () => {
+  const run = {snapshot:{mode:"detail"}, status:"failed", completed:0, requests:0, error:"rate_limited"} as Run
+  const render = (stop_detail: Run["stop_detail"], stop_source?: Run["stop_source"]) =>
+    renderToStaticMarkup(<RunStatus run={{...run,stop_detail,stop_source}}/>)
+  expect(render("http_403", "Ct")).toContain("Ct · HTTP 403 拒絕存取")
+  expect(render("http_403")).toContain("人工解除")
+  expect(render("http_403")).toContain("未送出請求")
+  expect(render("http_401")).toContain("HTTP 401")
+  expect(render("http_429")).toContain("HTTP 429 查詢頻率受限")
+  expect(render("http_503")).toContain("HTTP 503")
+  expect(render("cooldown")).toContain("冷卻中")
+  expect(render("detail_in_flight")).toContain("前次明細請求")
+  expect(render("blocked")).toContain("共用停查")
+  expect(render("secret" as Run["stop_detail"])).not.toContain("secret")
+  expect(render("http_403", "secret" as Run["stop_source"])).not.toContain("secret")
 })

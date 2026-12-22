@@ -176,6 +176,12 @@ def seed_diagnostics(root):
         return rid
 
     store.finish(begin(now), "failed", now, error="rate_limited", completed=0, requests=1)
+    for attempts in (1, 0):
+        now += timedelta(seconds=10)
+        store.finish(
+            begin(now), "failed", now, error="rate_limited", completed=0, requests=attempts,
+            stop_detail="http_403", stop_source="EzTravel" if attempts else None,
+        )
     now += timedelta(minutes=1)
     rid = begin(now)
     store.record_price(rid, day, "EzTravel", now, "sold_out")

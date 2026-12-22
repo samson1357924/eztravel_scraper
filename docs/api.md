@@ -246,11 +246,14 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 ### 明細查詢診斷
 
+執行紀錄沿用 `error=rate_limited`。可用 `stop_detail` 區分拒絕存取（`http_401`、`http_403`）、暫時受限（`http_429`、`http_503`）、冷卻（`cooldown`）、前次請求未確認結束（`detail_in_flight`）及其他停查保護（`blocked`）。401、403 會持續停查，即使冷卻已過。若 `requests=0`，該輪未發送請求。僅在清單請求收到限制回應時記錄當時查詢的 `stop_source`，不代表該來源決定拒絕。舊輪次缺少診斷時，兩欄皆為空。
+
 `prices`、`price-trend` 和 `calendar` 的觀測可附帶 `diagnostic`。請依 `run_id`、`departure_date` 和 `source` 對應各筆結果。舊資料或未提供診斷時為 `null`。不要從輪次總秒數推定某來源逾時。
 
 | 欄位 | 意義 |
 | --- | --- |
 | `reason` | `connect_timeout` 連線逾時、`read_timeout` 讀取逾時、`network_error` 其他網路錯誤、`http_error` HTTP 錯誤、`invalid_response` 回應內容解碼、格式或驗證失敗、`unknown` 未知。請一併檢查觀測的狀態與完整性。 |
+| `parse_issue` | `invalid_response` 的解析階段，可為 `json`、`body`、`head`、`code`、`data` 或 `routings`。只記錄固定分類，不保留回應原文。 |
 | `http_status` | 僅在取得 HTTP 回應狀態時提供。即使為 200，資料也可能未通過驗證。 |
 | `coverage` | 多範圍清單的驗證統計，分為 `all`、`direct`、`connecting`。舊資料、專查或未取得可解析清單時可能省略，缺少統計代表未知。 |
 | `duration_ms` | 原始清單請求以單調時鐘量測的毫秒數。 |

@@ -7,12 +7,13 @@ import logging
 import os
 import stat
 from uuid import uuid4
+from typing import get_args
 
 from pydantic import AwareDatetime, TypeAdapter
 from sqlalchemy import LargeBinary, bindparam, case, func, literal, literal_column, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from .contracts import TaskSpec
+from .contracts import StopDetail, TaskSpec
 from .database import (
     task_query,
     normalized_due,
@@ -1010,7 +1011,10 @@ class Store(Observations):
     def progress(self, run_id, *, completed, requests):
         return self._advance(run_id, completed, requests)
 
-    def finish(self, run_id, status, now, *, completed=None, requests=None, error=None):
+    def finish(
+        self, run_id, status, now, *, completed=None, requests=None, error=None,
+        stop_detail=None, stop_source=None,
+    ):
         if status not in FINAL or (error is not None and error not in ERROR_CODES):
             raise ValueError("invalid final status or error code")
         return self._advance(
@@ -1020,6 +1024,8 @@ class Store(Observations):
             status=status,
             finished_at=utc(now),
             error=error,
+            stop_detail=stop_detail if stop_detail in get_args(StopDetail) else None,
+            stop_source=stop_source if stop_source in ("Ct", "EzTravel") else None,
         )
 
     def _advance(self, run_id, completed, requests, **values):
@@ -1041,6 +1047,8 @@ class Store(Observations):
                 values["status"] = "cancelled"
             elif values.get("status") in ("succeeded", "empty", "partial", "scope_gap"):
                 has_price = _validate_result(conn, run, values)
+            if "status" in values and (values["status"] == "cancelled" or values.get("error") != "rate_limited"):
+                values.update(stop_detail=None, stop_source=None)
             conn.execute(runs.update().where(runs.c.id == run_id).values(**values))
             if values.get("status") in ("succeeded", "partial") or (
                 values.get("status") == "scope_gap" and has_price

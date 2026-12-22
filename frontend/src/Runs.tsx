@@ -5,9 +5,30 @@ import { active, runLabel, stamp } from "./format"
 import { Feedback, Pager } from "./ui"
 
 const errors: Record<string, string> = {
-  budget: "請求額度受限", timeout: "執行逾時", rate_limited: "查詢頻率受限",
+  budget: "請求額度受限", timeout: "執行逾時", rate_limited: "查詢受限，未記錄具體原因",
   provider: "來源無法使用", config: "請檢查日期與來源設定", internal: "服務發生錯誤",
 }
+const stopLabels: Record<string, string> = {
+  http_401: "HTTP 401 驗證失敗，已停查。須確認存取權限並人工解除",
+  http_403: "HTTP 403 拒絕存取，已停查。須確認存取權限並人工解除",
+  http_429: "HTTP 429 查詢頻率受限",
+  http_503: "HTTP 503 服務暫時無法使用",
+  cooldown: "查詢冷卻中",
+  detail_in_flight: "前次明細請求尚未確認結束，已停查。請檢查工作程序與狀態檔",
+  blocked: "已停查，請檢查共用停查狀態",
+}
+
+function runReason(run: Run) {
+  if (!run.error) return null
+  if (run.error === "provider" && run.snapshot.mode === "detail") return "查價來源或本機帳本無法使用"
+  if (run.error === "rate_limited" && run.stop_detail && Object.hasOwn(stopLabels, run.stop_detail)) {
+    const source = run.stop_source === "Ct" || run.stop_source === "EzTravel" ? run.stop_source + " · " : ""
+    const local = run.requests === 0 ? "未送出請求 · " : ""
+    return local + source + stopLabels[run.stop_detail]
+  }
+  return Object.hasOwn(errors, run.error) ? errors[run.error] : "原因未記錄"
+}
+
 const triggers: Record<string, string> = { scheduled: "排程", manual: "手動", cli: "指令列" }
 
 export function useRuns(taskId?: string, offset = 0) {
@@ -19,9 +40,7 @@ export function useRuns(taskId?: string, offset = 0) {
 }
 
 export function RunStatus({ run }: { run: Run }) {
-  const reason = run.error === "provider" && run.snapshot.mode === "detail"
-    ? "查價來源或本機帳本無法使用"
-    : run.error && (Object.hasOwn(errors,run.error) ? errors[run.error] : "原因未記錄")
+  const reason = runReason(run)
   return <span className={run.error || ["interrupted", "partial", "failed", "config_error"].includes(run.status) ? "warning" : "accent"}>
     {runLabel(run)}{reason && (run.snapshot.mode === "detail" ? " · 本輪停止 · " : " · ") + reason}
     {run.snapshot.mode === "detail" && run.completed > 0 && (run.status === "failed" || run.status === "partial") &&
