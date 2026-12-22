@@ -55,6 +55,16 @@ def _log(event, **fields):
         pass  # A broken log stream must not interrupt a run.
 
 
+def _denial(run_id, exc, requests, completed):
+    if exc.detail in ("http_401", "http_403") and exc.origin in ("response", "local_guard"):
+        _log(
+            "access_denied", run_id=run_id, source=exc.source, origin=exc.origin,
+            requests=requests, completed=completed, stop_detail=exc.detail,
+            http_status=int(exc.detail[-3:]) if exc.origin == "response" else None,
+            response_facts=exc.response_facts, persistence_failed=exc.reason == "provider",
+        )
+
+
 def _enrich_combined(
     rows, post, expansion, matching, *, penalties=True, targets=(), allow_budget_retry=False
 ):
@@ -241,7 +251,7 @@ class Worker:
 
         run_id = run["id"]
         completed = requests = good = errors = prices = gaps = 0
-        error = None
+        error = stop_detail = stop_source = stop_origin = None
         deadline = time.monotonic() + self.timeout
         pending = {}
 
@@ -385,9 +395,12 @@ class Worker:
                             # The callback counted this attempt. A supplementary
                             # stop cannot invalidate a complete base comparison.
                             reason = exc.reason if exc.reason in _STOP_REASONS else "provider"
-                            _log("conditions_stopped", run_id=run_id, error=reason)
+                            _log("conditions_stopped", run_id=run_id, error=reason,
+                                 stop_detail=exc.detail, response_facts=exc.response_facts)
                             if completed < run["planned"]:
-                                raise StopQuery(reason) from None
+                                exc.requests = 0  # post() already counted the attempt
+                                raise
+                            _denial(run_id, exc, requests, completed)
                             break
                         finally:
                             if expansion:
@@ -396,6 +409,9 @@ class Worker:
                                 self._expansions.expire(self.now())
         except StopQuery as exc:
             requests += exc.requests
+            if exc.reason == "rate_limited":
+                stop_detail, stop_source, stop_origin = exc.detail, exc.source, exc.origin
+            _denial(run_id, exc, requests, completed)
             error = exc.reason if exc.reason in _STOP_REASONS else "provider"
             # StopQuery counts only this fetch. Two POSTs mean the retry
             # was sent but stopped before an observation could be recorded.
@@ -433,6 +449,9 @@ class Worker:
             completed=completed,
             requests=requests,
             error=error,
+            stop_detail=stop_detail,
+            stop_source=stop_source,
+            stop_origin=stop_origin,
         )
         if finished["status"] in ("succeeded", "partial", "scope_gap"):
             self._heartbeat("evaluating")
@@ -663,7 +682,8 @@ class Worker:
                 before = provider.extra_requests
                 try:
                     result = entry.expand(offer, provider.post_matched, page=page)
-                except StopQuery:
+                except StopQuery as exc:
+                    _denial(run_id, exc, provider.extra_requests - before, None)
                     result = entry.expand(offer, provider.post_matched, page=page, penalties=False)
                 finally:
                     requests = provider.extra_requests - before
@@ -679,6 +699,7 @@ class Worker:
         """Consume one volatile join after a manual claim or a delivery preflight."""
         from .fare_matching import FareMatching
         from .offers import comparison
+        from .detail import StopQuery
         from .revocations import pending_db
 
         self._flush_revocations()
@@ -793,6 +814,9 @@ class Worker:
                             targets=valid_targets,
                             allow_budget_retry=(mode == "notify"),
                         )
+                except StopQuery as exc:
+                    _log("supplement_stopped", run_id=run_id, stop_detail=exc.detail, origin=exc.origin)
+                    _denial(run_id, exc, requests, run["completed"])
                 except Exception:
                     # Preserve partial trustworthy evidence even on a stop.
                     _log("supplement_stopped", run_id=run_id)
@@ -1048,6 +1072,9 @@ class Worker:
                 run_id=run["id"],
                 status=finished["status"],
                 error=finished["error"],
+                stop_detail=finished.get("stop_detail"),
+                stop_origin=finished.get("stop_origin"),
+                stop_source=finished.get("stop_source"),
                 completed=finished["completed"],
                 requests=finished["requests"],
             )
