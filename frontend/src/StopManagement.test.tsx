@@ -1,6 +1,7 @@
 import { expect, it } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
-import { remaining, Restriction } from "./StopManagement"
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import StopManagement, { remaining, Restriction } from "./StopManagement"
 
 const flags = {history_available:true, wait_verified:false, releasable:false}
 
@@ -17,6 +18,23 @@ it("counts down from server time without wrapping at midnight", () => {
 it("distinguishes an active guard from an unverified stop", () => {
   expect(renderToStaticMarkup(<Restriction now={0} status={{...flags,kind:"in_flight"}}/>)).toContain("請等待請求結束")
   expect(renderToStaticMarkup(<Restriction now={0} status={{...flags,kind:"unknown"}}/>)).toContain("無法線上解除")
+})
+
+it("shows the known clear state when operation history is unavailable", () => {
+  const client = new QueryClient()
+  const render = (history_available: boolean) => {
+    client.setQueryData(["stop"], {...flags,kind:"clear",history_available})
+    return renderToStaticMarkup(<QueryClientProvider client={client}><StopManagement/></QueryClientProvider>)
+  }
+  try {
+    const html = render(false)
+    expect(html).toContain("目前沒有停查限制")
+    expect(html).toContain("操作紀錄無法讀取")
+    expect(html).not.toContain("人工解除停查")
+    expect(render(true)).toBe("")
+  } finally {
+    client.clear()
+  }
 })
 
 it("does not imply an expired historical wait authorizes release", () => {

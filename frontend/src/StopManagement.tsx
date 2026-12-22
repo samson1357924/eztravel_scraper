@@ -71,7 +71,7 @@ export default function StopManagement() {
     (status.reason === "http_401" || status.reason === "http_403") && status.revision
   if (status.history_available && status.kind === "clear" && !status.actions?.length && !release.error) return null
   return <section aria-label="停查管理" className="stop-management">
-    {status.kind !== "clear" && <Restriction status={status} now={now}/>}
+    {(status.kind !== "clear" || !status.history_available) && <Restriction status={status} now={now}/>}
     {!status.history_available && <p role="alert">操作紀錄無法讀取，已停用解除功能。請離線檢查紀錄檔。</p>}
     {ready && <button onClick={() => {setAllowed(false);setConfirm(ready)}} disabled={release.isPending}>人工解除停查</button>}
     {confirm && <Modal compact title="確認解除停查" close={() => setConfirm(undefined)}>
