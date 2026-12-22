@@ -255,7 +255,24 @@ def create_app(
     def health(service: Service, task_id: str | None = None):
         return service.health(task_id)
 
-    def _retention_blocked(exc: catalog_retention.RetentionBlocked):
+    @app.exception_handler(catalog_retention.RetentionBusy)
+    async def retention_busy(request, exc):
+        return _error(
+            503,
+            "catalog_retention_busy",
+            "資料庫忙碌或暫時無法存取，請稍後重新讀取設定並重新預覽。",
+        )
+
+    @app.exception_handler(catalog_retention.RetentionStorageError)
+    async def retention_storage_error(request, exc):
+        return _error(
+            503,
+            "catalog_retention_storage",
+            "儲存裝置異常，部分操作可能已完成。請暫停清理，檢查磁碟空間、權限與備份，並核對已完成的變更。",
+        )
+
+    @app.exception_handler(catalog_retention.RetentionBlocked)
+    async def retention_blocked(request, exc):
         logging.getLogger(__name__).error(
             "Catalog retention blocked (%s, observation_id=%s)",
             exc.reason,
@@ -272,7 +289,7 @@ def create_app(
 
     @routes.get("/catalog-retention", response_model=dto.CatalogRetention)
     def retention_status(service: Service):
-        with service.engine.connect() as conn:
+        with catalog_retention.database_errors(), service.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
             policy = catalog_policy.read_policy(conn)
             cap = catalog_policy.capacity(service, datetime.now(UTC), conn=conn)
@@ -281,16 +298,14 @@ def create_app(
     @routes.put("/catalog-retention", response_model=dto.CatalogPolicy)
     def update_retention(body: dto.CatalogPolicyUpdate, service: Service):
         try:
-            return catalog_policy.update_policy(service, **body.model_dump())
+            with catalog_retention.database_errors():
+                return catalog_policy.update_policy(service, **body.model_dump())
         except Conflict:
             return _error(409, "retention_conflict", "保留設定已變更，請重新讀取。")
 
     @routes.post("/catalog-retention/preview", response_model=dto.CatalogPreview)
     def preview_retention(service: Service):
-        try:
-            return catalog_retention.preview(service, datetime.now(UTC))
-        except catalog_retention.RetentionBlocked as exc:
-            return _retention_blocked(exc)
+        return catalog_retention.preview(service, datetime.now(UTC))
 
     @routes.post("/catalog-retention/prune", response_model=dto.CatalogPruned)
     def prune_catalogs(body: dto.CatalogPrune, service: Service):
@@ -298,8 +313,6 @@ def create_app(
             return catalog_retention.prune(
                 service, datetime.now(UTC), **body.model_dump(exclude={"confirm"})
             )
-        except catalog_retention.RetentionBlocked as exc:
-            return _retention_blocked(exc)
         except Conflict:
             return _error(409, "retention_conflict", "設定或清理範圍已變更，請重新預覽。")
 
