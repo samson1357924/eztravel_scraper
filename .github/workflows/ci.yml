@@ -205,6 +205,11 @@ jobs:
           docker build --pull --platform "linux/$ARCH" --provenance=false -t "$MONITOR_IMAGE" .
           python3 scripts/image_policy.py --arch "$ARCH" --image "$MONITOR_IMAGE"
           python3 scripts/smoke_compose.py --no-build
+      - name: Verify the offline calendar browser in the final image
+        run: |
+          docker run --rm -i --network none --read-only --tmpfs /tmp:size=64m,noexec,nosuid,nodev \
+            --cap-drop ALL --security-opt no-new-privileges:true --memory 512m \
+            -e EZTRAVEL_ALLOW_LIVE=1 "$MONITOR_IMAGE" python - < scripts/smoke_live_calendar.py
 
   docker-smoke:
     needs: image-check

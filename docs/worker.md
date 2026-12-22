@@ -13,7 +13,7 @@ python -m backend.cli --data-dir monitor-data status
 python -m backend.worker --data-dir monitor-data
 ```
 
-空白目錄沒有票價。請先放入[獲准匯出的 JSON](calendar.md)，檔案觀測時間須在最近七天內。日曆不發 HTTP，缺資料也不展開逐日查詢。明細預設停用，啟用條件與 CLI 共用預算方式見[明細查詢](detail.md)。明細間隔可設 5 至 525600 分鐘，新任務預設 60 分鐘；日曆任務下限及預設均為 60 分鐘。排程不追補停機期間錯過的輪次，恢復後依目前排程繼續。
+[即時日曆](calendar.md)會按任務條件讀取網站日期選擇器。若選本機匯入，空白目錄沒有票價。請先放入[獲准匯出的 JSON](calendar.md)，檔案觀測時間須在最近七天內。本機匯入日曆不發 HTTP，缺資料也不展開逐日查詢。明細預設停用，啟用條件與 CLI 共用預算方式見[明細查詢](detail.md)。明細間隔可設 5 至 525600 分鐘，新任務預設 60 分鐘；日曆任務下限及預設均為 60 分鐘。排程不追補停機期間錯過的輪次，恢復後依目前排程繼續。
 
 以 `python -m backend.cli --data-dir monitor-data` 接以下子命令管理任務。
 

@@ -79,6 +79,8 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 管道 values 各欄均為字串。line 需要 LINE_CHANNEL_ACCESS_TOKEN、LINE_USER_ID，telegram 需要 TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID，email 需要 GMAIL_USER、GMAIL_PASSWORD、TO_EMAIL。請勿將憑證放入網址。
 
+`mode=calendar` 可另傳嚴格布林值 `live_calendar=true`，明確選用即時查詢。舊任務或未指定時為本機匯入，回應省略 false。更新即時日曆時請保留該欄或明確改為 false。即時日曆不可查詢離線匯入狀態，該端點會回 422。來源固定為 EzTravel，資料仍屬未驗證日曆參考價。
+
 查詢日曆匯入狀態時，請按需讀取，避免週期性輪詢。每個 API 程序同時只允許一次掃描。忙碌、掃描超過兩秒的合作式期限、資料夾無法安全讀取或有效匯出內容衝突時回傳 503。沒有資料夾視為尚未匯入。個別無法使用的檔案計入 `skipped_files`。
 
 - `checked_at` 是本次檢查時間。`last_success_at` 是目前任務版本最近一次完整或部分取得有效結果的 Worker 結束時間，含售罄。重讀同一份匯出也能成功，請以 `windows` 的 `observed_at` 判斷各視窗資料時間。`valid_until` 為觀測後七天，超過即失效。時間戳皆為 UTC。
