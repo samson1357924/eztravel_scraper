@@ -47,15 +47,29 @@ jobs:
           DAY: ${{ needs.probe.outputs.day || 'unknown' }}
         run: |
           set -euo pipefail
-          title="[Daily flight] $SUMMARY"
-          body="出發日 $DAY · [查看 CI 執行紀錄]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          kind="${SUMMARY##* }"
+          title="[Daily flight] $kind"
+          body="$SUMMARY · 出發日 $DAY · [查看 CI 執行紀錄]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
           endpoint="repos/$GITHUB_REPOSITORY/issues"
-          number=$(gh api --paginate "$endpoint?state=open&per_page=100" |
-            jq -sr --arg title "$title" '[.[][] | select(.pull_request == null and .user.login == "github-actions[bot]" and .title == $title)][0].number // empty')
-          if [[ -n "$number" ]]; then
-            endpoint="$endpoint/$number/comments"
-          else
+          # Match this workflow's current and legacy titles, never a PR or human issue.
+          matches=$(gh api --paginate "$endpoint?state=open&per_page=100" |
+            jq -sr --arg title "$title" --arg kind "$kind" '
+              [.[][] | select(.pull_request == null and .user.login == "github-actions[bot]")
+               | select(.title == $title or
+                   ((.title | startswith("[Daily flight] ")) and
+                    ((.title | ltrimstr("[Daily flight] ") | split(" ")) as $parts |
+                    ($parts | length) == 3 and ($parts[0] | test("^TPE-[A-Z]{3}$")) and
+                    ($parts[1] == "Ct" or $parts[1] == "EzTravel") and $parts[2] == $kind)))
+               | .number] | sort | .[]')
+          if [[ -z "$matches" ]]; then
             gh api --silent "$endpoint" -f title="$title" -f body="$body"
             exit 0
           fi
-          gh api --silent "$endpoint" -f body="$body"
+          mapfile -t issues <<< "$matches"
+          primary=${issues[0]}
+          gh api --silent "$endpoint/$primary/comments" -f body="$body"
+          for duplicate in "${issues[@]:1}"; do
+            gh api --silent "$endpoint/$primary/comments" -f body="同類歷史紀錄見 #$duplicate"
+            gh api --silent "$endpoint/$duplicate/comments" -f body="後續追蹤請見 #$primary"
+            gh api --silent --method PATCH "$endpoint/$duplicate" -f state=closed
+          done

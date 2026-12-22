@@ -132,4 +132,4 @@ dev lock 檔頭雖記有 `--constraint requirements.lock.txt`，但其根套件�
 
 合併到 main 後，GitHub Actions 的 Daily flight probe 預定每天台北時間 09:17 執行，也可在 main 手動觸發。每次從 TYO、OSA、SEL、HKG、BKK、SIN、SGN、LAX、LON、SYD 隨機選一個目的地，再抽 Ct 或 EzTravel，查詢台北出發、45 天後的單程。每次僅一次 POST，不重試。這個獨立的 CI 請求不共用部署環境的請求帳本。
 
-查詢失敗或解析器回報部分異常時，工作會失敗，並以航線、來源及錯誤類別建立 GitHub Issue。若已有相同標題且未關閉的 Actions 機器人 Issue，則追加留言。有效的空結果不告警。安裝或執行環境失敗統一歸為 workflow-error。報告工作需要 Issues 寫入權限，請勿將原始回應貼到公開 Issue。離線測試可執行 `python -m pytest v3_tests/test_daily_flight_probe.py -q`。
+查詢失敗或解析器回報部分異常時，工作會失敗，並依錯誤類別跨航線及來源彙整 GitHub Issue。每次失敗會在最早仍開啟的同類 Actions 機器人 Issue 留言，列出本次航線及來源，並雙向連結後關閉其餘同類機器人 Issue。有效的空結果不告警。安裝或執行環境失敗統一歸為 workflow-error。報告工作需要 Issues 寫入權限，請勿將原始回應貼到公開 Issue。離線測試可執行 `python -m pytest v3_tests/test_daily_flight_probe.py -q`。
