@@ -197,6 +197,7 @@ fare_catalogs = Table(
     Column("truncated", Boolean, nullable=False),
     Column("detail_bytes", Integer, nullable=False),
     Column("pruned", Boolean, nullable=False, server_default=text("0")),
+    Column("summary_proof", Text),
     CheckConstraint("typeof(offer_count) = 'integer' AND offer_count BETWEEN 0 AND 500"),
     CheckConstraint("truncated IN (0,1)"),
     CheckConstraint("typeof(detail_bytes) = 'integer' AND detail_bytes BETWEEN 0 AND 4194304"),
@@ -293,4 +294,14 @@ detail_progress = Table(
         "typeof(task_version) = 'integer' AND task_version > 0 AND typeof(next_pair) = 'integer' AND next_pair >= 0",
         name="ck_detail_progress_bounds",
     ),
+)
+
+catalog_policy = Table(
+    'catalog_policy', metadata,
+    Column('id', Integer, primary_key=True),
+    Column('version', Integer, nullable=False),
+    Column('days', Integer),
+    CheckConstraint('id = 1'),
+    CheckConstraint("typeof(version) = 'integer' AND version BETWEEN 1 AND 9007199254740991"),
+    CheckConstraint("days IS NULL OR (typeof(days) = 'integer' AND days BETWEEN 1 AND 3650)"),
 )

@@ -93,7 +93,7 @@ class Database:
                 )
                 if len(versions) != 1 or versions[0] not in _revisions(MIGRATIONS):
                     raise ValueError("unsupported application revision")
-                if versions[0] < "0015":
+                if versions[0] < "0016":
                     self.engine.update_execution_options(legacy_runs=True)
 
     def schema_ready(self) -> bool:

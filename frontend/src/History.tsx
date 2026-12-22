@@ -419,6 +419,8 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
           return <tr key={row.id}>
             <td>{row.status === "missing" ? "—" : <time dateTime={row.observed_at} title={row.observed_at}>{stamp(row.observed_at,true)}</time>}</td>
             <td>{row.source}<small className="block">{status[row.run_status]}</small>
+              {row.catalog_status === "pruned" && <small className="block warning">清單已清理</small>}
+              {row.catalog_status === "summary_only" && <small className="block muted">僅有票價摘要</small>}
               {spec.mode === "detail" && <small className="block muted wrap-anywhere" title={row.run_id}>{row.run_id.slice(0,8)}</small>}</td>
             <td className={row.comparison_eligible || validSoldOut ? "" : "warning"}>{row.complete ? "完整" : "不完整"}
               <small className="block">{row.comparison_eligible ? "可比較" : "不可比較"}</small>

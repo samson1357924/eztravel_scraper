@@ -23,6 +23,7 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    public code?: string,
   ) {
     super(message);
   }
@@ -41,6 +42,40 @@ function query(path: string, params: Params) {
   }
   return search.size ? path + "?" + search : path;
 }
+async function structuredErrorCode(response: Response): Promise<string | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const read = async () => {
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 4096) return undefined;
+        chunks.push(value);
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      const payload: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      const raw = (payload as { error?: { code?: unknown } } | null)?.error?.code;
+      return typeof raw === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(raw) ? raw : undefined;
+    };
+    return await Promise.race([read(), new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), 500);
+    })]);
+  } catch {
+    // Non-JSON or unreadable error bodies use local fallback messages.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    void reader.cancel().catch(() => {});
+  }
+  return undefined;
+}
+
 async function request<T>(
   path: string,
   method = "GET",
@@ -74,6 +109,11 @@ async function request<T>(
   }
   if (generation !== sessionGeneration) throw new StaleSessionError();
   if (!response.ok) {
+    let code: string | undefined;
+    if (response.status === 503 && (path === "/catalog-retention" || path === "/catalog-retention/preview" || path === "/catalog-retention/prune")) {
+      code = await structuredErrorCode(response);
+      if (generation !== sessionGeneration) throw new StaleSessionError();
+    }
     // Logout owns session expiry while it refreshes a stale CSRF token.
     // A failed write still rejects, but cannot cancel that retry.
     if (
@@ -109,6 +149,7 @@ async function request<T>(
     throw new ApiError(
       response.status,
       budgetWrite && response.status >= 500 ? unknownBudget : fallback[response.status] ?? "暫時無法完成操作，請稍後再試",
+      code,
     );
   }
   return result!;
@@ -190,6 +231,10 @@ export const api = {
     request<Reliability>(query("/tasks/" + key(id) + "/reliability", params)),
   calendarStatus: (id: string, version: number) =>
     request<CalendarStatus>(query("/tasks/" + key(id) + "/calendar-status", { version })),
+  retention: () => request<Models["CatalogRetention"]>("/catalog-retention"),
+  updateRetention: (body: Models["CatalogPolicyUpdate"]) => request<Models["CatalogPolicy"]>("/catalog-retention", "PUT", body),
+  previewRetention: () => request<Models["CatalogPreview"]>("/catalog-retention/preview", "POST"),
+  pruneCatalogs: (body: Models["CatalogPrune"]) => request<Models["CatalogPruned"]>("/catalog-retention/prune", "POST", body),
   budget: () => request<Models["BudgetPolicy"]>("/budget"),
   updateBudget: (body: Models["BudgetUpdate"]) => request<Models["BudgetPolicy"]>("/budget", "PUT", body),
   fareScopes: (id: string, version: number) =>
