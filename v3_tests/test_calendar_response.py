@@ -43,3 +43,23 @@ def test_no_carryover_from_another_response_even_when_prices_match():
     assert old.days[1].price_minor == 1110900
     assert new.days[1].status == "blank" and new.days[1].price_minor is None
     assert len(new.days) == 61 and not new.verified and new.criteria == SPEC
+
+
+@pytest.mark.parametrize("raw,stage", [
+    (b"<html>Incapsula PRIVATE</html>", "access_page"),
+    (b"  <html>PRIVATE</html>", "unexpected_html"),
+    (b'{"error":"PRIVATE"}', "response"),
+])
+def test_response_diagnostic_does_not_leak_or_publish(tmp_path, monkeypatch, capsys, raw, stage):
+    from scripts import live_calendar
+    from v3_tests.test_live_calendar import response
+
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    monkeypatch.setattr("requests.Session.request", lambda *a, **kw: response(200, raw))
+    with pytest.raises(CaptureError):
+        live_calendar.run(tmp_path, SPEC, True, MONTH)
+    assert json.loads(capsys.readouterr().err) == dict(
+        event="calendar_capture_failed", stage=stage, http_status=200, requests=1,
+    )
+    assert not (tmp_path / "calendar").exists()

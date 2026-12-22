@@ -20,7 +20,7 @@ const stopLabels: Record<string, string> = {
 
 function runReason(run: Run) {
   if (!run.error) return null
-  if (run.snapshot.live_calendar && run.error === "provider") return "無法取得或確認易遊網日曆，請核對查詢條件與服務設定"
+  if (run.snapshot.live_calendar && run.error === "provider") return "無法取得或確認易遊網日曆，請核對查詢條件與服務設定。若 Worker 紀錄出現 access_page，代表網站回傳存取驗證頁，請先確認存取許可。"
   if (run.snapshot.live_calendar && run.error === "config") return "請核對連線查價開關及即時日曆日期，結束月最晚為台北當月往後第 13 個月"
   if (run.error === "provider" && run.snapshot.mode === "detail") return "查價來源或本機帳本無法使用"
   if (run.error === "rate_limited" && run.stop_detail && Object.hasOwn(stopLabels, run.stop_detail)) {

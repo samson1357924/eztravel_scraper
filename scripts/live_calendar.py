@@ -116,9 +116,15 @@ def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None):
         try:
             raw = request_prices(guard, session, criteria, checkpoint=checkpoint, on_attempt=on_attempt)
             stage = "response"
+            # Classify a 200 interstitial without logging vendor HTML, IDs or cookies.
+            prefix = raw[:4096].lstrip().lower()
+            if prefix.startswith(b"<"):
+                stage = "access_page" if b"incapsula" in prefix else "unexpected_html"
+                raise CaptureError()
             return parse_prices(raw, criteria, month, datetime.now(UTC)), guard.requests
         except Exception:
             print(json.dumps(dict(event="calendar_capture_failed", stage=stage,
+                                  http_status=None if stage == "request" else 200,
                                   requests=guard.requests)), file=sys.stderr)
             raise
 

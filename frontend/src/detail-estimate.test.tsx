@@ -207,6 +207,7 @@ it("does not tell a live calendar user to inspect offline imports", () => {
   expect(render(null)).toContain("即時日曆")
   expect(render(null)).not.toContain("檢查日曆匯入狀態")
   expect(render("provider")).toContain("易遊網日曆")
+  expect(render("provider")).toContain("access_page")
   expect(render("config")).toContain("連線查價開關")
   expect(render("config")).toContain("台北當月往後第 13 個月")
   expect(render("budget")).toContain("請求額度受限")
