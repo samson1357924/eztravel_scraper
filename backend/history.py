@@ -6,6 +6,7 @@ from sqlalchemy import Integer, LargeBinary, and_, case, func, literal_column, s
 
 from backend.contracts import TaskSpec
 from backend.database import Database, normalized_due, utc
+from backend.revocations import mask_pending, pending_db
 from backend.schema import monitor_tasks, price_observations, runs
 
 
@@ -359,6 +360,7 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date, *, scope=N
         .where(ranked.c.position == 1, ranked.c.observed_at.is_not(None))
         .order_by(ranked.c.departure_date, ranked.c.source, ranked.c.currency)
     )
+    pending = pending_db(db, task_id)
     with db.engine.connect() as conn:
         conn.exec_driver_sql("BEGIN")
         result = [dict(row) for row in conn.execute(query).mappings()]
@@ -369,4 +371,4 @@ def calendar_rows(db: Database, task_id: str, start: date, end: date, *, scope=N
             _mask_uncollected(conn, task_id, result)
         # A missing source may have no usable completion time. Never
         # resurrect its old fare or fail the other sources' response.
-        return [row for row in result if row["observed_at"] is not None]
+        return mask_pending([row for row in result if row["observed_at"] is not None], pending)

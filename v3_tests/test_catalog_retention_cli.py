@@ -94,3 +94,15 @@ def test_preview_reads_policy_and_capacity_in_one_transaction(ready, capsys):  #
     assert output["capacity"]["active_catalogs"] == 1
     assert output["preview"]["batch_catalogs"] == 1
     assert begins == 1
+
+
+def test_missing_policy_blocks_cli_without_traceback(ready, capsys):  # noqa: F811
+    store, _, _ = ready
+    with store.write() as conn:
+        conn.exec_driver_sql("DELETE FROM catalog_policy")
+    before = stored(store)
+    with pytest.raises(SystemExit):
+        invoke(["catalog-preview", str(store.path)])
+    err = capsys.readouterr().err
+    assert "invalid_catalog_policy" in err and "Traceback" not in err
+    assert stored(store) == before

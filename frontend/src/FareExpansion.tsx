@@ -139,7 +139,7 @@ const association = {
   unavailable:"無法取得", new:"展開新增", unknown_source:"來源不明",
 }
 const states = {
-  queued:"排隊中", running:"展開中", complete:"展開完成", partial:"部分失敗", unavailable:"無法展開，配對可能已過期或撤銷", failed:"展開失敗",
+  queued:"排隊中", running:"展開中", complete:"展開完成", partial:"部分失敗", unavailable:"結果可能暫時無法讀取，或配對可能已過期或撤銷。請稍後按「重新檢查狀態」，不會再次查價。", failed:"展開失敗",
 }
 const coverage = {
   full:"完整", partial:"部分", truncated:"已截斷", summary_only:"僅摘要", pruned:"已清理", missing:"缺漏",
@@ -157,6 +157,10 @@ function ResultRow({row}: {row:Models["Candidate"] | Models["Quote"]}) {
 
 function pending(job:Job | null | undefined) {
   return job?.status === "queued" || job?.status === "running"
+}
+
+function canBeRevoked(job:Job | null | undefined) {
+  return job?.status === "complete" || job?.status === "partial"
 }
 
 const CANDIDATE_PAGE_SIZE = 20
@@ -192,8 +196,12 @@ function Expand({task,run,day,target}:Props & {target:Target}) {
     gcTime:0,
     retry:false,
     queryFn:({signal}) => api.expansion(task.id,params(page),signal),
-    refetchOnWindowFocus:q => q.state.data?.status === "complete" || q.state.data?.status === "partial",
-    refetchInterval:q => !q.state.error && pending(q.state.data) ? 2000 : false,
+    refetchOnWindowFocus:q => canBeRevoked(q.state.data),
+    refetchInterval:q => {
+      if (q.state.error) return false
+      if (pending(q.state.data)) return 2000
+      return canBeRevoked(q.state.data) ? 30_000 : false
+    },
   })
   const {source,ordinal} = target
   const job = lookup.data

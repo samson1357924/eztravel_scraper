@@ -1,6 +1,7 @@
 """Single-process persistent worker. Network access is opt-in."""
 
 import argparse
+import fcntl
 from contextlib import contextmanager
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
@@ -67,22 +68,16 @@ def _enrich_combined(
     ]
     if expansion is not None and matching is not None and matching.legacy_only:
         chosen = [o for o in select_offers(offers, targets) if "condition_status" not in o]
-        flat = [o for o in chosen if matching.is_legacy_offer(o) and not expansion.resolve(o)]
-        flat_ids = {id(o) for o in flat}
-        sector = [o for o in chosen if id(o) not in flat_ids]
-        if sector:
-            expansion.enrich(
-                rows, post, penalties=penalties, only=sector,
-                allow_budget_retry=allow_budget_retry,
-            )
-        if flat:
-            matching.enrich(rows, post, penalties=penalties, only=flat)
+        expansion.enrich(
+            rows, post, penalties=penalties, only=chosen, matching=matching,
+            allow_budget_retry=allow_budget_retry,
+        )
     elif expansion is not None:
         expansion.enrich(
             rows, post, penalties=penalties, targets=targets,
             allow_budget_retry=allow_budget_retry,
         )
-    elif matching is not None:
+    elif matching is not None and not matching.legacy_only:
         matching.enrich(rows, post, penalties=penalties, targets=targets)
 
 
@@ -117,7 +112,9 @@ class Worker:
         self._interrupted = None
         self._fares = PendingFares()
         self._expansions = PendingExpansions()
-        self._mem_revocations = {}
+        self._mem_revocations = self.store.local_revocations = {}
+        from .revocations import open_guard
+        self._revocation_guard = open_guard(self.data_dir, create=True)
         self._exports = ExportCache()
         self._next_report = 0
         self._manual_error = False
@@ -347,20 +344,23 @@ class Worker:
                     self.store.progress(run_id, completed=completed, requests=requests)
                     if collect_matches and len(rows) == len(spec.sources):
                         del pending[day]
-                        # Legacy direct searches can prove a ranked offer without
-                        # detailed legs. Choose one join per offer class: never
-                        # retry a failed or ambiguous expansion via legacy handles.
-                        if expansion and not expansion.has_itinerary and expansion.fresh(self.now()):
-                            expansion.clear()
-                            expansion = None
+                        # Choose the join before any prices request. A storage
+                        # cap or a flat-only list does not prevent the original
+                        # bounded summary join. Never retry a failed expansion.
+                        if expansion:
+                            has_cached = any(
+                                row.get("diagnostic", {}).get("cached") for row in rows.values()
+                            )
+                            if (expansion.catalog_capped and not has_cached) or (
+                                not expansion.has_itinerary and expansion.fresh(self.now())
+                            ):
+                                expansion.clear()
+                                expansion = None
                         if expansion:
                             has_legacy = any(
                                 matching.is_legacy_offer(offer)
                                 for row in rows.values()
                                 for offer in row.get("offers") or ()
-                            )
-                            has_cached = any(
-                                row.get("diagnostic", {}).get("cached") for row in rows.values()
                             )
                             if has_legacy and not matching.disabled and not has_cached:
                                 matching.compact(rows, legacy_only=True)
@@ -471,6 +471,17 @@ class Worker:
             else:
                 self._mem_revocations.pop(scope, None)
 
+        if not self._mem_revocations:
+            try:
+                fcntl.flock(self._revocation_guard, fcntl.LOCK_UN)
+            except OSError:
+                _log("revocation_guard_unavailable")
+        else:
+            try:
+                fcntl.flock(self._revocation_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                _log("revocation_guard_unavailable")
+
         try:
             pending = expansion_jobs.list_revocations(self.data_dir)
         except STORAGE_ERRORS + DATA_ERRORS:
@@ -529,6 +540,18 @@ class Worker:
 
                 scope = (task_id, run_id, day.isoformat(), version)
                 pairs = list(entry.revoked_offers)
+                for attempt in range(100):
+                    try:
+                        fcntl.flock(self._revocation_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if attempt == 99:
+                            _log("revocation_guard_unavailable", run_id=run_id)
+                        else:
+                            time.sleep(0.001)
+                    except OSError:
+                        _log("revocation_guard_unavailable", run_id=run_id)
+                        break
                 try:
                     expansion_jobs.record_revocation(
                         self.data_dir, task_id, run_id, day.isoformat(), version, pairs
@@ -656,11 +679,15 @@ class Worker:
         """Consume one volatile join after a manual claim or a delivery preflight."""
         from .fare_matching import FareMatching
         from .offers import comparison
+        from .revocations import pending_db
 
         self._flush_revocations()
         requests = 0
         preflight = True
         try:
+            pending = pending_db(self.store, task_id)
+            if pending is None or (run_id, day.isoformat()) in pending:
+                return "unavailable", 0
             mode = "manual" if version is not None else "notify"
             if mode == "notify" and guard is None:
                 return "unavailable", 0

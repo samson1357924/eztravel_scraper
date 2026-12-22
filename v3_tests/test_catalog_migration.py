@@ -205,3 +205,39 @@ def test_retention_guard_rejects_other_side_effects(tmp_path, ddl):
             ValueError, match="trigger|dependent table|missing|foreign keys"
         ):
             _check_retention_schema(conn)
+
+
+def test_restore_0014_then_prune_and_recover_from_pre_prune_backup(tmp_path):
+    from backend.catalog_policy import update_policy
+    from backend.catalog_retention import preview, prune
+
+    store = history(tmp_path / "seed", count=3)
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with store.engine.begin() as conn:
+        # Model catalogs already present before evidence capture was introduced.
+        conn.exec_driver_sql("UPDATE fare_catalogs SET summary_proof=NULL")
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0014")
+        assert conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one() == "0014"
+
+    backup_database(store.path, tmp_path / "legacy")
+    copy = tmp_path / "upgraded"
+    restore_database(tmp_path / "legacy", copy)
+    migrate(copy)
+    upgraded = Store(copy)
+    before = snapshot(upgraded)
+    assert len(before["fare_catalog_entries"]) == 12
+    assert preview(upgraded, CUTOFF)["eligible_catalogs"] == 0
+    update_policy(upgraded, version=1, days=1)
+    backup_database(copy, tmp_path / "before")
+    plan = preview(upgraded, CUTOFF)
+    result = prune(upgraded, CUTOFF, **{
+        key: plan[key] for key in ("version", "cutoff", "batch_token")
+    })
+    assert result["pruned_offers"] == 12
+    after = snapshot(upgraded)
+    assert not after["fare_catalog_entries"]
+    assert after["price_observations"] == before["price_observations"]
+    restore_database(tmp_path / "before", tmp_path / "recovered")
+    assert snapshot(Store(tmp_path / "recovered")) == before

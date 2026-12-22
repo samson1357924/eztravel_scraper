@@ -29,6 +29,9 @@ TIMEOUT_CACHE_TTL = timedelta(seconds=60)
 MIN_DELAY_SECONDS = 1.0
 RETRY_DELAY_SECONDS = 2.0
 MAX_CONDITION_BYTES = 2_000_000
+# Unlike a transport failure, a rejected prices body can conceal duplicate IDs.
+# Pass a non-list to the matching layer so it blocks unverifiable joins.
+OVERSIZED_PRICES = object()
 MAX_CATALOG_CACHE_BYTES = 4 * 1024 * 1024
 _IN_FLIGHT = "detail_in_flight"
 
@@ -482,7 +485,18 @@ class DetailProvider:
         before = self.extra_requests
         self._valid_reply = False
         self._budget_deferred = False
-        value = self.post(endpoint, data)
+        self._oversized_prices = False
+        self._received_prices = False
+        try:
+            value = self.post(endpoint, data)
+        except StopQuery as exc:
+            # Pacing writes or the deadline can stop a request after its body
+            # arrives. Preserve the stop and signal that IDs could not be checked.
+            if self._received_prices:
+                exc.unscannable_prices = True
+            raise
+        if self._oversized_prices:
+            return OVERSIZED_PRICES
         if value is not None or self._valid_reply:
             return value
         if self.extra_requests == before:
@@ -553,7 +567,12 @@ class DetailProvider:
             else:
                 chunks = response.iter_content(chunk_size=16384)
             for chunk in chunks:
-                if len(raw) + len(chunk) > MAX_CONDITION_BYTES or not self._remaining():
+                if endpoint == "prices" and chunk:
+                    self._received_prices = True
+                if len(raw) + len(chunk) > MAX_CONDITION_BYTES:
+                    self._oversized_prices = endpoint == "prices"
+                    return None
+                if not self._remaining():
                     return None
                 raw.extend(chunk)
             body = json.loads(

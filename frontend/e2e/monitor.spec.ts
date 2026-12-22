@@ -1954,6 +1954,8 @@ test("history distinguishes pruned catalogs from summary-only observations", asy
 test("catalog browsing is passive and each expanded page requires a click", async ({page,baseURL}) => {
   const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "manual"],
     {cwd:"..", encoding:"utf8"}).trim();
+  await page.clock.install();
+  let revoked = false;
   const posts:number[] = [];
   const reads:number[] = [];
   const observed_at = new Date().toISOString();
@@ -1985,6 +1987,7 @@ test("catalog browsing is passive and each expanded page requires a click", asyn
     const index = Number(params.page);
     (isPost ? posts : reads).push(index);
     if (!isPost && reads.length === 1) return route.fulfill({status:503, json:{detail:"unavailable"}});
+    if (revoked) return route.fulfill({json:{...params, status:"unavailable", requests:1, result:null}});
     if (!posts.includes(index)) return route.fulfill({contentType:"application/json", body:"null"});
     const quotes = [
       {status:"verified", offer:{...first, penalties_status:"unavailable", refundable:false}},
@@ -2038,6 +2041,15 @@ test("catalog browsing is passive and each expanded page requires a click", asyn
   await section.getByRole("button", {name:"下一頁報價"}).click();
   await expect(section).toContainText("5,999");
   expect(reads.slice(beforePaging)).toEqual([0,1]);
+  revoked = true;
+  await page.clock.fastForward(31_000);
+  await expect(section).toContainText("配對可能已過期或撤銷");
+  await expect(section).not.toContainText("5,999");
+  await expect(section).toContainText("暫時無法讀取");
+  revoked = false;
+  await section.getByRole("button", {name:"重新檢查狀態"}).click();
+  await expect(section).toContainText("5,999");
+  await page.unrouteAll({ behavior: "wait" });
   expect(posts).toEqual([0,1]);
 });
 

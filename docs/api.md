@@ -304,11 +304,11 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 `missing` 表示沒有可供查閱的觀測，例如輪次未完成或出發日不在查詢範圍內。篩選任務沒有使用的來源也可能得到空頁。請核對 `sources`，勿將空頁當成售罄。`summary_only` 表示只有摘要，`pruned` 表示已清理明細，`truncated` 表示目錄被截斷。若有無法確認航程分類的報價，來源會標示為 `partial` 或 `truncated`。時間比較依 UTC 時刻判斷，來源與報價的 `observed_at` 統一以 UTC 回傳。
 
-篩選與分頁前會核對各來源的報價筆數、來源、價格、航程分類及去重後的排序。若索引與已保存的內容不符，或任一頁的報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。`offers[]` 的金額欄位採 `MoneyMinor`（`price_minor` 為 `integer | string`，`change_fee_minor` 為可省略或 `null` 的 `integer | string | null`），超過 JavaScript 安全整數（9007199254740991）時以十進位字串回傳。
+篩選與分頁前會核對各來源的報價筆數、來源、價格、航程分類及去重後的排序。完成輪次或相關觀測的時間若無法解析或缺少時區、索引與已保存的內容不符，或任一頁的報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。時間有效但晚於該輪結束的觀測則排除在結果之外。`offers[]` 的金額欄位採 `MoneyMinor`（`price_minor` 為 `integer | string`，`change_fee_minor` 為可省略或 `null` 的 `integer | string | null`），超過 JavaScript 安全整數（9007199254740991）時以十進位字串回傳。
 
 ## 票價目錄留存 API
 
-`GET /api/v1/catalog-retention` 回傳政策及容量（於同一讀取交易內取得）；`PUT /api/v1/catalog-retention` 接受 `version`（1–9007199254740990）與 `days`（1–3650，`null` 停用），版本不符回傳 409 `retention_conflict`，若 `days` 與目前設定相同則直接回傳原政策且不增加 `version`。`POST /api/v1/catalog-retention/preview` 回傳截止時間、`eligible_catalogs`、`not_eligible_catalogs` 與單批 token；未符合數是未清理總數減符合數，亦包含未到期、空清單、政策停用及無效／未選取等情況，不僅是受保護工作。`POST /api/v1/catalog-retention/prune` 須提交預覽的 `version`、`cutoff`、`batch_token` 和 `confirm: true`。衝突時重新預覽；若遇到資料損壞、無法解碼或無歸屬紀錄，preview 與 prune 皆回傳 503 `catalog_retention_blocked`（僅含安全代碼與可選觀測 ID，不含原始內容），請勿重試並檢查資料庫完整性與已驗證備份。參數驗證錯誤仍回傳 422。清理不會自動執行，資格與備份程序見[維護說明](maintenance.md#票價目錄保留與清理)。
+`GET /api/v1/catalog-retention` 回傳政策及容量（邏輯計數與政策在同一交易讀取，檔案大小與可用空間另行量測）；`PUT /api/v1/catalog-retention` 接受 `version`（1–9007199254740990）與 `days`（1–3650，`null` 停用），版本不符回傳 409 `retention_conflict`，若 `days` 與目前設定相同則直接回傳原政策且不增加 `version`。`POST /api/v1/catalog-retention/preview` 回傳截止時間、`eligible_catalogs`、`not_eligible_catalogs` 與單批 token；未符合數是未清理總數減符合數，亦包含未到期、空清單、政策停用及無效／未選取等情況，不僅是受保護工作。`POST /api/v1/catalog-retention/prune` 須提交預覽的 `version`、`cutoff`、`batch_token` 和 `confirm: true`。衝突時重新預覽。遇到暫時鎖定時回傳 503 `catalog_retention_busy`，本批清理可能已部分完成，待鎖定解除後核對已清理的目錄、重新讀取政策並預覽。遇到 503 `catalog_retention_storage` 時請暫停操作，檢查磁碟與權限，並核對先前已提交的清單。若遇到資料損壞、無法解碼或無歸屬紀錄，preview 與 prune 皆回傳 503 `catalog_retention_blocked`（僅含安全代碼與可選觀測 ID，不含原始內容），請勿重試並檢查資料庫完整性與已驗證備份。截止時間不存在、格式與預覽不符或晚於政策允許的時間，皆回傳 422。請重新預覽，勿自行推算截止時間。清理不會自動執行，資格與備份程序見[維護說明](maintenance.md#票價目錄保留與清理)。
 
 歷史價格的 `catalog_status` 為 `available`、`pruned` 或 `summary_only`，分別表示可查目錄、明細已清理或只有摘要。無法對應目錄狀態時為 `null`。
 

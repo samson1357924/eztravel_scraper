@@ -41,7 +41,7 @@ def test_restore_then_upgrade(tmp_path, revision):
         "DROP TABLE fare_catalog_entries",
         "DROP TABLE catalog_policy",
         "DELETE FROM catalog_policy",
-        "INSERT INTO fare_catalogs VALUES ('missing',0,0,0,0)",
+        "INSERT INTO fare_catalogs VALUES ('missing',0,0,0,0,NULL)",
         "INSERT INTO fare_catalog_entries VALUES ('missing',0,1,'unknown',x'7b7d')",
         "ALTER TABLE deliveries RENAME TO old;"
         "CREATE TABLE deliveries AS SELECT * FROM old; DROP TABLE old",

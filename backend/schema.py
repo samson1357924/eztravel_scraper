@@ -195,6 +195,7 @@ fare_catalogs = Table(
     Column("truncated", Boolean, nullable=False),
     Column("detail_bytes", Integer, nullable=False),
     Column("pruned", Boolean, nullable=False, server_default=text("0")),
+    Column("summary_proof", Text),
     CheckConstraint("typeof(offer_count) = 'integer' AND offer_count BETWEEN 0 AND 500"),
     CheckConstraint("truncated IN (0,1)"),
     CheckConstraint("typeof(detail_bytes) = 'integer' AND detail_bytes BETWEEN 0 AND 4194304"),

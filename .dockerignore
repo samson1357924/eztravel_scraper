@@ -98,3 +98,4 @@
 !backend/expansion_lookup.py
 !backend/pending_expansions.py
 !backend/expansion_jobs.py
+!backend/revocations.py

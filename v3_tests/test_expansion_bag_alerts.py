@@ -241,3 +241,24 @@ def test_retry_respects_current_task_notify_baggage_turned_off(tmp_path):
     retry = sent[1]
     assert "TWD 410.00" in retry and "含免費託運行李" in retry
     assert "航段 1 · 成人" not in retry and "23 kg" not in retry and "手提" not in retry
+
+@pytest.mark.parametrize("policy", ["never", "always", "notify"])
+def test_current_baggage_setting_applies_to_every_policy(tmp_path, policy):
+    from backend.alerts import _effective_notify_baggage
+    from backend.contracts import TaskSpec
+    from backend.store import Store, migrate
+    from v3_tests.test_offer_telegram import DAY
+
+    path = tmp_path / "db"
+    migrate(path)
+    store = Store(path)
+    spec = TaskSpec(name="trip", origin="TPE", destination="NRT", start_date=DAY,
+                    end_date=DAY, enrichment=policy, notify_baggage=True)
+    key = store.create_task(spec, NOW)["id"]
+    assert _effective_notify_baggage(store, key, spec)
+    store.update_task(key, spec.model_copy(update={"notify_baggage": False}), 1, NOW)
+    assert not _effective_notify_baggage(store, key, spec)
+    assert not _effective_notify_baggage(store, "missing", spec)
+    broken = Mock()
+    broken.engine.connect.side_effect = OSError("unavailable")
+    assert not _effective_notify_baggage(broken, key, spec)
