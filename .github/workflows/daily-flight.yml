@@ -21,8 +21,20 @@ jobs:
           echo "::error::Use the upstream main branch and explicitly enable the daily probe first."
           exit 1
 
-  probe:
+  authorize:
     if: github.ref == 'refs/heads/main' && github.repository == 'samson1357924/eztravel_scraper' && vars.DAILY_FLIGHT_ENABLED == 'true'
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check exact branch and opt-in before granting access
+        env:
+          ENABLED: ${{ vars.DAILY_FLIGHT_ENABLED }}
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main && "$ENABLED" == true ]]
+
+  probe:
+    needs: authorize
     runs-on: ubuntu-latest
     timeout-minutes: 12
     permissions:
@@ -33,7 +45,13 @@ jobs:
       day: ${{ steps.query.outputs.day }}
     steps:
       - id: identity
-        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+        shell: bash
+        env:
+          ENABLED: ${{ vars.DAILY_FLIGHT_ENABLED }}
+        run: |
+          # Failed-job reruns can reuse the previous successful authorize job.
+          [[ "$GITHUB_REF" == refs/heads/main && "$ENABLED" == true ]] || exit 1
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 2
         with:
@@ -52,8 +70,8 @@ jobs:
         run: python -m scripts.daily_flight_probe
 
   report:
-    needs: probe
-    if: always() && (needs.probe.result == 'failure' || needs.probe.result == 'cancelled') && github.ref == 'refs/heads/main' && github.repository == 'samson1357924/eztravel_scraper' && vars.DAILY_FLIGHT_ENABLED == 'true'
+    needs: [authorize, probe]
+    if: always() && needs.authorize.result == 'success' && (needs.probe.result == 'failure' || needs.probe.result == 'cancelled') && github.ref == 'refs/heads/main' && github.repository == 'samson1357924/eztravel_scraper' && vars.DAILY_FLIGHT_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
