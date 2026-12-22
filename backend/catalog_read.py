@@ -9,7 +9,7 @@ from sqlalchemy.exc import OperationalError
 
 from .catalog import MAX_CATALOG_OFFERS, MAX_OFFER_BYTES, catalog_rows, validate_catalog
 from .contracts import iso_date
-from .database import NotFound
+from .database import NotFound, normalized_due
 from .history import utc_stamp
 from .schema import fare_catalog_entries as entries, fare_catalogs as headers, price_observations as prices
 
@@ -18,10 +18,14 @@ def _observations(conn, run, spec, day):
     """The selected projection owns the list, even when another scope has the only fares."""
     if (
         run["status"] not in ("succeeded", "empty", "partial", "scope_gap", "failed")
-        or run["cancel_requested"] or not run["started_at"] or not run["finished_at"]
+        or run["cancel_requested"]
     ):
         return {}
     if not all(isinstance(run[key], str) for key in ("created_at", "started_at", "finished_at")):
+        raise ValueError("invalid run timestamp")
+    stamps = {key: normalized_due(run[key].encode("utf-8"))
+              for key in ("created_at", "started_at", "finished_at")}
+    if any(value is None for value in stamps.values()):
         raise ValueError("invalid run timestamp")
     start, end = spec.run_dates(
         datetime.fromisoformat(run["created_at"]), datetime.fromisoformat(run["started_at"])
@@ -38,11 +42,14 @@ def _observations(conn, run, spec, day):
             p.task_id == run["task_id"], p.run_id == run["id"], p.mode == "detail",
             p.origin == spec.origin, p.destination == spec.destination, p.currency == "TWD",
             p.departure_date == day.isoformat(), p.source.in_(spec.sources),
-            (utc_stamp(p.observed_at) <= utc_stamp(literal(run["finished_at"]))).is_(True),
         )
     )
     result = {}
     for row in conn.execute(query):
+        if row.observed_at is None:
+            raise ValueError("invalid observation timestamp")
+        if row.observed_at > stamps["finished_at"]:
+            continue
         if not isinstance(row.id, str) or not isinstance(row.status, str):
             raise ValueError("invalid observation metadata")
         result[(row.source, row.scope)] = row

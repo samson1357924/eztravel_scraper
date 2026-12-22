@@ -1914,44 +1914,76 @@ def _legacy_times_match(obj, prefix, local, *, header=False):
     return _itinerary_times_match(filtered, prefix, local, header=header)
 
 
-def _legacy_sector_claims_match(route, sectors):
+def _legacy_timestamps(obj):
+    """Read full timestamps from either label, leaving clock-only claims for validation."""
+    times = _flight_info({'sectors': [obj]}) or {}
+    if 'departureTime' in obj or 'arrivalTime' in obj:
+        times.update(_flight_info({key: obj.get(key) for key in ('departureTime', 'arrivalTime')}) or {})
+    return {key: datetime.fromisoformat(times[key]) for key in ('departure', 'arrival') if key in times}
+
+
+def _legacy_time_order_valid(times):
+    # Local clocks at different airports cannot establish elapsed time.
+    start, end = times.get('departure'), times.get('arrival')
+    return not (start and end and start.tzinfo and end.tzinfo and end <= start)
+
+
+def _legacy_sector_claims_match(route, sectors, deadline, header):
     """Check explicit claims even when other labels needed for classification are absent."""
-    waits = [s.get('transferStayMinutes') for s in sectors]
-    if type(waits[0]) is int and waits[0] == 0:
-        waits = waits[1:]
-    elif type(waits[-1]) is int and waits[-1] == 0:
-        waits = waits[:-1]
-    else:
-        waits = []  # No supported convention for assigning waits to connections.
-    previous = None
+    # A zero on an endpoint indicates which adjacent leg owns each wait.
+    # Independent claim and chronology checks still apply without this signal.
+    first = sectors[0].get('transferStayMinutes')
+    last = sectors[-1].get('transferStayMinutes')
+    previous = previous_wait = None
     for index, sector in enumerate(sectors):
+        if not isinstance(sector, dict) or (index % 64 == 0 and _deadline_reached(deadline)):
+            return False
+        minutes = sector.get('transferStayMinutes')
+        if not _optional_present(minutes):
+            minutes = None
+        elif type(minutes) is not int or minutes < 0:
+            return False
         stops = sector.get('stopList')
         stop_count = sector.get('stopCount')
         if isinstance(stops, list) and _optional_present(stop_count) and (
             type(stop_count) is not int or stop_count != len(stops)
         ):
             return False
-        times = _flight_info({'sectors': [sector]}) or {}
+        times = _legacy_timestamps(sector)
         for key, endpoint in (('departure', 0), ('arrival', len(sectors) - 1)):
+            if index == endpoint and key in header:
+                times.setdefault(key, header[key])
             if key not in times:
                 continue
-            local = datetime.fromisoformat(times[key])
-            if not _legacy_times_match(sector, key, local):
+            if not _legacy_times_match(sector, key, times[key]):
                 return False
-            if index == endpoint and not _legacy_times_match(route, key, local, header=True):
+            if index == endpoint and not _legacy_times_match(route, key, times[key], header=True):
                 return False
-        if previous and 'departure' in times and waits:
-            wait = waits[index - 1]
-            start = datetime.fromisoformat(times['departure'])
-            if (type(wait) is int and wait != 0 and (start.tzinfo is None) == (previous.tzinfo is None)
-                    and (start - previous).total_seconds() != wait * 60):
-                return False
-        previous = datetime.fromisoformat(times['arrival']) if 'arrival' in times else None
+        if not _legacy_time_order_valid(times):
+            return False
+        if previous and 'departure' in times:
+            start = times['departure']
+            # Offsets establish absolute order. Local clocks are comparable
+            # only at the same airport, even if no wait was supplied.
+            airport = sector.get('departureAirportCode')
+            same_airport = airport and airport == sectors[index - 1].get('arrivalAirportCode')
+            if ((start.tzinfo is not None and previous.tzinfo is not None)
+                    or (start.tzinfo is previous.tzinfo is None and same_airport)):
+                wait = minutes if first == 0 else previous_wait if last == 0 else None
+                if start < previous or (wait and (start - previous).total_seconds() != wait * 60):
+                    return False
+        previous = times.get('arrival')
+        previous_wait = minutes
     return True
 
 
-def _legacy_route_matches(route, origin, destination, day, *, scoped=False):
-    """Check only the outer endpoints and the first local departure of a connection."""
+def _legacy_route_matches(route, origin, destination, day, *, deadline, scoped=False):
+    """Check explicit times and endpoints without requiring a complete itinerary."""
+    header = _legacy_timestamps(route)
+    if not _legacy_time_order_valid(header) or any(
+        not _legacy_times_match(route, key, local, header=True) for key, local in header.items()
+    ):
+        return False
     departures, arrivals = [route], [route]
     for key in ('sectors', 'segments'):
         legs = route.get(key)
@@ -1961,9 +1993,8 @@ def _legacy_route_matches(route, origin, destination, day, *, scoped=False):
             return False
         departures.append(legs[0])
         arrivals.append(legs[-1])
-        if key == 'sectors' and len(legs) <= 4:
-            if not all(isinstance(leg, dict) for leg in legs) or not _legacy_sector_claims_match(route, legs):
-                return False
+        if not _legacy_sector_claims_match(route, legs, deadline, header):
+            return False
     for fields, prefix, expected in ((departures, 'departure', origin), (arrivals, 'arrival', destination)):
         if _matches_direct_endpoint(fields, prefix, expected, scoped=scoped) is not True:
             return False
@@ -2469,7 +2500,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 route = classify_itinerary(routing, origin, destination, day)
                 if route['kind'] == 'direct':
                     itinerary = route
-                elif taipei_city or not _legacy_route_matches(routing, origin, destination, day):
+                elif taipei_city or not _legacy_route_matches(routing, origin, destination, day, deadline=deadline):
                     direct = _unverified_direct("itinerary")
             if direct is None:
                 if catalog is None:
@@ -2499,7 +2530,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             route = classify_itinerary(routing, origin, destination, day)
             if route['kind'] != 'unknown':
                 catalog_itinerary = route
-            elif not _legacy_route_matches(routing, origin, destination, day, scoped=True):
+            elif not _legacy_route_matches(routing, origin, destination, day, deadline=deadline, scoped=True):
                 malformed_routings += 1
                 continue
         saw_prices_list = True
