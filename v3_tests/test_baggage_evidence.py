@@ -134,7 +134,8 @@ def test_combined_weight_disagreement_survives_grouping(other, same_field):
     ]}
     row = merge_conditions(OFFER, {"baggageFormats": [item]}, penalties,
                            penalties_status="provided" if penalties else "unavailable")
-    assert row["condition_status"] == row["baggage_evidence"] == "conflict"
+    assert row["condition_status"] == "conflict"
+    assert row["baggage_evidence"] == ("detail" if penalties else "unavailable")
     if penalties:
         assert row["baggage"] == [dict(segment=1, passenger="adult", check_in="20KG")]
     else:

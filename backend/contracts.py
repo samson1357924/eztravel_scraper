@@ -360,6 +360,10 @@ def validate_offers(value, source, amount):
 
 
 
+class PreservedSettingsError(ValueError):
+    """An omitted setting conflicts with an updated task."""
+
+
 EnrichmentPolicy = Literal["never", "notify", "always", "manual"]
 
 
@@ -382,6 +386,7 @@ class TaskSpec(BaseModel):
     connecting_only: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     retry_timeouts: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     enrich_conditions: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    notify_baggage: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     enrichment: EnrichmentPolicy | None = Field(
         default=None, exclude_if=lambda v: v is None,
         description="New detail tasks default to notify if both condition fields are omitted. "
@@ -436,6 +441,12 @@ class TaskSpec(BaseModel):
     def enrichment_policy(self) -> EnrichmentPolicy:
         return self.enrichment or ("always" if self.enrich_conditions else "never")
 
+    @property
+    def notify_conditions(self) -> bool:
+        return self.enrichment_policy == "notify" or (
+            self.notify_baggage and self.enrichment_policy == "never"
+        )
+
     def for_creation(self):
         """Apply new defaults only at creation, never on persisted task or run reads."""
         if self.mode == "detail" and not {"enrichment", "enrich_conditions"} & self.model_fields_set:
@@ -444,16 +455,22 @@ class TaskSpec(BaseModel):
 
     def preserve_enrichment(self, previous):
         """A client unaware of the policy cannot silently disable or reset it."""
-        if self.mode != "detail" or previous.mode != "detail":
-            return self
-        if self.enrichment_policy == previous.enrichment_policy or (
-            self.enrichment is None and not self.enrich_conditions
-            and (previous.enrichment is not None or "enrich_conditions" not in self.model_fields_set)
+        updates = {}
+        if "notify_baggage" not in self.model_fields_set:
+            updates["notify_baggage"] = previous.notify_baggage
+        if self.mode == "detail" and previous.mode == "detail" and (
+            self.enrichment_policy == previous.enrichment_policy or (
+                self.enrichment is None and not self.enrich_conditions
+                and (previous.enrichment is not None or "enrich_conditions" not in self.model_fields_set)
+            )
         ):
-            return self.model_copy(update={
-                "enrichment": previous.enrichment, "enrich_conditions": previous.enrich_conditions,
-            })
-        return self
+            updates.update(enrichment=previous.enrichment, enrich_conditions=previous.enrich_conditions)
+        if not updates:
+            return self
+        try:
+            return type(self).model_validate(self.model_copy(update=updates))
+        except ValueError as exc:
+            raise PreservedSettingsError("preserved settings conflict with update") from exc
 
     @property
     def fare_scope(self) -> FareScope:
@@ -526,6 +543,8 @@ class TaskSpec(BaseModel):
             raise ValueError("enrich_conditions conflicts with enrichment")
         if self.mode == "calendar" and self.enrichment_policy != "never":
             raise ValueError("fare conditions require detail mode")
+        if self.notify_baggage and (self.mode == "calendar" or self.enrichment_policy == "manual"):
+            raise ValueError("notification baggage requires detail mode and automatic enrichment")
         if self.mode == "calendar" and self.direct_only:
             raise ValueError("direct flights require detail mode")
         if self.mode == "calendar" and self.sources != ("EzTravel",):

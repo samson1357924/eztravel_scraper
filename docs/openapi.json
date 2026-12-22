@@ -421,6 +421,296 @@
         "title": "CalendarWindow",
         "type": "object"
       },
+      "Candidate": {
+        "additionalProperties": false,
+        "properties": {
+          "offer": {
+            "$ref": "#/components/schemas/CandidateOffer"
+          },
+          "status": {
+            "enum": [
+              "verified",
+              "missing",
+              "changed",
+              "ambiguous",
+              "unavailable"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "offer"
+        ],
+        "title": "Candidate",
+        "type": "object"
+      },
+      "CandidateOffer": {
+        "additionalProperties": false,
+        "properties": {
+          "baggage": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Baggage"
+                },
+                "maxItems": 8,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baggage"
+          },
+          "baggage_code": {
+            "anyOf": [
+              {
+                "maximum": 99.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baggage Code"
+          },
+          "baggage_evidence": {
+            "anyOf": [
+              {
+                "enum": [
+                  "detail",
+                  "tag",
+                  "conflict",
+                  "unavailable"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baggage Evidence"
+          },
+          "baggage_kg": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baggage Kg"
+          },
+          "change_currency": {
+            "anyOf": [
+              {
+                "const": "TWD",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Change Currency"
+          },
+          "change_fee_minor": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 9007199254740991.0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[1-9][0-9]{15,18}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Change Fee Minor"
+          },
+          "change_tag": {
+            "anyOf": [
+              {
+                "pattern": "^(?:免費|(?:TWD|USD|JPY|HKD|EUR|CNY|GBP|SGD|AUD)[0-9]{1,9}(?:[.][0-9]{1,2})?起?)$",
+                "type": "string"
+              },
+              {
+                "const": "不可改票",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Change Tag"
+          },
+          "checked_baggage": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Baggage"
+          },
+          "condition_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "matched",
+                  "unavailable",
+                  "skipped",
+                  "unmatched",
+                  "failed",
+                  "partial",
+                  "conflict"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Condition Status"
+          },
+          "flight": {
+            "title": "Flight",
+            "type": "null"
+          },
+          "itinerary": {
+            "title": "Itinerary",
+            "type": "null"
+          },
+          "overseas": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overseas"
+          },
+          "penalties": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Penalty"
+                },
+                "maxItems": 12,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Penalties"
+          },
+          "penalties_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "provided",
+                  "unavailable",
+                  "skipped",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Penalties Status"
+          },
+          "price_minor": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 9007199254740991.0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[1-9][0-9]{15,18}$",
+                "type": "string"
+              }
+            ],
+            "title": "Price Minor"
+          },
+          "refund_tag": {
+            "anyOf": [
+              {
+                "pattern": "^(?:免費|(?:TWD|USD|JPY|HKD|EUR|CNY|GBP|SGD|AUD)[0-9]{1,9}(?:[.][0-9]{1,2})?起?)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refund Tag"
+          },
+          "refundable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refundable"
+          },
+          "source": {
+            "enum": [
+              "Ct",
+              "EzTravel"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "tax_included": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Included"
+          },
+          "ticketing_minutes": {
+            "anyOf": [
+              {
+                "maximum": 10080.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ticketing Minutes"
+          }
+        },
+        "required": [
+          "price_minor",
+          "source"
+        ],
+        "title": "CandidateOffer",
+        "type": "object"
+      },
       "CatalogCapacity": {
         "properties": {
           "active_bytes": {
@@ -1705,6 +1995,57 @@
         "title": "EventPayload",
         "type": "object"
       },
+      "ExpansionRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "departure_date": {
+            "format": "date",
+            "title": "Departure Date",
+            "type": "string"
+          },
+          "ordinal": {
+            "exclusiveMaximum": 500.0,
+            "minimum": 0.0,
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "page": {
+            "maximum": 166.0,
+            "minimum": 0.0,
+            "title": "Page",
+            "type": "integer"
+          },
+          "run_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Run Id",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "Ct",
+              "EzTravel"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "run_id",
+          "departure_date",
+          "source",
+          "ordinal",
+          "page"
+        ],
+        "title": "ExpansionRequest",
+        "type": "object"
+      },
       "FareCatalogPage": {
         "properties": {
           "departure_date": {
@@ -2465,6 +2806,121 @@
         "title": "ItineraryLeg",
         "type": "object"
       },
+      "Job": {
+        "additionalProperties": false,
+        "properties": {
+          "claimed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed"
+          },
+          "created_at": {
+            "title": "Created At",
+            "type": "string"
+          },
+          "departure_date": {
+            "title": "Departure Date",
+            "type": "string"
+          },
+          "ordinal": {
+            "exclusiveMaximum": 500.0,
+            "minimum": 0.0,
+            "title": "Ordinal",
+            "type": "integer"
+          },
+          "page": {
+            "maximum": 166.0,
+            "minimum": 0.0,
+            "title": "Page",
+            "type": "integer"
+          },
+          "requests": {
+            "anyOf": [
+              {
+                "maximum": 4.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requests"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Result"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "run_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Run Id",
+            "type": "string"
+          },
+          "source": {
+            "enum": [
+              "Ct",
+              "EzTravel"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "running",
+              "complete",
+              "partial",
+              "unavailable",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "task_id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Task Id",
+            "type": "string"
+          },
+          "updated_at": {
+            "title": "Updated At",
+            "type": "string"
+          },
+          "version": {
+            "exclusiveMaximum": 9.223372036854776e+18,
+            "exclusiveMinimum": 0.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "task_id",
+          "run_id",
+          "departure_date",
+          "version",
+          "created_at",
+          "updated_at",
+          "status",
+          "requests",
+          "source",
+          "ordinal",
+          "page",
+          "result"
+        ],
+        "title": "Job",
+        "type": "object"
+      },
       "Login": {
         "additionalProperties": false,
         "properties": {
@@ -2865,6 +3321,16 @@
             "title": "Status",
             "type": "string"
           },
+          "summary_offer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RankedOffer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "task_id": {
             "title": "Task Id",
             "type": "string"
@@ -2893,6 +3359,302 @@
           "comparison_eligible"
         ],
         "title": "Price",
+        "type": "object"
+      },
+      "Quote": {
+        "additionalProperties": false,
+        "properties": {
+          "offer": {
+            "$ref": "#/components/schemas/QuoteOffer"
+          },
+          "status": {
+            "enum": [
+              "verified",
+              "new",
+              "changed",
+              "ambiguous",
+              "unknown_source"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "offer"
+        ],
+        "title": "Quote",
+        "type": "object"
+      },
+      "QuoteOffer": {
+        "additionalProperties": false,
+        "properties": {
+          "baggage": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Baggage"
+                },
+                "maxItems": 8,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baggage"
+          },
+          "baggage_code": {
+            "anyOf": [
+              {
+                "maximum": 99.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baggage Code"
+          },
+          "baggage_evidence": {
+            "anyOf": [
+              {
+                "enum": [
+                  "detail",
+                  "tag",
+                  "conflict",
+                  "unavailable"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baggage Evidence"
+          },
+          "baggage_kg": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Baggage Kg"
+          },
+          "change_currency": {
+            "anyOf": [
+              {
+                "const": "TWD",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Change Currency"
+          },
+          "change_fee_minor": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 9007199254740991.0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[1-9][0-9]{15,18}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Change Fee Minor"
+          },
+          "change_tag": {
+            "anyOf": [
+              {
+                "pattern": "^(?:免費|(?:TWD|USD|JPY|HKD|EUR|CNY|GBP|SGD|AUD)[0-9]{1,9}(?:[.][0-9]{1,2})?起?)$",
+                "type": "string"
+              },
+              {
+                "const": "不可改票",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Change Tag"
+          },
+          "checked_baggage": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Checked Baggage"
+          },
+          "condition_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "matched",
+                  "unavailable",
+                  "skipped",
+                  "unmatched",
+                  "failed",
+                  "partial",
+                  "conflict"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Condition Status"
+          },
+          "flight": {
+            "title": "Flight",
+            "type": "null"
+          },
+          "itinerary": {
+            "title": "Itinerary",
+            "type": "null"
+          },
+          "overseas": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Overseas"
+          },
+          "penalties": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/Penalty"
+                },
+                "maxItems": 12,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Penalties"
+          },
+          "penalties_status": {
+            "anyOf": [
+              {
+                "enum": [
+                  "provided",
+                  "unavailable",
+                  "skipped",
+                  "failed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Penalties Status"
+          },
+          "price_minor": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 9007199254740991.0,
+                "type": "integer"
+              },
+              {
+                "pattern": "^[1-9][0-9]{15,18}$",
+                "type": "string"
+              }
+            ],
+            "title": "Price Minor"
+          },
+          "refund_tag": {
+            "anyOf": [
+              {
+                "pattern": "^(?:免費|(?:TWD|USD|JPY|HKD|EUR|CNY|GBP|SGD|AUD)[0-9]{1,9}(?:[.][0-9]{1,2})?起?)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refund Tag"
+          },
+          "refundable": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Refundable"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Ct",
+                  "EzTravel"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "tax_included": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tax Included"
+          },
+          "ticketing_minutes": {
+            "anyOf": [
+              {
+                "maximum": 10080.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ticketing Minutes"
+          }
+        },
+        "required": [
+          "price_minor"
+        ],
+        "title": "QuoteOffer",
         "type": "object"
       },
       "RankedOffer": {
@@ -3314,6 +4076,65 @@
           "unknown"
         ],
         "title": "ReliabilityRuns",
+        "type": "object"
+      },
+      "Result": {
+        "additionalProperties": false,
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/Candidate"
+            },
+            "maxItems": 500,
+            "title": "Candidates",
+            "type": "array"
+          },
+          "has_more": {
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "page": {
+            "maximum": 166.0,
+            "minimum": 0.0,
+            "title": "Page",
+            "type": "integer"
+          },
+          "quotes": {
+            "items": {
+              "$ref": "#/components/schemas/Quote"
+            },
+            "maxItems": 3,
+            "title": "Quotes",
+            "type": "array"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "partial",
+              "failed",
+              "unmatched",
+              "skipped",
+              "unavailable"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "total": {
+            "maximum": 500.0,
+            "minimum": 0.0,
+            "title": "Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "status",
+          "page",
+          "total",
+          "has_more",
+          "candidates",
+          "quotes"
+        ],
+        "title": "Result",
         "type": "object"
       },
       "RuleOptions": {
@@ -4099,6 +4920,11 @@
             "title": "Name",
             "type": "string"
           },
+          "notify_baggage": {
+            "default": false,
+            "title": "Notify Baggage",
+            "type": "boolean"
+          },
           "notify_first": {
             "default": false,
             "title": "Notify First",
@@ -4261,6 +5087,7 @@
           "connecting_only",
           "retry_timeouts",
           "enrich_conditions",
+          "notify_baggage",
           "enabled",
           "mode",
           "start_date",
@@ -4405,6 +5232,11 @@
             "minLength": 1,
             "title": "Name",
             "type": "string"
+          },
+          "notify_baggage": {
+            "default": false,
+            "title": "Notify Baggage",
+            "type": "boolean"
           },
           "notify_first": {
             "default": false,
@@ -9657,6 +10489,424 @@
           }
         ],
         "summary": "Fare Catalog"
+      }
+    },
+    "/api/v1/tasks/{id}/fare-expansion": {
+      "get": {
+        "operationId": "fare_expansion_status_api_v1_tasks__id__fare_expansion_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "title": "Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "version",
+            "required": true,
+            "schema": {
+              "exclusiveMaximum": 9223372036854775808,
+              "exclusiveMinimum": 0,
+              "title": "Version",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "run_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Run Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "departure_date",
+            "required": true,
+            "schema": {
+              "format": "date",
+              "title": "Departure Date",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "source",
+            "required": true,
+            "schema": {
+              "enum": [
+                "Ct",
+                "EzTravel"
+              ],
+              "title": "Source",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ordinal",
+            "required": true,
+            "schema": {
+              "exclusiveMaximum": 500,
+              "minimum": 0,
+              "title": "Ordinal",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page",
+            "required": true,
+            "schema": {
+              "maximum": 166,
+              "minimum": 0,
+              "title": "Page",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/Job"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ],
+                  "title": "Response Fare Expansion Status Api V1 Tasks  Id  Fare Expansion Get"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "411": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Length Required"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Fare Expansion Status"
+      },
+      "post": {
+        "operationId": "request_fare_expansion_api_v1_tasks__id__fare_expansion_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "title": "Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExpansionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "411": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Length Required"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Request Fare Expansion"
       }
     },
     "/api/v1/tasks/{id}/fare-scopes": {

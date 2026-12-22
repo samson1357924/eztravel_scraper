@@ -76,7 +76,7 @@ def test_merges_per_date_rules_and_never_calls_a_drop_a_sale(store):
     view = fare_view(payload)
     lines = text.splitlines()
     assert lines[0] == view.route_date
-    assert lines[1] == view.price == f"{view.source_mode}　{view.amount}"
+    assert lines[1] == view.price == f"{view.amount}　{view.source_mode}"
     assert lines[2] == ""
     assert lines[-1] == view.url
     assert "&direct=false&adults=1&cabintype=any" in text

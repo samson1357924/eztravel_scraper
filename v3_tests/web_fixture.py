@@ -38,7 +38,7 @@ class TestChannels(Channels):
         return True
 
 
-def seed_offers(root, *, manual=False):
+def seed_offers(root, *, manual=False, conflict=False):
     """One task with legacy, partial and complete results, without provider I/O."""
     store = Store(root / "monitor.sqlite3")
     now = datetime.now(UTC) - timedelta(minutes=5)
@@ -71,7 +71,19 @@ def seed_offers(root, *, manual=False):
         ],
     )
     other = dict(source="EzTravel", price_minor=450000, flight=flight)
-    for kind in ("legacy", "partial", "full"):
+    if conflict:
+        from backend.conditions import merge_conditions
+
+        cheap.pop("checked_baggage")
+        cheap = merge_conditions(cheap, {
+            "baggageTag": "無免費託運行李",
+            "baggageFormats": [
+                dict(segmentNo=1, passengerType="成人", checkIn={"text": "20KG"}, carryOn={"text": "7KG"}),
+                dict(segmentNo=1, passengerType="兒童", checkIn={"text": "10KG"}),
+            ],
+        }, None, penalties_status="unavailable")
+        assert cheap["baggage_evidence"] == "conflict"
+    for kind in (("full",) if conflict else ("legacy", "partial", "full")):
         now += timedelta(minutes=1)
         rid = store.enqueue(key, now)["id"]
         assert store.claim(now)["id"] == rid
@@ -237,6 +249,9 @@ def main():
         return
     if sys.argv[2:] == ["manual"]:
         print(seed_offers(root, manual=True))
+        return
+    if sys.argv[2:] == ["conflict"]:
+        print(seed_offers(root, conflict=True))
         return
     if sys.argv[2:] == ["offers"]:
         print(seed_offers(root))

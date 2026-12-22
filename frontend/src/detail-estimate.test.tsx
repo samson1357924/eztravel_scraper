@@ -169,3 +169,10 @@ it("distinguishes a late local guard from an HTTP response regardless of prior r
   expect(render("response")).toContain("本次回應 · HTTP 403")
   expect(render()).toContain("發生位置未記錄")
 })
+
+it("estimates baggage-only notification requests separately for never", () => {
+  const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, enrichment:"never", notify_baggage:true}}/>)
+  expect(html).toContain("每輪另計最多 3 筆")
+  expect(html).toContain("每日另計最多 864 筆")
+  expect(html).toContain("每日約 576 筆")
+})
