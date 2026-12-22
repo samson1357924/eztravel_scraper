@@ -520,6 +520,60 @@ def test_timeout_uses_budget_at_post_without_changing_cli(
 
 
 @pytest.mark.parametrize(
+    "fare_scope,direct_only",
+    [(None, True), ("all", False)],
+    ids=["dedicated", "scoped"],
+)
+def test_route_price_traversal_deadline_without_catalog(
+    post, monkeypatch, fare_scope, direct_only,
+):
+    from v3_tests.test_itinerary import nonstop
+
+    first = dict(sectors=[nonstop()], prices=[{"price": 500}])
+    second_route = dict(nonstop(), flightNo="XX1235")
+    second = dict(sectors=[second_route], prices=[{"price": 400}])
+    post.return_value = response([
+        first, second,
+    ])
+    clock = Mock(side_effect=[0, 0, 0, 1])
+    monkeypatch.setattr(scraper.time, "monotonic", clock)
+
+    result = scraper.query_detail(
+        DAY, "Ct", origin="BKI", destination="TPE", to_minor=lambda price: int(price * 100),
+        direct_only=direct_only, fare_scope=fare_scope, deadline=1, collect_catalog=False,
+    )
+
+    assert result.deadline_timed_out
+    assert result == (False, None, "工作已逾時")
+    assert result.offers is None
+    assert clock.call_count == 4
+
+
+def test_scoped_final_price_crossing_deadline_discards_ranking_without_catalog(post, monkeypatch):
+    from v3_tests.test_itinerary import nonstop
+
+    post.return_value = response([dict(sectors=[nonstop()], prices=[{"price": 500}])])
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(scraper.time, "monotonic", clock)
+    checks_before_expiring = []
+
+    def to_minor(price):
+        checks_before_expiring.append(clock.call_count)
+        clock.return_value = 1
+        return int(price * 100)
+
+    result = scraper.query_detail(
+        DAY, "Ct", origin="BKI", destination="TPE", to_minor=to_minor,
+        fare_scope="all", deadline=1, collect_catalog=False,
+    )
+
+    assert len(checks_before_expiring) == 1 and checks_before_expiring[0] >= 2
+    assert result.deadline_timed_out
+    assert result == (False, None, "工作已逾時")
+    assert result.offers is None
+
+
+@pytest.mark.parametrize(
     "stage,charged",
     [
         ("expired", 0),

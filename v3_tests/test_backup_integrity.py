@@ -41,7 +41,7 @@ def test_restore_then_upgrade(tmp_path, revision):
         "DROP TABLE fare_catalog_entries",
         "DROP TABLE catalog_policy",
         "DELETE FROM catalog_policy",
-        "INSERT INTO fare_catalogs VALUES ('missing',0,0,0,0)",
+        "INSERT INTO fare_catalogs VALUES ('missing',0,0,0,0,NULL)",
         "INSERT INTO fare_catalog_entries VALUES ('missing',0,1,'unknown',x'7b7d')",
         "ALTER TABLE deliveries RENAME TO old;"
         "CREATE TABLE deliveries AS SELECT * FROM old; DROP TABLE old",
@@ -399,3 +399,30 @@ def test_legacy_task_new_evidence_blocks_downgrade_after_restore(tmp_path, field
         config.attributes["connection"] = conn
         command.downgrade(config, "0012")
     assert copy.schema_ready()
+
+
+def test_stop_details_survive_rejected_downgrade(tmp_path):
+    from datetime import UTC, datetime
+
+    from alembic import command
+    from alembic.config import Config
+    from backend.contracts import TaskSpec
+    from backend.database import MIGRATIONS
+    from backend.store import Store
+
+    db = tmp_path / "db"
+    migrate(db)
+    store = Store(db)
+    now = datetime(2027, 1, 1, tzinfo=UTC)
+    task = store.create_task(TaskSpec(name="trip", origin="TPE", destination="BKI", rolling_days=1), now)
+    run = store.enqueue(task["id"], now)
+    store.claim(now)
+    store.finish(run["id"], "failed", now, error="rate_limited", requests=1,
+                 stop_detail="http_403", stop_source="Ct")
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with pytest.raises(RuntimeError, match="stop diagnostics"), store.engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0015")
+    assert store.schema_ready()
+    assert store.get_run(run["id"])["stop_detail"] == "http_403"

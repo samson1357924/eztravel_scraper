@@ -181,3 +181,95 @@ def test_snapshot_expiry_and_invalid_reference(tmp_path):
     assert jobs.enqueue(tmp_path, *key, later) == row
     assert jobs.lookup(tmp_path, *key, later) == row
     assert jobs.lookup(tmp_path, *KEY, later) is None
+
+
+def test_money_minor_precision_on_candidate_and_quote():
+    large = 2**54 + 1
+    small = 2**53 - 1
+    payload = dict(
+        status="partial", page=0, total=1, has_more=False,
+        candidates=[dict(status="verified", offer=dict(
+            source="Ct", price_minor=large, change_fee_minor=large, change_currency="TWD",
+        ))],
+        quotes=[dict(status="new", offer=dict(
+            source="Ct", price_minor=small, change_fee_minor=large, change_currency="TWD",
+        ))],
+    )
+    result = jobs.Result.model_validate(payload)
+    py_dump = result.model_dump(mode="python", exclude_none=True)
+    assert type(py_dump["candidates"][0]["offer"]["price_minor"]) is int
+    assert py_dump["candidates"][0]["offer"]["price_minor"] == large
+    assert type(py_dump["candidates"][0]["offer"]["change_fee_minor"]) is int
+    json_dump = result.model_dump(mode="json", exclude_none=True)
+    assert json_dump["candidates"][0]["offer"]["price_minor"] == str(large)
+    assert json_dump["candidates"][0]["offer"]["change_fee_minor"] == str(large)
+    assert json_dump["quotes"][0]["offer"]["price_minor"] == small
+    assert json_dump["quotes"][0]["offer"]["change_fee_minor"] == str(large)
+
+
+def test_retry_unsent_vs_claimed_and_legacy(tmp_path):
+    queued = jobs.enqueue(tmp_path, *KEY, NOW)
+    assert queued["claimed"] is False
+    expired_time = NOW + timedelta(minutes=11)
+    expired = jobs.lookup(tmp_path, *KEY, expired_time)
+    assert expired["status"] == "unavailable" and expired["requests"] == 0 and expired["claimed"] is False
+    assert jobs.is_retryable_unsent(expired)
+    retried = jobs.enqueue(tmp_path, *KEY, expired_time, retry_unsent=True)
+    assert retried["status"] == "queued" and retried["created_at"] == expired_time.isoformat()
+
+    # A claimed job that finishes unavailable with 0 requests must NOT retry.
+    claim = jobs.claim(tmp_path, expired_time)
+    assert claim["claimed"] is True
+    claimed_done = jobs.finish(tmp_path, claim, "unavailable", 0, expired_time)
+    assert not jobs.is_retryable_unsent(claimed_done)
+    assert jobs.enqueue(tmp_path, *KEY, expired_time + timedelta(minutes=1), retry_unsent=True) == claimed_done
+
+    # Legacy row without claimed fails closed.
+    path = tmp_path / FILE
+    raw = json.loads(path.read_text())
+    del raw["jobs"][0]["claimed"]
+    path.write_text(json.dumps(raw))
+    legacy = jobs.lookup(tmp_path, *KEY, expired_time + timedelta(minutes=1))
+    assert not jobs.is_retryable_unsent(legacy)
+    assert jobs.enqueue(tmp_path, *KEY, expired_time + timedelta(minutes=1), retry_unsent=True) == legacy
+
+
+@pytest.mark.parametrize("status,has_more,allowed", [
+    ("queued", False, False),
+    ("complete", False, False),
+    ("complete", True, True),
+    ("partial", True, True),
+    ("failed", False, False),
+])
+def test_require_previous_page_guard(tmp_path, status, has_more, allowed):
+    page1 = (*KEY[:-1], 1)
+    with pytest.raises(Conflict):
+        jobs.enqueue(tmp_path, *page1, NOW, require_previous=True)
+    jobs.enqueue(tmp_path, *KEY, NOW)
+    if status != "queued":
+        claim = jobs.claim(tmp_path, NOW)
+        result = None if status == "failed" else dict(
+            sample(), status="ok" if status == "complete" else "partial",
+            total=4 if has_more else 1, has_more=has_more,
+            quotes=sample()["quotes"] * (3 if has_more else 1),
+        )
+        jobs.finish(tmp_path, claim, status, 1, NOW, result)
+    if allowed:
+        assert jobs.enqueue(tmp_path, *page1, NOW, require_previous=True)["page"] == 1
+    else:
+        with pytest.raises(Conflict):
+            jobs.enqueue(tmp_path, *page1, NOW, require_previous=True)
+
+
+def test_revocation_overflow_still_persists_mailbox_pending(tmp_path):
+    scope = ("a" * 32, "b" * 32, "2027-01-31", 1)
+    pairs = [
+        (dict(source="Ct", price_minor=100 + i), dict(source="Ct", price_minor=100 + i, checked_baggage=True))
+        for i in range(505)
+    ]
+    with pytest.raises(jobs.QueueFull):
+        jobs.record_revocation(tmp_path, *scope, pairs)
+    assert jobs.has_pending_mailbox_revocation(tmp_path, scope) is True
+    entry, = jobs.list_revocations(tmp_path)
+    assert entry["mailbox_pending"] is True
+    assert len(entry["offers"]) == jobs._REVOCATION_PAIRS_LIMIT

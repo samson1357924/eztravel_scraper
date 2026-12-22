@@ -337,3 +337,145 @@ def test_compacted_matching_checks_entire_itinerary(wait, matched):
     cache.enrich(rows, post)
     assert ("checked_baggage" in row) is matched
     assert post.call_count == (2 if matched else 1)
+
+
+@pytest.mark.parametrize("position", [0, 500, "both", "bytes", "non_list"])
+def test_over_limit_prices_still_revokes_previous_match(monkeypatch, position):
+    cache = Expansion()
+    a = offer(100)
+    first, = capture(cache, "Ct", a)
+    second, = capture(cache, "Ct", offer(120), sectors=via())
+    filler = expanded(offer(300))
+    if position == "non_list":
+        oversized = {"unexpected": True}
+    elif position == "bytes":
+        oversized = [expanded(a)]
+    else:
+        oversized = [dict(filler, remarkId=f"filler-{i}") for i in range(501)]
+        if position in (0, "both"):
+            oversized[0] = expanded(a)
+        if position in (500, "both"):
+            oversized[500] = expanded(a)
+    post = Mock(side_effect=[[expanded(a)], oversized])
+    assert cache.detail(first, post, penalties=False) is not None
+    if position == "bytes":
+        monkeypatch.setattr(expansion, "MAX_BYTES", cache.retained_bytes + 100)
+    assert cache.expand(second, post, penalties=False)["status"] == "failed"
+    assert cache.revoked and len(cache.revoked_offers) == 1
+    assert cache.detail(first, post) is None
+    page = cache.expand(first, post)
+    assert page["status"] == "partial"
+    assert page["candidates"][0]["status"] == page["quotes"][0]["status"] == "ambiguous"
+    assert post.call_count == 2
+
+
+@pytest.mark.parametrize("catalog_mode", [False, True])
+@pytest.mark.parametrize("endpoint", ["prices", "penalties"])
+def test_legacy_33rd_item_conflict_rejected(monkeypatch, catalog_mode, endpoint):
+    from backend.fare_matching import FareMatching
+    from v3_tests.test_fare_matching import collect, route
+
+    def bag(value):
+        return dict(segmentNo=1, passengerType="成人", checkIn={"text": value})
+
+    terms = dict(baggageFormats=[bag("20KG")] * 32 + [bag("30KG")])
+    item = offer(100)
+    if catalog_mode:
+        cache = Expansion()
+        first, = capture(cache, "Ct", item)
+        price = dict(expanded(item), farePenalties=terms if endpoint == "prices" else {})
+        post = Mock(side_effect=[[price], terms if endpoint == "penalties" else None])
+        result = cache.detail(first, post)
+        if endpoint == "prices":
+            assert result is None
+            assert cache.expand(first, post)["candidates"][0]["status"] == "ambiguous"
+            assert post.call_count == 1
+        else:
+            assert result["penalties_status"] == "failed"
+            assert "baggage_kg" not in result
+            assert post.call_count == 2
+        return
+
+    cache = FareMatching()
+    rows = {"Ct": collect(monkeypatch, cache, "Ct", route("AB1", item))}
+    price = dict(expanded(item), farePenalties=terms if endpoint == "prices" else {})
+    post = Mock(side_effect=[[price], terms if endpoint == "penalties" else None])
+    cache.enrich(rows, post, penalties=(endpoint == "penalties"))
+    saved, = rows["Ct"]["offers"]
+    assert saved["price_minor"] == 10000
+    assert "baggage_kg" not in saved
+    assert "checked_baggage" not in saved
+    if endpoint == "prices":
+        assert saved["condition_status"] == "unmatched"
+        assert post.call_count == 1
+    else:
+        assert saved["condition_status"] == "failed"
+        assert saved["penalties_status"] == "failed"
+        assert post.call_count == 2
+
+
+@pytest.mark.parametrize("stage", ["prices_stop", "prices_deferred", "penalties"])
+def test_unsent_general_budget_stop_allows_later_notification_retry(stage):
+    from backend.detail import StopQuery
+    from backend.fare_matching import BUDGET_DEFERRED
+
+    cache = Expansion()
+    item = offer(100)
+    first, = capture(cache, "Ct", item)
+    if stage == "prices_stop":
+        post = Mock(side_effect=[StopQuery("budget", 0), [expanded(item)]])
+        with pytest.raises(StopQuery):
+            cache.detail(first, post, penalties=False)
+        # Non-notification call must not retry.
+        assert cache.detail(first, post, penalties=False, allow_budget_retry=False) is None
+        assert post.call_count == 1
+        # Eligible notification with reserved quota can proceed.
+        result = cache.detail(first, post, penalties=False, allow_budget_retry=True)
+        assert result["checked_baggage"] is False
+        assert post.call_count == 2
+    elif stage == "prices_deferred":
+        post = Mock(side_effect=[BUDGET_DEFERRED, [expanded(item)]])
+        assert cache.detail(first, post, penalties=False) is None
+        assert cache.detail(first, post, penalties=False, allow_budget_retry=False) is None
+        assert post.call_count == 1
+        result = cache.detail(first, post, penalties=False, allow_budget_retry=True)
+        assert result["checked_baggage"] is False
+        assert post.call_count == 2
+    else:
+        post = Mock(side_effect=[[expanded(item)], BUDGET_DEFERRED, {"rebookTag": "TWD100起"}])
+        assert cache.detail(first, post)["penalties_status"] == "skipped"
+        assert cache.detail(first, post)["penalties_status"] == "skipped"
+        assert post.call_count == 2
+        result = cache.detail(first, post, allow_budget_retry=True)
+        assert result["penalties_status"] == "provided"
+        assert result["change_tag"] == "TWD100起"
+        assert post.call_count == 3
+
+
+def test_request_failed_does_not_revoke_unrelated_verified_quote():
+    cache = Expansion()
+    a = offer(100)
+    first, = capture(cache, "Ct", a)
+    second, = capture(cache, "Ct", offer(120), sectors=via())
+    post = Mock(side_effect=[[expanded(a)], REQUEST_FAILED])
+    assert cache.detail(first, post, penalties=False) is not None
+    assert cache.expand(second, post, penalties=False)["status"] == "failed"
+    assert not cache.revoked and not cache.revoked_offers
+    assert cache.detail(first, post, penalties=False) is not None
+
+
+def test_day_expansion_budget_stop_emits_skipped_before_failed():
+    from backend.detail import StopQuery
+    from backend.pending_expansions import DayExpansion
+    from v3_tests.test_scoped_round import task_spec
+
+    entry = DayExpansion(task_spec(sources=("Ct",)))
+    item = offer(100)
+    itinerary = classify([nonstop()])
+    row = dict(source="Ct", price_minor=10000, itinerary=itinerary)
+    seg = entry.route(dict(resourceType="Ct", date="2030-01-01"), dict(prices=[item]),
+                      eligible=True, itinerary=itinerary)
+    entry.capture(seg, row, item)
+    with pytest.raises(StopQuery):
+        entry.enrich({"Ct": {"offers": [row]}}, Mock(side_effect=StopQuery("budget", 0)), penalties=False)
+    assert row["condition_status"] == "skipped"

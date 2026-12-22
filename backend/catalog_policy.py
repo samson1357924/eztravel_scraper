@@ -5,21 +5,40 @@ from .database import Conflict
 from .schema import catalog_policy
 
 
+class InvalidPolicy(ValueError):
+    """A missing or malformed singleton must never enable retention."""
+
+
+def _valid_days(days):
+    return days is None or (type(days) is int and 1 <= days <= 3650)
+
+
 def read_policy(conn):
-    row = conn.execute(
-        select(catalog_policy.c.version, catalog_policy.c.days).where(
-            catalog_policy.c.id == 1
-        )
-    ).one()
+    rows = conn.execute(select(catalog_policy).limit(2)).all()
+    if len(rows) != 1:
+        raise InvalidPolicy("invalid catalog policy")
+    row = rows[0]
+    if (
+        row.id != 1
+        or type(row.version) is not int
+        or not 1 <= row.version <= 9007199254740991
+        or not _valid_days(row.days)
+    ):
+        raise InvalidPolicy("invalid catalog policy")
     return {"version": row.version, "days": row.days}
 
 
 def update_policy(store, *, version, days):
     if type(version) is not int or not 1 <= version < 9007199254740991:
         raise ValueError("invalid policy version")
-    if days is not None and (type(days) is not int or not 1 <= days <= 3650):
+    if not _valid_days(days):
         raise ValueError("invalid retention days")
-    with store.engine.begin() as conn:
+    with store.write() as conn:
+        current = read_policy(conn)
+        if current["version"] != version:
+            raise Conflict("catalog policy version mismatch")
+        if current["days"] == days:
+            return current
         result = conn.execute(
             update(catalog_policy)
             .where(catalog_policy.c.id == 1, catalog_policy.c.version == version)
@@ -30,37 +49,48 @@ def update_policy(store, *, version, days):
         return read_policy(conn)
 
 
-def capacity(store, now):
+def _capacity_rows(conn):
+    from sqlalchemy import text
+
+    row = conn.execute(
+        text("""SELECT
+        COUNT(CASE WHEN c.pruned = 0 THEN 1 END),
+        COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.offer_count ELSE 0 END), 0),
+        COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.detail_bytes ELSE 0 END), 0),
+        COUNT(CASE WHEN c.pruned = 1 THEN 1 END),
+        MIN(CASE WHEN c.pruned = 0 AND c.detail_bytes > 0
+            THEN normalized_due(CAST(o.observed_at AS BLOB)) END)
+        FROM fare_catalogs c JOIN price_observations o ON o.id = c.observation_id""")
+    ).one()
+    summary_only = conn.execute(
+        text("""SELECT COUNT(*) FROM price_observations o
+        WHERE o.selected = 1 AND o.mode = 'detail' AND o.status IN ('price', 'sold_out', 'scope_gap')
+        AND NOT EXISTS (SELECT 1 FROM fare_catalogs c WHERE c.observation_id = o.id)""")
+    ).scalar_one()
+    return row, summary_only
+
+
+def capacity(store, now, *, conn=None):
     """Return logical detail usage and physical disk usage without reading payloads.
 
     Growth is current active logical bytes divided by elapsed days since the
-    oldest active catalog observation, with a one-day minimum. The 30-day
-    forecast extrapolates this average; pruning and future workloads can make
-    actual growth differ substantially.
+    oldest active positive-detail catalog with a valid timestamp, with a
+    one-day minimum. With no such timestamp growth is zero. The 30-day forecast
+    extrapolates this average; pruning and future workloads can make actual
+    growth differ substantially.
     """
     from datetime import UTC, datetime
     from pathlib import Path
     import shutil
-    from sqlalchemy import text
 
     if not isinstance(now, datetime) or now.utcoffset() is None:
         raise ValueError("now must be an aware datetime")
-    with store.engine.connect() as conn:
-        conn.exec_driver_sql("BEGIN")
-        row = conn.execute(
-            text("""SELECT
-            COUNT(CASE WHEN c.pruned = 0 THEN 1 END),
-            COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.offer_count ELSE 0 END), 0),
-            COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.detail_bytes ELSE 0 END), 0),
-            COUNT(CASE WHEN c.pruned = 1 THEN 1 END),
-            MIN(CASE WHEN c.pruned = 0 THEN o.observed_at END)
-            FROM fare_catalogs c JOIN price_observations o ON o.id = c.observation_id""")
-        ).one()
-        summary_only = conn.execute(
-            text("""SELECT COUNT(*) FROM price_observations o
-            WHERE o.selected = 1 AND o.mode = 'detail' AND o.status IN ('price', 'sold_out', 'scope_gap')
-            AND NOT EXISTS (SELECT 1 FROM fare_catalogs c WHERE c.observation_id = o.id)""")
-        ).scalar_one()
+    if conn is not None:
+        row, summary_only = _capacity_rows(conn)
+    else:
+        with store.engine.connect() as reader:
+            reader.exec_driver_sql("BEGIN")
+            row, summary_only = _capacity_rows(reader)
     earliest = row[4]
     age_days = None
     if earliest is not None:

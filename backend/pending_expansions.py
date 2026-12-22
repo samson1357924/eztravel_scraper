@@ -1,11 +1,10 @@
 """Volatile, single-worker cache. Never persist supplier handles."""
 from datetime import timedelta
 from hashlib import sha256
-from operator import itemgetter
 from time import monotonic
 
 from .expansion import Expansion
-from .fare_matching import _key
+from .fare_matching import _key, select_offers
 
 
 class DayExpansion(Expansion):
@@ -16,9 +15,13 @@ class DayExpansion(Expansion):
         self.oldest = None
         self.snapshots = {}
         self.has_itinerary = False
+        self.catalog_capped = False
 
     def observe(self, source, observed, row):
         catalog = row.get("catalog")
+        # Only storage was truncated. The summary join saw the full source list.
+        if catalog and catalog["truncated"] and row.get("complete"):
+            self.catalog_capped = True
         if (not catalog or catalog["truncated"] or row.get("diagnostic", {}).get("cached")
                 or source in self.snapshots):
             self._disable()
@@ -38,26 +41,52 @@ class DayExpansion(Expansion):
                 and 0 <= monotonic() - self.started < 900
                 and timedelta() <= now - self.oldest < timedelta(minutes=15))
 
-    def enrich(self, rows, post, *, penalties=True):
+    def enrich(self, rows, post, *, penalties=True, targets=(), only=None,
+               allow_budget_retry=False, matching=None):
         offers = [item for row in rows.values() for item in row.get("offers", ())]
+        if only is not None:
+            allowed_ids = {id(item) for item in offers}
+            chosen = [item for item in only if id(item) in allowed_ids]
+        else:
+            chosen = select_offers(offers, targets)
+        flat = []
         attempted = []
         failed = None
         try:
-            for offer in sorted(offers, key=itemgetter("price_minor", "source"))[:3]:
+            for offer in chosen:
                 if "condition_status" in offer:
                     continue
+                if matching is not None and matching.is_legacy_offer(offer) and not self.resolve(offer):
+                    flat.append(offer)
+                    continue
                 attempted.append(offer)
-                self.detail(offer, post, penalties=penalties)
-        except Exception:
-            failed = attempted[-1]
-            raise
+                failed = offer
+                self.detail(offer, post, penalties=penalties, allow_budget_retry=allow_budget_retry)
+                failed = None
+            if flat:
+                matching.enrich(rows, post, penalties=penalties, only=flat, expansion=self)
         finally:
             # A later segment may revoke an earlier match. Only project the
             # final evidence, retaining prices even when penalties stopped.
             for offer in attempted:
                 detail = self.detail(offer, post, penalties=False)
-                status = "failed" if offer is failed else "unmatched"
-                offer.update(detail or {"condition_status": status})
+                if detail:
+                    offer.update(detail)
+                    continue
+                entry = self._index.get(_key(offer))
+                segment, candidate = entry if entry else (None, None)
+                group_status = self._groups[segment].status if segment else None
+                if group_status == "skipped":
+                    status = "skipped"
+                elif offer is failed:
+                    status = "failed"
+                elif group_status == "unavailable":
+                    status = "unavailable"
+                elif candidate and candidate.status == "unavailable":
+                    status = "unavailable"
+                else:
+                    status = "unmatched"
+                offer.update({"condition_status": status})
 
 
 class PendingExpansions:

@@ -29,6 +29,9 @@ TIMEOUT_CACHE_TTL = timedelta(seconds=60)
 MIN_DELAY_SECONDS = 1.0
 RETRY_DELAY_SECONDS = 2.0
 MAX_CONDITION_BYTES = 2_000_000
+# Unlike a transport failure, a rejected prices body can conceal duplicate IDs.
+# Pass a non-list to the matching layer so it blocks unverifiable joins.
+OVERSIZED_PRICES = object()
 MAX_CATALOG_CACHE_BYTES = 4 * 1024 * 1024
 _IN_FLIGHT = "detail_in_flight"
 
@@ -40,9 +43,13 @@ class _SkipOptionalRequest(Exception):
 class StopQuery(Exception):
     """Stop this round. Count even the HTTP request that caused a stop."""
 
-    def __init__(self, reason: str, requests: int = 0):
+    def __init__(self, reason: str, requests: int = 0, *, detail=None, source=None, response_facts=None, origin=None):
         super().__init__(reason)
         self.reason = reason
+        self.origin = origin
+        self.response_facts = response_facts
+        self.detail = detail
+        self.source = source
         self.requests = requests
 
 
@@ -57,13 +64,18 @@ def _read(path):
 
 def _check_cooldown(state):
     now = time.time()
-    if (
-        "request_blocked" in state
-        or not math.isfinite(now)
-        or cli_policy._active_cooldown_state_unverifiable(state, now)
-        or state.get("rate_limit_until", now) > now
-    ):
-        raise StopQuery("rate_limited")
+    if "request_blocked" in state:
+        marker = state["request_blocked"]
+        detail = marker if marker in ("http_401", "http_403", _IN_FLIGHT) else "blocked"
+        if marker in ("clock_unavailable", "retry_after_out_of_range"):
+            code = state.get("blocked_http_status")
+            if type(code) is int and code in (429, 503):
+                detail = f"http_{code}"
+        raise StopQuery("rate_limited", detail=detail, origin="local_guard")
+    if not math.isfinite(now) or cli_policy._active_cooldown_state_unverifiable(state, now):
+        raise StopQuery("rate_limited", detail="blocked", origin="local_guard")
+    if state.get("rate_limit_until", now) > now:
+        raise StopQuery("rate_limited", detail="cooldown", origin="local_guard")
 
 
 def _reserve_request(path):
@@ -95,6 +107,8 @@ def _save_cooldown(path, error):
         fields["request_blocked"] = "retry_after_out_of_range"
     elif error.clock_unavailable:
         fields["request_blocked"] = "clock_unavailable"
+    if "request_blocked" in fields:
+        fields["blocked_http_status"] = error.status_code
     if not error.clock_unavailable:
         fields.update(
             rate_limit_until=max(
@@ -107,25 +121,34 @@ def _save_cooldown(path, error):
                 > scraper.LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS
             ),
         )
+    fields["detail_stop"] = scraper._stop_event(error, fields)
     _finish_request(path, **fields)
 
 
-def _stop_response(response):
+def _stop_response(response, started_ns):
+    headers = None
     try:
         now = time.time()
-        info = scraper._retry_after_cooldown_info(response.headers.get("Retry-After"), now)
+        headers = response.headers
+        raw = headers.get("Retry-After")
+        if raw is None and "Retry-After" in headers:
+            raw = ""  # Present but invalid, not an absent header.
+        info = scraper._retry_after_cooldown_info(raw, now)
     except Exception:
         info = None
     values = info or {}
-    return scraper._RateLimitedError(
+    refusal = scraper._RateLimitedError(
         "condition request stopped", response.status_code,
         retry_after_seconds=values.get("seconds"),
         retry_after_deadline=values.get("deadline"),
         retry_after_issued_at=values.get("issued_at"),
+        retry_after_evidence=values.get("evidence", "unreadable"),
         retry_after_clamped=values.get("clamped"),
         clock_unavailable=info is None,
         redact=scraper._redact_without_config,
     )
+    refusal.stop_facts = scraper._stop_facts(headers, started_ns)
+    return refusal
 
 
 def _cache_policy(row):
@@ -383,6 +406,19 @@ def _observation(result, now):
     return row
 
 
+def _condition_source(endpoint, data):
+    # Prices carry one source token, penalties an explicit resourceType.
+    # Never retain the token or assume the last list's source.
+    if type(data) is dict:
+        if endpoint == "penalties":
+            source = data.get("resourceType")
+            if type(source) is str and source in ("Ct", "EzTravel"):
+                return source
+        elif ("ctripToken" in data) != ("eztravelToken" in data):
+            return "Ct" if "ctripToken" in data else "EzTravel"
+    return None
+
+
 class DetailProvider:
     def __init__(self, data_dir: Path, *, allow_live: bool = False):
         self._state = Path(data_dir) / ".scraper_state.json"
@@ -415,6 +451,7 @@ class DetailProvider:
         if self._fd is None:
             raise StopQuery("provider")
         self._stop = None
+        self._budget_deferred = False
         self.extra_requests = 0
         self._retried = False
         self._referer = None
@@ -483,14 +520,28 @@ class DetailProvider:
 
     def post_matched(self, endpoint, data):
         """Preserve the distinction between data=null and a failed exchange."""
-        from .fare_matching import NO_REQUEST, REQUEST_FAILED
+        from .fare_matching import BUDGET_DEFERRED, NO_REQUEST, REQUEST_FAILED
 
         before = self.extra_requests
         self._valid_reply = False
-        value = self.post(endpoint, data)
+        self._budget_deferred = False
+        self._oversized_prices = False
+        self._received_prices = False
+        try:
+            value = self.post(endpoint, data)
+        except StopQuery as exc:
+            # Pacing writes or the deadline can stop a request after its body
+            # arrives. Preserve the stop and signal that IDs could not be checked.
+            if self._received_prices:
+                exc.unscannable_prices = True
+            raise
+        if self._oversized_prices:
+            return OVERSIZED_PRICES
         if value is not None or self._valid_reply:
             return value
-        return NO_REQUEST if self.extra_requests == before else REQUEST_FAILED
+        if self.extra_requests == before:
+            return BUDGET_DEFERRED if self._budget_deferred else NO_REQUEST
+        return REQUEST_FAILED
 
     def post(self, endpoint, data):
         """Only for in-memory matches from this live provider, never replayed."""
@@ -536,6 +587,7 @@ class DetailProvider:
         timeout = self._request_timeout()
         response = None
         self.extra_requests += 1
+        started_ns = time.monotonic_ns()
         try:
             response = requests.post(
                 scraper.API_URL.rsplit("/", 1)[0] + "/" + endpoint,
@@ -545,7 +597,7 @@ class DetailProvider:
             )
             status = response.status_code
             if status in scraper.STOP_STATUSES:
-                raise _stop_response(response)
+                raise _stop_response(response, started_ns)
             if status != 200 or not self._remaining():
                 return None
             raw = bytearray()
@@ -556,7 +608,12 @@ class DetailProvider:
             else:
                 chunks = response.iter_content(chunk_size=16384)
             for chunk in chunks:
-                if len(raw) + len(chunk) > MAX_CONDITION_BYTES or not self._remaining():
+                if endpoint == "prices" and chunk:
+                    self._received_prices = True
+                if len(raw) + len(chunk) > MAX_CONDITION_BYTES:
+                    self._oversized_prices = endpoint == "prices"
+                    return None
+                if not self._remaining():
                     return None
                 raw.extend(chunk)
             body = json.loads(
@@ -568,7 +625,8 @@ class DetailProvider:
             if type(code) is int and code == 0 and "data" in body:
                 self._valid_reply = True
                 return body["data"]
-        except scraper._RateLimitedError:
+        except scraper._RateLimitedError as exc:
+            exc.list_source = _condition_source(endpoint, data)
             raise
         except (requests.RequestException, HTTPError, TimeoutError) as exc:
             if timeout < scraper.API_TIMEOUT and scraper._is_timeout_error(exc):
@@ -582,14 +640,24 @@ class DetailProvider:
         return None
 
     @contextmanager
-    def _request(self, cache, *, retry=False, supplement=False):
+    def _request(self, cache, *, retry=False, supplement=False, source=None):
         self._begin_request(cache, retry=retry, supplement=supplement)
         try:
             yield
         except scraper._RateLimitedError as exc:
             # A failed restriction write must leave the in-flight guard intact.
-            _save_cooldown(self._state, exc)
-            raise StopQuery("rate_limited", self._attempted) from None
+            try:
+                _save_cooldown(self._state, exc)
+            except (Exception, SystemExit):
+                # Keep the failure semantics and the in-flight guard. Carry only
+                # the safe response facts to the worker's single logging boundary.
+                reason = "provider"
+            else:
+                reason = "rate_limited"
+            raise StopQuery(
+                reason, self._attempted, detail=f"http_{exc.status_code}", source=source,
+                origin="response", response_facts=getattr(exc, "stop_facts", None)
+            ) from None
         except (Exception, SystemExit):
             self._finish_attempt(cache)
             raise
@@ -605,12 +673,12 @@ class DetailProvider:
         _finish_request(self._state)
 
     def _begin_request(self, cache, *, retry=False, supplement=False):
-        last_response = cache.get("last_response_at", 0)
-        if type(last_response) not in (int, float) or not math.isfinite(last_response):
-            raise StopQuery("rate_limited")
+        last_response = cli_policy._finite_epoch_number(cache.get("last_response_at", 0))
+        if last_response is None:
+            raise StopQuery("rate_limited", detail="blocked", origin="local_guard")
         remaining = last_response + MIN_DELAY_SECONDS - time.time()
         if remaining > MIN_DELAY_SECONDS:
-            raise StopQuery("rate_limited")  # local clock rolled back
+            raise StopQuery("rate_limited", detail="blocked", origin="local_guard")  # local clock rolled back
         if remaining > 0:
             if remaining >= self._remaining():
                 raise StopQuery("timeout")
@@ -637,6 +705,8 @@ class DetailProvider:
             )
         except request_ledger.BudgetExhausted:
             _finish_request(self._state)
+            if not notification:
+                self._budget_deferred = True
             if optional:
                 raise _SkipOptionalRequest() from None
             raise StopQuery("budget") from None
@@ -740,7 +810,7 @@ class DetailProvider:
             entries[key] = dict(row, observed_at=observed_at.isoformat())
 
         def attempt(observed_at, *, retry=False):
-            with self._request(cache, retry=retry):
+            with self._request(cache, retry=retry, source=source):
                 # Never refund a successful reservation, even if preparation times out.
                 if not self._remaining():
                     raise StopQuery("timeout")

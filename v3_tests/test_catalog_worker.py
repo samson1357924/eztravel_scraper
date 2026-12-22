@@ -9,6 +9,8 @@ import requests
 
 import scraper
 from backend import detail
+from backend.history import calendar_rows
+from backend.offers import comparison
 from backend.services import MonitorService
 from backend.store import migrate
 from backend.worker import Worker
@@ -153,8 +155,63 @@ def test_cache_budget_evicts_only_catalogs_and_keeps_partial_backoff(worker, htt
     assert http.call_count == used(tmp_path) == 3
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("case", ["scoped_cap", "dedicated_cap", "missing_arrival", "clock_only"])
+def test_catalog_preserves_summary_history_comparison_and_alerts(
+    worker, http, tmp_path, monkeypatch, case, enabled,
+):
+    worker.collect_catalog = enabled
+    monkeypatch.setattr(Channels, "enabled", lambda self: ["telegram"])
+    scoped = case == "scoped_cap"
+    capped = case.endswith("_cap")
+    spec = task_spec(
+        interval_minutes=5, notify_first=True, rules={}, retain_connecting=scoped,
+        direct_only=scoped or case == "missing_arrival", enrichment="manual",
+    )
+    key = worker.store.create_task(spec, NOW)["id"]
+    route = direct()
+    if case == "missing_arrival":
+        del route["sectors"][0]["toTime"]
+    if case == "clock_only":
+        del route["sectors"]
+        route.update(departureTime="12:34", arrivalTime="16:34")
+    if capped:
+        route["prices"].extend(dict(price=7000 + i) for i in range(497))
+    http.return_value = response([route])
+    for elapsed, attempts in [(0, 2), (299, 0)]:
+        done = run(worker, key, elapsed)
+        assert done["status"] == "succeeded" and done["requests"] == attempts
+        result = comparison(worker.store, key, done["id"], DAY)
+        assert result["complete"] and result["covered_sources"] == ["Ct", "EzTravel"]
+        assert [o["price_minor"] for o in result["offers"]] == [408200] * 3
+        summaries = [row for row in worker.store.list_prices(key, audit=True) if row["run_id"] == done["id"]]
+        assert len(summaries) == 2
+        for row in summaries:
+            assert row["price_minor"] == 408200 and row["complete"]
+            assert row["comparison_eligible"] is bool(attempts)
+            assert [item.get("refundable") for item in row["offers"]] == [True, False, None]
+            assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == NOW + timedelta(minutes=5)
+        if scoped:
+            gaps = worker.store.list_prices(key, run_id=done["id"], scope="connecting")
+            assert [row["status"] for row in gaps] == ["scope_gap"] * 2
+    assert [row["low_minor"] for row in calendar_rows(worker.store, key, DAY, DAY)] == [408200] * 2
+    assert sorted(e["payload"]["source"] for e in worker.store.list_events(key)) == ["Ct", "EzTravel"]
+    assert used(tmp_path) == http.call_count == 2
+    headers, entries = stored(worker.store)
+    if enabled:
+        page = MonitorService(tmp_path).fare_catalog(key, done["id"], DAY)
+        expected = "truncated" if capped else "partial"
+        assert [item["status"] for item in page["sources"]] == [expected, expected]
+        assert len(headers) == 4 and all(h["truncated"] is capped for h in headers)
+        assert len(entries) == 4 * (500 if capped else 4)
+        if not capped:
+            assert {row["kind"] for row in entries} == {"unknown"}
+    else:
+        assert not headers and not entries
+
+
 def test_timeout_then_guarded_list_is_not_requeried(worker, http, tmp_path):
-    key = task(worker, retain_connecting=True)
+    key = task(worker, retain_connecting=True, interval_minutes=5)
     route = direct()
     route["prices"] = [dict(price=i + 1) for i in range(501)]
     http.side_effect = [requests.ReadTimeout(), response([route])]
@@ -162,16 +219,16 @@ def test_timeout_then_guarded_list_is_not_requeried(worker, http, tmp_path):
     assert run(worker, key, 59)["requests"] == 0
     assert stored(worker.store) == ([], [])
     fresh = run(worker, key, 60)
-    assert fresh["status"] == "partial" and fresh["requests"] == 1
+    assert fresh["status"] == "succeeded" and fresh["requests"] == 1
     hit = run(worker, key, 180)
-    assert hit["status"] == "partial" and hit["requests"] == 0
+    assert hit["status"] == "succeeded" and hit["requests"] == 0
     assert http.call_count == used(tmp_path) == 2
     headers, entries = stored(worker.store)
     assert len(headers) == 2 and len(entries) == 1000
     assert all(row["truncated"] for row in headers)
     row, = [r for r in worker.store.list_prices(key, audit=True) if r["run_id"] == hit["id"]]
-    assert row["price_minor"] == 100 and not row["complete"] and not row["comparison_eligible"]
-    assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == NOW + timedelta(minutes=16)
+    assert row["price_minor"] == 100 and row["complete"] and not row["comparison_eligible"]
+    assert datetime.fromisoformat(row["diagnostic"]["cache_expires_at"]) == NOW + timedelta(minutes=6)
 
 
 def test_oversized_list_preserves_error_cache_and_truncation(worker, http, tmp_path, monkeypatch):

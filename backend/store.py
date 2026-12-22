@@ -14,6 +14,9 @@ from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
 from .database import (
+    STOP_FIELDS,
+    normalize_stop,
+    run_query,
     task_query,
     normalized_due,
     migrate,
@@ -741,7 +744,7 @@ class Store(Observations):
                 raise Conflict("active run uses another task version")
             return run
 
-    def enqueue_due(self, now):
+    def enqueue_due(self, now, *, pause_detail=False):
         stamp = utc(now)
         with self.write() as conn:
             # Preserve the indexed UTC due query. Normalize a bounded batch
@@ -816,6 +819,9 @@ class Store(Observations):
                             if utc(parsed_due).encode() == task["raw_due"]:
                                 continue
                             next_run_at = utc(parsed_due)
+                        elif pause_detail and spec.mode == "detail":
+                            # Skip this slot without a run or a catch-up burst.
+                            next_run_at = _next_interval(spec, now)
                         elif len(result) < 100:
                             try:
                                 result.append(
@@ -845,11 +851,12 @@ class Store(Observations):
             return _get(conn, runs, run_id)
 
     def list_runs(self, task_id=None, limit=50, offset=0):
-        query = select(runs).order_by(*RUN_ORDER)
-        if task_id is not None:
-            query = query.where(runs.c.task_id == task_id)
         with self.engine.connect() as conn:
-            return _config_page(conn, query, _RUN_FIELDS, _decode_run, limit, offset)
+            query = run_query(conn).order_by(*RUN_ORDER)
+            if task_id is not None:
+                query = query.where(runs.c.task_id == task_id)
+            rows = _config_page(conn, query, _RUN_FIELDS, _decode_run, limit, offset)
+            return [normalize_stop(row) for row in rows]
 
     @contextmanager
     def worker_lock(self, now, *, live_enabled=None, partial_warning_threshold=None):
@@ -1024,14 +1031,22 @@ class Store(Observations):
             ),
         }
 
-    def claim(self, now):
+    def claim(self, now, *, pause_detail=False):
         utc(now)
         with self.write() as conn:
             if conn.scalar(select(1).where(runs.c.status == "running")):
                 return None
+            queued = _RUN_CONFIG.where(runs.c.status == "queued")
+            if pause_detail:
+                # A different job in the same due batch may have triggered the stop.
+                snapshot = case((func.json_valid(runs.c.snapshot), runs.c.snapshot), else_="{}")
+                queued = queued.where(
+                    (runs.c.trigger != "scheduled")
+                    | (func.coalesce(func.json_extract(snapshot, "$.mode"), "detail") != "detail")
+                )
             while True:
                 row = conn.execute(
-                    _RUN_CONFIG.where(runs.c.status == "queued")
+                    queued
                     .order_by(runs.c.created_at, runs.c.id)
                     .limit(1)
                 ).first()
@@ -1072,7 +1087,10 @@ class Store(Observations):
     def progress(self, run_id, *, completed, requests):
         return self._advance(run_id, completed, requests)
 
-    def finish(self, run_id, status, now, *, completed=None, requests=None, error=None):
+    def finish(
+        self, run_id, status, now, *, completed=None, requests=None, error=None,
+        stop_detail=None, stop_source=None, stop_origin=None,
+    ):
         if status not in FINAL or (error is not None and error not in ERROR_CODES):
             raise ValueError("invalid final status or error code")
         return self._advance(
@@ -1082,6 +1100,9 @@ class Store(Observations):
             status=status,
             finished_at=utc(now),
             error=error,
+            stop_detail=stop_detail,
+            stop_source=stop_source,
+            stop_origin=stop_origin,
         )
 
     def _advance(self, run_id, completed, requests, **values):
@@ -1103,6 +1124,14 @@ class Store(Observations):
                 values["status"] = "cancelled"
             elif values.get("status") in ("succeeded", "empty", "partial", "scope_gap"):
                 has_price = _validate_result(conn, run, values)
+            if "status" in values:
+                values.setdefault("requests", run["requests"])
+                normalize_stop(values)
+                if conn.get_execution_options().get("legacy_runs"):
+                    if any(values[key] is not None for key in STOP_FIELDS):
+                        raise Conflict("migrate before recording stop diagnostics")
+                    for key in STOP_FIELDS:
+                        del values[key]
             conn.execute(runs.update().where(runs.c.id == run_id).values(**values))
             if values.get("status") in ("succeeded", "partial") or (
                 values.get("status") == "scope_gap" and has_price

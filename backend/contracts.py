@@ -57,11 +57,20 @@ class ScopeCoverage(BaseModel):
         return self
 
 
+StopOrigin = Literal["response", "local_guard"]
+StopDetail = Literal[
+    "http_401", "http_403", "http_429", "http_503", "cooldown", "detail_in_flight", "blocked"
+]
+
+
 class DetailDiagnostic(BaseModel):
     """Allow only bounded, structured facts about the original list request."""
 
     model_config = ConfigDict(extra="forbid", strict=True, revalidate_instances="always")
 
+    parse_issue: Literal["json", "body", "head", "code", "data", "routings"] | None = Field(
+        default=None, exclude_if=lambda v: v is None,
+    )
     cached: bool
     coverage: dict[FareScope, ScopeCoverage] | None = Field(
         default=None, min_length=3, max_length=3, exclude_if=lambda v: v is None,
@@ -129,7 +138,8 @@ class DetailDiagnostic(BaseModel):
         code = self.http_status
         non_success = code is not None and not 200 <= code < 300
         if (
-            (self.reason == "connect_timeout" and code is not None)
+            (self.parse_issue is not None and (status != "error" or self.reason != "invalid_response"))
+            or (self.reason == "connect_timeout" and code is not None)
             or (status != "error" and non_success)
             or (status != "error" and self.reason is not None
                 and (complete or status == "scope_gap" or self.reason != "invalid_response"))
@@ -422,7 +432,15 @@ class TaskSpec(BaseModel):
     retry_timeouts: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     enrich_conditions: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     notify_baggage: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
-    telegram_offer_count: int = Field(default=3, strict=True, ge=1, le=10, exclude_if=lambda v: v == 3)
+    telegram_offer_count: int = Field(
+        default=3, strict=True, ge=1, le=10, exclude_if=lambda v: v == 3,
+        description=(
+            "Telegram-only same-round comparison count (1–10, default 3). "
+            "PUT omission preserves the existing value. "
+            "Values >3 require EZTRAVEL_FARE_CATALOG=1 and verified complete local catalogs "
+            "(otherwise falls back to 3). Ignored by calendar tasks."
+        ),
+    )
     enrichment: EnrichmentPolicy | None = Field(
         default=None, exclude_if=lambda v: v is None,
         description="New detail tasks default to notify if both condition fields are omitted. "
@@ -450,7 +468,10 @@ class TaskSpec(BaseModel):
     relative_drop_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
     rearm_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
     cooldown_minutes: int = Field(default=0, ge=0, le=525600, strict=True)
-    alert_ttl_minutes: AlertTTLMinutes = 1440
+    alert_ttl_minutes: AlertTTLMinutes = Field(
+        default_factory=lambda: 1440,
+        description="PUT omission preserves the existing value. Legacy records without this field use 1440 minutes.",
+    )
     notify_first: bool = Field(default=False, strict=True)
 
     @model_validator(mode="before")

@@ -69,8 +69,8 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
 type Enrichment = NonNullable<TaskSpec["enrichment"]>
 type RuleOptions = NonNullable<TaskSpec["rules"]>
 
-function Rules({ spec, task, best, custom, observe }: {
-  spec?: TaskSpec, task?: Task, best:boolean, custom:boolean, observe:boolean,
+function Rules({ spec, task, best, custom, observe, calendar, scope }: {
+  spec?: TaskSpec, task?: Task, best:boolean, custom:boolean, observe:boolean, calendar:boolean, scope:keyof typeof scopeNames,
 }) {
   const options = spec?.rules
   const legacyBest = best && !custom
@@ -85,9 +85,20 @@ function Rules({ spec, task, best, custom, observe }: {
     history: !!spec?.history_low, first: !!spec?.notify_first, lowest: !!spec?.range_lowest,
     summary: !!spec?.daily_summary, dedupe: options?.dedupe ?? true,
   })
-  const { history:low, summary:daily, dedupe, first, logic, target, drop, percent, lowDrop, baseline, rearm, cooldown, summaryTime } = triggers
-  const reliesOnNotified = custom && triggers.baseline === "notified" && (triggers.drop || triggers.percent) &&
-    (triggers.logic === "and" || !(triggers.target || triggers.history || (!best && triggers.lowest)))
+  const [invalid, setInvalid] = useState<Record<string, boolean>>({})
+  const { history:low, summary:daily, dedupe, first, logic, baseline, summaryTime } = triggers
+  // Browser validity uses the same min/max/step constraints that gate submission.
+  const valid = (name: "target" | "drop" | "percent" | "lowDrop" | "rearm" | "cooldown" | "summaryTime") =>
+    invalid[name] ? "" : triggers[name]
+  const target = valid("target"), drop = valid("drop"), percent = valid("percent")
+  const lowDrop = valid("lowDrop"), rearm = valid("rearm"), cooldown = valid("cooldown")
+  const invalidActive = !legacyBest && (
+    invalid.target || invalid.drop || invalid.percent || invalid.cooldown ||
+    (custom && low && invalid.lowDrop) || ((!custom || dedupe) && invalid.rearm) ||
+    (custom && daily && invalid.summaryTime)
+  )
+  const reliesOnNotified = custom && triggers.baseline === "notified" && (drop || percent) &&
+    (triggers.logic === "and" || !(target || triggers.history || (!best && triggers.lowest)))
   const needsNotification = reliesOnNotified && (triggers.logic === "and" || !triggers.first)
   const minimum = custom ? lowDrop : drop
   const reference = custom ? baselineLabels[baseline] : "近 7 天內上次有效查價"
@@ -108,6 +119,7 @@ function Rules({ spec, task, best, custom, observe }: {
       if ((input instanceof HTMLInputElement || input instanceof HTMLSelectElement) && Object.hasOwn(triggers,input.name)) {
         const value = input instanceof HTMLInputElement && input.type === "checkbox" ? input.checked : input.value
         setTriggers(previous => ({...previous, [input.name]:value}))
+        setInvalid(previous => ({...previous, [input.name]: !input.validity.valid}))
       }
     }}>
       <legend className="sr-only">通知條件</legend>
@@ -145,15 +157,16 @@ function Rules({ spec, task, best, custom, observe }: {
         {!dedupe && !!rearm && <p className="warning">儲存時會移除回升後再提醒的設定。</p>}
       </fieldset>
     </fieldset>
-    <div className="rule-preview" aria-live="polite">
+    <div className="rule-preview">
+      {invalidActive && <p role="status" className="warning">部分條件無效，請修正後儲存。</p>}
       <strong>目前條件 · {best ? "跨來源最低價" : "依來源與出發日分開比較"}</strong>
       {legacyBest ? <p>首次有價與其後嚴格創歷史新低時提醒。可勾選「自訂通知規則」設定其他條件。</p> : <>
         <p>{conditions.length ? (custom && logic === "and" ? "全部符合（AND）" : "任一符合（OR）") + " · " + conditions.join("、") : "未設定即時提醒"}</p>
         {target && !custom && <p>高於上次即時通知價時，即使符合目標價也不會觸發目標提醒。</p>}
-        {target && !best && <p>同來源、航線與出發日若有已確認的舊版明細通知價，明細票價須低於該價才觸發目標提醒。</p>}
-        {!custom && <p>{first ? "首筆有價也可觸發目標價、區間最低或每日摘要。" : "首筆有價只建立基準。"}</p>}
+        {target && !best && !calendar && scope === "all" && <p>同來源、航線與出發日若有已確認的舊版明細通知價，明細票價須低於該價才觸發目標提醒。</p>}
+        {!custom && <p>{first ? "首筆有價也可觸發已啟用的目標價、區間最低或每日摘要。" : "首筆有價只建立基準。"}</p>}
         <p>冷卻 {cooldown || "待填"} 分鐘 · {custom && !dedupe ? "不去重" : "同價去重" + (rearm ? `，回升 ${rearm}% 後跌回可再提醒` : "")}</p>
-        {daily && <p>每日摘要 {custom ? summaryTime || "待填" : "00:00"} 起，依任務時區另行判定。</p>}
+        {daily && <p>每日摘要 {custom ? valid("summaryTime") || "待填" : "00:00"} 起，依任務時區另行判定。</p>}
       </>}
       {best && observe && <p>觀察期間暫停一般提醒，僅允許嚴格例外。</p>}
     </div>
@@ -515,7 +528,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       {custom && spec?.rules && !(best && observe) && (spec.rules.observation_target_minor ||
         spec.rules.observation_min_samples !== 8 || spec.rules.observation_drop_pct !== 20) &&
         <p className="warning">未啟用觀察期，儲存時會移除自訂觀察期例外。</p>}
-      <Rules spec={spec} task={task} best={best} custom={custom} observe={observe}/>
+      <Rules spec={spec} task={task} best={best} custom={custom} observe={observe} calendar={calendar} scope={scope}/>
       <h3>購票條件</h3>
       {calendar && <p className="muted">日曆參考價不支援購票條件補查。請切換至明細票價。</p>}
       <div className="fields">
@@ -543,7 +556,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           <input name="telegramOfferCount" type="number" min={1} max={10} step={1} required disabled={calendar}
             defaultValue={spec?.telegram_offer_count ?? 3} aria-describedby="telegram-offer-help"/>
         </label>
-        <p id="telegram-offer-help" className="muted">請輸入 1 至 10 的整數，預設為 3。只列出通知範圍內已有且排名已確認的方案，不會額外查價。訊息過長時會減少列出的方案，保留每筆完整內容。</p>
+        <p id="telegram-offer-help" className="muted">請輸入 1 至 10 的整數，預設為 3。只列出通知範圍內已有且排名已確認的方案，不會額外查價。超過 3 筆須啟用 EZTRAVEL_FARE_CATALOG=1 且具備完整、無歧義、未截斷的本機方案目錄，否則自動退回 3 筆；日曆模式會忽略此設定（切換為日曆模式後儲存將沿用原任務值，新任務為 3）。訊息過長時會減少列出的方案，保留每筆完整內容。</p>
       </div>
       <h3>頻率與額度</h3>
       <div className="fields">
@@ -584,7 +597,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       <h3>通知時效與觀察期</h3>
       <label>票價通知時效（分鐘）<input required name="ttl" type="number" min="1" max="10080"
         aria-describedby="ttl-help" defaultValue={spec ? spec.alert_ttl_minutes ?? 1440 : 60}/></label>
-      <p id="ttl-help" className="muted">請輸入 1 至 10080 的整數。從原始觀測時間起算，快取不重新計時。達到期限或超出任務時區的出發日即停止投遞。此設定不改變查價間隔、通知冷卻或已排隊的通知。</p>
+      <p id="ttl-help" className="muted">請輸入 1 至 10080 的整數。從原始觀測時間起算，快取不重新計時。{calendar && "日曆匯入資料可顯示七日，但須在通知期限內執行查詢才能收到提醒。"}達到期限或超出任務時區的出發日即停止投遞。此設定不改變查價間隔、通知冷卻或已排隊的通知。</p>
       {!best && <p className="muted">開啟明細票價的跨來源最低價提醒後，可設定一次性觀察期與去回程配對。</p>}
       <fieldset className="fields" hidden={!best} disabled={!best}>
         <legend>票價觀察與配對</legend>
@@ -597,7 +610,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
             {!until && <p>從建立任務至起飛的天數取 10% 四捨五入，最多 7 天，0 天即正常提醒。
               {estimate !== null && "按出發日期粗估 " + estimate + " 天，取得班表後依首筆起飛時間校正。"}</p>}
             {task && <p>事後啟用不會重新起算。自動或指定期限若已過，將直接恢復一般提醒，並可能立即收到到期報表。</p>}
-            <p>期間暫停一般提醒。{custom ? "僅在創新低並符合通知條件及觀察期嚴格例外時通知。" : "累積至少 8 筆有效樣本後，僅在創新低且比先前中位數低至少 20% 時通知。"}期滿由 Telegram 傳送票價分布與樣本數。</p>
+            <p>期間暫停一般提醒。{custom ? "只有創新低且符合觀察期嚴格例外時，才分別判斷即時條件及已啟用的每日摘要。" : "累積至少 8 筆有效樣本後，僅在創新低且比先前中位數低至少 20% 時通知。"}期滿由 Telegram 傳送票價分布與樣本數。</p>
           </div>
         </>}
         <fieldset disabled={!(custom && observe)} style={{display:(custom && observe) ? "contents" : "none"}}>

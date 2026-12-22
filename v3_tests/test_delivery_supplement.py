@@ -105,11 +105,13 @@ def test_per_source_notification_conditions_not_taken_from_cheaper_companion(tmp
     event["payload"]["observed_at"] = stamp.astimezone(timezone(timedelta(hours=8))).isoformat()
     view = fare_view(event["payload"])
     body = _winner_view(store, event, observed, view).plain_text()
-    assert label in body and "不含免費託運行李" in body
+    unconfirmed = "託運未確認（清單代碼 1，僅供參考，請向供應商核對）"
+    assert label in body and unconfirmed in body
+    assert "不含免費託運行李" not in body
     event["payload"]["price_minor"] += 1
     mismatch = _winner_view(store, event, observed, view).plain_text()
     assert "無法核對本次報價" in mismatch and "退改條件未知 · 行李資訊未知" in mismatch
-    assert label not in mismatch and "不含免費託運行李" not in mismatch
+    assert label not in mismatch and unconfirmed not in mismatch
 
 
 @pytest.mark.parametrize("checked,detail", [
