@@ -403,7 +403,7 @@ function Explorer(props:BrowserProps) {
         setPage(1)
       }}>重設篩選</button>
     </div>
-    <p className="muted">依當地時間排序，航空公司可符合任一航段。航程資料不足或含經停時分開列出。選擇機場或航空公司後，缺少對應資料的方案不會列出。</p>
+    <p className="muted">依當地時間排序，航空公司可符合任一航段。航程資料不足或含經停時分開列出。指定機場或航空公司只顯示相符方案。要找缺少資料的方案，請選「未知」。</p>
     <p role="status">{total ? <>共 {total} 筆 · {groups.length} 組航程</> : "沒有符合條件的候選"}</p>
     <Pager label="候選" page={safePage} pages={pages} setPage={setPage}/>
     <ul aria-label="清單候選">
