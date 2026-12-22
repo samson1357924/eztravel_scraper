@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 from .calendar_import import PublishedDurabilityUnknown
-from .contracts import TaskSpec
+from .contracts import CreateTaskSpec
 from .maintenance import legacy_price_minor
 from .store import Store, migrate
 
@@ -41,7 +41,7 @@ def legacy_spec(path, *, notify_first=False):
         target_price_minor=target,
         notify_first=notify_first,
     )
-    return TaskSpec.model_validate(candidate)
+    return CreateTaskSpec.model_validate(candidate)
 
 
 def _legacy_preview(spec, now):
@@ -70,6 +70,7 @@ def _legacy_preview(spec, now):
             "轉入固定出發日期，略過已過日期，不會每天滾動延長。",
             "舊版依同日最低價判斷門檻，V3 各來源分開判斷與去重。",
             policy,
+            f"匯入的新任務預設票價提醒有效期為 {spec.alert_ttl_minutes} 分鐘，從觀測時間起算。舊任務缺少此設定時沿用 1440 分鐘。",
             "不轉入通知憑證或歷史基準。請另行設定管道並核對曾送達的通知。",
             schedule_note,
         ],
@@ -123,7 +124,7 @@ def main(argv=None):
             else:
                 if args.dry_run or args.notify_first is not None:
                     raise ValueError("legacy options require --legacy")
-                spec = TaskSpec.model_validate_json(
+                spec = CreateTaskSpec.model_validate_json(
                     args.json.read_text(encoding="utf-8")
                 ).for_creation()
             now = datetime.now(timezone.utc)

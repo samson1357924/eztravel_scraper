@@ -22,7 +22,7 @@ from . import catalog_policy, catalog_retention, dto, enrichment_jobs, expansion
 from .catalog_read import StaleCatalog
 import request_ledger
 from .auth import Auth, AuthError, validate_bind
-from .contracts import FareScope, PreservedSettingsError, TaskSpec, iso_date
+from .contracts import CreateTaskSpec, FareScope, PreservedSettingsError, iso_date
 from .store import FlightFilterConflict, ScheduleConflict
 from .services import ChannelTestCooldown, Conflict, MonitorService, NotFound
 
@@ -365,7 +365,7 @@ def create_app(
         return service.get_task(id)
 
     @routes.post("/tasks", response_model=dto.Task)
-    def create_task(spec: TaskSpec, service: Service):
+    def create_task(spec: CreateTaskSpec, service: Service):
         return service.create_task(spec.for_creation(), datetime.now(UTC))
 
     @routes.put("/tasks/{id}", response_model=dto.Task)

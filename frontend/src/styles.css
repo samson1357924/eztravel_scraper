@@ -184,9 +184,12 @@ button.icon { width: 2.5rem; padding: 0; }
 .dialog { margin: 0 auto; width: min(100%,42rem); background: var(--paper); padding: clamp(1rem,3vw,2rem); border-radius: .5rem; }
 .compact { margin-top: 10svh; max-width: 26rem; }
 .fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 1rem; font-size: .875rem; align-items: end; }
-.conditions { margin-top: 1rem; }
-.conditions summary { padding-block: .625rem; font-weight: 600; }
-.conditions summary span { font-weight: 400; margin-left: .5rem; }
+.task-editor h3 { margin-block: 1.5rem .875rem; border-top: 1px solid var(--line); padding-top: 1rem; font-weight: 650; color: var(--accent); }
+.task-editor .fields[hidden] { display: none; }
+.task-editor .fields, .task-editor > p { margin-block: .625rem; }
+.task-editor .fields > * { min-width: 0; }
+.rule-preview { padding: .875rem 1rem; background: var(--wash); border-left: .2rem solid var(--accent); font-size: .875rem; }
+@media (max-width: 32rem) { .task-editor .fields { grid-template-columns: minmax(0,1fr); } }
 .checks,.actions { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem 1rem; }
 .actions { margin-top: 1.5rem; justify-content: flex-end; border-top: 1px solid var(--line); padding-top: 1.25rem; }
 @media (max-width: 69rem) {
