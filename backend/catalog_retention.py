@@ -6,7 +6,7 @@ import re
 import sqlite3
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, date, datetime, timedelta
-from itertools import islice
+from itertools import islice, product
 
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError
@@ -182,49 +182,98 @@ def _original_offers(proof, offers):
     return original
 
 
+def _sibling_ranks(spec, projections, offers):
+    # The combined top three contain a prefix of each kind in supplier
+    # order. Stopovers have no separate ranking.
+    scope = spec.fare_scope
+    if not spec.retain_connecting:
+        return [None] * len(offers)
+    if scope != "all":
+        visible = (
+            item for item in projections["all"]["offers"] or ()
+            if item.get("itinerary", {}).get("kind") == scope
+        )
+        return [next(visible, None) for _ in offers]
+    ranks = {
+        kind: iter(projections[kind]["offers"] or ())
+        for kind in ("direct", "connecting")
+    }
+    return [
+        next(ranks[kind], None) if kind in ranks else None
+        for kind in (item.get("itinerary", {}).get("kind") for item in offers)
+    ]
+
+
+def _compatible(offer, candidate):
+    # 0014 enrichment could only add fields, never change original values.
+    return not (offer.keys() - candidate.keys() - ENRICHMENT_FIELDS) and all(
+        offer.get(key) == value for key, value in candidate.items()
+    )
+
+
+def _unproven_ties(offer):
+    # A displaced original may now match a retained quote, even a pinned
+    # sibling rank. Only for checking scope consistency on a held catalog,
+    # allow possible pre-enrichment states. Three distinct options suffice
+    # since at most two other ranks can be occupied. Fees are inseparable.
+    fields = offer.keys() & ENRICHMENT_FIELDS
+    yield offer
+    yield {key: value for key, value in offer.items() if key not in fields}
+    single = fields - {"change_currency", "change_fee_minor"}
+    if len(fields) > 1 and single:
+        key = min(single)
+        yield {k: v for k, v in offer.items() if k != key}
+
+
 def _legacy_offers(spec, projections, candidates, truncated):
-    # 0014 did not save the original field names. Immutable siblings may
-    # still contain a selected tie that fell outside the canonical cap.
-    offers = projections[spec.fare_scope]["offers"]
-    if not offers:
-        return None, False
+    selected = projections[spec.fare_scope]
+    offers = selected["offers"]
+    if not offers or not selected["complete"] or spec.enrichment_policy == "never":
+        return offers, False
     capped = truncated and len(candidates) == MAX_CATALOG_OFFERS
-    if spec.retain_connecting:
-        siblings = [
-            item for scope, summary in projections.items() if scope != spec.fare_scope
-            for item in summary["offers"] or ()
-        ]
-        candidates = siblings + candidates
-    elif spec.fare_scope == "all" and not any("itinerary" in o for o in offers):
+    if not spec.retain_connecting and spec.fare_scope == "all" and not any(
+        "itinerary" in o for o in offers
+    ):
         # Dedicated all-flight summaries can omit legs (see _check_ranking).
         candidates = [
             {k: v for k, v in item.items() if k != "itinerary"}
             for item in candidates
         ]
-    result = []
-    unproven_tie = False
-    for offer in offers:
-        original = offer
-        if offer not in candidates:
-            for candidate in candidates:
-                if offer.keys() - candidate.keys() - ENRICHMENT_FIELDS:
-                    continue
-                if all(offer.get(k) == v for k, v in candidate.items()):
-                    original = candidate
+    choices = []
+    unproven = False
+    for offer, ranked in zip(offers, _sibling_ranks(spec, projections, offers)):
+        if ranked is not None:
+            if not _compatible(offer, ranked):
+                raise ValueError("inconsistent original scope ranking")
+            choices.append([ranked])
+            continue
+        if (
+            capped
+            and offer["price_minor"] == candidates[-1]["price_minor"]
+            and offer.keys() & ENRICHMENT_FIELDS
+        ):
+            choices.append(_unproven_ties(offer))
+            unproven = True
+            continue
+        # An exact match can itself be the result of enrichment. At most
+        # two other ranks can claim a candidate, so four distinct matches
+        # already guarantee ambiguity if any assignment exists (<= 4**3).
+        matches = []
+        for candidate in candidates:
+            if _compatible(offer, candidate) and candidate not in matches:
+                matches.append(candidate)
+                if len(matches) == 4:
                     break
-            else:
-                if (
-                    capped
-                    and projections[spec.fare_scope]["complete"]
-                    and spec.enrichment_policy != "never"
-                    and offer["price_minor"] == candidates[-1]["price_minor"]
-                    and offer.keys() & ENRICHMENT_FIELDS
-                ):
-                    # An old addition may move this tie across the cap.
-                    # Never infer that all conditions were added later.
-                    unproven_tie = True
-        result.append(original)
-    return result, unproven_tie
+        choices.append(matches or [offer])
+
+    assignments = (
+        list(items) for items in product(*choices)
+        if all(items.count(item) == 1 for item in items)
+    )
+    original = next(assignments, None)
+    if original is None:
+        raise ValueError("inconsistent original summary")
+    return original, unproven or next(assignments, None) is not None
 
 
 def _validate_batch_item(conn, row):
@@ -328,7 +377,7 @@ def _validate_batch_item(conn, row):
         )
     elif selected["offers"]:
         validate_offers(selected["offers"], row.source, owner.price_minor)
-    if unproven_tie:
+    if unproven_tie and owner.truncated and len(candidates) == MAX_CATALOG_OFFERS:
         return None
     validate_observation_catalog(
         dict(offers=candidates, truncated=owner.truncated),
@@ -338,7 +387,7 @@ def _validate_batch_item(conn, row):
         projections,
         coverage=coverage,
     )
-    return content_digests[row.source]
+    return None if unproven_tie else content_digests[row.source]
 
 
 def _candidates(conn, cutoff, manual):
