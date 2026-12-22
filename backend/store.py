@@ -806,6 +806,15 @@ class Store(Observations):
     def enqueue_due(self, now, *, pause_detail=False):
         stamp = utc(now)
         with self.write() as conn:
+            if pause_detail and not conn.get_execution_options().get("legacy_schedule"):
+                # The original slot can precede the task's next slot. Retire
+                # paused advances independently so claim cannot replay it.
+                snapshot = case((func.json_valid(runs.c.snapshot), runs.c.snapshot), else_="{}")
+                conn.execute(runs.update().where(
+                    runs.c.status == "queued", runs.c.trigger == "scheduled",
+                    runs.c.promotion_normal_due_at <= stamp,
+                    func.coalesce(func.json_extract(snapshot, "$.mode"), "detail") == "detail",
+                ).values(status="cancelled", finished_at=stamp))
             # Preserve the indexed UTC due query. Normalize a bounded batch
             # of legacy offsets first so they cannot be ordered as local time.
             slot = tasks.c.next_run_at
@@ -880,16 +889,8 @@ class Store(Observations):
                                 continue
                             next_run_at = utc(parsed_due)
                         elif pause_detail and spec.mode == "detail":
-                            # A paused sweep owns this slot. A queued advance
-                            # must not restore a skipped normal slot on resume.
+                            # Skip this slot without a run or a catch-up burst.
                             next_run_at, normal_due_at = _next_slots(spec, now)
-                            if not conn.get_execution_options().get("legacy_schedule"):
-                                pending = runs.update().where(
-                                    runs.c.task_id == key, runs.c.status == "queued",
-                                    runs.c.trigger == "scheduled",
-                                    runs.c.promotion_normal_due_at <= stamp,
-                                )
-                                conn.execute(pending.values(status="cancelled", finished_at=stamp))
                         elif len(result) < 100:
                             try:
                                 result.append(

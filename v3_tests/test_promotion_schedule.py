@@ -403,3 +403,28 @@ def test_paused_sweep_keeps_a_coalesced_manual_request(store):
     assert store.get_run(fast)["status"] == "queued"
     assert store.claim(at(81))["id"] == fast
     assert store.get_task(key)["next_run_at"] == utc(at(140))
+
+
+@pytest.mark.parametrize("minute", [60, 61, 67])
+def test_pause_at_original_due_before_next_task_slot(store, minute):
+    key, fast = queue_accelerated(store)
+    assert store.enqueue_due(at(minute), pause_detail=True) == []
+    assert store.claim(at(minute), pause_detail=True) is None
+    assert store.get_run(fast)["status"] == "cancelled"
+    assert store.get_task(key)["next_run_at"] == utc(at(68))
+    assert store.claim(at(minute)) is None
+    assert store.enqueue_due(at(minute)) == []
+    (normal,) = store.enqueue_due(at(68))
+    assert normal["id"] != fast
+    assert store.claim(at(68))["id"] == normal["id"]
+
+
+def test_detail_pause_does_not_cancel_calendar_acceleration(store):
+    window = WINDOW.model_copy(update={"interval_minutes": 60, "end_at": at(180)})
+    calendar = dict(BASE.model_dump(), mode="calendar", sources=["EzTravel"], interval_minutes=120)
+    store.create_task(TaskSpec(**calendar, promotion=window), at(0))
+    (first,) = store.enqueue_due(at(0))
+    store.cancel(first["id"], at(0))
+    (early,) = store.enqueue_due(at(60))
+    assert store.enqueue_due(at(120), pause_detail=True) == [early]
+    assert store.claim(at(120), pause_detail=True)["id"] == early["id"]
