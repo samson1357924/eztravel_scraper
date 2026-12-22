@@ -1958,6 +1958,7 @@ test("browse every saved journey and filter actual airports and baggage without 
     {cwd:"..", encoding:"utf8"}).trim();
   const unexpected:string[] = [];
   const offsets:number[] = [];
+  const scopes:(string|null)[] = [];
   let browsing = false;
   await page.route("**/*", route => {
     const request = route.request();
@@ -1966,6 +1967,8 @@ test("browse every saved journey and filter actual airports and baggage without 
       unexpected.push(request.method()+" "+url.pathname);
       return route.abort();
     }
+    if (url.pathname.endsWith("/fare-scopes")) return route.fulfill({status:503,json:{}});
+    if (url.pathname.endsWith("/fare-catalog")) scopes.push(url.searchParams.get("scope"));
     if (url.pathname.endsWith("/fare-catalog")) offsets.push(Number(url.searchParams.get("offset")));
     return route.continue();
   });
@@ -2021,6 +2024,7 @@ test("browse every saved journey and filter actual airports and baggage without 
   await page.getByRole("button", {name:"重設篩選"}).click();
   await expect(first).toContainText("XA101");
   expect(offsets).toEqual([0,100]);
+  expect(scopes).toEqual(["direct","direct"]);
   expect(unexpected).toEqual([]);
 });
 

@@ -405,11 +405,11 @@ function Explorer(props:BrowserProps) {
     </div>
     <p className="muted">依當地時間排序，航空公司可符合任一航段。航程資料不足或含經停時分開列出。指定機場或航空公司只顯示相符方案。要找缺少資料的方案，請選「未知」。</p>
     <p role="status">{total ? <>共 {total} 筆 · {groups.length} 組航程</> : "沒有符合條件的候選"}</p>
-    <Pager label="候選" page={safePage} pages={pages} setPage={setPage}/>
+    <Pager label="候選" context="清單上方" page={safePage} pages={pages} setPage={setPage}/>
     <ul aria-label="清單候選">
       {items.map(group => <Journey key={group.key} group={group} {...props}/>)}
     </ul>
-    <Pager label="候選" page={safePage} pages={pages} setPage={setPage}/>
+    <Pager label="候選" context="清單下方" page={safePage} pages={pages} setPage={setPage}/>
   </>
 }
 
@@ -417,9 +417,11 @@ function CatalogPanel(props:Props) {
   const {task,run,day,scope,reliable} = props
   const {spec} = task
   const [refreshCount,setRefreshCount] = useState(0)
+  const current = spec.connecting_only ? "connecting" : spec.direct_only ? "direct" : "all"
+  const displayedScope = scope ?? current
   const catalog = useQuery({
-    queryKey:["catalog",task.id,task.version,run,day,scope,refreshCount],
-    queryFn:({signal}) => loadCatalog(task.id,run,day,task.version,signal,scope),
+    queryKey:["catalog",task.id,task.version,run,day,displayedScope,refreshCount],
+    queryFn:({signal}) => loadCatalog(task.id,run,day,task.version,signal,displayedScope),
     retry:false,
     gcTime:0,
     staleTime:Infinity,
@@ -428,8 +430,6 @@ function CatalogPanel(props:Props) {
     refetchOnReconnect:false,
   })
   const data = catalog.error ? undefined : catalog.data
-  const current = spec.connecting_only ? "connecting" : spec.direct_only ? "direct" : "all"
-  const displayedScope = scope ?? current
   const policy = spec.enrichment ?? (spec.enrich_conditions ? "always" : "never")
   const fullCoverage = spec.sources.every(source => data?.sources.some(s => s.source === source && s.status === "full" && !s.truncated))
   const eligible = reliable && policy !== "never" && (!scope || current === scope) && fullCoverage
