@@ -91,3 +91,38 @@ def test_unreadable_or_unwritten_revocation_masks_delivery_reads(tmp_path, monke
     worker._flush_revocations()
     assert not worker._mem_revocations
     assert type(store)(store.path).list_prices(task)[0]["offers"] == [original]
+
+
+def test_database_only_backup_cannot_resurrect_pending_conditions(tmp_path, monkeypatch):
+    import pytest
+    from backend import expansion_jobs, maintenance
+
+    worker, _, _ = setup(tmp_path, monkeypatch)
+    store = worker.store
+    task = store.list_tasks()[0]["id"]
+    store.enqueue(task, NOW)
+    run = store.claim(NOW)["id"]
+    original = {"source": "Ct", "price_minor": 10000}
+    enriched = dict(original, baggage_kg=15)
+    store.record_price(run, DAY, "Ct", NOW, "price", 10000, offers=[original])
+    store.enrich_offers(run, DAY, "Ct", [enriched])
+    backup = tmp_path / "snapshot"
+    copy_pages = maintenance._copy_pages
+
+    def revoke_during_copy(src, dst):
+        copy_pages(src, dst)
+        expansion_jobs.record_revocation(store.path.parent, task, run, DAY.isoformat(), 1, [(original, enriched)])
+
+    monkeypatch.setattr(maintenance, "_copy_pages", revoke_during_copy)
+    with pytest.raises(ValueError, match="pending revocation"):
+        maintenance.backup_database(store.path, backup)
+    assert not backup.exists()
+    monkeypatch.setattr(maintenance, "_copy_pages", copy_pages)
+    with pytest.raises(ValueError, match="pending revocation"):
+        maintenance.backup_database(store.path, backup)
+    worker._flush_revocations()
+    maintenance.backup_database(store.path, backup)
+    target = tmp_path / "fresh"
+    target.mkdir(mode=0o700)
+    maintenance.restore_database(backup, target / "restored")
+    assert type(store)(target / "restored").list_prices(task)[0]["offers"] == [original]
