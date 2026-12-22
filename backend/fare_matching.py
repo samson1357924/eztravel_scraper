@@ -367,12 +367,18 @@ class FareMatching:
                     if key in self._itineraries:
                         itineraries[id(offer)] = self._itineraries[key]
             prices = expansion if expansion is not None else _SummaryPrices(groups)
+            # Only selected supplier/flight identities can retain extra evidence.
+            evidence = {
+                (segment, source, remark): (offer, {})
+                for (segment, source), selected in groups.items()
+                for remark, offer in selected.items()
+            }
             for (segment, source), selected in groups.items():
-                self._enrich_segment(segment, source, selected, post, penalties, itineraries, prices)
+                self._enrich_segment(segment, source, selected, post, penalties, itineraries, prices, evidence)
         finally:
             self.clear()
 
-    def _enrich_segment(self, segment, source, selected, post, fetch_penalties, itineraries, prices):
+    def _enrich_segment(self, segment, source, selected, post, fetch_penalties, itineraries, prices, evidence):
         # A mixed response may include extra quotes from the other source
         # with the same ID and price. Send exactly one source token per
         # group, bounded by the three selected offers.
@@ -401,7 +407,27 @@ class FareMatching:
         group_probe = {"itinerary": itineraries.get(id(sample), sample.get("itinerary"))}
 
         def matches_route(item):
-            return _matches_segment(item, segment, self._search, group_probe)
+            if not _matches_segment(item, segment, self._search, group_probe):
+                return False
+            supplier = item.get("resourceType", source)
+            if supplier not in ("Ct", "EzTravel"):
+                return False
+            key = segment, supplier, _handle(item.get("remarkId"))
+            if key not in evidence:
+                return True
+            listed, previous = evidence[key]
+            if not _same_quote(item, listed):
+                return False
+            raw = item.get("farePenalties")
+            if isinstance(raw, dict):
+                try:
+                    terms = bounded_terms(raw)
+                except ValueError:
+                    return False
+                if any(previous[k] != terms[k] for k in previous.keys() & terms.keys()):
+                    return False
+                previous.update(terms)
+            return True
 
         eligible = prices.observe_legacy(result, segment, matches_route)
         if eligible is None:

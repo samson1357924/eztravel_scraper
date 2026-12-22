@@ -251,7 +251,7 @@ def test_summary_only_rejected_prices_preserve_only_safe_evidence(monkeypatch, c
 
 
 @pytest.mark.parametrize("catalog", [False, True])
-@pytest.mark.parametrize("case", ["distinct", "shared", "conflict_before", "conflict_after", "duplicate"])
+@pytest.mark.parametrize("case", ["distinct", "shared", "conflict_before", "conflict_after", "duplicate", "amount", "terms", "terms_before"])
 def test_mixed_day_same_flight_requires_consistent_source_replies(tmp_path, monkeypatch, catalog, case):
     from v3_tests.test_itinerary import leg
     from v3_tests.test_worker_conditions import DAY as day, ranked, result, setup
@@ -273,12 +273,19 @@ def test_mixed_day_same_flight_requires_consistent_source_replies(tmp_path, monk
     ez = [second] if case == "shared" else [first, second]
     if case == "conflict_before":
         ct[1] = dict(second, flightNo="ZZ9999")
+    if case == "terms_before":
+        ct[1] = dict(second, farePenalties={"baggageTag": "無免費託運行李"})
     if case == "conflict_after":
         ez[0] = dict(first, flightNo="ZZ9999")
     if case == "duplicate":
         ez.append(first)
+    if case == "amount":
+        ez[0] = dict(first, price=150)
+    if case == "terms":
+        ez[0] = dict(first, farePenalties={"baggageTag": "成人40KG"})
     legacy = [result(ct), result(None), result(ez)]
-    if case != "conflict_before":
+    block_second = case in ("conflict_before", "terms_before")
+    if not block_second:
         legacy.append(result(None))
     structured = [result([expanded(c)]), result(None)]
     http.side_effect = [
@@ -286,8 +293,9 @@ def test_mixed_day_same_flight_requires_consistent_source_replies(tmp_path, monk
         *(structured + legacy if catalog else legacy + structured),
     ]
     saved = ranked(worker, execute())
-    for idx, conflict in enumerate(("conflict_after", "conflict_before")):
-        if case == conflict or (case == "duplicate" and idx == 0):
+    block_first = case in ("conflict_after", "duplicate", "amount", "terms")
+    for idx, blocked in enumerate((block_first, block_second)):
+        if blocked:
             assert saved[idx]["condition_status"] == "unmatched"
             assert not {"checked_baggage", "baggage_kg", "refundable"} & saved[idx].keys()
         elif idx == 0:
@@ -295,4 +303,4 @@ def test_mixed_day_same_flight_requires_consistent_source_replies(tmp_path, monk
         else:
             assert saved[idx]["baggage_kg"] == 20
     assert saved[2]["checked_baggage"] is False
-    assert http.call_count == (7 if case == "conflict_before" else 8)
+    assert http.call_count == (7 if block_second else 8)
