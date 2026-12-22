@@ -251,7 +251,7 @@ def test_summary_only_rejected_prices_preserve_only_safe_evidence(monkeypatch, c
 
 
 @pytest.mark.parametrize("catalog", [False, True])
-@pytest.mark.parametrize("case", ["distinct", "shared", "conflict_before", "conflict_after", "duplicate", "amount", "terms", "terms_before"])
+@pytest.mark.parametrize("case", ["distinct", "shared", "conflict_before", "conflict_after", "duplicate", "amount", "terms", "terms_before", "format", "format_before"])
 def test_mixed_day_same_flight_requires_consistent_source_replies(tmp_path, monkeypatch, catalog, case):
     from v3_tests.test_itinerary import leg
     from v3_tests.test_worker_conditions import DAY as day, ranked, result, setup
@@ -273,6 +273,15 @@ def test_mixed_day_same_flight_requires_consistent_source_replies(tmp_path, monk
     ez = [second] if case == "shared" else [first, second]
     if case == "conflict_before":
         ct[1] = dict(second, flightNo="ZZ9999")
+    if case in ("format", "format_before"):
+        detail = {"baggageFormats": [{
+            "segmentNo": 1, "passengerType": "成人",
+            "checkIn": {"text": "無免費託運行李" if case == "format_before" else "成人40KG"},
+        }]}
+        if case == "format_before":
+            ct[1] = dict(second, farePenalties=detail)
+        else:
+            ez[0] = dict(first, farePenalties=detail)
     if case == "terms_before":
         ct[1] = dict(second, farePenalties={"baggageTag": "無免費託運行李"})
     if case == "conflict_after":
@@ -284,7 +293,7 @@ def test_mixed_day_same_flight_requires_consistent_source_replies(tmp_path, monk
     if case == "terms":
         ez[0] = dict(first, farePenalties={"baggageTag": "成人40KG"})
     legacy = [result(ct), result(None), result(ez)]
-    block_second = case in ("conflict_before", "terms_before")
+    block_second = case in ("conflict_before", "terms_before", "format_before")
     if not block_second:
         legacy.append(result(None))
     structured = [result([expanded(c)]), result(None)]
@@ -293,7 +302,7 @@ def test_mixed_day_same_flight_requires_consistent_source_replies(tmp_path, monk
         *(structured + legacy if catalog else legacy + structured),
     ]
     saved = ranked(worker, execute())
-    block_first = case in ("conflict_after", "duplicate", "amount", "terms")
+    block_first = case in ("conflict_after", "duplicate", "amount", "terms", "format")
     for idx, blocked in enumerate((block_first, block_second)):
         if blocked:
             assert saved[idx]["condition_status"] == "unmatched"

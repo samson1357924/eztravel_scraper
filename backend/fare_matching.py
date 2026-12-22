@@ -424,6 +424,12 @@ class FareMatching:
                     terms = bounded_terms(raw)
                 except ValueError:
                     return False
+                # Different representations of the same benefit cannot safely
+                # corroborate one another by comparing only common field names.
+                for fields in ({"baggageTag", "baggageFormats"}, {"refundTag", "penaltyFormat"}, {"rebookTag", "penaltyFormat"}):
+                    old, new = previous.keys() & fields, terms.keys() & fields
+                    if old and new and old != new:
+                        return False
                 if any(previous[k] != terms[k] for k in previous.keys() & terms.keys()):
                     return False
                 previous.update(terms)
