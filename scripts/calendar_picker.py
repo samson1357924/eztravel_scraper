@@ -49,21 +49,32 @@ def _export(criteria, cells, now):
     return result
 
 
-def _city(field, code, main):
+def _city(field, code, main, *, page=None):
     if field.input_value().startswith(code + " "):
         return
     field.click()
     choices = main.get_by_role("listitem")
-    # The observed shortcut omits the code. Validate the final field regardless.
-    shortcut = choices.filter(has_text=re.compile("^札幌$"))
-    if code == "SPK" and shortcut.count() == 1 and shortcut.is_visible():
-        option = shortcut
+    # Public shortcuts list city names without codes. TPE is the city,
+    # distinct from the adjacent 台北(松山) option.
+    shortcuts = {"SPK": ("日韓", "札幌"), "TPE": ("台灣", "台北(任何)")}
+    if code in shortcuts:
+        region, city = shortcuts[code]
+        option = choices.filter(has_text=re.compile(rf"^{re.escape(city)}$"))
+        if not option.is_visible():
+            choices.filter(has_text=re.compile(rf"^{region}$")).click()
     else:
         field.fill(code)
         option = choices.filter(has_text=re.compile(rf"\b{code}\b"))
+    baseline = None
+    if page is not None:
+        # A city suggestion response is not evidence of a price refresh.
+        option.wait_for(state="visible")
+        page.wait_for_load_state("networkidle", timeout=10000)
+        baseline = _generation(page)
     option.click()
     if not field.input_value().startswith(code + " "):
         raise PickerError("route not confirmed")
+    return baseline
 
 
 def _direct(label):
@@ -81,15 +92,26 @@ def _direct(label):
     return state
 
 
-def _updated_grid(page, dialog, criteria, month):
-    """Require evidence for every old quote, not only the first updated day."""
+def _generation(page):
+    # Only the guarded browser knows when a complete flight response arrived.
+    counter = getattr(page, "_calendar_generation", None)
+    value = counter() if counter else None
+    return value if type(value) is int and value >= 0 else None
+
+
+def _updated_grid(page, dialog, criteria, month, baseline):
+    """New pages may already have prices by the first DOM read."""
     first = previous_month = previous_cells = original = None
+    previous_generation = None
+    fast_response = False
     clicks = 0
     saw_busy = False
     end = monotonic() + 10
     while monotonic() < end:
         cells = dialog.get_by_role("gridcell").evaluate_all("""nodes =>
-          nodes.map(n => [n.getAttribute('aria-label'), n.innerText])""")
+          nodes.filter(n => !n.classList.contains('dpicker__day--outside-month'))
+               .map(n => [n.getAttribute('aria-label'), n.innerText])""")
+        generation = _generation(page)
         if not cells:
             previous_cells = None
             page.wait_for_timeout(200)
@@ -115,21 +137,38 @@ def _updated_grid(page, dialog, criteria, month):
         elif month and month >= advance_month(first, 2):
             if clicks >= 12:
                 raise PickerError("calendar navigation limit")
+            # Drain this window before arming the response counter for the
+            # next one. Never reuse the previous month's network activity.
+            page.wait_for_load_state("networkidle", timeout=10000)
+            baseline = _generation(page)
             dialog.get_by_role("button", name="Next Month", exact=True).click()
             clicks += 1
             previous_month, first = first, None
             saw_busy = False
             end = monotonic() + 10
         else:
-            prices = {d.date: d.price_minor for d in current.days if d.status == "price"}
+            # A one-month step retains an entire month of correct prices.
+            # Only NEW dates can establish that the requested month loaded.
+            new_start = advance_month(previous_month, 2) if previous_month else first
+            prices = {d.date: d.price_minor for d in current.days
+                      if d.date >= new_start and d.status == "price"}
             if original is None:
                 original = prices
-            refreshed = saw_busy or all(d in prices and prices[d] != value for d, value in original.items())
+                fast_response = (baseline is not None and generation is not None
+                                 and generation > baseline)
+            # If we saw a partial refresh, don't let a single changed day
+            # certify other old prices on the same dates.
+            if prices != original:
+                fast_response = False
+            refreshed = saw_busy or fast_response or all(
+                d in prices and prices[d] != value for d, value in original.items()
+            )
             in_month = any(month is None or d.replace(day=1) == month for d in prices)
             if refreshed and in_month:
-                if cells == previous_cells:
+                if cells == previous_cells and previous_generation == generation:
                     return cells
-                page.wait_for_load_state("networkidle", timeout=3000)
+                page.wait_for_load_state("networkidle", timeout=10000)
+                previous_generation = generation
                 previous_cells = cells
             else:
                 previous_cells = None
@@ -141,27 +180,38 @@ def read_calendar(page, criteria, month=None):
     """Use only visible one-way prices. Never follow a fare or search link."""
     if month is not None and (type(month) is not date or month.day != 1):
         raise PickerError("expected first of month")
+    page._calendar_stage = "home"
     page.goto(HOME, wait_until="domcontentloaded")
     main = page.get_by_role("main")
+    page._calendar_stage = "journey"
     one_way = main.get_by_role("radio", name="單程", exact=True)
-    one_way.check()
+    if not one_way.is_checked():
+        main.get_by_text("單程", exact=True).click()
+    if not one_way.is_checked():
+        raise PickerError("one way not confirmed")
     origin = main.get_by_role("textbox", name="出發地", exact=True)
     destination = main.get_by_role("textbox", name="目的地", exact=True)
     if destination.input_value():
         raise PickerError("expected fresh flight form")
+    page._calendar_stage = "filter"
     direct = main.get_by_text("直飛", exact=True)
     if _direct(direct) != criteria.direct_only:
         direct.click()
     if _direct(direct) != criteria.direct_only:
         raise PickerError("direct filter not applied")
+    page._calendar_stage = "origin"
     _city(origin, criteria.origin, main)
     if destination.input_value() or _direct(direct) != criteria.direct_only:
         raise PickerError("unexpected form reset")
-    _city(destination, criteria.destination, main)
+    page._calendar_stage = "destination"
+    baseline = _city(destination, criteria.destination, main, page=page)
+    page._calendar_stage = "dialog"
     dialog = page.get_by_role("dialog", name="Choose Date", exact=True)
     if not dialog.is_visible():
         main.get_by_role("textbox", name="日期", exact=True).click()
-    cells = _updated_grid(page, dialog, criteria, month)
+    page._calendar_stage = "grid"
+    cells = _updated_grid(page, dialog, criteria, month, baseline)
+    page._calendar_stage = "verify"
     if (
         page.url != HOME or not one_way.is_checked()
         or _direct(direct) != criteria.direct_only

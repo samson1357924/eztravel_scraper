@@ -31,22 +31,26 @@ def allowed(request):
         return False
     if request.resource_type == "document":
         return request.method == "GET" and request.url == HOME
-    if request.resource_type == "script":
-        return request.method == "GET" and url.hostname.endswith(".eztravel.com.tw")
+    if request.resource_type in ("script", "stylesheet"):
+        return request.method == "GET" and url.hostname in ("assets.eztravel.com.tw", "flight.eztravel.com.tw")
     return (request.resource_type in ("xhr", "fetch")
             and request.method in ("GET", "POST")
-            and url.hostname == urlsplit(HOME).hostname)
+            and url.hostname in (urlsplit(HOME).hostname, "assets.eztravel.com.tw"))
 
 
 class Transport:
     """Keep Chromium offline. Only the serialized relay may contact the site."""
 
-    def __init__(self, guard, session):
+    def __init__(self, guard, session, checkpoint=None, on_attempt=None):
+        self.checkpoint = checkpoint
+        self.on_attempt = on_attempt
         self.guard = guard
         self.session = session
         self.failed = None
         self.deadline = time.monotonic() + 120
         self.document = False
+        self.generation = 0
+        self.resource = self.status = None
 
     def handle(self, route):
         try:
@@ -54,6 +58,8 @@ class Transport:
             if self.failed or not allowed(request):
                 route.abort()
                 return
+            self.resource = request.resource_type
+            self.status = None
             if request.resource_type == "document":
                 if self.document:
                     raise CaptureError()
@@ -65,17 +71,26 @@ class Transport:
             body = request.post_data_buffer
             if body and len(body) > 65536:
                 raise CaptureError()
+            if self.checkpoint:
+                self.checkpoint()
             self.guard.reserve()
+            if self.on_attempt:
+                self.on_attempt()
             with self.session.request(
                 request.method, request.url, headers=headers, data=body, timeout=(5, 10),
                 allow_redirects=False, stream=True,
             ) as response:
+                self.status = response.status_code
                 self.guard.complete(response.status_code, dict(response.headers))
                 data = bytearray()
                 for chunk in response.iter_content(65536):
                     if len(data) + len(chunk) > 8_000_000 or time.monotonic() >= self.deadline:
                         raise CaptureError()
+                    if self.checkpoint:
+                        self.checkpoint()
                     data.extend(chunk)
+                if request.resource_type in ("xhr", "fetch") and urlsplit(request.url).hostname == urlsplit(HOME).hostname and data:
+                    self.generation += 1
                 # Decoded bytes, no provider cookies or redirect instructions in Chromium.
                 public = {k: v for k, v in response.headers.items() if k.lower() in (
                     "content-type", "content-security-policy", "x-content-type-options",
@@ -87,7 +102,7 @@ class Transport:
             route.abort()
 
 
-def capture(root, criteria, month=None):
+def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None):
     if root.resolve() != root.absolute():
         raise CaptureError()
     info = root.stat()
@@ -95,12 +110,14 @@ def capture(root, criteria, month=None):
     if (info.st_uid != os.geteuid() or info.st_mode & 0o077 or
             not stat.S_ISREG(db.lstat().st_mode)):
         raise CaptureError()
-    with CalendarGuard(root) as guard:
+    with CalendarGuard(root, checkpoint=checkpoint) as guard:
         from playwright.sync_api import sync_playwright
 
-        with sync_playwright() as pw, closing(pw.chromium.launch()) as browser, requests.Session() as session:
+        shell = Path("/usr/bin/chromium-headless-shell")
+        executable = str(shell) if shell.exists() else None
+        with sync_playwright() as pw, closing(pw.chromium.launch(executable_path=executable)) as browser, requests.Session() as session:
             session.trust_env = False
-            relay = Transport(guard, session)
+            relay = Transport(guard, session, checkpoint, on_attempt)
             context = browser.new_context(
                 offline=True, service_workers="block", accept_downloads=False,
                 locale="zh-TW", timezone_id="Asia/Taipei",
@@ -108,14 +125,25 @@ def capture(root, criteria, month=None):
             context.route("**/*", relay.handle)
             context.route_web_socket("**/*", lambda socket: socket.close())
             page = context.new_page()
+            page._calendar_generation = lambda: relay.generation
             page.set_default_timeout(20000)
             page.set_default_navigation_timeout(90000)
             try:
                 result = read_calendar(page, criteria, month)
+            except Exception:
+                # Only fixed stage names and HTTP metadata. URLs and browser
+                # exception strings can contain itinerary data or credentials.
+                print(json.dumps(dict(
+                    event="calendar_capture_failed", stage=getattr(page, "_calendar_stage", "start"),
+                    resource=relay.resource, http_status=relay.status, requests=guard.requests,
+                )), file=sys.stderr)
+                raise
             finally:
-                context.close()
-                if relay.failed:
-                    raise relay.failed
+                try:
+                    context.close()
+                finally:
+                    if relay.failed:
+                        raise relay.failed
             if not relay.document or not guard.requests or time.monotonic() >= relay.deadline:
                 raise CaptureError()
             return result, guard.requests

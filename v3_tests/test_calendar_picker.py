@@ -112,7 +112,7 @@ def picker_html() -> str:
     )
     return """
     <main>
-      <label><input type="radio">單程</label>
+      <label><input type="radio" style="width:0;height:0"><span>單程</span></label>
       <label>出發地<input value="TPE 台北(任何)"></label>
       <label>目的地<input id="dest"></label>
       <ul><li onclick="document.querySelector('#dest').value='SPK 札幌'">札幌</li></ul>
@@ -201,3 +201,66 @@ def test_month_not_updated(monkeypatch):
     monkeypatch.setattr("scripts.calendar_picker.monotonic", lambda: next(clock))
     with pytest.raises(PickerError, match="update not confirmed"):
         read_calendar(page, DIRECT, date(2027, 1, 1))
+
+
+def test_fast_march_response_may_preserve_overlap():
+    page, _, _ = browser()
+    feb_march = later_window(date(2027, 2, 1))
+    feb_march[3] = feb_march[3][0], "4 8,895"
+    feb_march[51] = feb_march[51][0], "24 5,634"
+    page._calendar_generation.side_effect = [0, 1, 1, 2, 2, 3, 3]
+    page.get_by_role("dialog").get_by_role.return_value.evaluate_all.side_effect = [
+        window(), later_window(date(2027, 1, 1)), feb_march, feb_march,
+    ]
+    result = read_calendar(page, DIRECT, date(2027, 3, 1))
+    assert result.first_month == date(2027, 2, 1)
+    assert result.days[51].price_minor == 563400
+
+
+def test_unchanged_overlap_alone_cannot_certify_march(monkeypatch):
+    page, _, _ = browser()
+    feb_march = later_window(date(2027, 2, 1))
+    feb_march[3] = feb_march[3][0], "4 8,895"
+    page._calendar_generation.side_effect = [0, 1, 1, 2, 2] + [3] * 20
+    page.get_by_role("dialog").get_by_role.return_value.evaluate_all.side_effect = [
+        window(), later_window(date(2027, 1, 1)), *([feb_march] * 20),
+    ]
+    clock = iter(range(30))
+    monkeypatch.setattr("scripts.calendar_picker.monotonic", lambda: next(clock))
+    with pytest.raises(PickerError, match="update not confirmed"):
+        read_calendar(page, DIRECT, date(2027, 3, 1))
+
+
+def test_realistic_city_shortcuts_and_hidden_adjacent_days():
+    pw = pytest.importorskip("playwright.sync_api")
+    html = picker_html().replace(
+        '<label>出發地<input value="TPE 台北(任何)"></label>',
+        """<label>出發地<input id="origin" value="TPE 台北(任何)"></label>""",
+    ).replace(
+        """<ul><li onclick="document.querySelector('#dest').value='SPK 札幌'">札幌</li></ul>""",
+        """
+        <ul>
+          <li onclick="document.querySelector('#spk').hidden=false">日韓</li>
+          <li onclick="document.querySelector('#tpe').hidden=false">台灣</li>
+          <li id="spk" hidden onclick="document.querySelector('#origin').value='SPK 札幌'">札幌</li>
+          <li id="tpe" hidden onclick="document.querySelector('#dest').value='TPE 台北(任何)'">台北(任何)</li>
+          <li>台北(松山)</li>
+        </ul>""",
+    ).replace(
+        '<label><input type="checkbox">直飛</label>',
+        '<label class="ez-checkbox"><span>直飛</span><input id="check-isDirectfly" '
+        'type="checkbox" style="width:0;height:0"></label>',
+    ).replace(
+        "</dialog>", '<div role="gridcell" class="dpicker__day--outside-month">1</div></dialog>',
+    )
+    with pw.sync_playwright() as runtime:
+        instance = runtime.chromium.launch()
+        try:
+            page = instance.new_page(offline=True)
+            page.set_default_timeout(2000)
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html; charset=utf-8", body=html))
+            criteria = Criteria(origin="SPK", destination="TPE", direct_only=True)
+            assert read_calendar(page, criteria).criteria == criteria
+            assert page.locator("#check-isDirectfly").is_checked()
+        finally:
+            instance.close()

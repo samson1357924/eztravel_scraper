@@ -136,9 +136,10 @@ def check_context(ignore):
         if line.strip() and not line.lstrip().startswith("#")
     ]
     allowed = (
-        r"requirements(?:-v3)?\.lock\.txt"
+        r"requirements(?:-v3|-browser)?\.lock\.txt"
         r"|(?:cli_policy|domain_models|notification_util|price_rules|request_ledger|"
         r"sanitize_util|scraper|settings_loader|state_util|deploy/worker_health)\.py"
+        r"|scripts/(?:calendar_picker|live_calendar)\.py"
         r"|(?:backend/\w+|migrations/env|migrations/versions/\d{4}_\w+)\.py"
         r"|frontend/(?:\.node-version|package(?:-lock)?\.json|tsconfig\.json|"
         r"vite\.config\.ts|index\.html|public/mark\.svg|src/(?:styles\.css|schema\.d\.ts|[\w-]+\.tsx?))"

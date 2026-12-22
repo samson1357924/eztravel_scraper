@@ -14,8 +14,11 @@ from . import detail
 class CalendarGuard:
     """One synchronous capture. Only a verified response may close a reservation."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, checkpoint=None):
         self._provider = detail.DetailProvider(root)
+        # DetailProvider calls this after pacing and again after persisting
+        # the reservation, before charging the shared request ledger.
+        self._provider.cancelled = checkpoint
         self.requests = 0
         self._phase = "new"
 

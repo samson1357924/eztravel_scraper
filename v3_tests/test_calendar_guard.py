@@ -107,3 +107,23 @@ def test_failed_refusal_persistence_does_not_release_guard(root, monkeypatch):
         monkeypatch.setattr(detail.state_util, "atomic_write_json", fail)
         guard.complete(403, {})
     assert stops.current(root).kind == "in_flight"
+
+
+@pytest.mark.parametrize("reason", [TimeoutError, InterruptedError])
+@pytest.mark.parametrize("phase", ["after_sleep", "after_reservation"])
+def test_checkpoint_stops_before_charging(root, monkeypatch, phase, reason):
+    waits = []
+    monkeypatch.setattr(time, "sleep", waits.append)
+
+    def checkpoint():
+        if waits and (phase == "after_sleep" or stops.current(root).kind == "in_flight"):
+            raise reason()
+
+    with CalendarGuard(root, checkpoint=checkpoint) as guard:
+        guard.reserve()
+        guard.complete(200, {})
+        with pytest.raises(reason):
+            guard.reserve()
+        assert guard.requests == 1
+    assert stops.current(root).kind == "clear"
+    assert request_ledger.read_used(root / request_ledger.LEDGER_FILENAME) == 1
