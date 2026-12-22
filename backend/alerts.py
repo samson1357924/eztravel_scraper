@@ -1039,19 +1039,19 @@ def _offer_line(rank, item, detailed=False):
     )
 
 
-def _telegram_variants(store, event, current, text, notify_baggage=False, *, winner_text=None):
+def _telegram_variants(store, event, current, text, notify_baggage=False, *, winner_text=None, limit=3):
     """Only enrich the existing delivery. Do not refresh or enqueue fares."""
     payload = event["payload"]
     day = payload["departure_date"]
     try:
-        group = comparison(store, payload["task_id"], event["run_id"], day, fresh_at=current)
+        group = comparison(
+            store, payload["task_id"], event["run_id"], day, fresh_at=current, telegram_limit=limit
+        )
         rows = group["offers"]
         if not rows:
             return (), []
-        displaced = False
         if winner_text:
             ranked = next((item for item in rows if item["source"] == payload["source"]), None)
-            displaced = ranked is None
             if ranked is not None and not _matches_observation(ranked, payload):
                 # Do not replace the alert with a ranking for a different observation.
                 return (), []
@@ -1071,39 +1071,58 @@ def _telegram_variants(store, event, current, text, notify_baggage=False, *, win
         # Historical observations may have been pruned or malformed. The original
         # alert still carries its own validated payload and expiry.
         return (), []
-    if displaced:
-        text = winner_text
-    body, link = text.rsplit("\n", 1)
-    if winner_text:
-        if displaced:
-            # Keep displaced winner facts above rankings, while moving
-            # observation metadata and the trailing disclaimer below them.
-            footer_parts = []
-            if body.count("\n\n") >= 2:
-                body, disclaimer = body.rsplit("\n\n", 1)
-                footer_parts.append(disclaimer)
-            if "source" in payload and "observed_at" in payload and "\n\n" in body:
-                obs_line = f"來源 {payload['source']} · 觀測時間 {payload['observed_at']}"
-                header, details = body.split("\n\n", 1)
-                detail_lines = details.split("\n")
-                if obs_line in detail_lines:
-                    detail_lines.remove(obs_line)
-                    body = header + "\n\n" + "\n".join(detail_lines) if detail_lines else header
-                    footer_parts.insert(0, obs_line)
-            if footer_parts:
-                link = "\n\n".join(footer_parts) + "\n" + link
-        elif "\n\n" in body:
-            # Show the ranked fares before observation metadata and the disclaimer.
-            body, footer = body.split("\n\n", 1)
-            link = footer + "\n" + link
+
+    def compose(blocks, notice=""):
+        # Truncation can displace the triggering source even after ranking.
+        show_winner = bool(
+            winner_text and not any(
+                item.get("source") == payload.get("source") for item in rows[:len(blocks)]
+            )
+        )
+        selected = winner_text if show_winner else text
+        body, link = selected.rsplit("\n", 1)
+        if winner_text:
+            if show_winner:
+                # Keep displaced winner facts above rankings or overflow notice, while
+                # moving observation metadata and the trailing disclaimer below them.
+                footer_parts = []
+                if body.count("\n\n") >= 2:
+                    body, disclaimer = body.rsplit("\n\n", 1)
+                    footer_parts.append(disclaimer)
+                if "source" in payload and "observed_at" in payload and "\n\n" in body:
+                    obs_line = f"來源 {payload['source']} · 觀測時間 {payload['observed_at']}"
+                    header, details = body.split("\n\n", 1)
+                    detail_lines = details.split("\n")
+                    if obs_line in detail_lines:
+                        detail_lines.remove(obs_line)
+                        body = header + "\n\n" + "\n".join(detail_lines) if detail_lines else header
+                        footer_parts.insert(0, obs_line)
+                if footer_parts:
+                    link = "\n\n".join(footer_parts) + "\n" + link
+            elif text != winner_text and "\n\n" in body:
+                # Show the ranked fares before observation metadata and the disclaimer.
+                body, footer = body.split("\n\n", 1)
+                link = footer + "\n" + link
+        parts = [body, ""]
+        if blocks:
+            parts.extend([title, "\n\n".join(blocks)])
+        if notice:
+            parts.append(notice)
+        return "\n".join([*parts, "", link])
+
     notice = "購票條件明細過長，請至 WebUI 查看。"
-    full = "\n".join([body, "", title, "\n\n".join(detailed), "", link])
-    compact = "\n".join([body, "", title, "\n\n".join(compact_lines), notice, "", link])
-    return (full, compact), coverage
+    variants = [compose(detailed), compose(compact_lines, notice)]
+    for count in range(len(compact_lines) - 1, -1, -1):
+        variants.append(compose(compact_lines[:count], "訊息過長，請至 WebUI 查看全部方案。"))
+    return tuple(variants), coverage
 
 
 def _prepare_alert(channel, view, text, variants=(), coverage=()):
     """Keep the full URL in the plain fallback, even when only the link label fits."""
+    # The last variant carries only the primary alert and an overflow notice.
+    def companions(body):
+        return coverage if variants and body not in (text, variants[-1]) else ()
+
     plain = next((body for body in variants if fits_telegram(body)), text)
     if view is not None:
         for body in (*variants, text):
@@ -1113,10 +1132,10 @@ def _prepare_alert(channel, view, text, variants=(), coverage=()):
                 # Only optional formatting can fall back. Never retry provider I/O here.
                 break
             if rich is not None:
-                return plain, rich, coverage if body != text else ()
+                return plain, rich, companions(body)
             if body == plain:
                 break
-    return plain, None, coverage if plain != text else ()
+    return plain, None, companions(plain)
 
 
 class ComparisonExpired(ConfigUnavailable):
@@ -1361,6 +1380,7 @@ def deliver_due(
                 try:
                     variants, coverage = _telegram_variants(
                         store, event, current, base_text, detailed_baggage, winner_text=text,
+                        limit=spec.telegram_offer_count,
                     )
                 except (OSError, sqlite3.OperationalError, OperationalError):
                     pass

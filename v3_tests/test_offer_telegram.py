@@ -256,7 +256,10 @@ def test_comparison_fits_transport_before_link_is_truncated(monkeypatch, size):
         # If even the compact version overflows, preserve the primary alert.
         summary = "#" * (size - len(text) + 2)
         monkeypatch.setattr(alerts, "_offer_line", lambda *_: summary)
-        assert prepare() == (original, None, ())
+        fallback, rich, coverage = prepare()
+        assert fallback.startswith("票價提醒\n") and fallback.endswith(original.splitlines()[-1])
+        assert "WebUI 查看全部" in fallback and "#" not in fallback
+        assert rich is None and not coverage
 
 
 def test_telegram_limit_counts_utf16_units_too():

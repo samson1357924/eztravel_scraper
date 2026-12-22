@@ -277,6 +277,7 @@ const editorTask: Task = {
     best_fare: false,
     enrich_conditions: true,
     notify_baggage: false,
+    telegram_offer_count: 3,
     retry_timeouts: true,
     observe: false,
     observe_until: null,

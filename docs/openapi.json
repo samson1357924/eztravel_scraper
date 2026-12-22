@@ -5322,6 +5322,13 @@
             ],
             "title": "Target Price Minor"
           },
+          "telegram_offer_count": {
+            "default": 3,
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "title": "Telegram Offer Count",
+            "type": "integer"
+          },
           "timezone": {
             "default": "Asia/Taipei",
             "title": "Timezone",
@@ -5342,6 +5349,7 @@
           "retry_timeouts",
           "enrich_conditions",
           "notify_baggage",
+          "telegram_offer_count",
           "enabled",
           "mode",
           "start_date",
@@ -5634,6 +5642,14 @@
               }
             ],
             "title": "Target Price Minor"
+          },
+          "telegram_offer_count": {
+            "default": 3,
+            "description": "Telegram-only same-round comparison count (1–10, default 3). PUT omission preserves the existing value. Values >3 require EZTRAVEL_FARE_CATALOG=1 and verified complete local catalogs (otherwise falls back to 3). Ignored by calendar tasks.",
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "title": "Telegram Offer Count",
+            "type": "integer"
           },
           "timezone": {
             "default": "Asia/Taipei",

@@ -2134,6 +2134,11 @@ export interface components {
             /** Target Price Minor */
             target_price_minor: number | null;
             /**
+             * Telegram Offer Count
+             * @default 3
+             */
+            telegram_offer_count: number;
+            /**
              * Timezone
              * @default Asia/Taipei
              */
@@ -2266,6 +2271,12 @@ export interface components {
             start_date?: string | null;
             /** Target Price Minor */
             target_price_minor?: number | null;
+            /**
+             * Telegram Offer Count
+             * @description Telegram-only same-round comparison count (1–10, default 3). PUT omission preserves the existing value. Values >3 require EZTRAVEL_FARE_CATALOG=1 and verified complete local catalogs (otherwise falls back to 3). Ignored by calendar tasks.
+             * @default 3
+             */
+            telegram_offer_count: number;
             /**
              * Timezone
              * @default Asia/Taipei

@@ -3,8 +3,20 @@
 from datetime import date, datetime
 from operator import itemgetter
 
+from sqlalchemy.exc import SQLAlchemyError
+
+from .catalog import _json
+from .catalog_read import _observations, _source
+from .catalog_retention import _compatible
 from .contracts import checked_itineraries, TaskSpec, iso_date, validate_offers, validate_scope
 from .database import NotFound
+from .observations import summary_proof
+from .revocations import ENRICHMENT_FIELDS
+
+# Only these conditions can come from scraper._fare_offer in the list itself.
+_SUPPLEMENT_ONLY = ENRICHMENT_FIELDS - {
+    "checked_baggage", "baggage_kg", "refundable", "change_fee_minor", "change_currency",
+}
 
 
 def _receipt(row):
@@ -36,7 +48,92 @@ def _checked_offers(row, spec, scope, day):
     return valid if row["complete"] else structured
 
 
-def comparison(store, task_id, run_id, departure_date, *, fresh_at=None, scope=None):
+def _catalog_tail_from_validated(spec, summary, owner, catalog, limit):
+    scope = spec.fare_scope
+    kind = scope if spec.retain_connecting and scope != "all" else None
+    if owner.observed_at != summary[0]["observed_at"]:
+        raise ValueError("catalog time mismatch")
+    if any(_SUPPLEMENT_ONLY.intersection(item) for item in catalog["offers"]):
+        raise ValueError("unexpected supplement in list response")
+    rows = [
+        item for item in catalog["offers"]
+        if kind is None or item.get("itinerary", {}).get("kind", "unknown") == kind
+    ]
+    if not rows:
+        raise ValueError("missing catalog offers")
+    # Leave room for three supplier picks ordered later in a catalog tie, and
+    # inspect every row sharing the boundary price so off-page ties cannot hide
+    # duplicate legacy labels or displaced supplier selections.
+    boundary_price = rows[min(len(rows), limit + 3) - 1]["price_minor"]
+    original_rows = [item for item in rows if item["price_minor"] <= boundary_price]
+
+    # Dedicated all-flight summaries may omit legs. Never guess which of
+    # several identical labels was enriched or selected in a supplier tie, but
+    # preserve verified itinerary details on returned tail ranks.
+    legacy = not spec.retain_connecting and scope == "all" and not any("itinerary" in s for s in summary)
+    projections = []
+    seen = set()
+    for row in original_rows:
+        projection = {k: v for k, v in row.items() if k != "itinerary"} if legacy else row
+        key = _json(projection)
+        if key in seen:
+            raise ValueError("ambiguous catalog identity")
+        seen.add(key)
+        projections.append(projection)
+
+    if len(summary) < min(3, len(projections)):
+        raise ValueError("incomplete source summary")
+    prices = [item["price_minor"] for item in projections]
+    if prices[:len(summary)] != [item["price_minor"] for item in summary]:
+        raise ValueError("catalog ranking mismatch")
+    used = set()
+    originals = []
+    for item in summary:
+        original = {k: v for k, v in item.items() if k != "observed_at"}
+        matches = [i for i, candidate in enumerate(projections) if _compatible(original, candidate)]
+        if len(matches) != 1 or matches[0] in used:
+            raise ValueError("ambiguous catalog match")
+        used.add(matches[0])
+        originals.append(projections[matches[0]])
+    # Verify supplier order and list conditions before adding any ranks.
+    # Keep the revocation-aware summary for display, never the reconstructed copy.
+    if summary_proof(originals) != owner.summary_proof:
+        raise ValueError("unproven catalog ranking")
+    return [dict(item, observed_at=summary[0]["observed_at"])
+            for i, item in enumerate(original_rows) if i not in used]
+
+
+def _telegram_offers(store, run, spec, day, offers, limit):
+    if limit <= 3:
+        return offers[:limit]
+    summaries = {
+        source: [item for item in offers if item["source"] == source]
+        for source in spec.sources
+    }
+    needed = [source for source, items in summaries.items() if items]
+    if not needed:
+        return offers[:limit]
+    ranked = offers.copy()
+    try:
+        with store.engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN")
+            rows = _observations(conn, run, spec, day, with_proof=True)
+            for source in needed:
+                catalogs = {}
+                info = _source(conn, rows, spec, source, day.isoformat(), catalogs=catalogs)
+                if info["status"] != "full":
+                    raise ValueError("missing complete catalog")
+                ranked.extend(_catalog_tail_from_validated(
+                    spec, summaries[source], rows[source, spec.fare_scope], catalogs[source], limit
+                ))
+    except (ValueError, TypeError, OverflowError, RecursionError, OSError, SQLAlchemyError):
+        # Any unknown fourth fare could displace another source's results.
+        return offers[:3]
+    ranked.sort(key=itemgetter("price_minor", "source"))
+    return ranked[:limit]
+
+
+def comparison(store, task_id, run_id, departure_date, *, fresh_at=None, scope=None, telegram_limit=3):
     """Preserve the collection-time coverage, including unavailable legacy details."""
     day = iso_date(departure_date)
     if isinstance(day, str):
@@ -118,6 +215,8 @@ def comparison(store, task_id, run_id, departure_date, *, fresh_at=None, scope=N
         offers=offers[:3],
     )
     if fresh_at is not None:
+        if telegram_limit <= 3 or result["complete"]:
+            result["offers"] = _telegram_offers(store, run, spec, day, offers, telegram_limit)
         # Notification-only lookup, including winners displaced from the top three.
         result["source_winners"] = {}
         for offer in offers:

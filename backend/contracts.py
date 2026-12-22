@@ -387,6 +387,15 @@ class TaskSpec(BaseModel):
     retry_timeouts: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     enrich_conditions: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
     notify_baggage: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    telegram_offer_count: int = Field(
+        default=3, strict=True, ge=1, le=10, exclude_if=lambda v: v == 3,
+        description=(
+            "Telegram-only same-round comparison count (1–10, default 3). "
+            "PUT omission preserves the existing value. "
+            "Values >3 require EZTRAVEL_FARE_CATALOG=1 and verified complete local catalogs "
+            "(otherwise falls back to 3). Ignored by calendar tasks."
+        ),
+    )
     enrichment: EnrichmentPolicy | None = Field(
         default=None, exclude_if=lambda v: v is None,
         description="New detail tasks default to notify if both condition fields are omitted. "
@@ -456,6 +465,8 @@ class TaskSpec(BaseModel):
     def preserve_enrichment(self, previous):
         """A client unaware of the policy cannot silently disable or reset it."""
         updates = {}
+        if "telegram_offer_count" not in self.model_fields_set:
+            updates["telegram_offer_count"] = previous.telegram_offer_count
         if "notify_baggage" not in self.model_fields_set:
             updates["notify_baggage"] = previous.notify_baggage
         if self.mode == "detail" and previous.mode == "detail" and (

@@ -14,7 +14,7 @@ from .history import utc_stamp
 from .schema import fare_catalog_entries as entries, fare_catalogs as headers, price_observations as prices
 
 
-def _observations(conn, run, spec, day, *, owners_only=False):
+def _observations(conn, run, spec, day, *, owners_only=False, with_proof=False):
     """The selected projection owns the list, even when another scope has the only fares."""
     if (
         run["status"] not in ("succeeded", "empty", "partial", "scope_gap", "failed")
@@ -44,6 +44,8 @@ def _observations(conn, run, spec, day, *, owners_only=False):
             p.departure_date == day.isoformat(), p.source.in_(spec.sources),
         )
     )
+    if with_proof:
+        query = query.add_columns(h.summary_proof)
     if owners_only:
         query = query.add_columns(p.diagnostic).where(p.scope == spec.fare_scope, p.selected)
     result = {}
@@ -116,7 +118,7 @@ def validate_stored_entries(payloads, owner_id, truncated, source, spec, spec_da
     return catalog
 
 
-def _source(conn, rows, spec, source, spec_day, content_digests=None):
+def _source(conn, rows, spec, source, spec_day, content_digests=None, *, catalogs=None):
     owner = rows.get((source, spec.fare_scope))
     info = dict(source=source, status="missing", observed_at=None, offer_count=None, truncated=False)
     if not owner or not owner.selected:
@@ -159,7 +161,9 @@ def _source(conn, rows, spec, source, spec_day, content_digests=None):
         raise ValueError("inconsistent catalog")
     # Validate the whole stored sequence, including payloads outside this page.
     payloads = conn.execute(select(entries).where(e.observation_id == owner.id).order_by(e.ordinal)).mappings().all()
-    validate_stored_entries(payloads, owner.id, owner.truncated, source, spec, spec_day)
+    catalog = validate_stored_entries(payloads, owner.id, owner.truncated, source, spec, spec_day)
+    if catalogs is not None:
+        catalogs[source] = catalog
     if content_digests is not None:
         digest = hashlib.sha256()
         for row in payloads:
