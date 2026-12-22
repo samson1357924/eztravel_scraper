@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import event
 
 from backend.catalog_policy import read_policy, update_policy
-from backend.catalog_retention import RetentionStorageError, preview, prune
+from backend.catalog_retention import RetentionBusy, RetentionStorageError, preview, prune
 from backend.maintenance import backup_database, restore_database
 from v3_tests.test_catalog_store import catalog, stored
 from v3_tests.test_scope_record import NOW, others, record
@@ -53,7 +53,11 @@ def run_batch(store, now, plan, **kwargs):
     )
 
 
-def test_failure_rolls_back_and_retry_preserves_backup(active, tmp_path):
+@pytest.mark.parametrize("code,expected", [
+    (sqlite3.SQLITE_FULL, RetentionStorageError),
+    (sqlite3.SQLITE_BUSY, RetentionBusy),
+])
+def test_failure_rolls_back_and_retry_preserves_backup(active, tmp_path, code, expected):
     store, _, _ = active
     seed(active, 2)
     now = NOW + timedelta(days=30)
@@ -63,21 +67,21 @@ def test_failure_rolls_back_and_retry_preserves_backup(active, tmp_path):
 
     updates = 0
 
-    def disk_full(conn, cursor, statement, parameters, context, executemany):
+    def fail_second(conn, cursor, statement, parameters, context, executemany):
         nonlocal updates
         if statement.lstrip().upper().startswith("UPDATE FARE_CATALOGS SET PRUNED"):
             updates += 1
             if updates == 2:
-                error = sqlite3.OperationalError("database or disk is full")
-                error.sqlite_errorcode = sqlite3.SQLITE_FULL
+                error = sqlite3.OperationalError("interrupted second write")
+                error.sqlite_errorcode = code
                 raise error
 
-    event.listen(store.engine, "before_cursor_execute", disk_full)
+    event.listen(store.engine, "before_cursor_execute", fail_second)
     try:
-        with pytest.raises(RetentionStorageError, match="catalog_retention_storage"):
+        with pytest.raises(expected):
             run_batch(store, now, plan)
     finally:
-        event.remove(store.engine, "before_cursor_execute", disk_full)
+        event.remove(store.engine, "before_cursor_execute", fail_second)
     headers, entries = stored(store)
     assert sum(row["pruned"] for row in headers) == 1
     assert len(entries) == 500

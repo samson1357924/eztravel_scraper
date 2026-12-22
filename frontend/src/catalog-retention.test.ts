@@ -44,6 +44,7 @@ it("instructs operators to stop retrying when retention is blocked", () => {
 it("distinguishes temporary database failures from damaged data", () => {
   const message = retentionErrorMessage(new ApiError(503, "fallback", "catalog_retention_busy"), "prune")
   expect(message).toContain("稍後")
+  expect(message).toContain("部分完成")
   expect(message).toContain("重新預覽")
   expect(message).not.toContain("請勿重試")
 })

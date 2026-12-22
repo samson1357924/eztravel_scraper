@@ -250,6 +250,7 @@ def test_busy_writer_stops_prune_and_allows_fresh_preview(client, ready, monkeyp
                 error(response, 503)
                 payload = response.json()["error"]
                 assert payload["code"] == "catalog_retention_busy"
+                assert "部分完成" in payload["message"]
                 assert "稍後" in payload["message"] and "重新預覽" in payload["message"]
                 assert "請勿重試" not in payload["message"]
     finally:

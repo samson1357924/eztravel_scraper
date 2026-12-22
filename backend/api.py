@@ -260,7 +260,7 @@ def create_app(
         return _error(
             503,
             "catalog_retention_busy",
-            "資料庫忙碌或暫時無法存取，請稍後重新讀取設定並重新預覽。",
+            "資料庫忙碌。若正在清理，本批可能已部分完成。請稍後重新讀取設定、核對已清理的清單並重新預覽。",
         )
 
     @app.exception_handler(catalog_retention.RetentionStorageError)
