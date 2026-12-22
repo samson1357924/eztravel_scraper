@@ -121,7 +121,7 @@ export default function CatalogRetention() {
           <h3>清理預覽 · 每批最多 10 份</h3>
           <p className="wrap-anywhere">截止時間（不含）<time>{preview.cutoff}</time></p>
           <p>預估符合條件 {preview.eligible_catalogs} 份清單 · {preview.eligible_offers} 筆報價 · {bytes(preview.eligible_bytes)}</p>
-          <p>受保護 {preview.protected_catalogs} 份。排隊、執行、待評估、通知待送或手動補查中的任務會略過。</p>
+          <p>未符合清理條件 {preview.not_eligible_catalogs} 份（包含設定停用、未到期、空清單、受保護或無效／未選取資料）。</p>
           <p className="font-semibold">已驗證本批 {preview.batch_catalogs} 份清單 · {preview.batch_offers} 筆報價 · {bytes(preview.batch_bytes)}</p>
           {preview.batch_catalogs > 0 && preview.cutoff ? <>
             <p className="warning">清理將永久刪除本批報價明細，保留歷史票價摘要。請先完成資料庫備份並驗證還原。</p>

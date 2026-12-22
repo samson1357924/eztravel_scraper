@@ -11,7 +11,7 @@ from sqlalchemy import select
 from .catalog_policy import read_policy
 from .catalog import validate_observation_catalog
 from .catalog_read import _observations, _source
-from .contracts import TaskSpec, validate_scope
+from .contracts import TaskSpec, validate_offers, validate_scope
 from .database import Conflict, utc, _get
 from .enrichment_jobs import _queue
 from .maintenance import _check_retention_schema
@@ -39,19 +39,41 @@ def _manual(store, now, *, lock_missing=False):
 
 def _protected(conn):
     # Both the old task and the run owner are protected on inconsistent events.
-    return set(
-        conn.exec_driver_sql("""
-        WITH waiting AS (
-            SELECT e.task_id, r.task_id AS owner
-            FROM deliveries d JOIN notification_events e ON e.id=d.event_id
-            JOIN runs r ON r.id=e.run_id
-            WHERE d.status NOT IN ('sent','failed')
-        )
-        SELECT task_id FROM waiting UNION SELECT owner FROM waiting
-        UNION SELECT task_id FROM runs WHERE status IN ('queued','running')
-        UNION SELECT r.task_id FROM pending_evaluations p JOIN runs r ON r.id=p.run_id
-    """).scalars()
+    waiting = conn.exec_driver_sql("""
+        SELECT e.id AS event_id, event_task.id AS event_task_id,
+               run_task.id AS run_task_id
+        FROM deliveries d LEFT JOIN notification_events e ON e.id=d.event_id
+        LEFT JOIN runs r ON r.id=e.run_id
+        LEFT JOIN monitor_tasks event_task ON event_task.id=e.task_id
+        LEFT JOIN monitor_tasks run_task ON run_task.id=r.task_id
+        WHERE d.status IS NULL OR d.status NOT IN ('sent','failed')
+    """).all()
+    if any(row.event_id is None for row in waiting):
+        raise ValueError("unmapped pending delivery")
+    if any(row.event_task_id is None and row.run_task_id is None for row in waiting):
+        raise ValueError("unowned pending notification")
+    protected = {
+        task_id
+        for row in waiting
+        for task_id in (row.event_task_id, row.run_task_id)
+        if task_id is not None
+    }
+    protected.update(
+        conn.exec_driver_sql(
+            "SELECT t.id FROM runs r JOIN monitor_tasks t ON t.id=r.task_id "
+            "WHERE r.status IN ('queued','running')"
+        ).scalars()
     )
+    evaluations = conn.exec_driver_sql("""
+        SELECT t.id AS task_id
+        FROM pending_evaluations p
+        LEFT JOIN runs r ON r.id=p.run_id
+        LEFT JOIN monitor_tasks t ON t.id=r.task_id
+    """).scalars().all()
+    if any(task_id is None for task_id in evaluations):
+        raise ValueError("unowned pending evaluation")
+    protected.update(evaluations)
+    return protected
 
 
 def _original_offer(offer, candidates):
@@ -87,7 +109,7 @@ def _validate_batch_item(conn, row):
     spec = TaskSpec.model_validate(run["snapshot"])
     day = date.fromisoformat(row.departure_date)
     rows = _observations(conn, run, spec, day)
-    info = _source(conn, rows, spec, row.source)
+    info = _source(conn, rows, spec, row.source, day.isoformat())
     owner = rows.get((row.source, spec.fare_scope))
     if (
         not owner
@@ -120,6 +142,8 @@ def _validate_batch_item(conn, row):
         ).one()
         if (has_offers and not offers) or (has_flight and not flight):
             raise ValueError("damaged summary evidence")
+        if offers:
+            offers = validate_offers(offers, row.source, summary.price_minor)
         if offers and (
             summary.status != "price" or offers[0]["price_minor"] != summary.price_minor
         ):
@@ -233,7 +257,7 @@ def preview(store, now):
             eligible_catalogs=catalogs,
             eligible_offers=offers,
             eligible_bytes=size,
-            protected_catalogs=total - catalogs,
+            not_eligible_catalogs=total - catalogs,
             batch_token=_token(policy, cutoff, batch),
             batch_catalogs=len(batch),
             batch_offers=sum(x[1] for x in batch),

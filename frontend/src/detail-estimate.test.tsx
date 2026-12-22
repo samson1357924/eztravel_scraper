@@ -1,21 +1,31 @@
 import { expect, it } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
 import { DetailEstimate } from "./DetailEstimate"
+import { Diagnostic } from "./History"
 import { ScopeHistoryTime } from "./TaskEditor"
 import { RunStatus } from "./Runs"
-import type { Run, TaskSpec } from "./api"
+import type { Price, Run, TaskSpec } from "./api"
 
 const spec = {
   mode:"detail", enabled:true, rolling_days:1, start_date:null, end_date:null, timezone:"Asia/Taipei",
   sources:["Ct","EzTravel"], interval_minutes:5, retry_timeouts:false, enrich_conditions:false,
 } as TaskSpec
-const budget = {daily_limit:800, general_limit:720, daily_used:0, general_remaining:720, daily_demand:0, blocked:false}
+const budget = {daily_limit:800, general_limit:720, daily_used:0, general_remaining:720, daily_demand:0,
+  daily_demand_at:new Date().toISOString(), task_daily_demand:null, demand_task_version:null, blocked:false}
 
 
 it("distinguishes an empty scope from records with unknown observation times", () => {
   expect(renderToStaticMarkup(<ScopeHistoryTime firstAt={null} total={0}/>)).toBe("尚無紀錄")
   expect(renderToStaticMarkup(<ScopeHistoryTime firstAt={null} total={2}/>)).toBe("觀測時間不明")
   expect(renderToStaticMarkup(<ScopeHistoryTime firstAt="2027-06-01T00:00:00Z" total={2}/>)).toMatch(/2027\/.* 起/)
+})
+
+it("labels expiry as the cache used by this read", () => {
+  const row = {mode:"detail", status:"price", complete:false, observed_at:"2030-04-02T16:00:00Z",
+    diagnostic:{cached:true, cache_expires_at:"2030-04-02T16:05:00Z"}} as Price
+  const html = renderToStaticMarkup(<Diagnostic row={row}/> )
+  expect(html).toContain("本輪讀取所用快取到期")
+  expect(html).not.toContain("原請求快取到期")
 })
 
 it("flags both deadline and shared budget pressure for two sources over 62 days", () => {
@@ -67,14 +77,24 @@ it("replaces only the saved, unexpired detail cost, including legacy enrichment 
   const previous = {...spec, interval_minutes:60, rolling_days:null, start_date:"2030-04-01", end_date:"2030-04-03",
     enrich_conditions:true, retry_timeouts:true}
   // One departure left in Taipei. 24 rounds of (2 + 6 + 1) and 144 other requests.
-  const health = {...budget, daily_demand:360}
-  const editor = (old:TaskSpec) => renderToStaticMarkup(<DetailEstimate spec={spec} previous={old} now={now} health={health}/>)
+  const health = {...budget, daily_demand:360, daily_demand_at:now.toISOString(), task_daily_demand:216, demand_task_version:7}
+  const editor = (old:TaskSpec, detailHealth = health) => renderToStaticMarkup(<DetailEstimate spec={spec} previous={old} previousVersion={7} now={now} health={detailHealth}/>)
   expect(editor(previous)).toContain("儲存後啟用任務合計每日約 720 筆")
   expect(editor(previous)).not.toContain("一般查價額度不足")
-  for (const old of [{...previous, enabled:false}, {...previous, end_date:"2030-04-02"}, {...previous, mode:"calendar" as const}]) {
-    expect(editor(old)).toContain("儲存後啟用任務合計每日約 936 筆")
-    expect(editor(old)).toContain("一般查價額度不足")
-  }
+  const disabledHealth = {...health, task_daily_demand:0}
+  expect(editor({...previous, enabled:false}, disabledHealth)).toContain("儲存後啟用任務合計每日約 936 筆")
+  expect(editor({...previous, end_date:"2030-04-02"}, {...health, task_daily_demand:0})).toContain("儲存後啟用任務合計每日約 936 筆")
+  expect(editor(previous, {...health, demand_task_version:8})).toContain("無法估算儲存後的總需求")
+  expect(editor(previous, {...health, daily_demand_at:"invalid"})).toContain("無法估算儲存後的總需求")
+  const missingCost = renderToStaticMarkup(<DetailEstimate spec={spec} previous={previous} previousVersion={7} now={now}
+    health={{...health, task_daily_demand:null, demand_task_version:7, daily_demand:900}}/>)
+  expect(missingCost).toContain("無法估算儲存後的總需求")
+  expect(missingCost).not.toContain("全天需求超出每日上限")
+  expect(editor(previous, {...health, daily_demand_at:"2030-04-02T16:00:00Z"})).toContain("儲存後啟用任務合計每日約 720 筆")
+  expect(renderToStaticMarkup(<DetailEstimate spec={spec} previous={previous} previousVersion={7} now={new Date("2030-04-02T16:00:00Z")}
+    health={{...health, daily_demand_at:"2030-04-02T15:30:00Z"}}/>)).toContain("無法估算儲存後的總需求")
+  expect(renderToStaticMarkup(<DetailEstimate spec={spec} previous={{...previous, timezone:"Factory"}} previousVersion={7} now={now} health={health}/>))
+    .toContain("儲存後啟用任務合計每日約 720 筆")
 })
 
 it("compares the aggregate against remaining general budget without using reserved requests", () => {

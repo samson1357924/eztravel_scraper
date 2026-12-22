@@ -1133,3 +1133,11 @@ def test_budget_rejects_policy_paired_with_preconfiguration_ledger(client, data)
 
     path.write_bytes(current)
     assert ledger.read_budget_snapshot(path) == (2, policy)
+
+
+def test_health_selected_task_demand_is_exposed(client):
+    task = client.post(API + "/tasks", json=SPEC).json()
+    health = client.get(API + "/health", params={"task_id": task["id"]}).json()
+    assert health["task_daily_demand"] == health["daily_demand"] == 96
+    assert health["demand_task_version"] == task["version"]
+    assert datetime.fromisoformat(health["daily_demand_at"]).utcoffset() == UTC.utcoffset(None)

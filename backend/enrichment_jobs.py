@@ -1,6 +1,7 @@
 """Bounded mailbox for manual requests. No matching handles or supplier data.
 
-Claims expire into a terminal state, never back to queued. Only the worker
+Expired claims are terminal. Only a failed, unsent preflight may release a
+claim within the original queue deadline. Only the worker
 that still has the original one-shot in-memory match can dispatch requests.
 """
 
@@ -140,6 +141,17 @@ def claim(data_dir, now):
                     rows[key] = dict(row, updated_at=utc(now), status="running")
                     return rows[key]
     return None
+
+
+def release_unsent(data_dir, job, now):
+    """Only for a storage failure before the worker consumes a match."""
+    key = _key(job)
+    with _queue(data_dir, now) as rows:
+        if rows.get(key) != job or job["status"] != "running":
+            raise Conflict("stale manual claim")
+        expired = now.astimezone(UTC) - datetime.fromisoformat(job["created_at"]) >= _WAIT
+        rows[key] = dict(job, status="unavailable" if expired else "queued",
+                         updated_at=utc(now) if expired else job["created_at"])
 
 
 def finish(data_dir, job, status, requests, now):

@@ -1746,6 +1746,16 @@ test("detail interval boundaries, budget preview and disabled copy", async ({pag
   const taskPath = "/api/v1" + new URL(page.url()).pathname;
   const spec = (await (await page.request.get(taskPath)).json()).spec;
   expect(spec).toMatchObject({enabled:false, interval_minutes:5});
+  const taskId = taskPath.split("/").at(-1);
+  const snapshot = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/v1/health" && url.searchParams.get("task_id") === taskId;
+  });
+  await click("啟用");
+  const health = await (await snapshot).json();
+  expect(health.task_daily_demand).toBe(0);
+  await expect(page.getByText(`儲存後啟用任務合計每日約 ${health.daily_demand + 576} 筆。`)).toBeVisible();
+  await click("返回");
   await click("複製為新任務");
   await expect(interval).toHaveValue("5");
   await expect(field("啟用排程")).not.toBeChecked();
@@ -1763,7 +1773,7 @@ test("catalog retention requires a preview and explicit confirmation", async ({p
     pruned_catalogs:1, summary_only_observations:2, wal_bytes:0};
   const preview = {batch_bytes:1024, batch_catalogs:2, batch_offers:10, batch_token:"a".repeat(64),
     cutoff:"2026-01-01T00:00:00+00:00", days:30, eligible_bytes:1024, eligible_catalogs:2,
-    eligible_offers:10, protected_catalogs:1, version:2};
+    eligible_offers:10, not_eligible_catalogs:1, version:2};
   await page.route("**/api/v1/catalog-retention**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -1808,7 +1818,7 @@ test("catalog retention conflicts and unknown outcomes require a fresh read", as
     pruned_catalogs:1, summary_only_observations:2, wal_bytes:0};
   const preview = {batch_bytes:1024, batch_catalogs:2, batch_offers:10, batch_token:'a'.repeat(64),
     cutoff:'2026-01-01T00:00:00+00:00', days:30, eligible_bytes:1024, eligible_catalogs:2,
-    eligible_offers:10, protected_catalogs:1, version:2};
+    eligible_offers:10, not_eligible_catalogs:1, version:2};
   let posts = 0;
   await page.route('**/api/v1/catalog-retention**', route => {
     const request = route.request();

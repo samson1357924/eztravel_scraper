@@ -56,6 +56,8 @@ def test_confirmed_batch(client, ready, monkeypatch):
     client.app.state.monitor = ready[0]
     preview = client.post(PREVIEW).json()
     assert preview["batch_catalogs"] == 1
+    assert preview["not_eligible_catalogs"] == 0
+    assert "protected_catalogs" not in preview
     args = {k: preview[k] for k in ("version", "cutoff", "batch_token")}
     error(client.post(PRUNE, json=args), 422)
     args["confirm"] = True

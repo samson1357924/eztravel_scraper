@@ -110,29 +110,42 @@ def _request_status(data_dir: Path, now: datetime):
     }
 
 
-def _task_metrics(conn, now):
+def _task_metrics(conn, now, demand_task_id=None):
     """Read only current versions. Each indexed lookup stops after 100 final runs."""
     t = tasks.c
     query = select(t.id.cast(LargeBinary), t.version, t.spec.cast(LargeBinary)).where(~t.deleted)
     costs = dict(base=0, retry=0, always=0, notify=0, manual=0)
     completed = planned = savings = longest = 0
     valid = True
+    selected_demand = selected_version = None
     for task_id, version, raw in conn.execute(query):
         try:
             task_id = task_id.decode()
+            selected = task_id == demand_task_id
+            if selected and type(version) is int and version > 0:
+                selected_version = version
             spec = TaskSpec.model_validate_json(raw)
             if not spec.enabled or spec.expired(now):
+                if selected and selected_version is not None:
+                    selected_demand = 0
                 continue
             start, end = spec.run_dates(now, now)
         except (ValueError, TypeError, OverflowError, RecursionError):
             valid = False
             continue
+        if selected and selected_version is not None:
+            selected_demand = 0
         if spec.mode == "detail":
             # At most three prices and three penalties calls per departure day,
             # shared across the chosen sources.
             runs_per_day = (1440 + spec.interval_minutes - 1) // spec.interval_minutes
             departures = ((end - start).days + 1) * runs_per_day
-            costs["base"] += departures * len(spec.sources)
+            base = departures * len(spec.sources)
+            retry = runs_per_day if spec.retry_timeouts else 0
+            always = departures * 6 if spec.enrichment_policy == "always" else 0
+            if selected and selected_version is not None:
+                selected_demand = base + retry + always
+            costs["base"] += base
             if spec.retry_timeouts:
                 costs["retry"] += runs_per_day
             if spec.enrichment_policy != "never":
@@ -155,6 +168,8 @@ def _task_metrics(conn, now):
             longest = max(longest, streak)
     return dict(
         daily_demand=sum(costs[k] for k in ("base", "retry", "always")) if valid else None,
+        daily_demand_at=now, task_daily_demand=selected_demand,
+        demand_task_version=selected_version,
         **{f"daily_{k}_demand": v if valid else None for k, v in costs.items()},
         latest_completed=completed,
         latest_planned=planned,
@@ -201,12 +216,12 @@ class MonitorService(Store):
         self._calendar_lock = Lock()
         self._exports = ExportCache()
 
-    def health(self):
+    def health(self, task_id=None):
         with self.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
             now = datetime.now(UTC)
             result = self._health(conn, now)
-            result.update(_task_metrics(conn, now))
+            result.update(_task_metrics(conn, now, task_id))
             result.update(_backlog(conn))
         # BEGIN is deferred. A heartbeat may commit before the first read.
         now = datetime.now(UTC)
@@ -379,11 +394,11 @@ class MonitorService(Store):
         return task, run, original, scope
 
     def fare_catalog(
-        self, task_id, run_id, departure_date, *, version=None, source=None, kind=None, limit=50, offset=0
+        self, task_id, run_id, departure_date, *, version=None, source=None, kind=None, limit=50, offset=0, snapshot=None
     ):
         task, run, original, _ = self._offer_search(task_id, run_id, version, None)
         result = catalog_page(
-            self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset,
+            self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset, snapshot=snapshot,
         )
         self.get_task(task_id, version=task["version"])
         return result
@@ -501,7 +516,8 @@ class MonitorService(Store):
             with self.engine.connect() as conn:
                 keys = [[row["run_id"], row["source"], row["departure_date"]] for row in rows]
                 owners = conn.execute(text("""
-                    SELECT p.run_id, p.source, p.departure_date, p.observed_at,
+                    SELECT p.run_id, p.source, p.departure_date,
+                           normalized_due(CAST(p.observed_at AS BLOB)) AS observed_at,
                            p.status, h.observation_id, h.pruned
                     FROM json_each(:keys) AS k
                     CROSS JOIN price_observations AS p

@@ -87,6 +87,62 @@ def test_restart_and_faster_second_round_refresh_both_sources(tmp_path, trial, m
     assert post.call_count == test_transient_cache.used(tmp_path) == 4
 
 
+@pytest.mark.parametrize("minutes, manual, retry", [
+    (5, False, False), (15, False, True), (5, True, False),
+])
+def test_minimum_reuse_starts_when_successful_response_finishes(tmp_path, trial, minutes, manual, retry):
+    worker, post, _ = trial
+    spec = task_spec(
+        interval_minutes=minutes, sources=("Ct",), retry_timeouts=retry,
+        direct_only=manual, retain_connecting=manual,
+    )
+    key = worker.store.create_task(spec, NOW)["id"]
+    slow_spec = spec.model_copy(update={"name": "slow", "interval_minutes": 60, "enabled": False})
+    slow = worker.store.create_task(slow_spec, NOW)["id"]
+    if manual:
+        worker.store.enqueue(key, NOW)
+    else:
+        worker.store.enqueue_due(NOW)
+        time.sleep((minutes - 1) * 60)
+
+    def reply(*args, **kwargs):
+        if retry and post.call_count == 1:
+            raise requests.ReadTimeout()
+        if post.call_count == 1 + retry:
+            with pytest.raises(StopQuery, match="provider"), DetailProvider(tmp_path, allow_live=True):
+                pytest.fail("another provider acquired the in-flight round lock")
+            time.sleep(245 if manual else 65)
+        return test_detail_retry.fare() if retry else response([])
+
+    def collect(task):
+        run = worker.run_one(worker.store.claim(worker.now()))
+        row, = worker.store.list_prices(task, run_id=run["id"])
+        if spec.retain_connecting:
+            sibling, = worker.store.list_prices(task, run_id=run["id"], scope="all")
+            assert expiry(sibling) == expiry(row)
+        return run["requests"], row
+
+    post.side_effect = reply
+    observed = worker.now() + timedelta(seconds=2 if retry else 0)
+    count, first = collect(key)
+    assert first["status"] == ("scope_gap" if manual else "price" if retry else "sold_out")
+    assert count == 1 + retry and datetime.fromisoformat(first["observed_at"]) == observed
+    due = worker.now() + timedelta(seconds=60)
+    assert expiry(first) == due
+    worker = Worker(tmp_path, now=worker.now, channels=worker.channels)
+    time.sleep(59.999)
+    for task, expected in [(slow, observed + timedelta(minutes=15)), (key, due)]:
+        worker.store.enqueue(task, worker.now())
+        count, hit = collect(task)
+        assert count == 0 and hit["diagnostic"]["cached"]
+        assert hit["observed_at"] == first["observed_at"] and expiry(hit) == expected
+    time.sleep(0.001)
+    assert worker.now() == due
+    worker.store.enqueue(key, worker.now())
+    assert collect(key)[0] == 1
+    assert post.call_count == test_transient_cache.used(tmp_path) == 2 + retry
+
+
 def test_late_queued_round_and_retry_keep_a_minute_of_deduplication(tmp_path, trial):
     worker, post, _ = trial
     spec = task_spec(interval_minutes=5, sources=("Ct",), retry_timeouts=True)
@@ -217,4 +273,37 @@ def test_invalid_or_future_enqueue_time_falls_back_to_observed_at(tmp_path, http
     with DetailProvider(tmp_path, allow_live=True) as provider:
         assert provider.fetch(spec, DAY, "Ct", NOW + timedelta(seconds=299)) == cached(first)
         assert provider.fetch(spec, DAY, "Ct", NOW + timedelta(minutes=5))["requests"] == 1
+    assert http.call_count == 2
+
+
+@pytest.mark.parametrize("stamp", [None, "invalid", "2030-01-01T00:04:59", "2030-01-01T00:06:00+00:00"])
+def test_invalid_completion_cannot_extend_freshness(tmp_path, http, stamp):
+    http.return_value = response()
+    spec = task_spec(interval_minutes=5)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        first = provider.fetch(spec, DAY, "Ct", NOW)
+    path = tmp_path / (STATE + ".detail")
+    cache = json.loads(path.read_text())
+    entry, = cache["entries"].values()
+    if stamp is None:
+        del entry["completed_at"]  # Pre-upgrade entry.
+    else:
+        entry["completed_at"] = stamp
+    path.write_text(json.dumps(cache))
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        assert provider.fetch(spec, DAY, "Ct", NOW + timedelta(seconds=299)) == cached(first)
+        assert provider.fetch(spec, DAY, "Ct", NOW + timedelta(minutes=5))["requests"] == 1
+    assert http.call_count == 2
+
+
+def test_minimum_reuse_cannot_extend_retention(tmp_path, http):
+    http.return_value = response()
+    spec = task_spec(interval_minutes=5)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.now = lambda: NOW + timedelta(seconds=899)
+        first = provider.fetch(spec, DAY, "Ct", NOW)
+        assert expiry(first) == NOW + timedelta(minutes=15)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        assert provider.fetch(spec, DAY, "Ct", NOW + timedelta(seconds=899)) == cached(first)
+        assert provider.fetch(spec, DAY, "Ct", NOW + timedelta(minutes=15))["requests"] == 1
     assert http.call_count == 2

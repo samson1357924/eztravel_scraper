@@ -10,6 +10,8 @@
 
 #### 升級前必讀
 
+- `GET /api/v1/health` 的 `daily_limit` 現在可為 `null`，`pause_reasons` 新增 `general_budget`。使用嚴格型別的客戶端請先驗證[兩種額度回應](docs/api.md#健康資訊客戶端升級)。
+
 - **資料庫**從 `0005` 遷移至 `0009`。先停止排程、CLI、Web 和 Worker，備份整個私有資料目錄，在副本演練還原與升級。同步更新 Web 和 Worker，保留最新請求帳本和冷卻狀態。舊版未綁定收件設定的投遞不會自動補送，請核對[收件設定](docs/alerts.md#收件設定變更)。
 - **自訂 API 客戶端**請先暫停用舊版編輯任務。寫回時漏送 `alert_ttl_minutes` 會把提醒有效期重設為 1440 分鐘。請核對 [OpenAPI](docs/openapi.json) 並完成[改名測試](docs/upgrade-from-v1.md#自訂-api-用戶端)。超過 JavaScript 安全整數範圍的票價改以十進位字串傳回，單位仍為新台幣百分之一元。損壞的事件或投遞紀錄可能有 `null` 欄位。出發日已全數過期的任務在沒有進行中或排隊工作的情況下，手動入隊會收到 HTTP 409。
 

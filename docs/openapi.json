@@ -877,8 +877,8 @@
             "title": "Eligible Offers",
             "type": "integer"
           },
-          "protected_catalogs": {
-            "title": "Protected Catalogs",
+          "not_eligible_catalogs": {
+            "title": "Not Eligible Catalogs",
             "type": "integer"
           },
           "version": {
@@ -895,7 +895,7 @@
           "eligible_catalogs",
           "eligible_offers",
           "eligible_bytes",
-          "protected_catalogs",
+          "not_eligible_catalogs",
           "batch_token",
           "batch_catalogs",
           "batch_offers",
@@ -1686,6 +1686,10 @@
             "title": "Run Id",
             "type": "string"
           },
+          "snapshot": {
+            "title": "Snapshot",
+            "type": "string"
+          },
           "sources": {
             "items": {
               "$ref": "#/components/schemas/CatalogSource"
@@ -1711,7 +1715,8 @@
           "total",
           "limit",
           "offset",
-          "offers"
+          "offers",
+          "snapshot"
         ],
         "title": "FareCatalogPage",
         "type": "object"
@@ -1895,6 +1900,11 @@
             ],
             "title": "Daily Demand"
           },
+          "daily_demand_at": {
+            "format": "date-time",
+            "title": "Daily Demand At",
+            "type": "string"
+          },
           "daily_limit": {
             "anyOf": [
               {
@@ -1971,6 +1981,17 @@
               }
             ],
             "title": "Daily Warning Percent"
+          },
+          "demand_task_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Demand Task Version"
           },
           "detail_in_flight": {
             "title": "Detail In Flight",
@@ -2208,6 +2229,17 @@
             ],
             "title": "Running Planned"
           },
+          "task_daily_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Daily Demand"
+          },
           "worker_status": {
             "enum": [
               "offline",
@@ -2231,6 +2263,9 @@
           "pause_reasons",
           "daily_remaining",
           "daily_demand",
+          "daily_demand_at",
+          "task_daily_demand",
+          "demand_task_version",
           "daily_base_demand",
           "daily_retry_demand",
           "daily_always_demand",
@@ -6367,6 +6402,24 @@
     "/api/v1/health": {
       "get": {
         "operationId": "health_api_v1_health_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "task_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Task Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -9333,6 +9386,23 @@
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "snapshot",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Snapshot"
             }
           }
         ],

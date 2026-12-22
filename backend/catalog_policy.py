@@ -34,9 +34,10 @@ def capacity(store, now):
     """Return logical detail usage and physical disk usage without reading payloads.
 
     Growth is current active logical bytes divided by elapsed days since the
-    oldest active catalog observation, with a one-day minimum. The 30-day
-    forecast extrapolates this average; pruning and future workloads can make
-    actual growth differ substantially.
+    oldest active positive-detail catalog with a valid timestamp, with a
+    one-day minimum. With no such timestamp growth is zero. The 30-day forecast
+    extrapolates this average; pruning and future workloads can make actual
+    growth differ substantially.
     """
     from datetime import UTC, datetime
     from pathlib import Path
@@ -53,7 +54,8 @@ def capacity(store, now):
             COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.offer_count ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN c.pruned = 0 THEN c.detail_bytes ELSE 0 END), 0),
             COUNT(CASE WHEN c.pruned = 1 THEN 1 END),
-            MIN(CASE WHEN c.pruned = 0 THEN o.observed_at END)
+            MIN(CASE WHEN c.pruned = 0 AND c.detail_bytes > 0
+                THEN normalized_due(CAST(o.observed_at AS BLOB)) END)
             FROM fare_catalogs c JOIN price_observations o ON o.id = c.observation_id""")
         ).one()
         summary_only = conn.execute(
