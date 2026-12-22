@@ -50,6 +50,7 @@ python3.12 -m venv .venv/audit
 .venv/audit/bin/python -m pip install --require-hashes -r requirements-audit.lock.txt
 .venv/audit/bin/python scripts/check_lock.py --manifest requirements-audit.txt --lock requirements-audit.lock.txt
 .venv/audit/bin/pip-audit --strict -r requirements.lock.txt -r requirements-v3.lock.txt
+.venv/audit/bin/pip-audit --strict --require-hashes --disable-pip -r requirements-browser.lock.txt
 .venv/audit/bin/pip-audit --strict -r requirements-dev.lock.txt -r requirements-v3-test.lock.txt
 .venv/audit/bin/pip-audit --strict -r requirements-audit.lock.txt
 ```
