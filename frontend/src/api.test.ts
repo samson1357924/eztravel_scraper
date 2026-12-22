@@ -331,3 +331,25 @@ test.each([401, 403])("expires session on %i without awaiting response.json()", 
   expect(json).not.toHaveBeenCalled();
   expect(dispatchEvent).toHaveBeenCalledWith(expect.objectContaining({ type: "session-expired" }));
 });
+
+test("unrelated errors do not wait for a stalled body", async () => {
+  const body = new ReadableStream({ pull() { return new Promise(() => {}); } });
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(body, { status: 503 })));
+  await expect(api.health()).rejects.toMatchObject({ status: 503, code: undefined });
+});
+
+test("retention error body reads have time and size limits", async () => {
+  vi.useFakeTimers();
+  try {
+    const body = new ReadableStream({ pull() { return new Promise(() => {}); } });
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(new Response(body, { status: 503 }))
+      .mockResolvedValueOnce(new Response("x".repeat(4097), { status: 503 })));
+    const pending = api.previewRetention().catch(error => error);
+    await vi.advanceTimersByTimeAsync(501);
+    expect(await pending).toMatchObject({ status: 503, code: undefined });
+    await expect(api.previewRetention()).rejects.toMatchObject({ status: 503, code: undefined });
+  } finally {
+    vi.useRealTimers();
+  }
+});
