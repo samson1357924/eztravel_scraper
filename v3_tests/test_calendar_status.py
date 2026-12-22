@@ -357,3 +357,26 @@ def test_last_success_at_ignores_older_versions(dashboard):
     assert updated["version"] == 2
     assert client.get(url).json()["last_success_at"] is None
     assert client.get(url + "?version=1").status_code == 409
+
+
+def test_calendar_direct_status_and_history_are_isolated(dashboard):
+    client, url, root = dashboard
+    direct = client.post(API + "/tasks", json=dict(SPEC, name="Direct", direct_only=True)).json()
+    direct_url = API + f"/tasks/{direct['id']}/calendar-status"
+    directory = root / "calendar"
+    directory.mkdir(mode=0o700)
+    export(directory)
+    assert client.get(direct_url).json()["fresh_days"] == 0
+    export(directory, price=700000, name="direct.json")
+    path = directory / "direct.json"
+    data = json.loads(path.read_text())
+    data["criteria"]["direct_only"] = True
+    path.write_text(json.dumps(data))
+    assert client.get(direct_url).json()["fresh_days"] == 2
+    worker = Worker(root, now=lambda: NOW)
+    for _ in range(2):
+        result = worker.tick()
+        assert result["status"] == "partial" and result["requests"] == 0
+    for endpoint, expected in ((url, 600000), (direct_url, 700000)):
+        rows = client.get(endpoint.replace("calendar-status", "prices")).json()
+        assert [r["price_minor"] for r in rows if r["status"] == "price"] == [expected]
