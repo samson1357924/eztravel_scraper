@@ -283,7 +283,7 @@ def _stop_facts(headers, started_ns):
     except Exception:
         pass
     try:
-        facts["retry_after_present"] = headers.get("Retry-After") is not None
+        facts["retry_after_present"] = "Retry-After" in headers
         mime = headers.get("Content-Type")
         if type(mime) is str:
             mime = mime.partition(";")[0].strip().lower()

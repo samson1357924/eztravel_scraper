@@ -325,3 +325,11 @@ def test_denial_survives_failed_state_write(tmp_path, monkeypatch, capsys, code)
     event, = [row for row in map(json.loads, logs.splitlines()) if row["event"] == "access_denied"]
     assert event["http_status"] == code and event["origin"] == "response"
     assert event["persistence_failed"] and event["run_id"] == first["id"]
+
+
+def test_stop_facts_reports_retry_after_header_with_none_value():
+    import time
+    from scraper import _stop_facts
+
+    assert _stop_facts({"Retry-After": None}, time.monotonic_ns())["retry_after_present"] is True
+    assert _stop_facts({}, time.monotonic_ns())["retry_after_present"] is False

@@ -150,7 +150,7 @@ python -m backend.maintenance status "$db"
 
 ## 升級至 0016
 
-停止 Web 與 Worker，備份後先在隔離副本演練還原與遷移。執行 `python -m backend.maintenance migrate "$db"` 後，使用 `python -m backend.maintenance status "$db"` 核對版號，再一起更新兩個服務。0016 為執行紀錄加入停查原因、發生位置與請求來源，既有紀錄不回填。升級不會解除共用停查標記。若執行含停查診斷或觀測含 `parse_issue`，禁止直接降版。舊版也可能無法辨識新版明細快取的解析診斷，請保留原始快取、共用停查狀態與帳本，請依回滾流程還原備份並保留最新限制。
+停止 Web 與 Worker，備份後先在隔離副本演練還原與遷移。執行 `python -m backend.maintenance migrate "$db"` 後，使用 `python -m backend.maintenance status "$db"` 核對版號，再一起更新兩個服務。0016 為執行紀錄加入停查原因、發生位置與請求來源，既有紀錄不回填。升級不會解除共用停查標記。若執行含停查診斷、觀測含 `parse_issue`，或既有價格診斷無效或超過 2,048 bytes，禁止直接降版。舊版也可能無法辨識新版明細快取的解析診斷，請保留原始快取、共用停查狀態與帳本，請依回滾流程還原備份並保留最新限制。
 
 ## 升級至 0013
 
