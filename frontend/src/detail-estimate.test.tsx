@@ -145,7 +145,7 @@ it("distinguishes the general budget pause from a full stop", () => {
 it("distinguishes access denials, cooldowns and guards without leaking unexpected diagnostics", () => {
   const run = {snapshot:{mode:"detail"}, status:"failed", completed:0, requests:0, error:"rate_limited"} as Run
   const render = (stop_detail: Run["stop_detail"], stop_source?: Run["stop_source"]) =>
-    renderToStaticMarkup(<RunStatus run={{...run,stop_detail,stop_source}}/>)
+    renderToStaticMarkup(<RunStatus run={{...run,stop_detail,stop_source, requests:stop_source ? 1 : 0, stop_origin:stop_source ? "response" : undefined}}/>)
   expect(render("http_403", "Ct")).toContain("Ct · HTTP 403 拒絕存取")
   expect(render("http_403")).toContain("人工解除")
   expect(render("http_403")).toContain("未送出請求")
@@ -175,4 +175,16 @@ it("estimates baggage-only notification requests separately for never", () => {
   expect(html).toContain("每輪另計最多 3 筆")
   expect(html).toContain("每日另計最多 864 筆")
   expect(html).toContain("每日約 576 筆")
+})
+
+it.each(["http_429","http_503"] as const)("explains persistent %s guards without assuming a source", stop_detail => {
+  const run = {id:"sample", snapshot:{mode:"detail"}, status:"failed", completed:1, requests:1,
+    error:"rate_limited", stop_detail, stop_source:"Ct"} as Run
+  const render = (stop_origin?: Run["stop_origin"]) =>
+    renderToStaticMarkup(<RunStatus run={{...run,stop_origin}}/>)
+  expect(render("local_guard")).toContain("持續停查")
+  expect(render("local_guard")).not.toContain("Ct")
+  expect(render()).not.toContain("Ct")
+  expect(render("response")).toContain("Ct")
+  expect(render("response")).not.toContain("持續停查")
 })

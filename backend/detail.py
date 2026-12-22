@@ -129,7 +129,10 @@ def _stop_response(response, started_ns):
     try:
         now = time.time()
         headers = response.headers
-        info = scraper._retry_after_cooldown_info(headers.get("Retry-After"), now)
+        raw = headers.get("Retry-After")
+        if raw is None and "Retry-After" in headers:
+            raw = ""  # Present but invalid, not an absent header.
+        info = scraper._retry_after_cooldown_info(raw, now)
     except Exception:
         info = None
     values = info or {}

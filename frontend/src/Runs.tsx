@@ -22,10 +22,13 @@ function runReason(run: Run) {
   if (!run.error) return null
   if (run.error === "provider" && run.snapshot.mode === "detail") return "查價來源或本機帳本無法使用"
   if (run.error === "rate_limited" && run.stop_detail && Object.hasOwn(stopLabels, run.stop_detail)) {
-    const source = run.stop_source === "Ct" || run.stop_source === "EzTravel" ? run.stop_source + " · " : ""
+    const source = run.stop_origin === "response" && (run.stop_source === "Ct" || run.stop_source === "EzTravel") ? run.stop_source + " · " : ""
     const local = run.requests === 0 ? "未送出請求 · " : ""
     const origin = run.stop_origin === "response" ? "本次回應 · "
       : run.stop_origin === "local_guard" ? "本機保護 · " : "發生位置未記錄 · "
+    if (run.stop_origin === "local_guard" && (run.stop_detail === "http_429" || run.stop_detail === "http_503")) {
+      return origin + local + "HTTP " + run.stop_detail.slice(-3) + " 持續停查，請核對共用停查狀態及服務方要求"
+    }
     return origin + local + source + stopLabels[run.stop_detail]
   }
   return Object.hasOwn(errors, run.error) ? errors[run.error] : "原因未記錄"
