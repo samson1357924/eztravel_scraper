@@ -47,3 +47,11 @@ it("distinguishes temporary database failures from damaged data", () => {
   expect(message).toContain("重新預覽")
   expect(message).not.toContain("請勿重試")
 })
+
+it("does not recommend retrying an unidentified retention failure", () => {
+  for (const action of ["save", "preview", "prune"] as const) {
+    const message = retentionErrorMessage(new ApiError(503, "fallback"), action)
+    expect(message).toContain("暫停清理")
+    expect(message).not.toContain("重新讀取")
+  }
+})
