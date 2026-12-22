@@ -377,3 +377,15 @@ test.each(["catalog_snapshot_changed", "task_version_changed"])("catalog preserv
   await expect(api.catalog("t", "r", "2030-01-01", 1, 20, new AbortController().signal, { snapshot: "abc" }))
     .rejects.toMatchObject({ status: 409, code });
 });
+
+test("leaves omitted TTL to the create and update endpoints", async () => {
+  const fetch = vi.fn(async () => Response.json({}));
+  vi.stubGlobal("fetch", fetch);
+  const spec = { name: "example", origin: "TPE", destination: "KIX", rolling_days: 2 };
+  await api.createTask(spec);
+  await api.updateTask("saved", spec, 4);
+  expect(fetch).toHaveBeenNthCalledWith(1, "/api/v1/tasks",
+    expect.objectContaining({ method: "POST", body: JSON.stringify(spec) }));
+  expect(fetch).toHaveBeenNthCalledWith(2, "/api/v1/tasks/saved",
+    expect.objectContaining({ method: "PUT", body: JSON.stringify({ spec, version: 4 }) }));
+});

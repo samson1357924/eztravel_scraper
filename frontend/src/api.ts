@@ -2,6 +2,10 @@ import type { components } from "./schema";
 
 type Models = components["schemas"];
 type Session = Models["Session"];
+// The generator marks defaulted fields as required. Requests may omit them,
+// including the TTL, whose omission has different POST and PUT semantics.
+type TaskInput<T extends Models["CreateTaskSpec"] | Models["TaskSpec"]> =
+  Pick<T, "name" | "origin" | "destination"> & Partial<T>;
 export type TaskSpec = Models["TaskSnapshot"];
 export type Task = Models["Task"];
 export type TaskListItem = Models["TaskListItem"];
@@ -225,8 +229,8 @@ export const api = {
   health: (taskId?: string) => request<Health>(query("/health", taskId ? {task_id:taskId} : {})),
   tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),
   task: (id: string) => request<Task>("/tasks/" + key(id)),
-  createTask: (spec: TaskSpec) => request<Task>("/tasks", "POST", spec),
-  updateTask: (id: string, spec: TaskSpec, version: number, expected_next_run_at?: string | null) =>
+  createTask: (spec: TaskInput<Models["CreateTaskSpec"]>) => request<Task>("/tasks", "POST", spec),
+  updateTask: (id: string, spec: TaskInput<Models["TaskSpec"]>, version: number, expected_next_run_at?: string | null) =>
     request<Task>("/tasks/" + key(id), "PUT", { spec, version, expected_next_run_at }),
   deleteTask: (id: string, version: number) =>
     request<{ ok: boolean }>(query("/tasks/" + key(id), { version }), "DELETE"),
