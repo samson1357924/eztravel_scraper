@@ -1227,6 +1227,9 @@ def deliver_due(
                         # Look beyond this dispatch batch before consuming the
                         # one-shot expansion for the run. Bound the read and fail
                         # closed if its scope cannot be fully enumerated.
+                        # Detail runs combine reasons per selected fare: at most
+                        # 62 days × 2 sources × 3 channels = 372 deliveries.
+                        # Decode the date after bounding even damaged JSON rows.
                         scoped_query = delivery_query().where(
                             d.status.in_(("pending", "retry")), due_time <= utc(now),
                             events.c.task_id == payload["task_id"],
