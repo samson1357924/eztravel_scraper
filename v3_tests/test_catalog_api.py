@@ -515,3 +515,35 @@ def test_invalid_utf8_in_run_or_observation_returns_503(client, target):
     response = client.get(path(key), params=params(run))
     error(response, 503)
     assert response.json()["error"]["code"] == "catalog_unavailable"
+
+
+@pytest.mark.parametrize("target,value", [
+    ("finished_at", "invalid"),
+    ("finished_at", ""),
+    ("finished_at", None),
+    ("started_at", ""),
+    ("started_at", None),
+    ("finished_at", "2030-01-01T00:00:00"),
+    ("created_at", "invalid"),
+    ("started_at", "invalid"),
+    ("observed_at", "invalid"),
+    ("observed_at", "2030-01-01T00:00:00"),
+    ("observed_at", "invalid_utf8"),
+])
+def test_invalid_readable_timestamp_cannot_masquerade_as_missing(client, target, value):
+    store, key, run = start(client, sources=("Ct",))
+    row = store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=[offer(100)], catalog=catalog(offer(100)))
+    store.finish(run, "succeeded", NOW, completed=1)
+    with store.write() as conn:
+        if target == "observed_at":
+            if value == "invalid_utf8":
+                conn.exec_driver_sql("UPDATE price_observations SET observed_at = CAST(X'ff' AS TEXT) WHERE id = ?", (row["id"],))
+            else:
+                from backend.schema import price_observations
+                conn.execute(price_observations.update().where(price_observations.c.id == row["id"]).values(observed_at=value))
+        else:
+            from backend.schema import runs
+            conn.execute(runs.update().where(runs.c.id == run).values(**{target: value}))
+    response = client.get(path(key), params=params(run))
+    error(response, 503)
+    assert response.json()["error"]["code"] == "catalog_unavailable"
