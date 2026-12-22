@@ -134,7 +134,8 @@ def test_taipei_city_direct_alert_preserves_airports_and_city_link(tmp_path, rev
 
 @pytest.mark.parametrize("scope", ["all", "connecting"])
 @pytest.mark.parametrize("reverse", [False, True])
-def test_city_alert_uses_winner_airports_for_other_scopes(tmp_path, scope, reverse):
+@pytest.mark.parametrize("city,airport", [("TPE", "TSA"), ("BKK", "DMK"), ("LAX", "ONT"), ("SYD", "WSI")])
+def test_city_alert_uses_winner_airports_for_other_scopes(tmp_path, scope, reverse, city, airport):
     from backend.alerts import _actual_airports, fare_view
     from backend.alert_rendering import render_alert
 
@@ -143,8 +144,7 @@ def test_city_alert_uses_winner_airports_for_other_scopes(tmp_path, scope, rever
     store = Store(path)
     spec = task_spec(sources=("Ct",), retain_connecting=True,
                      connecting_only=scope == "connecting", notify_first=True, target_price_minor=500000)
-    if reverse:
-        spec = spec.model_copy(update={"origin": "TPE", "destination": "BKI"})
+    spec = spec.model_copy(update={"origin": city, "destination": "BKI"} if reverse else {"destination": city})
     key = store.create_task(spec, NOW)["id"]
     rid = store.enqueue(key, NOW)["id"]
     store.claim(NOW)
@@ -153,10 +153,10 @@ def test_city_alert_uses_winner_airports_for_other_scopes(tmp_path, scope, rever
     for row in (direct, connecting):
         legs = row["offers"][0]["itinerary"]["legs"]
         if reverse:
-            legs[0].update(departure_city="TPE", departure_airport="TSA")
+            legs[0].update(departure_city=city, departure_airport=airport)
             legs[-1].update(arrival_city="BKI", arrival_airport="BKI")
         else:
-            legs[-1]["arrival_airport"] = "TSA"
+            legs[-1].update(arrival_city=city, arrival_airport=airport)
     combined = dict(connecting, offers=[connecting["offers"][0], direct["offers"][0]])
     projections = {"all": combined, "direct": direct, "connecting": connecting}
     store.record_price(rid, DAY, "Ct", NOW, **projections.pop(scope), other_scopes=projections)
@@ -165,9 +165,9 @@ def test_city_alert_uses_winner_airports_for_other_scopes(tmp_path, scope, rever
     with store.write() as conn:
         conn.exec_driver_sql("UPDATE price_observations SET observed_at='2030-01-01T08:00:00+08:00' WHERE run_id=?", (rid,))
     airports = _actual_airports(store, event, spec)
-    assert airports == (("TSA", "BKI") if reverse else ("BKI", "TSA"))
+    assert airports == ((airport, "BKI") if reverse else ("BKI", airport))
     view = fare_view(event["payload"], connecting_only=scope == "connecting", airports=airports)
-    assert view.route_date.startswith("TSA → BKI" if reverse else "BKI → TSA")
+    assert view.route_date.startswith(f"{airport} → BKI" if reverse else f"BKI → {airport}")
     assert f"tickets-oneway-{spec.origin.lower()}-{spec.destination.lower()}/" in view.url and "direct=false" in view.url
     for channel in ("telegram", "line", "email"):
         rich = render_alert(channel, view, view.plain_text())
@@ -199,3 +199,31 @@ def test_taipei_calendar_alert_does_not_claim_detail_airport_coverage():
     ))
     assert text.startswith("TPE → BKI") and "日曆參考價" in text
     assert "城市搜尋" not in text and "松山" not in text
+
+
+@pytest.mark.parametrize("primary_price,airport", [(40, "BKK"), (120, "DMK")])
+def test_unrestricted_city_winner_without_catalog(tmp_path, monkeypatch, primary_price, airport):
+    from backend.alerts import _actual_airports, fare_view
+    from backend.contracts import TaskSpec
+    from v3_tests.test_city_validation import NOW as now, fetch, full_route
+
+    row = fetch(tmp_path, monkeypatch, "BKK", full_route("BKK", "BKK", primary_price),
+                full_route("BKK", "DMK", 100), direct_only=False)
+    assert not row.get("catalog")
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    store = Store(path)
+    spec = TaskSpec(name="test", origin="SPK", destination="BKK", sources=("Ct",),
+                    start_date=now.date(), end_date=now.date(), direct_only=False, notify_first=True, target_price_minor=50000)
+    key = store.create_task(spec, now)["id"]
+    rid = store.enqueue(key, now)["id"]
+    store.claim(now)
+    store.record_price(rid, now.date(), "Ct", now, status=row["status"], complete=row["complete"],
+                       price_minor=row["price_minor"], offers=row["offers"], flight=row["flight"])
+    store.finish(rid, "succeeded", now, completed=1, requests=1)
+    event, = evaluate_run(store, rid, now, ("telegram",))
+    airports = _actual_airports(store, event, spec)
+    assert airports == ("CTS", airport)
+    view = fare_view(event["payload"], airports=airports)
+    assert view.route_date.startswith(f"CTS → {airport}")
+    assert "tickets-oneway-spk-bkk/" in view.url

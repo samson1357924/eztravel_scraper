@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router-dom"
 import { CalendarCheck, copyTaskSpec, ImportSummary, liveEditorTask, PreviousRun } from "./Dashboard"
 import History, { Diagnostic, OfferCards, Trend } from "./History"
-import { FareSummary } from "./FareExpansion"
+import { Conditions, FareSummary } from "./FareExpansion"
 import TaskEditor, { TaskAction } from "./TaskEditor"
 import { ApiError, type CalendarRow, type Price, type Run, type Task } from "./api"
 import { stamp, rules } from "./format"
@@ -505,6 +505,8 @@ it("shows expiry and reason for a recoverable partial cache", () => {
   const html = renderToStaticMarkup(<Diagnostic row={row}/>)
   expect(html).toContain("快取命中")
   expect(html).toContain("格式或驗證失敗")
+  expect(html).toContain("已取得票價，資料未通過完整性驗證")
+  expect(html).toContain("航程驗證細項未知")
   expect(html).toContain('本輪讀取所用快取到期 <time dateTime="2028-01-01T00:02:00Z">' + stamp("2028-01-01T00:02:00Z", true) + ":00</time>")
   expect(html).toContain("重新查詢仍受停查、冷卻與額度限制")
   expect(html).toContain("HTTP 200")
@@ -668,6 +670,15 @@ it("separates conditional and scheduled request estimates for the selected sourc
   }
 })
 
+it("shows the failed parsing step without exposing response content", () => {
+  const diagnostic = {cached:false, http_status:200, reason:"invalid_response"} as const
+  const row = makePrice({status:"error", complete:false, diagnostic:{...diagnostic, parse_issue:"routings"}})
+  const html = renderToStaticMarkup(<Diagnostic row={row}/>)
+  expect(html).toContain("航程清單 routings 缺漏或格式異常")
+  expect(html).not.toContain("航程驗證細項未知")
+  expect(html).not.toContain("已取得票價")
+})
+
 it("renders scoped-only baggage and penalties inside FareSummary without duplicating them in OfferCards", () => {
   const offer = {
     source: "Ct" as const,
@@ -712,6 +723,59 @@ it("renders scoped-only baggage and penalties inside FareSummary without duplica
   expect(conflictHtml.match(/清單代碼 3 不代表重量或權益/g)).toHaveLength(1)
   const conflictSourceDetails = conflictHtml.split('aria-label="票價方案"')[1].split('class="fare-source"')[1]
   expect(conflictSourceDetails).not.toContain("清單代碼 3")
+})
+
+it("marks conflicting adult baggage in history, comparison cards and expanded quotes", () => {
+  // merge_conditions retains scoped facts when the provider tag says 無免費託運行李.
+  const quote = {
+    price_minor: 450000, source: "Ct" as const, ticketing_minutes: 120,
+    condition_status: "conflict" as const, baggage_evidence: "conflict" as const,
+    penalties_status: "unavailable" as const, checked_baggage: true, baggage_kg: 20,
+    baggage: [
+      {segment: 1, passenger: "adult" as const, check_in: "20KG", carry_on: "7KG", personal: "1件"},
+      {segment: 1, passenger: "child" as const, check_in: "10KG"},
+      {segment: 1, passenger: "infant" as const, check_in: "5KG"},
+    ],
+  }
+  const offer = {...quote, observed_at: "2028-01-01T00:00:00Z"}
+  const row = makePrice({price_minor: offer.price_minor, summary_offer: offer, task_id: editorTask.id})
+  const day = row.departure_date
+  const client = new QueryClient()
+  client.setQueryData(["prices", editorTask.id, day, "", 0, "rev", false, undefined], [row])
+  const history = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <History task={editorTask} day={day} rows={[]} source="" revision="rev"/>
+    </QueryClientProvider>,
+  )
+  client.clear()
+  const cards = renderToStaticMarkup(<OfferCards comparison={{
+    task_id: editorTask.id, run_id: row.run_id, departure_date: day, direct_only: false,
+    complete: true, sources: ["Ct"], covered_sources: ["Ct"], received_sources: ["Ct"],
+    candidates: [], source_status: {Ct: "complete"}, offers: [offer],
+  }}/>)
+  const expanded = renderToStaticMarkup(<Conditions offer={quote}/>)
+  for (const html of [history, cards, expanded]) {
+    expect(html).toContain("託運未知 · 證據衝突")
+    expect(html).not.toMatch(/20 ?kg/i)
+    expect(html).toContain("託運行李額度衝突／未知 · 手提 7KG · 個人物品 1件")
+    expect(html).toContain("託運 10KG")
+    expect(html).toContain("託運 5KG")
+    expect(html.match(/付款後 2 小時出票/g)).toHaveLength(1)
+    expect(html.match(/退改補查 · /g)).toHaveLength(1)
+  }
+})
+
+it("keeps verified checked baggage during a cabin conflict and preserves airlines without flight numbers", () => {
+  const offer = {
+    source: "Ct" as const, observed_at: "2028-01-01T00:00:00Z", price_minor: 450000,
+    condition_status: "conflict" as const, baggage_evidence: "detail" as const, baggage_kg: 20,
+    baggage: [{segment: 1, passenger: "adult" as const, check_in: "20KG"}],
+    flight: {airline: "XA"},
+  }
+  const summary = renderToStaticMarkup(<FareSummary offer={offer}/>)
+  expect(summary).toContain("託運 20 kg · 航段明細")
+  expect(summary).toContain("託運 20KG · 手提 未知")
+  expect(summary).toContain("航空公司 XA · 班號未提供")
 })
 
 it("reuses verified airports only for the exact same observation in History and keeps Trend legend open", () => {
@@ -826,6 +890,51 @@ it("reuses verified airports only for the exact same observation in History and 
     const noItinerarySummary = noItineraryHtml.split('aria-label="歷史觀測範圍"')[0]
     expect(noItinerarySummary).toContain("此摘要未提供機場")
     expect(noItinerarySummary).not.toContain("起降機場未知")
+  } finally {
+    client.clear()
+  }
+})
+
+it("keeps companion source catalog entry visible when filtering History by a summary-only source", () => {
+  const client = new QueryClient()
+  const day = "2028-02-01"
+  const revision = "1,r1,"
+  const task = {
+    id: "task-companion",
+    version: 1,
+    spec: {
+      origin: "TPE",
+      destination: "KIX",
+      mode: "detail",
+      sources: ["Ct", "EzTravel"],
+      timezone: "Asia/Taipei",
+      interval_minutes: 60,
+    },
+  } as Task
+  const ezRow = makePrice({ id: "ez1", run_id: "r1", source: "EzTravel", catalog_status: "summary_only" })
+  try {
+    client.setQueryData(["prices", task.id, day, "EzTravel", 0, revision, false, undefined], [ezRow])
+    client.setQueryData(["offers", task.id, task.version, "r1", day, revision], {
+      sources:["Ct", "EzTravel"], received_sources:["Ct", "EzTravel"], covered_sources:["Ct", "EzTravel"],
+      source_status:{}, offers:[], candidates:[], complete:true, catalog_available:true,
+      catalog_summary_only:true, catalog_cached:true, catalog_current_version:true,
+    })
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[]} source="EzTravel" revision={revision}/>
+      </QueryClientProvider>,
+    )
+    expect(html).toContain("查看清單候選")
+    expect(html).toContain("部分或全部來源僅保存前三筆摘要")
+    const query = client.getQueryCache().find({queryKey:["offers", task.id, task.version, "r1", day, revision]})!
+    query.setState({error:new Error("unavailable"), status:"error"})
+    const staleHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[]} source="EzTravel" revision={revision}/>
+      </QueryClientProvider>,
+    )
+    expect(staleHtml).not.toContain("查看清單候選")
+    expect(staleHtml).not.toContain("部分或全部來源僅保存前三筆摘要")
   } finally {
     client.clear()
   }

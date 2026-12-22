@@ -16,7 +16,7 @@ from v3_tests.test_worker_expansion import reply
 def isolate_schedule(monkeypatch):
     from backend.store import Store
 
-    monkeypatch.setattr(Store, "enqueue_due", lambda *_: None)
+    monkeypatch.setattr(Store, "enqueue_due", lambda *_, **kw: None)
 
 
 def queue(worker, http, *penalties, queued_at=NOW):
@@ -112,3 +112,16 @@ def test_mailbox_failure_dispatches_expansion_only_when_shared_state_verifiable(
         assert saved["status"] == "complete"
         assert saved["requests"] == 2
         assert http.call_count == 3
+
+
+@pytest.mark.parametrize("code", [401, 403])
+def test_expansion_denial_preserves_base_and_logs_once(worker, http, capsys, code):
+    import json
+
+    args = queue(worker, http, response(status=code))
+    worker.tick()
+    assert jobs.lookup(*args)["status"] == "partial"
+    assert worker.store.get_run(args[2])["status"] == "succeeded"
+    events = map(json.loads, capsys.readouterr().err.splitlines())
+    event, = [row for row in events if row["event"] == "access_denied"]
+    assert event["http_status"] == code and event["origin"] == "response"

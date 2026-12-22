@@ -10,6 +10,7 @@ from backend import detail
 from backend.detail import DetailProvider, StopQuery
 import request_ledger
 from v3_tests.test_detail import DAY, NOW, STATE, TASK, response
+from v3_tests.test_catalog_worker import worker as worker, http as http
 
 
 def reply(content=b'{"head":{"code":0},"data":[{}]}', status=200):
@@ -221,3 +222,83 @@ def test_short_stream_reads_respect_supplement_deadline(active):
     response.raw.close.assert_called_once()
     assert provider.extra_requests == 1
     assert "request_blocked" not in json.loads(provider._state.read_text())
+
+
+@pytest.mark.parametrize("catalog", [False, True])
+@pytest.mark.parametrize("oversized_first", [False, True])
+def test_oversized_prices_block_prior_and_future_matches(worker, http, monkeypatch, oversized_first, catalog):
+    from v3_tests.test_catalog_worker import run, task
+    from v3_tests.test_fare_matching import expanded, offer
+    from v3_tests.test_itinerary import nonstop
+    from v3_tests.test_worker_expansion import reply as prices_reply
+
+    worker.collect_catalog = catalog
+    monkeypatch.setattr(detail, "MAX_CONDITION_BYTES", 1024)
+    key = task(worker, enrichment="always", direct_only=True)
+    a, b = offer(100), offer(150)
+    listing = response([
+        dict(sectors=[dict(nonstop(), flightNo="XX1111")], prices=[a]),
+        dict(sectors=[nonstop()], prices=[b]),
+    ])
+    # The conflicting ID is inside a body the provider must never finish reading.
+    collision = b if oversized_first else a
+    oversized = prices_reply([dict(expanded(collision), padding="x" * 1024)])
+    normal = prices_reply([expanded(collision, "成人20KG")])
+    http.side_effect = [
+        listing, *([oversized, normal, prices_reply(None)] if oversized_first
+                   else [normal, prices_reply(None), oversized]),
+    ]
+    run(worker, key)
+    saved, = worker.store.list_prices(key)
+    assert [o["price_minor"] for o in saved["offers"]] == [10000, 15000]
+    assert all("baggage_kg" not in o and "refundable" not in o for o in saved["offers"])
+    assert http.call_count == (2 if oversized_first else 4)
+    oversized.close.assert_called_once()
+
+
+def test_rejected_prices_marker_is_per_exchange(active, monkeypatch):
+    from backend.fare_matching import REQUEST_FAILED
+
+    provider, post = active
+    monkeypatch.setattr(detail, "MAX_CONDITION_BYTES", 40)
+    post.side_effect = [reply(b"x" * 41), reply(), reply(b"x" * 41), reply(status=502)]
+    assert provider.post_matched("prices", {}) is detail.OVERSIZED_PRICES
+    assert provider.post_matched("prices", {}) == [{}]
+    assert provider.post_matched("penalties", {}) is REQUEST_FAILED
+    assert provider.post_matched("prices", {}) is REQUEST_FAILED
+
+
+@pytest.mark.parametrize("catalog", [False, True])
+@pytest.mark.parametrize("oversized", [False, True])
+def test_timeout_after_prices_body_still_revokes_conflicting_terms(worker, http, monkeypatch, catalog, oversized):
+    from v3_tests.test_catalog_worker import run, task
+    from v3_tests.test_fare_matching import expanded, offer
+    from v3_tests.test_itinerary import nonstop
+    from v3_tests.test_worker_expansion import reply as prices_reply
+
+    worker.collect_catalog = catalog
+    monkeypatch.setattr(detail, "MAX_CONDITION_BYTES", 1024)
+    finish = DetailProvider._finish_attempt
+
+    def expire_after_body(provider, cache):
+        finish(provider, cache)
+        if http.call_count == 4:
+            provider.deadline = 0
+
+    monkeypatch.setattr(DetailProvider, "_finish_attempt", expire_after_body)
+    key = task(worker, enrichment="always", direct_only=True)
+    a, b = offer(100), offer(150)
+    http.side_effect = [
+        response([
+            dict(sectors=[dict(nonstop(), flightNo="XX1111")], prices=[a]),
+            dict(sectors=[nonstop()], prices=[b]),
+        ]),
+        prices_reply([expanded(a, "成人20KG")]), prices_reply(None),
+        prices_reply([dict(expanded(a), padding="x" * (1024 if oversized else 0))]),
+    ]
+    run(worker, key)
+    saved, = worker.store.list_prices(key)
+    assert saved["price_minor"] == 10000
+    assert "baggage_kg" not in saved["offers"][0]
+    assert "refundable" not in saved["offers"][0]
+    assert http.call_count == 4

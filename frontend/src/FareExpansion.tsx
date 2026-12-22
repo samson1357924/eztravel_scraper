@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from "react"
+import { useMemo, useEffect, useRef, useState } from "react"
+import { loadCatalog } from "./catalog-loader"
+import { baggageConflict, checkedBaggage, fareGroups, fareOptions, farePage, type FareFilters, type FareSort, type FareGroup } from "./fare-groups"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { api, ApiError, type FareScope, type OfferComparison, type Price, type Task } from "./api"
 import type { components } from "./schema"
@@ -34,22 +36,29 @@ function penaltyText(rule: Rule) {
   return rule.fee ? label + " " + rule.fee : "可" + label + " · 費用未知"
 }
 
-function FareConditions({offer}: {offer: Offer | Models["QuoteOffer"]}) {
+function FareConditions({offer, defer}: {offer: Offer | Models["QuoteOffer"]; defer:boolean}) {
+  const [open, setOpen] = useState(false)
   if (!offer.baggage?.length && !offer.penalties?.length) return null
-  return <details className="fare-conditions">
+  const conflicted = baggageConflict(offer)
+  // The conflict grades the adult summary. Uncontested child and infant rows remain valid.
+  const checked = (bag: Models["Baggage"]) => conflicted && (bag.passenger === "adult" || !bag.check_in)
+    ? "託運行李額度衝突／未知" : "託運 " + (bag.check_in ?? "未知")
+  return <details className="fare-conditions" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>行李與退改明細</summary>
-    {!offer.baggage?.length && <p className="muted">行李明細未知</p>}
-    {offer.baggage?.map((bag,i) => <div key={i}>
-      <p className="muted">航段 {bag.segment} · {passenger[bag.passenger]}{bag.sequence != null && " · 序號 " + bag.sequence}</p>
-      <p>託運 {bag.check_in ?? "未知"} · 手提 {bag.carry_on ?? "未知"} · 個人物品 {bag.personal ?? "未知"}</p>
-      {bag.combined_kg != null && <p>手提與個人物品合計上限 {bag.combined_kg} kg</p>}
-    </div>)}
-    {!offer.penalties?.length && <p className="muted">退改明細未知</p>}
-    {offer.penalties?.map((rule,i) => <div key={i}>
-      <p className="muted">{rule.usage ?? "使用狀態未知"}{rule.kind !== "service" &&
-        <> · {rule.passenger ? passenger[rule.passenger] : "旅客未知"} · {rule.period ?? "時段未知"}</>}</p>
-      <p>{penaltyText(rule)}</p>
-    </div>)}
+    {(!defer || open) && <>
+      {!offer.baggage?.length && <p className="muted">行李明細未知</p>}
+      {offer.baggage?.map((bag,i) => <div key={i}>
+        <p className="muted">航段 {bag.segment} · {passenger[bag.passenger]}{bag.sequence != null && " · 序號 " + bag.sequence}</p>
+        <p>{checked(bag)} · 手提 {bag.carry_on ?? "未知"} · 個人物品 {bag.personal ?? "未知"}</p>
+        {bag.combined_kg != null && <p>手提與個人物品合計上限 {bag.combined_kg} kg</p>}
+      </div>)}
+      {!offer.penalties?.length && <p className="muted">退改明細未知</p>}
+      {offer.penalties?.map((rule,i) => <div key={i}>
+        <p className="muted">{rule.usage ?? "使用狀態未知"}{rule.kind !== "service" &&
+          <> · {rule.passenger ? passenger[rule.passenger] : "旅客未知"} · {rule.period ?? "時段未知"}</>}</p>
+        <p>{penaltyText(rule)}</p>
+      </div>)}
+    </>}
   </details>
 }
 
@@ -80,17 +89,16 @@ const baggageSources = { detail:"航段明細", tag:"供應商摘要", conflict:
 const penaltySources = { provided:"已取得", unavailable:"未取得更多資料", skipped:"已跳過", failed:"補查失敗" }
 
 function baggageIsUnknown(offer: Offer | Models["QuoteOffer"]) {
-  // A carry-on disagreement need not invalidate independently checked baggage.
-  const confirmed = offer.baggage_evidence === "detail" || offer.baggage_evidence === "tag"
-  const conflicted = offer.baggage_evidence === "conflict" || (offer.condition_status === "conflict" && !confirmed)
-  return { conflicted, unknown: conflicted || (offer.baggage_kg == null && offer.checked_baggage == null) }
+  // Align term display with fare-groups filtering so conflicts always stay unknown.
+  const checked = checkedBaggage(offer)
+  return { checked, unknown: checked === "unknown" }
 }
 
 function FareTerms({offer}: {offer:Offer | Models["QuoteOffer"]}) {
-  const { conflicted, unknown } = baggageIsUnknown(offer)
-  const baggage = conflicted ? "託運未知"
-    : offer.baggage_kg != null ? "託運 " + offer.baggage_kg + " kg"
-    : offer.checked_baggage == null ? "託運未知" : offer.checked_baggage ? "含託運，重量未知" : "不含免費託運"
+  const { checked, unknown } = baggageIsUnknown(offer)
+  const baggage = checked === "unknown" ? "託運未知"
+    : checked === "no" ? "不含免費託運"
+    : offer.baggage_kg != null ? "託運 " + offer.baggage_kg + " kg" : "含託運，重量未知"
   const refund = offer.refundable == null ? "退票條件未知" : offer.refundable ? "可退票" : "不可退票"
   const change = offer.change_tag === "不可改票" ? offer.change_tag
     : offer.change_tag ? "改票費 " + offer.change_tag
@@ -108,23 +116,22 @@ function FareTerms({offer}: {offer:Offer | Models["QuoteOffer"]}) {
   </div>
 }
 
-export function FareSummary({offer}: {offer:Models["RankedOffer"]}) {
+export function FareSummary({offer, deferDetails=false}: {offer:Offer | Models["QuoteOffer"]; deferDetails?:boolean}) {
+  const minutes = offer.ticketing_minutes
+  const duration = minutes && minutes % 60 === 0 ? minutes / 60 + " 小時" : minutes + " 分鐘"
   return <>
-    <Itinerary offer={offer}/>
+    {"observed_at" in offer && <Itinerary offer={offer}/>}
     <FareTerms offer={offer}/>
-    <FareConditions offer={offer}/>
+    {offer.penalties_status && <small className="muted">退改補查 · {!("observed_at" in offer) && offer.penalties_status === "unavailable" ? "供應商無詳細規定" : penaltySources[offer.penalties_status]}</small>}
+    <FareConditions offer={offer} defer={deferDetails}/>
+    <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
   </>
 }
 
 export function Conditions({offer}: {offer:Offer | Models["QuoteOffer"]}) {
-  const minutes = offer.ticketing_minutes
-  const duration = minutes && minutes % 60 === 0 ? minutes / 60 + " 小時" : minutes + " 分鐘"
   const { unknown } = baggageIsUnknown(offer)
   return <>
-    {"observed_at" in offer ? <FareSummary offer={offer}/> : <FareTerms offer={offer}/>}
-    {offer.penalties_status && <small className="muted">退改補查 · {!("observed_at" in offer) && offer.penalties_status === "unavailable" ? "供應商無詳細規定" : penaltySources[offer.penalties_status]}</small>}
-    {!("observed_at" in offer) && <FareConditions offer={offer}/>}
-    <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
+    <FareSummary offer={offer}/>
     <details className="fare-source">
       <summary>來源與查價資訊</summary>
       <p>來源 · {offer.source ?? "來源未知"}</p>
@@ -139,10 +146,13 @@ const association = {
   unavailable:"無法取得", new:"展開新增", unknown_source:"來源不明",
 }
 const states = {
-  queued:"排隊中", running:"展開中", complete:"展開完成", partial:"部分失敗", unavailable:"無法展開，配對可能已過期或撤銷", failed:"展開失敗",
+  queued:"排隊中", running:"展開中", complete:"展開完成", partial:"部分失敗", unavailable:"結果可能暫時無法讀取，或配對可能已過期或撤銷。請稍後按「重新檢查狀態」，不會再次查價。", failed:"展開失敗",
 }
 const coverage = {
   full:"完整", partial:"部分", truncated:"已截斷", summary_only:"僅摘要", pruned:"已清理", missing:"缺漏",
+}
+const scopeLabels: Record<FareScope, string> = {
+  all:"全部航程", direct:"僅直飛", connecting:"轉機",
 }
 type Props = { task:Task, run:string, day:string, scope?:FareScope, reliable:boolean }
 type Target = Pick<Models["ExpansionRequest"], "source" | "ordinal">
@@ -159,9 +169,13 @@ function pending(job:Job | null | undefined) {
   return job?.status === "queued" || job?.status === "running"
 }
 
+function canBeRevoked(job:Job | null | undefined) {
+  return job?.status === "complete" || job?.status === "partial"
+}
+
 const CANDIDATE_PAGE_SIZE = 20
 
-function Expand({task,run,day,target}:Props & {target:Target}) {
+function Expand({task,run,day,target,offerLabel}:Props & {target:Target, offerLabel:string}) {
   const client = useQueryClient()
   const prefix = [task.id,task.version,run,day]
   const params = (page:number) => ({version:task.version,run_id:run,departure_date:day,...target,page})
@@ -192,8 +206,12 @@ function Expand({task,run,day,target}:Props & {target:Target}) {
     gcTime:0,
     retry:false,
     queryFn:({signal}) => api.expansion(task.id,params(page),signal),
-    refetchOnWindowFocus:q => q.state.data?.status === "complete" || q.state.data?.status === "partial",
-    refetchInterval:q => !q.state.error && pending(q.state.data) ? 2000 : false,
+    refetchOnWindowFocus:q => canBeRevoked(q.state.data),
+    refetchInterval:q => {
+      if (q.state.error) return false
+      if (pending(q.state.data)) return 2000
+      return canBeRevoked(q.state.data) ? 30_000 : false
+    },
   })
   const {source,ordinal} = target
   const job = lookup.data
@@ -213,7 +231,7 @@ function Expand({task,run,day,target}:Props & {target:Target}) {
       },
     })
   }, [client,task.id,task.version,run,day,terminal,submit.submittedAt,source,ordinal])
-  if (submit.isIdle) return <button onClick={() => expand(0)}>展開航班報價</button>
+  if (submit.isIdle) return <button aria-label={"展開航班報價：" + offerLabel} onClick={() => expand(0)}>展開航班報價</button>
   const previous = page > 0 && <button onClick={() => { setCandidatePage(0); setPage(page-1) }}>上一頁報價</button>
   if (rejected) return <div role="alert">
     {submit.error instanceof ApiError && submit.error.status === 429 ? "展開佇列已滿，請稍候再試。" : "請確認任務版本、補查設定、清單完整性與配對是否已過期。"}
@@ -264,76 +282,184 @@ function Expand({task,run,day,target}:Props & {target:Target}) {
   </section>
 }
 
-export function FareExpansion(props:Props) {
+type Catalog = Models["FareCatalogPage"]
+type BrowserProps = Props & {data:Catalog, eligible:boolean}
+const pageSize = 10
+const groupCoverage: Record<FareGroup["coverage"], string> = {
+  full:"完整來源",
+  mixed:"完整與部分來源",
+  mixed_truncated:"完整與已截斷來源",
+  partial_truncated:"部分與已截斷來源",
+  truncated:"含已截斷來源",
+  candidate:"僅部分來源",
+}
+
+function offerContext(offer: Models["CatalogOffer"]) {
+  const leg = offer.itinerary?.legs?.[0]
+  const airline = leg?.airline ?? offer.flight?.airline ?? "未知航空"
+  const flight = leg?.flight_number ?? offer.flight?.flight_number ?? "未知班號"
+  return `${airline} ${flight} · ${offer.source} · TWD ${money(offer.price_minor)}`
+}
+
+function Pager({page,pages,setPage,label,context}:{
+  page:number, pages:number, setPage:(page:number)=>void, label:string, context?:string
+}) {
+  if (pages <= 1) return null
+  return <div className="flex flex-wrap items-center gap-2">
+    <button aria-label={context ? `上一頁${label}：${context}` : undefined} disabled={page === 1} onClick={() => setPage(page-1)}>上一頁{label}</button>
+    <span role="status">第 {page} / {pages} 頁</span>
+    <button aria-label={context ? `下一頁${label}：${context}` : undefined} disabled={page === pages} onClick={() => setPage(page+1)}>下一頁{label}</button>
+  </div>
+}
+
+function Journey({group,...props}:BrowserProps & {group:FareGroup}) {
+  const [open,setOpen] = useState(false)
+  const [page,setPage] = useState(1)
+  const {spec} = props.task
+  const current = spec.connecting_only ? "connecting" : spec.direct_only ? "direct" : "all"
+  const count = group.offers.length-1
+  const altPages = Math.max(1, Math.ceil(count/pageSize))
+  const safeAltPage = Math.min(page, altPages)
+  const repLabel = offerContext(group.representative)
+  const toggleText = `${open ? "收合" : "查看"}其他方案（${count} 筆）`
+  function candidate(offer:Models["CatalogOffer"], lowest=false) {
+    const source = props.data.sources.find(s => s.source === offer.source)
+    const sourceLabel = source ? (source.truncated && source.status !== "pruned" ? coverage.truncated : coverage[source.status]) : coverage.missing
+    const offerKey = `${offer.source}:${offer.ordinal}`
+    const label = offerContext(offer)
+    return <div key={offerKey}>
+      <b className="accent">{lowest ? "組內最低候選" : "候選"} · TWD {money(offer.price_minor)}</b>
+      <span> · {sourceLabel}</span>
+      <Conditions offer={offer}/>
+      {props.eligible && offer.itinerary && offer.kind !== "unknown" && (current==="all" || current===offer.kind) &&
+        <Expand {...props} target={{source:offer.source,ordinal:offer.ordinal}} offerLabel={label}/>}
+    </div>
+  }
+  const start = 1+(safeAltPage-1)*pageSize
+  return <li>
+    <p>{group.offers.length} 筆符合 · {groupCoverage[group.coverage]}</p>
+    {candidate(group.representative,true)}
+    {count > 0 && <button aria-expanded={open} aria-label={`${toggleText}：${repLabel}`} onClick={() => setOpen(!open)}>
+      {toggleText}
+    </button>}
+    {open && count > 0 && <>
+      <Pager label="方案" context={repLabel} page={safeAltPage} pages={altPages} setPage={setPage}/>
+      <ul aria-label="其他方案">{group.offers.slice(start,start+pageSize).map(o =>
+        <li key={`${o.source}:${o.ordinal}`}>{candidate(o)}</li>)}</ul>
+      <Pager label="方案" context={repLabel} page={safeAltPage} pages={altPages} setPage={setPage}/>
+    </>}
+  </li>
+}
+
+function Explorer(props:BrowserProps) {
+  const {offers,sources} = props.data
+  const [filters,setFilters] = useState<FareFilters>({})
+  const [sort,setSort] = useState<FareSort>("price-asc")
+  const [page,setPage] = useState(1)
+  const options = useMemo(() => fareOptions(offers),[offers])
+  const availableSources = useMemo(
+    () => sources.filter(s => offers.some(o => o.source === s.source)).map(s => s.source),
+    [offers,sources],
+  )
+  const groups = useMemo(() => fareGroups(offers,sources,filters,sort),[offers,sources,filters,sort])
+  const {items,page:safePage,pages} = farePage(groups,page,pageSize)
+  const total = groups.reduce((sum,g) => sum+g.offers.length,0)
+  function filter(label:string,key:keyof FareFilters,values:string[] | Record<string,string>) {
+    const entries = Array.isArray(values) ? values.map(v => [v,v === "unknown" ? "未知" : v]) : Object.entries(values)
+    return <label>{label}
+      <select value={filters[key] ?? ""} onChange={e => {
+        setFilters({...filters,[key]:e.target.value})
+        setPage(1)
+      }}>
+        <option value="">全部</option>
+        {entries.map(([v,name]) => <option key={v} value={v}>{name}</option>)}
+      </select>
+    </label>
+  }
+  return <>
+    <div className="fare-filters">
+      <label>排序
+        <select value={sort} onChange={e => {
+          setSort(e.target.value as FareSort)
+          setPage(1)
+        }}>
+          <option value="price-asc">價格低到高</option>
+          <option value="price-desc">價格高到低</option>
+          <option value="departure-asc">起飛早到晚</option>
+          <option value="departure-desc">起飛晚到早</option>
+          <option value="arrival-asc">抵達早到晚</option>
+          <option value="arrival-desc">抵達晚到早</option>
+        </select>
+      </label>
+      {filter("航程","kind",{direct:"直飛",connecting:"轉機",stopover:"經停",unknown:"未知"})}
+      {filter("出發機場","origin",options.origins)}
+      {filter("抵達機場","destination",options.destinations)}
+      {filter("航空公司","airline",options.airlines)}
+      {filter("來源","source",availableSources)}
+      {filter("託運行李","baggage",{yes:"含託運",no:"不含免費託運",unknown:"託運未知"})}
+      <button onClick={() => {
+        setFilters({})
+        setSort("price-asc")
+        setPage(1)
+      }}>重設篩選</button>
+    </div>
+    <p className="muted">依當地時間排序，航空公司可符合任一航段。航程資料不足或含經停時分開列出。指定機場或航空公司只顯示相符方案。要找缺少資料的方案，請選「未知」。</p>
+    <p role="status">{total ? <>共 {total} 筆 · {groups.length} 組航程</> : "沒有符合條件的候選"}</p>
+    <Pager label="候選" context="清單上方" page={safePage} pages={pages} setPage={setPage}/>
+    <ul aria-label="清單候選">
+      {items.map(group => <Journey key={group.key} group={group} {...props}/>)}
+    </ul>
+    <Pager label="候選" context="清單下方" page={safePage} pages={pages} setPage={setPage}/>
+  </>
+}
+
+function CatalogPanel(props:Props) {
   const {task,run,day,scope,reliable} = props
   const {spec} = task
-  const client = useQueryClient()
-  const [open,setOpen] = useState(false)
-  const [offset,setOffset] = useState(0)
-  const [snapshot,setSnapshot] = useState<string | undefined>()
-  const [snapshotReset,setSnapshotReset] = useState(false)
-  const catalog = useQuery({
-    queryKey:["catalog",task.id,task.version,run,day,offset,...(offset > 0 ? [snapshot] : [])],
-    enabled:open,
-    retry:false,
-    queryFn:({signal}) => api.catalog(task.id,run,day,task.version,offset,signal,{
-      limit:20,
-      snapshot:offset > 0 ? snapshot : undefined,
-    }),
-  })
-  useEffect(() => {
-    if (
-      offset > 0 &&
-      catalog.error instanceof ApiError &&
-      catalog.error.status === 409 &&
-      catalog.error.code === "catalog_snapshot_changed"
-    ) {
-      client.removeQueries({queryKey:["catalog",task.id,task.version,run,day,0],exact:true})
-      setSnapshot(undefined)
-      setOffset(0)
-      setSnapshotReset(true)
-    }
-  }, [client,task.id,task.version,run,day,offset,catalog.error])
-  const data = catalog.error ? undefined : catalog.data
+  const [refreshCount,setRefreshCount] = useState(0)
   const current = spec.connecting_only ? "connecting" : spec.direct_only ? "direct" : "all"
+  const displayedScope = scope ?? current
+  const catalog = useQuery({
+    queryKey:["catalog",task.id,task.version,run,day,displayedScope,refreshCount],
+    queryFn:({signal}) => loadCatalog(task.id,run,day,task.version,signal,displayedScope),
+    retry:false,
+    gcTime:0,
+    staleTime:Infinity,
+    refetchInterval:false,
+    refetchOnWindowFocus:false,
+    refetchOnReconnect:false,
+  })
+  const data = catalog.error ? undefined : catalog.data
   const policy = spec.enrichment ?? (spec.enrich_conditions ? "always" : "never")
   const fullCoverage = spec.sources.every(source => data?.sources.some(s => s.source === source && s.status === "full" && !s.truncated))
-  const eligible = reliable && policy !== "never" && (!scope || current === scope)
-    && fullCoverage
-  return <div className="fare-catalog">
-    <button aria-expanded={open} onClick={() => { setSnapshotReset(false); setOpen(!open) }}>{open ? "收合清單候選" : "查看清單候選"}</button>
-    {open && <>
-      {snapshotReset && <p role="status">清單已變更，已重新載入第 1 頁。</p>}
-      <Feedback pending={catalog.isPending} error={catalog.error}/>
-      {catalog.error && <button disabled={catalog.isFetching} onClick={() => { setSnapshotReset(false); void catalog.refetch() }}>重新讀取清單</button>}
-      {data && <>
-        <p role="status">全部航程 · 共 {data.total} 筆 · 第 {offset/20+1} 頁</p>
-        <details className="fare-source">
-          <summary>清單來源 · {fullCoverage ? "完整涵蓋" : "涵蓋不完整"}</summary>
-          <p>{data.sources.map(s => s.source+" · "+coverage[s.status]).join(" ｜ ")}</p>
-        </details>
-        <p className="muted">清單與展開報價僅供參考，不會更新歷史低價或通知。</p>
-        <p>{eligible ? "按下展開才會連外，首次每航程最多 1 次報價查詢，每頁最多 3 次退改查詢，使用一般額度。排隊上限 10 分鐘，配對有效 15 分鐘。" : "僅供查閱。展開需啟用補查、選擇目前提醒範圍並具備完整且可靠的清單。"}</p>
-        <div className="flex flex-wrap gap-2">
-          {offset>0 && <button disabled={catalog.isFetching} onClick={() => {
-            const nextOffset = offset-20
-            setSnapshotReset(false)
-            if (nextOffset === 0) setSnapshot(undefined)
-            setOffset(nextOffset)
-          }}>上一頁候選</button>}
-          {offset+20<data.total && <button disabled={catalog.isFetching} onClick={() => {
-            setSnapshotReset(false)
-            setSnapshot(offset === 0 ? data.snapshot : snapshot)
-            setOffset(offset+20)
-          }}>下一頁候選</button>}
-        </div>
-        <ul aria-label="清單候選">{data.offers.map(offer => <li key={[offer.source,offer.ordinal].join()}>
-          <b>候選 · TWD {money(offer.price_minor)}</b>
-          <Conditions offer={offer}/>
-          {eligible && offer.itinerary && offer.kind !== "unknown" && (current==="all" || current===offer.kind) &&
-            <Expand {...props} target={{source:offer.source,ordinal:offer.ordinal}}/>}
-        </li>)}</ul>
-      </>}
+  const eligible = reliable && policy !== "never" && (!scope || current === scope) && fullCoverage
+  const snapshotChanged = catalog.error instanceof ApiError && catalog.error.status === 409 && catalog.error.code === "catalog_snapshot_changed"
+  const refresh = () => setRefreshCount(c => c + 1)
+  return <>
+    {snapshotChanged
+      ? <p role="alert">清單已變更，請重新讀取清單。</p>
+      : <Feedback pending={catalog.isPending} error={catalog.error}/>}
+    {catalog.error && <button disabled={catalog.isFetching} onClick={refresh}>重新讀取清單</button>}
+    {data && <>
+      <div className="flex flex-wrap items-center gap-2">
+        <p>{scopeLabels[displayedScope]} · 已保存 {data.total} 筆 · {fullCoverage ? "完整涵蓋" : "涵蓋不完整"}</p>
+        <button disabled={catalog.isFetching} onClick={refresh}>重新讀取清單</button>
+      </div>
+      <details className="fare-source">
+        <summary>清單來源</summary>
+        <p>{data.sources.map(s => s.source+" · "+(s.truncated && s.status !== "pruned" ? coverage.truncated : coverage[s.status])).join(" ｜ ")}</p>
+      </details>
+      <p className="muted">瀏覽已保存方案不會查價或補查。清單與展開報價不會更新歷史低價或通知。</p>
+      <p>{eligible ? "按下展開才會連外，首次每航程最多 1 次報價查詢，每頁最多 3 次退改查詢，使用一般額度。排隊上限 10 分鐘，配對有效 15 分鐘。" : "僅供查閱。展開需啟用補查、選擇目前提醒範圍並具備完整且可靠的清單。"}</p>
+      <Explorer key={[task.id,task.version,run,day,scope ?? "",refreshCount].join(":")} {...props} data={data} eligible={eligible}/>
     </>}
+  </>
+}
+
+export function FareExpansion(props:Props) {
+  const [open,setOpen] = useState(false)
+  return <div className="fare-catalog">
+    <button aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收合清單候選" : "查看清單候選"}</button>
+    {open && <CatalogPanel {...props}/>}
   </div>
 }

@@ -12,6 +12,12 @@ const reasons: Record<string, string> = {
   http_error: "HTTP 錯誤", invalid_response: "格式或驗證失敗",
 }
 
+const parseLabels: Record<string, string> = {
+  json: "無法解析 JSON", body: "回應並非 JSON 物件", head: "head 欄位缺漏或格式異常",
+  code: "head.code 缺漏或未表示成功", data: "data 欄位缺漏或格式異常",
+  routings: "航程清單 routings 缺漏或格式異常",
+}
+
 const coverageLabels: Record<string,string> = {
   endpoint:"起訖地不符", city_airport:"城市與機場關係不明", airport_change:"換機場轉機",
   time:"時間矛盾或缺漏", segments:"航段證據不足或衝突", price:"票價異常", currency:"幣別異常",
@@ -20,6 +26,7 @@ const coverageLabels: Record<string,string> = {
 
 function Coverage({row}: {row: Price}) {
   const counts = row.diagnostic?.coverage
+  if (!counts && row.diagnostic?.parse_issue && Object.hasOwn(parseLabels,row.diagnostic.parse_issue)) return null
   if (!counts) return row.diagnostic?.reason === "invalid_response" || (!row.complete && row.status === "price")
     ? <small className="block muted">航程驗證細項未知</small> : null
   const names = {all:"全部",direct:"直飛",connecting:"轉機"}
@@ -59,6 +66,10 @@ export function Diagnostic({row}: {row: Price}) {
   const expiry = preciseTime(info.cache_expires_at)
   return <>
     {(needsReason || code) && <span className="block warning">{reason}</span>}
+    {code === "invalid_response" && row.status === "price" && !row.complete &&
+      <small className="block">已取得票價，資料未通過完整性驗證</small>}
+    {info.parse_issue && Object.hasOwn(parseLabels, info.parse_issue) &&
+      <small className="block warning">{parseLabels[info.parse_issue]}</small>}
     <Coverage row={row}/>
     {info.cached && <span className="block">快取命中 · 原始時間 {preciseTime(row.observed_at) ?? "未知"}</span>}
     {info.retry_count === 1 && <span className="block">{info.cached ? "原查詢重試 1 次" : "本輪重試 1 次"}</span>}
@@ -157,7 +168,9 @@ function ManualConditions({task, run, day, processed}: {task:Task, run:string, d
   </div>
 }
 
-function CompareRuns({task,day,data,revision,scope}: {scope?:FareScope, task:Task, day:string, data:Price[], revision:string}) {
+function CompareRuns({task,day,data,revision,scope}: {
+  scope?:FareScope, task:Task, day:string, data:Price[], revision:string
+}) {
   const [selected,setSelected] = useState("")
   const runs = new Map<string,Price>()
   for (const row of data) if (!runs.has(row.run_id)) runs.set(row.run_id,row)
@@ -185,9 +198,11 @@ function CompareRuns({task,day,data,revision,scope}: {scope?:FareScope, task:Tas
       && <ManualConditions key={[task.id,task.version,run,day].join()} task={task} run={run} day={day}
         processed={comparison.offers.some(offer => !!offer.condition_status)}/>}
     {!result.error && comparison && <OfferCards comparison={comparison}/>}
-    {data.some(row => row.run_id === run && row.catalog_status === "available") &&
+    {!result.error && comparison?.catalog_summary_only &&
+      <p className="muted">部分或全部來源僅保存前三筆摘要，無法列出這些來源的其他方案。</p>}
+    {!result.error && comparison?.catalog_available &&
       <FareExpansion key={[task.id,task.version,run,day,scope].join()} task={task} run={run} day={day} scope={scope}
-        reliable={!result.error && !!comparison?.complete && !data.some(row => row.run_id === run && row.diagnostic?.cached)}/>}
+        reliable={!result.error && !!comparison?.complete && comparison.catalog_cached === false && comparison.catalog_current_version === true}/>}
   </section>
 }
 
@@ -273,7 +288,8 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
   })
   const today = taskToday(spec.timezone)
   const sources = source ? [source] : spec.sources
-  const data = (history.error ? undefined : history.data)?.filter(row => sources.includes(row.source))
+  const rawRows = history.error ? undefined : history.data
+  const data = rawRows?.filter(row => sources.includes(row.source))
   return <section className="section">
     <div className="row">
       <h2>票價歷史</h2>
@@ -342,7 +358,7 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
                 <strong>{money(row.price_minor)}</strong>
                 {!row.comparison_eligible && <span className="warning"> · 候選價</span>}
                 {row.mode === "detail" && (row.summary_offer
-                  ? <FareSummary offer={row.summary_offer}/>
+                  ? <FareSummary offer={row.summary_offer} deferDetails={aggregate}/>
                   : <><Flight flight={row.flight}/><small className="block muted">行李與退改條件未知</small></>)}
               </>}
             </td>

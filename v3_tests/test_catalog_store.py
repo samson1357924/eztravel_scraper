@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.catalog import validate_observation_catalog
 from backend.database import Conflict, migrate
+from backend.observations import summary_proof
 from backend.schema import fare_catalog_entries as entries, fare_catalogs as catalogs
 from backend.store import Store
 from v3_tests import test_scope_record
@@ -55,6 +56,7 @@ def test_one_catalog_for_three_scopes_and_exact_replay(active):
     header, rows = stored(store)
     assert header == [dict(
         observation_id=selected["id"], offer_count=3, truncated=False, pruned=False,
+        summary_proof=summary_proof(selected["offers"]),
         detail_bytes=sum(len(row["payload"]) for row in rows),
     )]
     assert [row["ordinal"] for row in rows] == [0, 1, 2]
@@ -309,3 +311,22 @@ def test_failed_or_partial_observations_do_not_promote_candidates(dedicated, sta
     row, = store.list_prices(key)
     assert row["status"] == status and row["price_minor"] == amount
     assert row["complete"] == complete and row["offers"] is None
+
+
+def test_structured_ranking_drops_only_the_unverified_duplicate():
+    exact = offer(100, itinerary=classify([nonstop()]))
+    alias = offer(100)
+    different = offer(100, refundable=True)
+    other = offer(200)
+    value = catalog(alias, exact, different, other)
+    spec = task_spec(sources=("Ct",), direct_only=False, retain_connecting=False)
+
+    def validate(*summary):
+        row = dict(status="price", complete=True, price_minor=100, offers=list(summary))
+        return validate_observation_catalog(value, "Ct", spec, DAY.isoformat(), {"all": row})
+
+    assert len(validate(exact, different, other)["offers"]) == 4
+    with pytest.raises(ValueError):
+        validate(exact, alias, different)
+    with pytest.raises(ValueError):
+        validate(exact, other)
