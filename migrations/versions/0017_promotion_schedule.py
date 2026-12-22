@@ -13,6 +13,7 @@ def upgrade():
     op.add_column("monitor_tasks", sa.Column("normal_due_at", sa.Text()))
     op.add_column("monitor_tasks", sa.Column("schedule_retired", sa.Boolean(), nullable=False, server_default="0"))
     op.add_column("runs", sa.Column("promotion_normal_due_at", sa.Text()))
+    op.add_column("runs", sa.Column("promotion_schedule_version", sa.Integer()))
 
 
 def downgrade():
@@ -29,9 +30,10 @@ def downgrade():
     ).first():
         raise RuntimeError("cannot downgrade while promotion schedules are pending")
     if conn.exec_driver_sql(
-        "SELECT 1 FROM runs WHERE promotion_normal_due_at IS NOT NULL LIMIT 1"
+        "SELECT 1 FROM runs WHERE promotion_normal_due_at IS NOT NULL OR promotion_schedule_version IS NOT NULL LIMIT 1"
     ).first():
         raise RuntimeError("cannot downgrade while runs have promotion schedules")
+    op.drop_column("runs", "promotion_schedule_version")
     op.drop_column("runs", "promotion_normal_due_at")
     op.drop_column("monitor_tasks", "schedule_retired")
     op.drop_column("monitor_tasks", "normal_due_at")

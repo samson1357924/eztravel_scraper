@@ -137,6 +137,7 @@ runs = Table(
     Column("error", Text),
     Column("stop_detail", Text),
     Column("promotion_normal_due_at", Text),
+    Column("promotion_schedule_version", Integer),
     Column("stop_source", Text),
     Column("stop_origin", Text),
     CheckConstraint("0 <= completed AND completed <= planned AND requests >= 0"),

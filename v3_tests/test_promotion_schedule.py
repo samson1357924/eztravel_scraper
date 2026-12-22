@@ -428,3 +428,71 @@ def test_detail_pause_does_not_cancel_calendar_acceleration(store):
     (early,) = store.enqueue_due(at(60))
     assert store.enqueue_due(at(120), pause_detail=True) == [early]
     assert store.claim(at(120), pause_detail=True)["id"] == early["id"]
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+@pytest.mark.parametrize("changes", [({"name": "rename"},), ({"notify_first": True}, {"name": "again"})])
+def test_non_schedule_edits_keep_queued_promotion_anchor(store, fixed, changes):
+    # 22:50 Taipei. The 23:50 normal slot is the last valid check for a fixed trip.
+    def minute(n):
+        return at(n - 60)
+
+    window = WINDOW.model_copy(update={"start_at": minute(5), "end_at": minute(59)})
+    spec = (fixed_trip(BASE) if fixed else BASE).model_copy(update={"promotion": window})
+    key = store.create_task(spec, minute(0))["id"]
+    (first,) = store.enqueue_due(minute(0))
+    store.cancel(first["id"], minute(0))
+    (early,) = store.enqueue_due(minute(5))
+    for version, change in enumerate(changes, 1):
+        spec = spec.model_copy(update=change)
+        store.update_task(key, spec, version, minute(5 + version))
+    for n in range(10, 59, 5):
+        (same,) = store.enqueue_due(minute(n))
+        assert same["id"] == early["id"]
+    store = Store(store.path)
+    assert store.claim(minute(59)) is None
+    skipped = store.get_run(early["id"])
+    assert skipped["status"] == "cancelled"
+    assert skipped["task_version"] == 1 and skipped["snapshot"] == early["snapshot"]
+    assert store.get_task(key)["next_run_at"] == utc(minute(60))
+    (normal,) = store.enqueue_due(minute(60))
+    assert normal["task_version"] == 1 + len(changes)
+
+
+@pytest.mark.parametrize("restore_interval", [False, True])
+def test_real_schedule_edit_breaks_promotion_anchor_even_after_rename(store, restore_interval):
+    key, early = queue_accelerated(store)
+    spec = FAST.model_copy(update={"interval_minutes": 90})
+    store.update_task(key, spec, 1, at(9))
+    if restore_interval:
+        spec = FAST
+    store.update_task(key, spec.model_copy(update={"name": "edited"}), 2, at(10))
+    store.update_task(key, spec.model_copy(update={"name": "edited again"}), 3, at(11))
+    assert store.claim(at(18)) is None
+    assert store.get_run(early)["status"] == "cancelled"
+    assert store.enqueue_due(at(18)) == []
+    assert store.get_task(key)["next_run_at"] == utc(at(70 if restore_interval else 99))
+
+
+def test_legacy_queued_anchor_uses_snapshot_version_until_first_rename(store):
+    key, early = queue_accelerated(store)
+    with store.write() as conn:
+        conn.exec_driver_sql("UPDATE runs SET promotion_schedule_version=NULL WHERE id=?", (early,))
+    store.update_task(key, FAST.model_copy(update={"name": "new"}), 1, at(9))
+    assert store.claim(at(18)) is None
+    assert store.get_task(key)["next_run_at"] == utc(at(60))
+
+
+def test_changed_cadence_does_not_turn_old_anchor_into_normal_run(store):
+    window = WINDOW.model_copy(update={"end_at": at(70)})
+    spec = FAST.model_copy(update={"promotion": window})
+    key = store.create_task(spec, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    store.cancel(first["id"], at(0))
+    (early,) = store.enqueue_due(at(8))
+    store.update_task(key, spec.model_copy(update={"interval_minutes": 90}), 1, at(9))
+    (same,) = store.enqueue_due(at(60))
+    assert same["id"] == early["id"]
+    assert store.claim(at(70)) is None
+    assert store.get_run(early["id"])["status"] == "cancelled"
+    assert store.health(at(70))["next_run_at"] == utc(at(150))

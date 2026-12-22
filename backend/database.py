@@ -237,7 +237,8 @@ def run_query(conn):
     # stores, filter damaged TEXT in SQLite before the driver decodes UTF-8.
     legacy = conn.get_execution_options().get("legacy_runs")
     return select(
-        *(c for c in runs.c if c.name not in STOP_FIELDS and c.name != "promotion_normal_due_at"),
+        *(c for c in runs.c if c.name not in STOP_FIELDS
+          and c.name not in ("promotion_normal_due_at", "promotion_schedule_version")),
         *(
             (null() if legacy else case((runs.c[k].in_(allowed), runs.c[k]))).label(k)
             for k, allowed in STOP_FIELDS.items()

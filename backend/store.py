@@ -155,6 +155,15 @@ class _DamagedActiveRun(Conflict):
     """The worker must retire this run before a replacement can be queued."""
 
 
+class PromotionMigrationRequired(RuntimeError):
+    """Legacy stores cannot bind a promotion to its persisted schedule."""
+
+
+def _require_promotion_schema(conn, spec):
+    if spec.promotion is not None and conn.get_execution_options().get("legacy_schedule"):
+        raise PromotionMigrationRequired("migrate the database to 0017 before using promotions")
+
+
 def _schedule_columns(conn):
     if conn.get_execution_options().get("legacy_schedule"):
         return literal(None).label("raw_normal_due"), literal(False).label("schedule_retired")
@@ -167,14 +176,26 @@ def _schedule_values(conn, normal=None, retired=False):
     return dict(normal_due_at=normal, schedule_retired=retired)
 
 
+def _schedule_version():
+    return func.coalesce(runs.c.promotion_schedule_version, runs.c.task_version)
+
+
+def _same_schedule(previous, spec):
+    fields = ("enabled", "timezone", "start_date", "end_date", "rolling_days", "mode",
+              "interval_minutes", "promotion")
+    return all(getattr(previous, field) == getattr(spec, field) for field in fields)
+
+
 def _active_runs(conn):
     fallback = literal(None)
+    version = runs.c.task_version
     if not conn.get_execution_options().get("legacy_schedule"):
+        version = _schedule_version()
         fallback = case((
             (runs.c.status == "queued") & (runs.c.trigger == "scheduled"),
             _config_bytes(runs.c.promotion_normal_due_at),
         ))
-    return select(_RUN_ROWID, runs.c.task_version, fallback.label("promotion_due"), *_RUN_FIELDS)
+    return select(_RUN_ROWID, version.label("schedule_version"), fallback.label("promotion_due"), *_RUN_FIELDS)
 
 
 def _active_config(conn, row, now):
@@ -196,13 +217,14 @@ def _active_config(conn, row, now):
     if not spec.expired(normal) and not spec.expired(now):
         conn.execute(tasks.update().where(
             tasks.c.id == select(runs.c.task_id).where(_RUN_ROWID == row[0]).scalar_subquery(),
-            tasks.c.version == row.task_version, ~tasks.c.deleted,
+            tasks.c.version == row.schedule_version, ~tasks.c.deleted,
             tasks.c.next_run_at.is_not(None) | tasks.c.schedule_retired,
         ).values(next_run_at=utc(normal), normal_due_at=None, schedule_retired=False))
     return None
 
 
 def _enqueue(conn, task, now, trigger, spec, *, promotion_due=None):
+    _require_promotion_schema(conn, spec)
     old = conn.execute(
         _active_runs(conn).where(runs.c.task_id == task["id"], runs.c.status.in_(ACTIVE))
     ).first()
@@ -215,9 +237,12 @@ def _enqueue(conn, task, now, trigger, spec, *, promotion_due=None):
             # Coalescing with a manual request or a genuine normal slot
             # makes the pending run eligible even after the window ends.
             if old.promotion_due is not None and (
-                promotion_due is None or _timestamp(old.promotion_due) <= now
+                promotion_due is None
+                or (old.schedule_version == task["version"] and _timestamp(old.promotion_due) <= now)
             ):
-                conn.execute(runs.update().where(_RUN_ROWID == old[0]).values(promotion_normal_due_at=None))
+                conn.execute(runs.update().where(_RUN_ROWID == old[0]).values(
+                    promotion_normal_due_at=None, promotion_schedule_version=None,
+                ))
             return _get(conn, runs, active[0])
     if spec.expired(now):
         raise Conflict("all departures have expired")
@@ -231,7 +256,8 @@ def _enqueue(conn, task, now, trigger, spec, *, promotion_due=None):
             snapshot=spec.model_dump(mode="json"),
             status="queued",
             trigger=trigger,
-            **({"promotion_normal_due_at": promotion_due} if promotion_due else {}),
+            **({"promotion_normal_due_at": promotion_due, "promotion_schedule_version": task["version"]}
+               if promotion_due else {}),
             created_at=utc(now),
             planned=((end - start).days + 1) * len(spec.sources),
         )
@@ -629,6 +655,7 @@ class Store(Observations):
         spec = TaskSpec.model_validate(spec)
         key, stamp = uuid4().hex, utc(now)
         with self.write() as conn:
+            _require_promotion_schema(conn, spec)
             _validate_pair(conn, spec)
             conn.execute(
                 tasks.insert().values(
@@ -713,6 +740,8 @@ class Store(Observations):
                     or previous.timezone != spec.timezone
                 ):
                     raise Conflict("create a new task to change the best fare series")
+            # Check the effective spec: an omitted promotion may have been preserved.
+            _require_promotion_schema(conn, spec)
             # Losing the outbound leg must never prevent stopping a schedule.
             stopping = (
                 previous is not None
@@ -744,6 +773,16 @@ class Store(Observations):
                 spec.enabled and next_run_at is None
                 and (task["schedule_retired"] or normalized_due(task["raw_due"]) or (previous and not previous.enabled))
             )
+            # Carry only the right to restore the original slot. An intervening
+            # schedule edit breaks the chain even if a later edit reverts it.
+            # The queued snapshot and its task_version remain immutable.
+            if (previous and previous.promotion and _same_schedule(previous, spec)
+                    and not conn.get_execution_options().get("legacy_schedule")):
+                conn.execute(runs.update().where(
+                    runs.c.task_id == task_id, runs.c.status == "queued",
+                    runs.c.trigger == "scheduled", runs.c.promotion_normal_due_at.is_not(None),
+                    _schedule_version() == version,
+                ).values(promotion_schedule_version=version + 1))
             scope_change = {}
             if previous is not None and previous.fare_scope != spec.fare_scope:
                 # A legacy report slot has no scope suffix. Keep its original
@@ -1142,7 +1181,8 @@ class Store(Observations):
                 .where(runs.c.id == key)
                 .values(
                     status="running", started_at=utc(now), planned=planned,
-                    **({"promotion_normal_due_at": None} if row.promotion_due is not None else {}),
+                    **({"promotion_normal_due_at": None, "promotion_schedule_version": None}
+                       if row.promotion_due is not None else {}),
                 )
             )
             return _get(conn, runs, key)

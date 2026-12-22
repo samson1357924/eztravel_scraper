@@ -201,6 +201,6 @@ python -m backend.maintenance catalog-prune "$db" --version VERSION --cutoff CUT
 
 ## 升級至 0017
 
-先停止 Web 與 Worker，備份資料庫及私有目錄，在隔離副本驗證還原和遷移，再同步更新服務。0017 加入一般排程時間 `normal_due_at`、自然到期標記 `schedule_retired` 和提前入列時保存的 `promotion_normal_due_at`。既有任務與下次執行時間保持不變。舊資料沒有排程時間時，不會只憑過往執行紀錄推定應重新啟用。
+先停止 Web 與 Worker，備份資料庫及私有目錄，在隔離副本驗證還原和遷移，再同步更新服務。0017 加入一般排程時間 `normal_due_at`、自然到期標記 `schedule_retired` 和提前入列時保存的 `promotion_normal_due_at` 與排程版本 `promotion_schedule_version`。既有任務與下次執行時間保持不變。舊資料沒有排程時間時，不會只憑過往執行紀錄推定應重新啟用。
 
 降回 0016 前，任何任務設定或執行快照含 `promotion` 欄位，或仍有一般排程備份、自然到期標記或提前入列紀錄，都會拒絕降版，包括已刪除任務及已結束的執行。回滾請保留現況並以舊映像在新路徑還原升級前備份，核對後續任務、排程及通知，保留最新額度、冷卻與停查狀態。

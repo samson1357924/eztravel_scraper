@@ -38,7 +38,7 @@ def test_upgrade_preserves_normal_schedule_and_downgrades(tmp_path):
         assert conn.exec_driver_sql('SELECT spec, next_run_at FROM monitor_tasks').one() == before
 
 
-@pytest.mark.parametrize('field', ['promotion', 'normal_due_at', 'schedule_retired', 'promotion_normal_due_at', 'snapshot'])
+@pytest.mark.parametrize('field', ['promotion', 'normal_due_at', 'schedule_retired', 'promotion_normal_due_at', 'promotion_schedule_version', 'snapshot'])
 def test_downgrade_guards_promotion(tmp_path, field):
     path = tmp_path / 'db'
     migrate(path)
@@ -55,6 +55,8 @@ def test_downgrade_guards_promotion(tmp_path, field):
             conn.exec_driver_sql("UPDATE monitor_tasks SET schedule_retired=1")
         elif field == 'snapshot':
             conn.exec_driver_sql("UPDATE runs SET snapshot=json_set(snapshot, '$.promotion', json('{}'))")
+        elif field == 'promotion_schedule_version':
+            conn.exec_driver_sql('UPDATE runs SET promotion_schedule_version=1')
         elif field == 'promotion_normal_due_at':
             conn.exec_driver_sql("UPDATE runs SET promotion_normal_due_at='2027-01-01T01:00:00+00:00'")
         else:
@@ -88,7 +90,7 @@ def test_restore_stop_detail_then_upgrade_and_downgrade(tmp_path):
     with upgraded.engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT snapshot, stop_detail FROM runs").one() == original
         assert conn.exec_driver_sql("SELECT schedule_retired, normal_due_at FROM monitor_tasks").one() == (0, None)
-        assert conn.exec_driver_sql("SELECT promotion_normal_due_at FROM runs").scalar_one() is None
+        assert conn.exec_driver_sql("SELECT promotion_normal_due_at, promotion_schedule_version FROM runs").one() == (None, None)
     downgrade(copy)
     with upgraded.engine.connect() as conn:
         assert conn.exec_driver_sql("SELECT snapshot, stop_detail FROM runs").one() == original
