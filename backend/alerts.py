@@ -678,9 +678,11 @@ def _matches_observation(row, payload):
 
 
 def _detail_cities(mode, origin, destination):
+    if mode != "detail":
+        return set()
     from scraper import _SCOPED_CITY_ALTERNATES
 
-    return {origin, destination}.intersection(_SCOPED_CITY_ALTERNATES) if mode == "detail" else set()
+    return {origin, destination}.intersection(_SCOPED_CITY_ALTERNATES)
 
 
 def _actual_airports(store, event, spec):

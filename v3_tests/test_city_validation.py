@@ -288,3 +288,11 @@ def test_mixed_city_catalog_ranking_edges(tmp_path, monkeypatch, case):
     assert row["catalog"]["truncated"] == (case == "cutoff")
     assert len(row["offers"]) == (2 if case == "duplicate" else 3)
     _persist_catalog(tmp_path, task, row, {"legacy": 3, "cutoff": MAX_CATALOG_OFFERS, "duplicate": 2}[case])
+
+
+def test_unverified_empty_prices_is_not_sold_out(tmp_path, monkeypatch, capsys):
+    rejected = route("ZZZ", "YYY")
+    rejected["prices"] = []
+    row = fetch(tmp_path, monkeypatch, "ZZZ", rejected, direct_only=False)
+    assert row["status"] == "error" and not row["complete"]
+    assert "prices 清單為空" in capsys.readouterr().out

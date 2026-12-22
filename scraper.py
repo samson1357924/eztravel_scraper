@@ -2583,7 +2583,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     min_price = None
     offers = []
     had_routings = False
-    rejected_priced_route = False
+    rejected_prices = None
     saw_prices_list = False
     malformed_routings = 0
     currency_excluded = 0
@@ -2644,7 +2644,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                         and price_list):
                     matching.route(payload['data'], routing, eligible=False, itinerary=None)
                 _expansion_route(expansion, payload['data'], routing, None)
-                rejected_priced_route = True
+                rejected_prices = rejected_prices or bool(price_list)
                 malformed_routings += 1
                 continue
         if (matching is not None and not matching.disabled and to_minor is not None
@@ -2778,8 +2778,9 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     if direct_only and routings and not saw_prices_list:
         _unverified_direct("structure" if malformed_routings else "no_matching_route")
         return result(False, None, "查無可驗證的直飛票價", {_CAUSE_STRUCT})
-    if rejected_priced_route:
-        error = "回應結構異常：部分 routings 有 prices 清單但無法驗證行程"
+    if rejected_prices is not None:
+        reason = "有 prices 清單" if rejected_prices else "prices 清單為空"
+        error = f"回應結構異常：部分 routings {reason}但無法驗證行程"
         _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {error}")
         return result(False, None, error, {_CAUSE_STRUCT})
     if routings and not saw_prices_list:
