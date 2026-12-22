@@ -188,3 +188,14 @@ it.each(["http_429","http_503"] as const)("explains persistent %s guards without
   expect(render("response")).toContain("Ct")
   expect(render("response")).not.toContain("持續停查")
 })
+
+it("explains offline calendar progress without attributing all failures to missing files", () => {
+  const run = {id:"abc", snapshot:{mode:"calendar",direct_only:true}, status:"failed",
+    error:null, completed:31, planned:31, requests:0} as Run
+  const html = renderToStaticMarkup(<RunStatus run={run}/>)
+  expect(html).toContain("檢查日曆匯入狀態")
+  expect(html).toContain("僅限直飛")
+  expect(html).toContain("已檢查的日期")
+  expect(renderToStaticMarkup(<RunStatus run={{...run,error:"timeout"}}/>)).not.toContain("本輪只讀取")
+  expect(renderToStaticMarkup(<RunStatus run={{...run,requests:1}}/>)).not.toContain("本輪只讀取")
+})

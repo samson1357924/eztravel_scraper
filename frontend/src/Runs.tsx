@@ -48,6 +48,9 @@ export function RunStatus({ run }: { run: Run }) {
   const reason = runReason(run)
   return <span className={run.error || ["interrupted", "partial", "failed", "config_error"].includes(run.status) ? "warning" : "accent"}>
     {runLabel(run)}{reason && (run.snapshot.mode === "detail" ? " · 本輪停止 · " : " · ") + reason}
+    {run.snapshot.mode === "calendar" && !run.error && run.requests === 0 && run.completed > 0 &&
+      (run.status === "failed" || run.status === "partial") &&
+      <small className="block">本輪只讀取本機日曆。進度表示已檢查的日期，並非取得票價的天數。請在任務頁「檢查日曆匯入狀態」，核對航線、日期、{run.snapshot.direct_only ? "僅限直飛" : "不限直飛"}與資料有效期。</small>}
     {run.snapshot.mode === "detail" && run.completed > 0 && (run.status === "failed" || run.status === "partial") &&
       <small className="block">各來源結果請見票價歷史 · {run.id.slice(0,8)}。請選對應出發日及全部來源核對輪次；舊設定或已移出目前範圍的資料可能無法顯示。</small>}
     {run.status === "scope_gap" && <small className="block">部分來源或日期沒有符合提醒範圍的報價，無法判定售罄。</small>}
