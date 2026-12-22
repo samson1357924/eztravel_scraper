@@ -1,5 +1,7 @@
 """Consumer notification regressions use synthetic offers and local delivery only."""
 
+import pytest
+
 from backend.alert_rendering import render_alert
 from backend.alerts import FareView, _offer_line, deliver_due
 from backend.contracts import Itinerary
@@ -102,8 +104,7 @@ def test_flight_lines_legacy_fallback_missing_number_and_missing_keys():
     assert legacy == "班號未知 · 航段與機場未知 · 時間未知 → 時間未知"
 
     missing_num, = _flight_lines({"flight": {"airline": "XA"}})
-    assert missing_num.startswith("班號未知 · ")
-    assert "XA 班號未知" not in missing_num
+    assert missing_num.startswith("航空公司 XA · 班號未知 · ")
 
     prefixed, = _flight_lines({"flight": {"airline": "XA", "flight_number": "123"}})
     assert prefixed.startswith("XA 123 · ")
@@ -121,10 +122,90 @@ def test_flight_lines_legacy_fallback_missing_number_and_missing_keys():
     assert "None" not in malformed[1] and "機場未知 → 機場未知" in malformed[1]
 
 
+def test_unknown_flight_number_keeps_only_valid_carrier_codes():
+    row = leg("TPE", "TSA", "TYO", "NRT", None, "06:00", "10:30")
+    itinerary = Itinerary.model_validate(dict(kind="direct", legs=[row]))
+    text = _offer_line(1, offer(flight=None, itinerary=itinerary.model_dump()))
+    assert "航空公司 XA · 班號未知 · 直飛 · TSA → NRT" in text
+    for invalid in ("<script>", "UNKNOWN", 123, None):
+        flight = dict(airline="XA", flight_number=invalid)
+        assert "航空公司 XA · 班號未知" in _offer_line(1, offer(flight=flight))
+        flight["airline"] = invalid
+        assert "班號未知 · 航段與機場未知" in _offer_line(1, offer(flight=flight))
+        assert "航空公司" not in _offer_line(1, offer(flight=flight))
+
+
+@pytest.mark.parametrize("malformed", [dict(itinerary={"legs": [None]}), dict(flight="invalid")])
+def test_invalid_optional_flight_does_not_block_alert(tmp_path, monkeypatch, malformed):
+    store = collect(tmp_path)
+    group = dict(offers=[offer(**malformed)], complete=True, coverage=[])
+    monkeypatch.setattr("backend.alerts.comparison", lambda *a, **kw: group)
+    sent = {}
+    deliver_due(store, NOW, lambda channel, text: sent.setdefault(channel, text) == text)
+    assert set(sent) == {"line", "telegram"}
+    for text in sent.values():
+        assert "TWD 410.00" in text and "#1" not in text and "invalid" not in text
+
+
+@pytest.mark.parametrize("stamp,price,matches", [
+    ("2027-01-01T08:00:00+08:00", 41000, True),
+    ("2026-12-31T23:59:00+00:00", 41000, False),
+    (NOW.isoformat(), 40999, False),
+])
+def test_telegram_ranking_must_match_alert_observation(tmp_path, stamp, price, matches):
+    import json
+
+    store = collect(tmp_path, best=False, channels=("line", "telegram"))
+    task = store.list_tasks()[0]["id"]
+    row, = store.list_prices(task, source="Ct")
+    row["offers"][0]["price_minor"] = price
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at=?, price_minor=?, offers=? WHERE source='Ct'",
+            (stamp, price, json.dumps(row["offers"]).encode()),
+        )
+    sent = {}
+    deliver_due(store, NOW, lambda channel, text: sent.setdefault(channel, text) == text)
+    assert set(sent) == {"line", "telegram"}
+    assert ("同輪最低方案" in sent["telegram"]) == matches
+    for text in sent.values():
+        assert "TWD 410.00" in text
+        assert ("XA234" in text) == matches
+        assert ("不可退票" in text) == matches
+
+
+def test_pending_revocation_masks_winner_and_ranking_on_retry(tmp_path):
+    from backend.expansion_jobs import record_revocation
+    from v3_tests.test_offer_telegram import MINUTE
+
+    terms = dict(condition_status="matched", refund_tag="JPY456起")
+    store = collect(tmp_path, channels=("line", "telegram", "email"), terms=[terms, {}, {}])
+    initial = {}
+
+    def retry(channel, text):
+        initial[channel] = text
+        return False
+
+    deliver_due(store, NOW, retry)
+    task = store.list_tasks()[0]["id"]
+    row, = store.list_prices(task, source="Ct")
+    enriched = row["offers"][0]
+    original = {k: v for k, v in enriched.items() if k not in terms}
+    record_revocation(tmp_path, task, row["run_id"], DAY.isoformat(), 1, [(original, enriched)])
+    sent = {}
+    deliver_due(store, NOW + MINUTE, lambda channel, text: sent.setdefault(channel, text) == text)
+    assert set(initial) == set(sent) == {"line", "telegram", "email"}
+    assert "同輪最低方案" in sent["telegram"]
+    for channel, text in sent.items():
+        assert "JPY456起" in initial[channel] and "JPY456起" not in text
+        assert "XA234" in text and "不可退票" in text
+
+
 def test_telegram_variants_degrade_cleanly_on_malformed_record(monkeypatch):
     from backend import alerts
 
-    event = dict(payload=dict(task_id="trip", departure_date=DAY, source="Ct", observed_at=NOW.isoformat()), run_id="run")
+    event = dict(payload=dict(task_id="trip", departure_date=DAY, source="Ct",
+                              price_minor=41000, observed_at=NOW.isoformat()), run_id="run")
     group = dict(offers=[{"source": "Ct"}], complete=True, coverage=["Ct"])
     monkeypatch.setattr(alerts, "comparison", lambda *a, **kw: group)
     original = "票價提醒\n\n來源 Ct · 觀測時間 2027-01-01\n\n未保證可下單\nhttps://example.invalid/booking"
