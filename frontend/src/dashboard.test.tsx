@@ -275,6 +275,7 @@ const editorTask: Task = {
     connecting_only: false,
     best_fare: false,
     enrich_conditions: true,
+    notify_baggage: false,
     retry_timeouts: true,
     observe: false,
     observe_until: null,

@@ -2048,7 +2048,7 @@ class _OfferCatalog:
                     truncated=self.truncated or pagination != 'complete')
 
 
-def _scoped_projections(body, query, day, selected, to_minor, matching, pagination, catalog, deadline):
+def _scoped_projections(body, query, day, selected, to_minor, matching, pagination, catalog, deadline, expansion=None):
     """Rank within each scope before truncating. A missing scope is never sold out."""
     data = body['data']
     routes = data['routings']
@@ -2089,6 +2089,7 @@ def _scoped_projections(body, query, day, selected, to_minor, matching, paginati
         if prices and matching is not None and not matching.disabled:
             # Keep excluded identifiers in the ambiguity check, never in history.
             segment = matching.route(query, route, eligible=eligible, itinerary=itinerary)
+        expanded = _expansion_route(expansion, query, route, itinerary if not problems else None)
         if not prices or problems:
             issue(scopes, problems[0] if problems else 'price')
             for scope in scopes:
@@ -2123,6 +2124,7 @@ def _scoped_projections(body, query, day, selected, to_minor, matching, paginati
             offer['itinerary'] = itinerary
             if catalog is not None:
                 catalog.add(offer)
+                _expansion_capture(expansion, expanded, offer, item)
             if not rank:
                 continue
             if eligible and matching is not None and not matching.disabled:
@@ -2155,15 +2157,45 @@ def _scoped_projections(body, query, day, selected, to_minor, matching, paginati
     return {scope: projection(scope, offers) for scope, offers in ranked.items()}, coverage, recoverable
 
 
+def _discard_expansion(expansion):
+    expansion.clear()
+    expansion.disabled = True
+
+
+def _expansion_route(expansion, query, routing, itinerary):
+    if expansion is None or expansion.disabled:
+        return None
+    try:
+        prices = routing.get('prices')
+        if not isinstance(prices, list) or any(not isinstance(p, dict) for p in prices):
+            _discard_expansion(expansion)
+            return None
+        # Even excluded routes and rejected prices can make an ID ambiguous.
+        return expansion.route(query, routing, eligible=itinerary is not None, itinerary=itinerary)
+    except Exception:
+        _discard_expansion(expansion)
+        return None
+
+
+def _expansion_capture(expansion, segment, offer, price):
+    # Unverified rows reserve the summary alias without authorizing a lookup.
+    if expansion is not None and not expansion.disabled:
+        try:
+            expansion.capture(segment, offer, price)
+        except Exception:
+            _discard_expansion(expansion)
+
+
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
                  to_minor=None, get_timeout=None, deadline=None, direct_only=False, matching=None, fare_scope=None,
-                 collect_catalog=False):
+                 collect_catalog=False, expansion=None):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
 
     get_timeout 在送出前取得本次連線與讀取逾時秒數，若拋出例外則不送出請求。
     deadline 使用單調時鐘，仍會先處理拒絕與限流，再略過逾時回應的內容。
     傳入 to_minor 時，每筆價格先精確換算成整數最小貨幣單位再比價，換算失敗計入 causes。
     collect_catalog=True 只在傳入 to_minor 時另保留有界方案，原摘要和補查仍各自限量。
+    expansion 僅搭配有界方案清單使用，於同輪暫存核對資料，不增加請求。
     每次呼叫都重新產生 clientID/transactionID，避免同一日期兩種
     resourceType 或連續查詢共用同一交易識別。
 
@@ -2171,6 +2203,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     _RateLimitedError，請呼叫端停止本輪後續查詢（已取得結果仍保留）。
     先以串流取得 headers，停輪狀態不讀 body 即關閉，非停輪才按需讀取內容。
     """
+    if expansion is not None and (not collect_catalog or to_minor is None):
+        raise ValueError("expansion requires bounded catalog collection")
     if fare_scope is not None and (
         direct_only or to_minor is None or fare_scope not in ('all', 'direct', 'connecting')
     ):
@@ -2230,6 +2264,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         outcome.diagnostic = diagnostic
         if catalog is not None and (ok or catalog.truncated or catalog.keys or pagination != 'complete'):
             outcome.catalog = catalog.snapshot(pagination)
+        if expansion is not None and (not ok or catalog.truncated or pagination != 'complete'):
+            _discard_expansion(expansion)
         return outcome
 
     # Keep worker deadline failures outside the HTTP error conversion below.
@@ -2451,7 +2487,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         try:
             projections, coverage, recoverable = _scoped_projections(
                 body, payload['data'], date_obj.isoformat(), fare_scope, to_minor, matching,
-                pagination, catalog, deadline,
+                pagination, catalog, deadline, expansion,
             )
         except _ListingDeadline:
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
@@ -2481,6 +2517,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if _deadline_reached(deadline):
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         if not isinstance(routing, dict):
+            if expansion is not None:
+                _discard_expansion(expansion)
             malformed_routings += 1
             continue
         direct = True
@@ -2516,23 +2554,30 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         except Exception:
             malformed_routings += 1
             continue
-        if (matching is not None and not matching.disabled and to_minor is not None
-                and isinstance(price_list, list) and price_list):
-            segment = matching.route(payload['data'], routing, eligible=direct, itinerary=itinerary)
-        if not direct:
-            continue
-        if not isinstance(price_list, list):
-            malformed_routings += 1
-            continue
         catalog_itinerary = itinerary
-        if to_minor is not None and not direct_only:
+        if direct and isinstance(price_list, list) and to_minor is not None and not direct_only:
             day = date_obj.strftime('%Y-%m-%d')
             route = classify_itinerary(routing, origin, destination, day)
             if route['kind'] != 'unknown':
                 catalog_itinerary = route
             elif not _legacy_route_matches(routing, origin, destination, day, deadline=deadline, scoped=True):
+                if (matching is not None and not matching.disabled and to_minor is not None
+                        and price_list):
+                    matching.route(payload['data'], routing, eligible=False, itinerary=None)
+                _expansion_route(expansion, payload['data'], routing, None)
                 malformed_routings += 1
                 continue
+        if (matching is not None and not matching.disabled and to_minor is not None
+                and isinstance(price_list, list) and price_list):
+            segment = matching.route(payload['data'], routing, eligible=direct, itinerary=catalog_itinerary)
+        if not direct or not isinstance(price_list, list):
+            _expansion_route(expansion, payload['data'], routing, None)
+        if not direct:
+            continue
+        if not isinstance(price_list, list):
+            malformed_routings += 1
+            continue
+        expanded = _expansion_route(expansion, payload['data'], routing, catalog_itinerary)
         saw_prices_list = True
         if price_list:
             had_routings = True
@@ -2568,13 +2613,18 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 if rank or catalog is not None:
                     offer = _fare_offer(price_info, routing, resource_type, price, to_minor)
                     if catalog is not None:
-                        catalog.add(dict(offer, itinerary=catalog_itinerary) if catalog_itinerary else offer)
+                        row = dict(offer, itinerary=catalog_itinerary) if catalog_itinerary else offer
+                        catalog.add(row)
+                        _expansion_capture(expansion, expanded, row, price_info)
                     if not rank:
                         continue
                     if itinerary is not None:
                         offer['itinerary'] = itinerary
                     if capture:
-                        matching.capture(segment, offer, price_info)
+                        matching.capture(
+                            segment, offer, price_info,
+                            itinerary=catalog_itinerary,
+                        )
                     if offer not in offers:
                         offers.append(offer)
                         offers.sort(key=lambda item: item['price_minor'])

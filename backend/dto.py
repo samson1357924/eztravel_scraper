@@ -14,11 +14,37 @@ from pydantic import (
     model_validator,
 )
 
-from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, TaskSpec
+from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, TaskSpec, iso_date
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
 Mode = Literal["detail", "calendar"]
+
+
+class ExpansionQuery(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(gt=0, lt=2**63)
+    run_id: str = Field(pattern="^[0-9a-f]{32}$")
+    departure_date: date
+    source: Source
+    ordinal: int = Field(ge=0, lt=500)
+    page: int = Field(ge=0, le=166)
+
+    @field_validator("version", "ordinal", "page", mode="before")
+    @classmethod
+    def decimal_only(cls, value):
+        if isinstance(value, str) and not (value.isascii() and value.isdecimal()):
+            raise ValueError("expected decimal integer")
+        return value
+
+    @field_validator("departure_date", mode="before")
+    @classmethod
+    def parse_day(cls, value):
+        return date.fromisoformat(iso_date(value)) if isinstance(value, str) else iso_date(value)
+
+
+class ExpansionRequest(ExpansionQuery):
+    model_config = ConfigDict(strict=True)
 
 
 class Login(BaseModel):
@@ -208,6 +234,7 @@ class TaskSnapshot(TaskSpec):
     connecting_only: bool = Field(default=False, strict=True)
     retry_timeouts: bool = Field(default=False, strict=True)
     enrich_conditions: bool = Field(default=False, strict=True)
+    notify_baggage: bool = Field(default=False, strict=True)
 
 
 class Task(BaseModel):

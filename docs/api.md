@@ -87,7 +87,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 任務、執行、歷史觀測與事件清單回傳陣列，預設 `limit=50&offset=0`，limit 為 1 至 500。未指定的篩選條件請省略。日期使用 YYYY-MM-DD，時間戳使用 UTC，金額為新台幣的百分之一元。保留多範圍時，`scope_gap` 觀測代表有效清單中該範圍無可核對報價（`complete=false`）。該輪若只有這類缺口且其餘查詢完整，輪次也回傳 `scope_gap`。缺價不等於零元，[日曆](calendar.md)價格只供參考。
 
-錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多、手動補查佇列已滿或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘，503 表示服務尚未就緒或日曆無法安全讀取（`calendar_unavailable`）。
+錯誤格式固定為 `{"error":{"code":"invalid_input","message":"請檢查欄位、格式及日期範圍。"}}`。401 請重新登入，403 請檢查來源與 CSRF，404 表示資源不存在，409 請重新讀取版本與執行狀態，422 請檢查輸入，429 表示登入嘗試過多、手動補查或航班展開佇列已滿或同一管道的測試通知仍在冷卻期（test_cooldown），兩次測試需間隔至少一分鐘，503 表示服務尚未就緒或日曆無法安全讀取（`calendar_unavailable`）。
 
 ## 票價歷史及比較資格
 
@@ -236,6 +236,8 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 明細任務使用 `enrichment` 選擇[購票條件補查](detail.md#購票條件補查)，可選 `never`、`notify`、`always` 或 `manual`。新建明細任務省略此欄與 `enrich_conditions` 時預設 `notify`。舊快照缺少策略時沿用布林值，true 為每輪，false 或缺欄為不補查。更新請明確指定策略，僅省略欄位不會關閉原設定。舊開關為 true 時不可同時指定非 always 策略。日曆只允許不補查。`planned` 與 `completed` 按日期和來源計算，`requests` 含重試及補查，結算後仍可能增加。
 
+明細任務的 `notify_baggage` 預設為 false。更新時省略會保留原值。設為 true 時，`never` 只對符合投遞條件的方案查行李，每輪每個出發日最多 3 次，計入 `daily_notify_demand`。`notify` 和 `always` 沿用退改補查的結果。日曆或 `manual` 與 true 不相容，切換前請明確傳入 false，否則回應 422。
+
 `GET /tasks/{id}/enrichment` 讀取手動工作或回傳 null。`POST` 需登入和 CSRF，限目前版本的手動模式與完整、仍有效的所選範圍。兩者均需查詢參數 `version`、`run_id` 和 `departure_date`。重複提交同版本、同輪、同日且仍保留的工作會回傳原工作，即使票價已過期也不重新補查。狀態依序為 queued、running，結束時為 complete、partial、unavailable 或 failed。請求數未知時為 null。版本衝突或不具資格回傳 409。佇列已滿回傳 429 和 `enrichment_queue_full`，請稍候再試。佇列無法使用回傳 503。
 
 `condition_status` 區分已配對、僅部分資料、未提供、略過、無法配對、失敗及衝突。缺值表示未補查或舊資料未知。`baggage_evidence` 標示明細、標籤、衝突或未提供。`penalties_status` 另記退改明細的取得狀況。
@@ -303,3 +305,24 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 `GET /api/v1/catalog-retention` 回傳政策及容量（邏輯計數與政策在同一交易讀取，檔案大小與可用空間另行量測）；`PUT /api/v1/catalog-retention` 接受 `version`（1–9007199254740990）與 `days`（1–3650，`null` 停用），版本不符回傳 409 `retention_conflict`，若 `days` 與目前設定相同則直接回傳原政策且不增加 `version`。`POST /api/v1/catalog-retention/preview` 回傳截止時間、`eligible_catalogs`、`not_eligible_catalogs` 與單批 token；未符合數是未清理總數減符合數，亦包含未到期、空清單、政策停用及無效／未選取等情況，不僅是受保護工作。`POST /api/v1/catalog-retention/prune` 須提交預覽的 `version`、`cutoff`、`batch_token` 和 `confirm: true`。衝突時重新預覽。遇到暫時鎖定時回傳 503 `catalog_retention_busy`，本批清理可能已部分完成，待鎖定解除後核對已清理的目錄、重新讀取政策並預覽。遇到 503 `catalog_retention_storage` 時請暫停操作，檢查磁碟與權限，並核對先前已提交的清單。若遇到資料損壞、無法解碼或無歸屬紀錄，preview 與 prune 皆回傳 503 `catalog_retention_blocked`（僅含安全代碼與可選觀測 ID，不含原始內容），請勿重試並檢查資料庫完整性與已驗證備份。截止時間不存在、格式與預覽不符或晚於政策允許的時間，皆回傳 422。請重新預覽，勿自行推算截止時間。清理不會自動執行，資格與備份程序見[維護說明](maintenance.md#票價目錄保留與清理)。
 
 歷史價格的 `catalog_status` 為 `available`、`pruned` 或 `summary_only`，分別表示可查目錄、明細已清理或只有摘要。無法對應目錄狀態時為 `null`。
+
+## 按航班展開報價
+
+`POST /tasks/{id}/fare-expansion` 需登入與 CSRF。從目前任務版本的 `fare-catalog` 取出所選範圍候選，傳入該筆的來源和來源內序號。序號從 0 起算，不能用畫面排序位置代替。以下為合成請求。
+
+```json
+{
+  "version": 1,
+  "run_id": "0123456789abcdef0123456789abcdef",
+  "departure_date": "2027-03-31",
+  "source": "Ct",
+  "ordinal": 3,
+  "page": 0
+}
+```
+
+`GET` 同一路徑，以相同六欄作查詢參數，只讀取工作或回傳 null。重複提交相同參數會沿用尚在佇列的工作；若工作已結束且未被撤銷，即使任務版本更新、目錄清理或配對期限已過，`GET` 仍可讀回該筆結果（`POST` 亦直接回傳不可重試的已結束工作；排隊中、執行中或可重試的未認領逾時工作仍會先透過 `lookup_offer` 重新核對目錄與版本），但任務不存在仍回傳 404。若排隊中的工作從未被認領且在未發出任何請求下逾時（`status="unavailable"`、`requests=0`、`claimed=false`），在 15 分鐘配對期限內且通過完整資格檢查時，可再次 `POST` 重新排隊。新增 `page > 0` 時須先完成 `page - 1`（`complete` 或 `partial` 且 `result.has_more=true`），否則回傳 409。每頁三筆，依 `result.has_more` 決定是否讓使用者要求下一頁。首次每航程最多 1 次 prices，每頁最多 3 次 penalties，另計一般額度。`requests` 為本工作實際請求數，無法確認時為 null。狀態從 queued、running 到 complete、partial、unavailable 或 failed。`result.candidates[].offer` 與 `result.quotes[].offer` 的 `price_minor`、`change_fee_minor` 與方案比較一致，超過 JavaScript 安全整數（9007199254740991）時以十進位字串回傳。請一併檢查 result 和每筆條件。
+
+- `result.candidates` 保留清單報價。verified 表示同輪核對成功，missing 表示未返回，changed 表示價格或關聯變更，ambiguous 表示無法唯一核對，unavailable 表示無法取得。
+- `result.quotes` 為當頁展開報價。new 表示展開新增，unknown_source 表示來源不明。只有 verified 能對照原方案，只有 verified 和來源明確的 new 才可能另查退改。未取得詳細規定時仍可保留已知欄位。
+- 409 表示版本、補查政策、資料完整性或時效不符，429 表示佇列已滿，503 表示無法安全存取。Worker 重啟或配對逾期可能回傳 unavailable。不要以其他輪次或相同價格替代。

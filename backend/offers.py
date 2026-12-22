@@ -118,6 +118,10 @@ def comparison(store, task_id, run_id, departure_date, *, fresh_at=None, scope=N
         offers=offers[:3],
     )
     if fresh_at is not None:
+        # Notification-only lookup, including winners displaced from the top three.
+        result["source_winners"] = {}
+        for offer in offers:
+            result["source_winners"].setdefault(offer["source"], offer)
         # The send gate must recheck sold-out or lower-ranked sources too.
         result["coverage"] = [
             dict(departure_date=day.isoformat(), observed_at=stamp)

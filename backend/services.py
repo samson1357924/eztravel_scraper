@@ -6,6 +6,7 @@ import json
 import stat
 from threading import Lock
 import time
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import LargeBinary, func, select, text
 from sqlalchemy.exc import OperationalError
@@ -14,7 +15,8 @@ import cli_policy
 import request_ledger
 import state_util
 
-from . import enrichment_jobs
+from . import enrichment_jobs, expansion_jobs
+from .expansion_lookup import lookup_offer
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
 from .catalog_read import catalog_page
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
@@ -151,6 +153,10 @@ def _task_metrics(conn, now, demand_task_id=None):
                 costs["retry"] += runs_per_day
             if spec.enrichment_policy != "never":
                 costs[spec.enrichment_policy] += departures * 6
+            elif spec.notify_baggage:
+                # Only prices for the three displayed offers. Shared flights
+                # can reduce actual demand and no penalties calls are needed.
+                costs["notify"] += departures * 3
         # task_version_runs orders each task version by insertion, even if the
         # wall clock moved backwards. Stop at the first non-partial result.
         with recent_results(conn, task_id, version, 100) as recent:
@@ -412,6 +418,39 @@ class MonitorService(Store):
         result = comparison(self, task_id, run_id, departure_date, scope=scope)
         self.get_task(task_id, version=task["version"])
         return result
+
+    def fare_expansion(self, task_id, request, *, enqueue=False):
+        self.get_task(task_id)
+        day = request.departure_date
+        now = datetime.now(UTC)
+        key = (self.path.parent, task_id, request.run_id, day.isoformat(),
+               request.version, request.source, request.ordinal, request.page, now)
+        try:
+            existing = expansion_jobs.lookup(*key)
+            if existing is not None and existing["status"] not in ("queued", "running"):
+                if not enqueue or not expansion_jobs.is_retryable_unsent(existing):
+                    return existing
+            spec, _, oldest = lookup_offer(
+                self, task_id, request.run_id, day, version=request.version,
+                source=request.source, ordinal=request.ordinal,
+            )
+            if not enqueue:
+                return existing
+            if existing is not None and existing["status"] in ("queued", "running"):
+                return existing
+            eligible_window = (
+                timedelta() <= now - oldest < timedelta(minutes=15)
+                and day >= now.astimezone(ZoneInfo(spec.timezone)).date()
+            )
+            if existing is not None:
+                if not eligible_window:
+                    return existing
+                return expansion_jobs.enqueue(*key, retry_unsent=True, require_previous=True)
+            if not eligible_window:
+                raise Conflict("expired expansion")
+            return expansion_jobs.enqueue(*key, require_previous=True)
+        except ValueError:
+            raise OSError("invalid expansion queue") from None
 
     def enrichment(self, task_id, run_id, departure_date, version, *, enqueue=False):
         """Admit one explicit request. Only the worker may contact a supplier."""

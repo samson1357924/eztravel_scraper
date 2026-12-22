@@ -1135,6 +1135,16 @@ def test_budget_rejects_policy_paired_with_preconfiguration_ledger(client, data)
     assert ledger.read_budget_snapshot(path) == (2, policy)
 
 
+def test_update_rejects_incompatible_preserved_baggage(client):
+    created = client.post(API + "/tasks", json=SPEC | {"enrichment": "never", "notify_baggage": True}).json()
+    path = API + "/tasks/" + created["id"]
+    response = client.put(path, json={"spec": SPEC | {"enrichment": "manual"}, "version": 1})
+    error(response, 422)
+    assert client.get(path).json()["spec"]["notify_baggage"] is True
+    created = client.post(API + "/tasks", json=SPEC).json()
+    assert created["spec"]["notify_baggage"] is False
+
+
 def test_health_selected_task_demand_is_exposed(client):
     task = client.post(API + "/tasks", json=SPEC).json()
     health = client.get(API + "/health", params={"task_id": task["id"]}).json()
