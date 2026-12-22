@@ -1685,6 +1685,25 @@
             ],
             "title": "Http Status"
           },
+          "parse_issue": {
+            "anyOf": [
+              {
+                "enum": [
+                  "json",
+                  "body",
+                  "head",
+                  "code",
+                  "data",
+                  "routings"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parse Issue"
+          },
           "reason": {
             "anyOf": [
               {
@@ -4360,6 +4379,56 @@
             ],
             "title": "Status",
             "type": "string"
+          },
+          "stop_detail": {
+            "anyOf": [
+              {
+                "enum": [
+                  "http_401",
+                  "http_403",
+                  "http_429",
+                  "http_503",
+                  "cooldown",
+                  "detail_in_flight",
+                  "blocked"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Detail"
+          },
+          "stop_origin": {
+            "anyOf": [
+              {
+                "enum": [
+                  "response",
+                  "local_guard"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Origin"
+          },
+          "stop_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Ct",
+                  "EzTravel"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Source"
           },
           "task_id": {
             "title": "Task Id",

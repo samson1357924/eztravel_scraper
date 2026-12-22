@@ -274,6 +274,28 @@ def _coerce_verified_retry_after_seconds(value):
     return None
 
 
+def _stop_facts(headers, started_ns):
+    """Bounded response evidence only. Diagnostics must never prevent a stop."""
+    facts = {}
+    try:
+        elapsed = (time.monotonic_ns() - started_ns) // 1_000_000
+        if type(elapsed) is int and 0 <= elapsed <= 2147483647:
+            facts["duration_ms"] = elapsed
+    except Exception:
+        pass
+    try:
+        facts["retry_after_present"] = "Retry-After" in headers
+        mime = headers.get("Content-Type")
+        if type(mime) is str:
+            mime = mime.partition(";")[0].strip().lower()
+            facts["content_type"] = mime if mime in (
+                "application/json", "application/problem+json", "text/html", "text/plain"
+            ) else "other"
+    except Exception:
+        pass
+    return facts
+
+
 class _RateLimitedError(Exception):
     """ezTravel 回 401/403/429/503 時的本輪停止例外（由 query_one_resource 拋出）。
 
@@ -2284,6 +2306,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             _discard_expansion(expansion)
         return outcome
 
+    def invalid_payload(issue, error=None):
+        # Record only a fixed stage, never provider values or exception text.
+        if to_minor is not None:
+            diagnostic["parse_issue"] = issue
+        return result(False, None, error, {_CAUSE_STRUCT} if error else {_CAUSE_OTHER})
+
     # Keep worker deadline failures outside the HTTP error conversion below.
     timeout = API_TIMEOUT if get_timeout is None else get_timeout()
     clamped = get_timeout is not None and timeout < API_TIMEOUT
@@ -2371,8 +2399,9 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         _stop_message = f'HTTP {_status} 限流/拒絕停止（Retry-After: {_retry_after}，片段: ***）'
         _close_quietly(response)
         # raise 前刪除原始標頭與 response 等區域參考，避免原始值進 traceback frame locals
+        stop_facts = _stop_facts(_headers, started) if to_minor is not None else None
         del has_header, secs, _raw_retry_after, _headers, headers, response, _cooldown_info, _issued_now, payload
-        raise _RateLimitedError(
+        refusal = _RateLimitedError(
             _stop_message,
             _status,
             _retry_after,
@@ -2385,6 +2414,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             clock_unavailable=_clock_unavailable,
             redact=redact,
         )
+        refusal.stop_facts = stop_facts
+        raise refusal
 
     if deadline is not None and time.monotonic() >= deadline:
         _close_quietly(response)
@@ -2420,7 +2451,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         if to_minor is not None:
             _close_quietly(response)
-            return result(False, None, None, {_CAUSE_OTHER})
+            return invalid_payload("json")
         try:
             body_snippet = _one_line(redact(response.text, 200), 200)
         except Exception:
@@ -2434,7 +2465,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         if to_minor is not None:
             if isinstance(e, (InvalidOperation, RecursionError)):
-                return result(False, None, None, {_CAUSE_OTHER})
+                return invalid_payload("json")
             return result(False, None, None, {_CAUSE_OTHER}, reason=_request_failure(e))
         return _QueryResult(False, None, f"回應解析失敗: {e.__class__.__name__}: {_one_line(redact(e, 200), 200)}", {_CAUSE_OTHER})
 
@@ -2453,11 +2484,11 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return _QueryResult(False, None, f"HTTP {_status}，回應狀態非 2xx（前 200 字: {_body_snippet}）", {_CAUSE_OTHER})
 
     if not isinstance(body, dict):
-        return result(False, None, f"HTTP {_status}，回應不是 JSON 物件（型別 {type(body).__name__}）", {_CAUSE_STRUCT})
+        return invalid_payload("body", f"HTTP {_status}，回應不是 JSON 物件（型別 {type(body).__name__}）")
 
     head = body.get('head')
     if not isinstance(head, dict):
-        return result(False, None, f"回應結構異常：head 型別 {type(head).__name__}", {_CAUSE_STRUCT})
+        return invalid_payload("head", f"回應結構異常：head 型別 {type(head).__name__}")
     code = head.get('code')
     try:
         # Check a zero significand directly, independent of exponent magnitude.
@@ -2467,7 +2498,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     if not code_ok:
         # 400405 = 參數無效（程式 bug，不應重試）；其他錯誤也一律回報
         if to_minor is not None:
-            return result(False, None, None, {_CAUSE_OTHER})
+            return invalid_payload("code")
         code_display = _one_line(redact(code, 50), 50)
         msg_display = _one_line(redact(head.get('message', ''), 200), 200)
         return result(False, None, f"HTTP {_status}，head.code={code_display}，message={msg_display}", {_CAUSE_OTHER})
@@ -2475,7 +2506,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     _missing = object()
     data = body.get('data', _missing)
     if data is _missing:
-        return result(False, None, "回應結構異常：缺少 data 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+        return invalid_payload("data", "回應結構異常：缺少 data 欄位（ezTravel 回應格式可能已變更）")
     # Normalize only documented null responses, retaining pagination signals
     # for coverage checks. Missing keys and malformed values remain errors.
     if to_minor is not None:
@@ -2488,16 +2519,16 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         # 過去日期 / 無航班時 ezTravel 回 code:0 且 data:null，屬「當日無票」而非錯誤
         return result(True, None, None, frozenset())
     if not isinstance(data, dict):
-        return result(False, None, f"回應結構異常：data 型別 {type(data).__name__}", {_CAUSE_STRUCT})
+        return invalid_payload("data", f"回應結構異常：data 型別 {type(data).__name__}")
     if 'routings' not in data:
-        return result(False, None, "回應結構異常：data 缺少 routings 欄位（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})
+        return invalid_payload("routings", "回應結構異常：data 缺少 routings 欄位（ezTravel 回應格式可能已變更）")
 
     routings = data.get('routings')
     if routings is None:
         # 線上驗證（2026-12-15）：code=0 且 data 存在時 routings 可為 null（該來源當日無航班），屬合法空回應
         return result(True, None, None, frozenset())
     if not isinstance(routings, list):
-        return result(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
+        return invalid_payload("routings", f"回應結構異常：routings 型別 {type(routings).__name__}")
 
     if catalog is not None and (len(routings) > _MAX_LIST_ROUTES or sum(
         len(route['prices']) for route in routings
@@ -2859,6 +2890,8 @@ def _persist_http_stop(error, stop_date):
         payload['request_blocked'] = 'retry_after_out_of_range'
     elif deadline is None or error.clock_unavailable:
         payload['request_blocked'] = 'clock_unavailable'
+    if 'request_blocked' in payload:
+        payload['blocked_http_status'] = stop_status
     if deadline is not None and math.isfinite(deadline):
         payload['rate_limit_until'] = deadline
         if issued is not None and issued <= deadline <= issued + RATE_LIMIT_MAX_COOLDOWN_SECONDS:

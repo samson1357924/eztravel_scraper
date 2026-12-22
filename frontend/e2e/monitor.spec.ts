@@ -1282,10 +1282,12 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
 
   await page.goto("/runs?task=" + task);
   const runs = page.locator("li.run");
-  await expect(runs).toHaveCount(4);
+  await expect(runs).toHaveCount(6);
+  await expect(runs.filter({hasText:"本次回應 · EzTravel · HTTP 403"})).toContainText("人工解除");
+  await expect(runs.filter({hasText:"本機保護 · 未送出請求 · HTTP 403"})).toContainText("已停查");
   await expect(runs.filter({hasText:originalRun!.slice(0,8)})).toHaveCount(1);
   await expect(runs.filter({hasText:hitRun!.slice(0,8)})).toHaveCount(1);
-  await expect(runs.filter({hasText:"查詢頻率受限"})).toContainText("本輪停止");
+  await expect(runs.filter({hasText:"查詢受限，未記錄具體原因"})).toContainText("本輪停止");
   await expect(runs.filter({hasText:"失敗"}).filter({hasNotText:"本輪停止"})).toContainText("各來源結果請見票價歷史");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   expect(writes).toEqual([]);
@@ -1332,7 +1334,7 @@ test("detail reliability compares adjacent windows without writes", async ({page
   await expect(ct).toContainText("可確認嘗試 3 次");
   await expect(ez).toContainText("有觀測紀錄的重試恢復率0% (0/1)");
   await expect(ez).toContainText("快取命中 1 · 無法辨識 1");
-  await expect(panel).toContainText("來源停查 1");
+  await expect(panel).toContainText("來源停查 3");
   await expect(panel).toContainText("進行中或排隊 0");
   await expect(panel).toContainText("已送出但在寫入觀測前中止的重試不計入，可能高估恢復率");
   await expect(panel).toContainText("包含此任務歷次設定，可能涵蓋不同航線");

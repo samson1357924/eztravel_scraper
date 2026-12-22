@@ -61,6 +61,7 @@
 !migrations/versions/0012_scoped_fares.py
 !migrations/versions/0013_enrichment.py
 !migrations/versions/0014_fare_catalog.py
+!migrations/versions/0016_stop_detail.py
 !deploy/worker_health.py
 !frontend/.node-version
 !frontend/package.json

@@ -8,7 +8,7 @@ from backend.database import Database, migrate
 
 
 @pytest.mark.parametrize(
-    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013", "0014", "0015"]
+    "revision", ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008", "0009", "0010", "0011", "0012", "0013", "0014", "0015", "0016"]
 )
 def test_restore_then_upgrade(tmp_path, revision):
     source, copy = tmp_path / "source", tmp_path / "copy"
@@ -399,3 +399,30 @@ def test_legacy_task_new_evidence_blocks_downgrade_after_restore(tmp_path, field
         config.attributes["connection"] = conn
         command.downgrade(config, "0012")
     assert copy.schema_ready()
+
+
+def test_stop_details_survive_rejected_downgrade(tmp_path):
+    from datetime import UTC, datetime
+
+    from alembic import command
+    from alembic.config import Config
+    from backend.contracts import TaskSpec
+    from backend.database import MIGRATIONS
+    from backend.store import Store
+
+    db = tmp_path / "db"
+    migrate(db)
+    store = Store(db)
+    now = datetime(2027, 1, 1, tzinfo=UTC)
+    task = store.create_task(TaskSpec(name="trip", origin="TPE", destination="BKI", rolling_days=1), now)
+    run = store.enqueue(task["id"], now)
+    store.claim(now)
+    store.finish(run["id"], "failed", now, error="rate_limited", requests=1,
+                 stop_detail="http_403", stop_source="Ct")
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with pytest.raises(RuntimeError, match="stop diagnostics"), store.engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0015")
+    assert store.schema_ready()
+    assert store.get_run(run["id"])["stop_detail"] == "http_403"

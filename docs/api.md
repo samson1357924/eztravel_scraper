@@ -254,11 +254,16 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 ### 明細查詢診斷
 
+Worker 在清單與補查的 401、403 拒絕事件各寫一次 `access_denied`，以 `origin` 區分實際回應和本機保護。補查沒有清單來源。基礎比較完成後的補查停止保留原始結果，請按執行 ID 查 `conditions_stopped`（自動）或 `supplement_stopped`（手動或通知）。補查日誌中的請求數只包含該次延後補查的請求。
+
+執行紀錄沿用 `error=rate_limited`。可用 `stop_detail` 區分拒絕存取（`http_401`、`http_403`）、限制回應（`http_429`、`http_503`）、冷卻（`cooldown`）、前次請求未確認結束（`detail_in_flight`）及其他停查保護（`blocked`）。401、403 會持續停查，即使冷卻已過。`stop_origin` 的 `response` 代表收到限制回應，`local_guard` 代表本機攔截，未記錄時保持空值。請勿依整輪請求數推斷發生位置。本機攔截可能發生在其他請求之後。`blocked` 包含無法驗證的請求間隔時間與時鐘回撥。僅在清單請求收到限制回應時記錄當時查詢的 `stop_source`，不代表該來源決定拒絕。舊輪次缺少診斷時，三欄皆為空。若發生位置不明，不顯示來源。一般 429、503 冷卻期滿後可再查詢。若本機保護仍標示這些 HTTP 代碼，代表持續停查，須核對共用狀態及服務方要求。`blocked_http_status` 僅供診斷，不能用於授權解除。若 401、403 停查寫入失敗，執行仍按來源或帳本錯誤處理，`access_denied` 事件以 `persistence_failed=true` 記錄該次回應。
+
 `prices`、`price-trend` 和 `calendar` 的觀測可附帶 `diagnostic`。請依 `run_id`、`departure_date` 和 `source` 對應各筆結果。舊資料或未提供診斷時為 `null`。不要從輪次總秒數推定某來源逾時。
 
 | 欄位 | 意義 |
 | --- | --- |
 | `reason` | `connect_timeout` 連線逾時、`read_timeout` 讀取逾時、`network_error` 其他網路錯誤、`http_error` HTTP 錯誤、`invalid_response` 回應內容解碼、格式或驗證失敗、`unknown` 未知。請一併檢查觀測的狀態與完整性。 |
+| `parse_issue` | `invalid_response` 的解析階段，可為 `json`、`body`、`head`、`code`、`data` 或 `routings`。只記錄固定分類，不保留回應原文。 |
 | `http_status` | 僅在取得 HTTP 回應狀態時提供。即使為 200，資料也可能未通過驗證。 |
 | `coverage` | 多範圍清單的驗證統計，分為 `all`、`direct`、`connecting`。舊資料、專查或未取得可解析清單時可能省略，缺少統計代表未知。 |
 | `duration_ms` | 原始清單請求以單調時鐘量測的毫秒數。 |
