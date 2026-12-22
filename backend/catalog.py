@@ -73,6 +73,19 @@ def _check_ranking(row, candidates, cutoff, *, legacy):
             distinct[_json(label)] = label
         candidates = list(distinct.values())
 
+    elif legacy:
+        # In a structured all-flight summary a verified route takes the
+        # place of its bare public alias. Keep all distinct verified legs
+        # and leave the exact catalog (including the alias) untouched.
+        verified = {
+            _json({k: v for k, v in item.items() if k != 'itinerary'})
+            for item in candidates if 'itinerary' in item
+        }
+        candidates = [
+            item for item in candidates
+            if 'itinerary' in item or _json(item) not in verified
+        ]
+
     amounts = [item['price_minor'] for item in summary] or [row['price_minor']]
     for index, amount in enumerate(amounts):
         # At the global cap, an entire narrower ranking may be displaced.

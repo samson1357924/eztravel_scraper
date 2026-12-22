@@ -2078,6 +2078,21 @@ def catalog_sort_key(offer):
     return offer['price_minor'], json.dumps(offer, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
 
+def _rank_summary(offers, offer, *, collapse_legacy):
+    """Keep the first supplier slot for an alias, upgrading it to verified legs."""
+    for index, current in enumerate(offers):
+        if current == offer:
+            return
+        if collapse_legacy and ('itinerary' in current) != ('itinerary' in offer):
+            verified, legacy = (current, offer) if 'itinerary' in current else (offer, current)
+            if legacy == {key: value for key, value in verified.items() if key != 'itinerary'}:
+                offers[index] = verified
+                return
+    offers.append(offer)
+    offers.sort(key=lambda item: item['price_minor'])
+    del offers[3:]
+
+
 def _deadline_reached(deadline):
     return deadline is not None and time.monotonic() >= deadline
 
@@ -2591,6 +2606,9 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     parse_failed = 0
     malformed_prices = False
     unverified_direct = False
+    city_summary = to_minor is not None and not direct_only and (
+        origin in _SCOPED_CITY_ALTERNATES or destination in _SCOPED_CITY_ALTERNATES
+    )
     for routing in routings:
         if _deadline_reached(deadline):
             return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
@@ -2637,7 +2655,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 catalog_itinerary = route
                 # Keep verified primary and alternate legs alike so summary
                 # identities match catalog rows before deduplication and ranking.
-                if origin in _SCOPED_CITY_ALTERNATES or destination in _SCOPED_CITY_ALTERNATES:
+                if city_summary:
                     itinerary = route
             elif not _legacy_route_matches(routing, origin, destination, day, deadline=deadline, scoped=True):
                 if (matching is not None and not matching.disabled and to_minor is not None
@@ -2686,10 +2704,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                     min_price = price
                 # Stable ties follow supplier order. Retain at most three distinct
                 # public projections, never tokens or full upstream objects.
-                # Equal-price projections can still disqualify a retained match.
+                # A late tie may invalidate a match or upgrade a legacy alias.
                 capture = matching is not None and not matching.disabled
-                rank = to_minor is not None and (len(offers) < 3 or price < offers[-1]['price_minor']
-                                                 or (capture and price == offers[-1]['price_minor']))
+                rank = to_minor is not None and (
+                    len(offers) < 3 or price < offers[-1]['price_minor']
+                    or ((capture or city_summary) and price == offers[-1]['price_minor'])
+                )
                 if rank or catalog is not None:
                     offer = _fare_offer(price_info, routing, resource_type, price, to_minor)
                     if catalog is not None:
@@ -2705,10 +2725,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                             segment, offer, price_info,
                             itinerary=catalog_itinerary,
                         )
-                    if offer not in offers:
-                        offers.append(offer)
-                        offers.sort(key=lambda item: item['price_minor'])
-                        del offers[3:]
+                    _rank_summary(offers, offer, collapse_legacy=city_summary)
                 continue
             # 無效價格：字串含明確外幣標記者歸幣別排除，其餘歸解析失敗
             if isinstance(raw_price, str):

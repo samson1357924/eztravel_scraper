@@ -296,3 +296,56 @@ def test_unverified_empty_prices_is_not_sold_out(tmp_path, monkeypatch, capsys):
     row = fetch(tmp_path, monkeypatch, "ZZZ", rejected, direct_only=False)
     assert row["status"] == "error" and not row["complete"]
     assert "prices 清單為空" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("legacy_first", [False, True])
+@pytest.mark.parametrize("collect_catalog", [False, True])
+def test_legacy_alias_does_not_displace_distinct_flights_in_cache_and_store(
+    tmp_path, monkeypatch, legacy_first, collect_catalog
+):
+    from backend.database import migrate
+    from backend.store import Store
+    from v3_tests.test_itinerary import leg
+
+    sector = leg("BKI", "TPE", "2030-03-30 08:00:00", "2030-03-30 12:00:00")
+    verified = {"sectors": [sector], "prices": [{"price": 4099, "routeSearchToken": "a"}]}
+    legacy = dict(sector, departureTime=sector["goTime"], arrivalTime=sector["toTime"],
+                  prices=[{"price": 4099, "routeSearchToken": "b"}])
+    routes = [legacy, verified] if legacy_first else [verified, legacy]
+    for number, price in [("XX1235", 4200), ("XX1236", 4300)]:
+        routes.append({"sectors": [dict(sector, flightNo=number)], "prices": [{"price": price}]})
+    post = Mock(return_value=response(routes))
+    monkeypatch.setattr("requests.post", post)
+    task = TaskSpec(name="test", origin="BKI", destination="TPE", rolling_days=1, direct_only=False)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.collect_catalog = collect_catalog
+        row = provider.fetch(task, NOW.date(), "Ct", NOW)
+        cached = provider.fetch(task, NOW.date(), "Ct", NOW)
+    post.assert_called_once()
+    assert row["complete"] and row["price_minor"] == 409900
+    assert [offer["price_minor"] for offer in row["offers"]] == [409900, 420000, 430000]
+    assert row["offers"][0]["itinerary"]["legs"][0]["flight_number"] == "XX1234"
+    assert cached["offers"] == row["offers"]
+    if collect_catalog:
+        assert len(row["catalog"]["offers"]) == 4
+        assert cached["catalog"] == row["catalog"]
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    store = Store(path)
+    key = store.create_task(task, NOW)["id"]
+    store.enqueue(key, NOW)
+    run = store.claim(NOW)["id"]
+    saved = store.record_price(run, NOW.date(), "Ct", NOW, status=row["status"],
+                               complete=row["complete"], price_minor=row["price_minor"],
+                               flight=row.get("flight"), offers=row["offers"], catalog=row.get("catalog"))
+    assert saved["price_minor"] == 409900
+
+
+def test_equal_price_and_time_verified_airports_remain_distinct(tmp_path, monkeypatch):
+    routes = [full_route("BKK", airport, 40) for airport in ("BKK", "DMK")]
+    for item in routes:
+        item["sectors"][0]["flightNo"] = "XX1234"
+    row = fetch(tmp_path, monkeypatch, "BKK", *routes, direct_only=False)
+    assert row["complete"]
+    assert [offer["price_minor"] for offer in row["offers"]] == [4000, 4000]
+    assert {offer["itinerary"]["legs"][-1]["arrival_airport"] for offer in row["offers"]} == {"BKK", "DMK"}
