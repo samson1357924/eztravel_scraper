@@ -116,7 +116,8 @@ class Expansion:
         self._seen_prices = set()
         self.prices_blocked = False
         self._expanded = {}
-        self._legacy = {}
+        self._legacy_segments = {}
+        self._legacy = defaultdict(list)
         self._index = {}
         self._count = 0
         self.disabled = False
@@ -190,9 +191,8 @@ class Expansion:
         return entry[0] if entry else None
 
     def _revoke_remark(self, remark):
-        legacy = self._legacy.pop(remark, None)
-        if legacy:
-            original, enriched = legacy
+        self._legacy_segments.pop(remark, None)
+        for original, enriched in self._legacy.pop(remark, ()):
             self.revoked = True
             self.revoked_offers.append((original, enriched.copy()))
             enriched.clear()
@@ -223,9 +223,10 @@ class Expansion:
         for remark in self._expanded.keys() | self._legacy.keys():
             self._revoke_remark(remark)
         self._seen_prices.clear()
+        self._legacy_segments.clear()
 
-    def observe_prices(self, items):
-        """Return IDs unique across this day's replies, or None for a rejected reply."""
+    def observe_prices(self, items, *, legacy_segment=None):
+        """Return unambiguous prices IDs, or None for a rejected reply."""
         if self.prices_blocked:
             return None
         if not isinstance(items, list) or len(items) > _MAX_SCAN_ITEMS:
@@ -247,6 +248,12 @@ class Expansion:
                 if not remark:
                     continue
                 if remark in self._seen_prices:
+                    # A flat route is queried separately for each source. Both
+                    # replies may include both suppliers on this same flight.
+                    if (accepted and legacy_segment is not None and remark not in unique
+                            and self._legacy_segments.get(remark) == legacy_segment):
+                        unique.add(remark)
+                        continue
                     unique.discard(remark)
                     self._revoke_remark(remark)
                     continue
@@ -265,12 +272,14 @@ class Expansion:
             return unique
 
     def observe_legacy(self, items, segment):
-        # Mixed days share the expansion identity index across both formats.
-        return self.observe_prices(items)
+        unique = self.observe_prices(items, legacy_segment=segment)
+        if unique:
+            self._legacy_segments.update(dict.fromkeys(unique, segment))
+        return unique
 
     def track_legacy(self, remark, original, offer):
         # The live projection may still be updated by a penalties reply.
-        self._legacy[remark] = (original, offer)
+        self._legacy[remark].append((original, offer))
 
     def _load(self, segment, post, *, allow_budget_retry=False):
         group = self._groups[segment]

@@ -248,3 +248,33 @@ def test_summary_only_rejected_prices_preserve_only_safe_evidence(monkeypatch, c
     assert "checked_baggage" not in second
     assert ("checked_baggage" in third) == (case != "unreadable")
     assert post.call_count == (2 if case == "unreadable" else 3)
+
+
+@pytest.mark.parametrize("same_id", [False, True])
+def test_mixed_day_keeps_same_flight_legacy_source_replies(tmp_path, monkeypatch, same_id):
+    from v3_tests.test_itinerary import leg
+    from v3_tests.test_worker_conditions import DAY as day, ranked, result, setup
+
+    monkeypatch.setenv("EZTRAVEL_FARE_CATALOG", "1")
+    worker, http, execute = setup(tmp_path, monkeypatch)
+    a, b, c = offer(100), offer(110), offer(200)
+    if same_id:
+        b["remarkId"] = a["remarkId"]
+
+    def flight(item):
+        return dict(route("AB1", item), departureTime=f"{day}T14:00", arrivalTime=f"{day}T16:00")
+
+    sector = leg("AAA", "BBB", f"{day} 10:00:00", f"{day} 12:00:00",
+                 flightNo="CD2", airlineCode="CD")
+    first = dict(expanded(a), resourceType="Ct")
+    second = dict(expanded(b, "成人20KG"), resourceType="EzTravel")
+    http.side_effect = [
+        response([flight(a), dict(sectors=[sector], prices=[c])]), response([flight(b)]),
+        result([expanded(c)]), result(None),
+        result([first] if same_id else [first, second]), result(None),
+        result([second] if same_id else [first, second]), result(None),
+    ]
+    saved = ranked(worker, execute())
+    assert saved[0]["checked_baggage"] is False and saved[1]["baggage_kg"] == 20
+    assert saved[2]["checked_baggage"] is False
+    assert http.call_count == 8
