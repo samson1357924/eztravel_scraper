@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
+from . import stops
 from .calendar import ExportCache, OfflineCalendar
 from .channels import Channels, ConfigUnavailable
 from .contracts import TaskSpec
@@ -565,6 +566,14 @@ class Worker:
             _log("heartbeat_error")
         return now
 
+    def _notify_stop(self, status):
+        if status.kind not in ("blocked", "cooldown") or not isinstance(self.channels, Channels):
+            return
+        try:
+            self.channels.warn_stop(status)
+        except (ConfigUnavailable, *DATA_ERRORS, *STORAGE_ERRORS):
+            _log("stop_warning_error")
+
     def _warn(self, finished):
         try:
             if finished["status"] in ("failed", "config_error"):
@@ -625,7 +634,12 @@ class Worker:
             self._heartbeat("evaluating")
             self.evaluate(run_id)
         try:
-            self.store.enqueue_due(self.now())
+            status = stops.current(self.data_dir)
+            self._notify_stop(status)
+            if status.kind == "clear":
+                self.store.enqueue_due(self.now())
+            else:
+                self.store.enqueue_due(self.now(), pause_detail=True)
         except STORAGE_ERRORS:
             _log("schedule_error")
         try:
@@ -641,7 +655,10 @@ class Worker:
                 if self.store.get_run(self._interrupted)["status"] == "running":
                     self.store.finish(self._interrupted, "interrupted", self.now())
                 self._interrupted = None
-            run = self.store.claim(self._heartbeat())
+            if status.kind == "clear":
+                run = self.store.claim(self._heartbeat())
+            else:
+                run = self.store.claim(self._heartbeat(), pause_detail=True)
         except STORAGE_ERRORS:
             _log("claim_error")
         finished = None
@@ -663,6 +680,8 @@ class Worker:
             )
         if not self.stop.is_set():
             if finished:
+                status = stops.current(self.data_dir)
+                self._notify_stop(status)
                 self._warn(finished)
             sender = (
                 self.channels

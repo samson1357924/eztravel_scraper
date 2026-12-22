@@ -180,6 +180,9 @@ desktop.ini
 *.db.bak*
 channels.json*
 .worker-alert.json
+.stop-backup-*.json*
+.stop-actions.json*
+.stop-telegram.json*
 .worker-partial-alert.json
 
 node_modules/

@@ -680,7 +680,7 @@ class Store(Observations):
                 raise Conflict("active run uses another task version")
             return run
 
-    def enqueue_due(self, now):
+    def enqueue_due(self, now, *, pause_detail=False):
         stamp = utc(now)
         with self.write() as conn:
             # Preserve the indexed UTC due query. Normalize a bounded batch
@@ -754,6 +754,9 @@ class Store(Observations):
                             if utc(parsed_due).encode() == task["raw_due"]:
                                 continue
                             next_run_at = utc(parsed_due)
+                        elif pause_detail and spec.mode == "detail":
+                            # Skip this slot without a run or a catch-up burst.
+                            next_run_at = _next_interval(spec, now)
                         elif len(result) < 100:
                             try:
                                 result.append(
@@ -962,14 +965,22 @@ class Store(Observations):
             ),
         }
 
-    def claim(self, now):
+    def claim(self, now, *, pause_detail=False):
         utc(now)
         with self.write() as conn:
             if conn.scalar(select(1).where(runs.c.status == "running")):
                 return None
+            queued = _RUN_CONFIG.where(runs.c.status == "queued")
+            if pause_detail:
+                # A different job in the same due batch may have triggered the stop.
+                snapshot = case((func.json_valid(runs.c.snapshot), runs.c.snapshot), else_="{}")
+                queued = queued.where(
+                    (runs.c.trigger != "scheduled")
+                    | (func.coalesce(func.json_extract(snapshot, "$.mode"), "detail") != "detail")
+                )
             while True:
                 row = conn.execute(
-                    _RUN_CONFIG.where(runs.c.status == "queued")
+                    queued
                     .order_by(runs.c.created_at, runs.c.id)
                     .limit(1)
                 ).first()

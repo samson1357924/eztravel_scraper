@@ -282,3 +282,14 @@ ul.fare-cards strong { color: inherit; }
 .source-card dl div:nth-child(2) { background: var(--wash); margin-inline: -.5rem; padding-inline: .5rem; color: var(--accent); font-weight: 600; }
 .source-card dd { margin-left: auto; }
 .source-card p { color: var(--secondary); }
+
+.stop-management {
+  border-inline-start: 3px solid var(--warning);
+  padding: .75rem 1rem;
+  margin-block: 1rem;
+  background: color-mix(in srgb, var(--warning) 6%, transparent);
+  overflow-wrap: anywhere;
+}
+.stop-management strong { color: var(--warning); }
+.stop-management summary { cursor: pointer; }
+.stop-management > * + * { margin-top: .45rem; }

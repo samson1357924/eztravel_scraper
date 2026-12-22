@@ -1880,3 +1880,33 @@ test("history distinguishes pruned catalogs from summary-only observations", asy
   await expect(history).toContainText('僅有票價摘要');
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
+
+test("admin confirms an offline denial without starting a query", async ({page,baseURL}) => {
+  execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "stop-fixture"], {cwd:".."});
+  const writes: string[] = [];
+  await page.route("**/*", route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (request.method() !== "GET" && url.pathname !== "/api/v1/login") writes.push(url.pathname);
+    if (url.origin !== baseURL) return route.abort();
+    return route.continue();
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入",exact:true}).click();
+  const panel = page.getByRole("region", {name:"停查管理"});
+  await expect(panel).toContainText("HTTP 403 拒絕存取 · 查詢來源 Ct");
+  await expect(panel).toContainText("等待期已滿");
+  await panel.getByRole("button", {name:"人工解除停查"}).click();
+  const confirm = page.getByRole("button", {name:"備份並解除"});
+  await expect(confirm).toBeDisabled();
+  await page.getByLabel(/我已確認服務方允許存取/).check();
+  await confirm.click();
+  await expect(panel).toContainText("已解除停查，未啟動排程");
+  await page.reload();
+  await page.getByText(/停查操作紀錄/).click();
+  await expect(panel).toContainText("管理員 · HTTP 403 拒絕存取 · 已備份並解除停查");
+  await expect(panel.getByRole("button", {name:"人工解除停查"})).toHaveCount(0);
+  expect(writes).toEqual(["/api/v1/stop/release"]);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});

@@ -87,7 +87,7 @@ def _finish_request(path, **fields):
         )
 
 
-def _save_cooldown(path, error):
+def _save_cooldown(path, error, source=None):
     fields = {}
     if error.status_code in scraper.ACCESS_DENIED_STATUSES:
         fields["request_blocked"] = f"http_{error.status_code}"
@@ -107,6 +107,9 @@ def _save_cooldown(path, error):
                 > scraper.LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS
             ),
         )
+    fields["detail_stop"] = dict(
+        issued=fields.get("rate_limit_issued_at"), reason=f"http_{error.status_code}", source=source,
+    )
     _finish_request(path, **fields)
 
 
@@ -433,6 +436,7 @@ class DetailProvider:
             raise StopQuery("config")
         self._attempted = 0
         self._prior_attempts = 0
+        self._list_source = source
         try:
             self.prepare_conditions(spec)
             return self._fetch(spec, day, source, now.astimezone(timezone.utc), matching)
@@ -581,7 +585,7 @@ class DetailProvider:
             yield
         except scraper._RateLimitedError as exc:
             # A failed restriction write must leave the in-flight guard intact.
-            _save_cooldown(self._state, exc)
+            _save_cooldown(self._state, exc, None if supplement else self._list_source)
             raise StopQuery("rate_limited", self._attempted) from None
         except (Exception, SystemExit):
             self._finish_attempt(cache)

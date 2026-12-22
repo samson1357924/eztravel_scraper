@@ -391,6 +391,39 @@ class Channels:
             except (OSError, ValueError, KeyError, AttributeError, RecursionError):
                 continue
 
+    def warn_stop(self, status):
+        """Reserve each incident before Telegram I/O, including across restarts."""
+        from .stops import current
+
+        if status.kind not in ("blocked", "cooldown") or not status.revision:
+            return
+        path = self.root / ".stop-telegram.json"
+        incident = "|".join((
+            status.reason or "unknown",
+            status.issued.isoformat() if status.issued else status.revision,
+            status.until.isoformat() if status.until else "",
+        ))
+        with state_lock(path):
+            try:
+                previous = _read_dict_strict(path, max_bytes=4096)
+            except FileNotFoundError:
+                previous = {}
+            if previous.get("incident") == incident:
+                return
+            recipient = self.enabled_revisions(warnings=True).get("telegram")
+            if not recipient or current(self.root).revision != status.revision:
+                return
+            atomic_write_json(path, {"incident": incident}, require_dir_sync=True)
+        reason = (status.reason or "原因未記錄").replace("http_", "HTTP ")
+        text = f"機票監控暫停明細查價（{reason}）。"
+        if status.source:
+            text += f"查詢來源 {status.source}。"
+        if status.until:
+            text += f"等待期限 {status.until.isoformat()}。"
+        text += "請確認存取許可與停查狀態，等待期滿仍需人工處理。" if status.kind == "blocked" else "冷卻期間略過排程。"
+        if not self._send_once("telegram", text, recipient):
+            print(json.dumps({"event": "stop_telegram_failed"}), file=sys.stderr)
+
     def warn_failure(self, run, now):
         """The single worker sends operational warnings at most once per six hours."""
         if run["status"] not in ("failed", "config_error") or run["error"] == "budget":
@@ -440,6 +473,9 @@ class Channels:
             f"已完成 {run['completed']} / {run['planned']}，請檢查執行紀錄及服務存取權限。"
         )
         channels = self.enabled_revisions(warnings=True)
+        if run.get("error") == "rate_limited":
+            # Telegram receives the dedicated incident notice instead.
+            channels.pop("telegram", None)
         if channels:
             # Reserve before sending so a failed write or crash cannot flood recipients.
             atomic_write_json(path, {"sent": now.isoformat()})
