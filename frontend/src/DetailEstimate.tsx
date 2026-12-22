@@ -53,6 +53,7 @@ export function DetailEstimate({spec, previous, previousVersion, health, now = n
   const spacingSeconds = 1
   const capacity = Math.floor((300 + spacingSeconds) / (responseSeconds + spacingSeconds))
   return <>
+    <p>本任務按一般間隔估算 24 小時需求，已儲存任務按快照當下頻率推算 24 小時。促銷時段的增量請另看促銷預覽。</p>
     {policy === "never" && spec.notify_baggage && <p>以下估算不含通知行李補查。若所有出發日均補查，每輪另計最多 {baggageExtra} 筆，每日另計最多 {baggageExtra * runs} 筆。</p>}
     {(policy === "notify" || policy === "manual") && <p>以下估算不含{policy === "notify" ? "通知" : "手動"}補查。若所有出發日均補查，每輪另計最多 {extra} 筆，每日另計最多 {extra * runs} 筆。</p>}
     <p>明細查價須先獲准並在 Worker 啟用。{!spec.enabled && "停用期間每日排程需求為 0 筆。若啟用，"}未命中快取時，每輪最多 {pairs} 筆請求，每日約 {daily} 筆。</p>

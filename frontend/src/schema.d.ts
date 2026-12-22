@@ -210,6 +210,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/promotion-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Promotion Preview */
+        post: operations["promotion_preview_api_v1_promotion_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/runs": {
         parameters: {
             query?: never;
@@ -1032,6 +1049,7 @@ export interface components {
             origin: string;
             /** Pair With */
             pair_with?: string | null;
+            promotion?: components["schemas"]["PromotionWindow"] | null;
             /**
              * Range Lowest
              * @default false
@@ -1620,6 +1638,66 @@ export interface components {
             /** Verified */
             verified: boolean;
         };
+        /** PromotionPreview */
+        PromotionPreview: {
+            /** Additional Demand */
+            additional_demand: number;
+            /** Additional Manual Demand */
+            additional_manual_demand: number;
+            /** Additional Notify Demand */
+            additional_notify_demand: number;
+            /**
+             * At
+             * Format: date-time
+             */
+            at: string;
+            /** Daily Remaining */
+            daily_remaining: number | null;
+            /** Effective Interval Minutes */
+            effective_interval_minutes: number;
+            /** General Remaining */
+            general_remaining: number | null;
+            /** Next Run At */
+            next_run_at: string | null;
+            /** Normal Interval Minutes */
+            normal_interval_minutes: number;
+            /** Overlap Count */
+            overlap_count: number | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "none" | "manual" | "disabled" | "expired" | "scheduled" | "active" | "ended" | "outside";
+            window: components["schemas"]["PromotionWindow"] | null;
+        };
+        /** PromotionPreviewRequest */
+        PromotionPreviewRequest: {
+            spec: components["schemas"]["TaskSpec"];
+            /** Task Id */
+            task_id?: string | null;
+            /** Version */
+            version?: number | null;
+        };
+        /**
+         * PromotionWindow
+         * @description One absolute half-open window. The IANA zone is for local display.
+         */
+        PromotionWindow: {
+            /**
+             * End At
+             * Format: date-time
+             */
+            end_at: string;
+            /** Interval Minutes */
+            interval_minutes: number;
+            /**
+             * Start At
+             * Format: date-time
+             */
+            start_at: string;
+            /** Timezone */
+            timezone: string;
+        };
         /** Quote */
         Quote: {
             offer: components["schemas"]["QuoteOffer"];
@@ -2101,6 +2179,7 @@ export interface components {
             origin: string;
             /** Pair With */
             pair_with: string | null;
+            promotion?: components["schemas"]["PromotionWindow"] | null;
             /**
              * Range Lowest
              * @default false
@@ -2239,6 +2318,7 @@ export interface components {
             origin: string;
             /** Pair With */
             pair_with?: string | null;
+            promotion?: components["schemas"]["PromotionWindow"] | null;
             /**
              * Range Lowest
              * @default false
@@ -4150,6 +4230,149 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["OK"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Length Required */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    promotion_preview_api_v1_promotion_preview_post: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PromotionPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PromotionPreview"];
                 };
             };
             /** @description Bad Request */

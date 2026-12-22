@@ -3,6 +3,7 @@ import type { components } from "./schema";
 type Models = components["schemas"];
 type Session = Models["Session"];
 export type TaskSpec = Models["TaskSnapshot"];
+export type PromotionPreview = Models["PromotionPreview"];
 export type Task = Models["Task"];
 export type TaskListItem = Models["TaskListItem"];
 export type Run = Models["Run"];
@@ -177,6 +178,7 @@ export const api = {
   health: (taskId?: string) => request<Health>(query("/health", taskId ? {task_id:taskId} : {})),
   tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),
   task: (id: string) => request<Task>("/tasks/" + key(id)),
+  previewPromotion: (spec: TaskSpec, task?: Task) => request<PromotionPreview>("/promotion-preview", "POST", {spec, task_id: task?.id, version: task?.version}),
   createTask: (spec: TaskSpec) => request<Task>("/tasks", "POST", spec),
   updateTask: (id: string, spec: TaskSpec, version: number, expected_next_run_at?: string | null) =>
     request<Task>("/tasks/" + key(id), "PUT", { spec, version, expected_next_run_at }),

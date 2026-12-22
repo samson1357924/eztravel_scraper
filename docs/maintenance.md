@@ -152,7 +152,7 @@ python -m backend.maintenance status "$db"
 
 停用 Web 和 Worker，備份後在隔離副本演練還原與升級，再一起更新兩個服務。0013 標記補查資料格式，不重寫資料。未指定 `enrichment` 的舊任務與執行快照仍依 `enrich_conditions` 判斷是否每輪補查。
 
-執行 `python -m backend.maintenance migrate "$db"` 後，以 `python -m backend.maintenance status "$db"` 確認版號為目前最新的 0015。
+執行 `python -m backend.maintenance migrate "$db"` 後，以 `python -m backend.maintenance status "$db"` 確認版號為目前最新的 0016。
 
 任務或執行快照含 `enrichment`，或任何歷史報價含 `condition_status`、`baggage_evidence`、`penalties_status` 時，禁止直接降至 0012。舊任務也可能產生這些報價。請勿手動修改版號。回滾請依上節流程在新路徑還原升級前備份，核對投遞與停查狀態。
 
@@ -181,3 +181,9 @@ python -m backend.maintenance catalog-prune "$db" --version VERSION --cutoff CUT
 將預覽的 `version`、`cutoff`、`batch_token` 原樣代入；每批最多十份目錄。符合條件的總數以標頭計算，屬估計值。本批會逐份驗證明細與索引。再次清理前重新預覽並確認。若發生 I/O 錯誤，部分資料可能已提交，請重新讀取並預覽後再決定是否重試。政策或候選批次改變時會衝突，請重新預覽，不要沿用舊確認。清理不保證立即縮小資料庫檔案；空間不足時先停止寫入並保全資料、備份及檢查磁碟，再依還原程序處理。
 
 容量顯示有效明細邏輯位元組、資料庫及 WAL 實際大小、可用空間及 30 天預估。僅有摘要的觀測另行計數，不計入有效目錄明細及成長預估。預估以現有有效明細除以最舊有效觀測的經過天數（至少一天）計算平均成長，再外推 30 天；清理、工作量與資料分布變化都會影響結果，不能當作磁碟保證。
+
+## 升級至 0016
+
+先停止 Web 與 Worker，備份資料庫及私有目錄，在隔離副本驗證還原和遷移，再同步更新服務。遷移新增可空的 `normal_due_at`。既有任務與下次執行時間保持不變。
+
+降回 0015 前，任何任務設定或執行快照含 `promotion` 欄位，或任何任務的 `normal_due_at` 非空，都會拒絕降版，包括已刪除任務及已結束的執行。回滾請保留現況並以舊映像在新路徑還原升級前備份，核對後續任務、排程及通知，保留最新額度、冷卻與停查狀態。

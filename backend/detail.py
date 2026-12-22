@@ -177,6 +177,13 @@ def _list_timeout(row, info):
     )
 
 
+def _reader_interval(spec, now):
+    minutes = spec.interval_minutes
+    if getattr(spec, "promotion", None) is not None:
+        minutes = spec.effective_interval(now)
+    return timedelta(minutes=minutes)
+
+
 def _fresh_ttl(row, observed_at, interval, now):
     # Only usable results follow the reader's cadence. A scoped gap is a
     # successful list with no selected fare. Errors and partials keep backoff.
@@ -690,11 +697,10 @@ class DetailProvider:
             raise StopQuery("timeout")
         # Apply the reader's interval only to this lookup, never to retention
         # or to other keys (including a slower task's last valid observation).
-        interval = timedelta(minutes=spec.interval_minutes)
         if key in entries:
             entry = entries[key]
             observed_at = datetime.fromisoformat(entry["observed_at"])
-            fresh_ttl = _fresh_ttl(entry, observed_at, interval, now)
+            fresh_ttl = _fresh_ttl(entry, observed_at, _reader_interval(spec, now), now)
             if spec.retain_connecting:
                 hit = _scoped_cache_hit(entry, spec, day, source, fresh_ttl)
             else:
@@ -766,7 +772,9 @@ class DetailProvider:
                 completed_at = current_time()
                 if row["complete"] or row["status"] == "scope_gap":
                     row["completed_at"] = completed_at.isoformat()
-                fresh_ttl = _fresh_ttl(row, observed_at, interval, completed_at)
+                fresh_ttl = _fresh_ttl(
+                    row, observed_at, _reader_interval(spec, completed_at), completed_at
+                )
                 row["diagnostic"] = _diagnostic(row, observed_at, cached=False, fresh_ttl=fresh_ttl)
                 if retry:
                     row["diagnostic"]["retry_count"] = 1

@@ -297,6 +297,10 @@ def create_app(
             return _error(503, "budget_unavailable", "無法確認請求額度是否已更新，請重新讀取設定與用量。")
 
 
+    @routes.post("/promotion-preview", response_model=dto.PromotionPreview)
+    def promotion_preview(body: dto.PromotionPreviewRequest, service: Service):
+        return service.promotion_preview(body.spec, body.task_id, body.version)
+
     @routes.get("/tasks", response_model=list[dto.TaskListItem])
     def tasks(service: Service, limit: Limit = 50, offset: Offset = 0):
         return service.list_tasks(limit, offset, include_latest=True)

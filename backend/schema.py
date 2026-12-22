@@ -109,6 +109,7 @@ monitor_tasks = Table(
     Column("version", Integer, nullable=False),
     Column("spec", JSON, nullable=False),
     Column("next_run_at", Text, index=True),
+    Column("normal_due_at", Text),
     Column("created_at", Text, nullable=False),
     Column("updated_at", Text, nullable=False),
     Column("scope_changed_at", Text),

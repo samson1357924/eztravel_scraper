@@ -1,6 +1,6 @@
 """Immutable task configuration shared by API, store and worker."""
 
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 import re
 from typing import Annotated, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -360,6 +360,48 @@ EnrichmentPolicy = Literal["never", "notify", "always", "manual"]
 AlertTTLMinutes = Annotated[int, Field(ge=1, le=10080, strict=True)]
 
 
+class PromotionWindow(BaseModel):
+    """One absolute half-open window. The IANA zone is for local display."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
+    start_at: AwareDatetime
+    end_at: AwareDatetime
+    timezone: str
+    interval_minutes: int = Field(strict=True, ge=5, le=525600)
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_zone(cls, value):
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+            raise ValueError("invalid promotion timezone") from exc
+        return value
+
+    @field_validator("start_at", "end_at", mode="before")
+    @classmethod
+    def timestamp(cls, value):
+        if isinstance(value, datetime) or (
+            isinstance(value, str) and re.match(r"^\d{4}-\d{2}-\d{2}[Tt ]", value)
+        ):
+            return value
+        raise ValueError("expected a timestamp with offset")
+
+    @field_validator("start_at", "end_at")
+    @classmethod
+    def instant(cls, value):
+        try:
+            return value.astimezone(UTC)
+        except OverflowError as exc:
+            raise ValueError("promotion timestamp out of range") from exc
+
+    @model_validator(mode="after")
+    def ordered(self):
+        if self.end_at <= self.start_at:
+            raise ValueError("promotion must end after it starts")
+        return self
+
+
 class TaskSpec(BaseModel):
     model_config = ConfigDict(
         frozen=True, extra="forbid", revalidate_instances="always"
@@ -392,6 +434,7 @@ class TaskSpec(BaseModel):
     end_date: date | None = None
     rolling_days: int | None = Field(default=None, ge=1, le=366, strict=True)
     timezone: str = "Asia/Taipei"
+    promotion: PromotionWindow | None = Field(default=None, exclude_if=lambda v: v is None)
     interval_minutes: int = Field(
         default=60, ge=5, le=525600, strict=True,
         description="Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.",
@@ -450,6 +493,8 @@ class TaskSpec(BaseModel):
     def preserve_enrichment(self, previous):
         """A client unaware of the policy cannot silently disable or reset it."""
         updates = {}
+        if "promotion" not in self.model_fields_set:
+            updates["promotion"] = previous.promotion
         if "alert_ttl_minutes" not in self.model_fields_set:
             updates["alert_ttl_minutes"] = previous.alert_ttl_minutes
         if "telegram_offer_count" not in self.model_fields_set:
@@ -476,8 +521,21 @@ class TaskSpec(BaseModel):
             return "connecting"
         return "direct" if self.direct_only else "all"
 
+    def effective_interval(self, now: datetime) -> int:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        window = self.promotion
+        if window and window.start_at <= now.astimezone(UTC) < window.end_at:
+            return window.interval_minutes
+        return self.interval_minutes
+
     @model_validator(mode="after")
     def validate_task(self):
+        if self.promotion:
+            if self.mode == "calendar" and self.promotion.interval_minutes < 60:
+                raise ValueError("calendar promotion interval must be at least 60 minutes")
+            if self.promotion.interval_minutes > self.interval_minutes:
+                raise ValueError("promotion interval cannot exceed the normal interval")
         if self.mode == "calendar" and self.interval_minutes < 60:
             raise ValueError("calendar interval must be at least 60 minutes")
         if self.retain_connecting and self.mode != "detail":

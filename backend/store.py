@@ -236,6 +236,7 @@ def _editable_task(conn, task_id, version):
             select(
                 tasks.c.version,
                 tasks.c.next_run_at.cast(LargeBinary).label("raw_due"),
+                tasks.c.normal_due_at.cast(LargeBinary).label("raw_normal_due"),
                 tasks.c.spec.cast(LargeBinary).label("raw_spec"),
             ).where(tasks.c.id == task_id, ~tasks.c.deleted)
         )
@@ -408,45 +409,100 @@ def _parse_due(value):
         return None
 
 
-def _next_interval(spec, now):
+def _window_due(spec, anchor, normal_due, now):
+    window = spec.promotion
+    if window and now < window.end_at and window.start_at < normal_due:
+        # Enter between normal slots, respecting elapsed spacing. An editor
+        # adding a window mid-cycle may advance the slot only as far as now.
+        due = max(now, window.start_at, anchor + timedelta(minutes=window.interval_minutes))
+        if due < window.end_at:
+            return min(due, normal_due)
+    return normal_due
+
+
+def _schedule_slots(spec, normal, now):
+    """Persist the normal slot only when a window actually advances it."""
+    anchor = normal - timedelta(minutes=spec.interval_minutes)
+    due = _window_due(spec, anchor, normal, now.astimezone(UTC))
+    if spec.expired(due):
+        return None, None
+    return utc(due), utc(normal) if due < normal else None
+
+
+def _next_slots(spec, now):
     # Intervals measure elapsed time even across daylight-saving transitions.
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     try:
-        due = now.astimezone(UTC) + timedelta(minutes=spec.interval_minutes)
-        return None if spec.expired(due) else utc(due)
+        normal = now.astimezone(UTC) + timedelta(minutes=spec.interval_minutes)
+        return _schedule_slots(spec, normal, now)
     except OverflowError as exc:
         raise ValueError("schedule time outside supported range") from exc
 
 
-def _updated_schedule(previous, spec, due, now):
+def _next_interval(spec, now):
+    return _next_slots(spec, now)[0]
+
+
+def _effective_due(spec, due, normal_due_at, now):
+    """Discard missed accelerated slots while keeping genuine overdue checks."""
     if not spec.enabled or spec.expired(now):
         return None
+    parsed = _parse_due(due)
+    normal = _parse_due(normal_due_at)
+    if parsed is None:
+        return None
+    if normal and normal > parsed and spec.promotion and now >= spec.promotion.end_at:
+        parsed = normal
+    return None if spec.expired(parsed) else utc(parsed)
+
+
+def _updated_slots(previous, spec, due, now, normal_due_at=None):
+    if not spec.enabled or spec.expired(now):
+        return None, None
     if not previous.enabled or previous.expired(now):
-        return utc(now)
-    parsed = _parse_due(due) if due is not None else None
+        return utc(now), None
+    if due is None and (previous.promotion or spec.promotion):
+        # An enabled task without a slot is manual-only. A promotion must
+        # neither start it nor resurrect a retired schedule.
+        return None, None
+    parsed = _parse_due(due)
     if due is not None and parsed is None:
-        return utc(now)
+        return utc(now), None
     try:
         if parsed is not None and previous.expired(parsed):
             parsed = None
     except OverflowError:
-        return utc(now)
+        return utc(now), None
     if parsed is None and (
         previous.end_date is None
         or spec.end_date is None
         or spec.end_date > previous.end_date
         or spec.timezone != previous.timezone
     ):
-        return utc(now)
+        return utc(now), None
     if previous.interval_minutes != spec.interval_minutes:
-        return _next_interval(spec, now)
+        return _next_slots(spec, now)
     if parsed is None:
-        return None
+        return None, None
     try:
-        return None if spec.expired(parsed) else utc(parsed)
+        normal = _parse_due(normal_due_at)
+        if previous.promotion != spec.promotion:
+            # Recalculate from the original cadence, even if the accelerated
+            # slot is overdue. Removing the window restores the normal slot.
+            if normal and normal > parsed:
+                parsed = normal
+            if parsed > now:
+                return _schedule_slots(spec, parsed, now)
+            normal_due_at = None
+        effective = _effective_due(spec, utc(parsed), normal_due_at, now)
+        return effective, normal_due_at if effective == utc(parsed) else None
     except OverflowError:
-        return utc(now)
+        return utc(now), None
+
+
+def _updated_schedule(previous, spec, due, now, normal_due_at=None):
+    return _updated_slots(previous, spec, due, now, normal_due_at)[0]
 
 
 class ScheduleConflict(Conflict):
@@ -617,12 +673,15 @@ class Store(Observations):
                 # Legacy callers repair a damaged slot immediately. Editors
                 # explicitly confirming null use the displayed empty schedule.
                 due = task["raw_due"]
+            normal_due_at = None
             if not spec.enabled or spec.expired(now):
                 next_run_at = None
             elif previous is None:
                 next_run_at = utc(now)  # A repaired task starts a new schedule.
             else:
-                next_run_at = _updated_schedule(previous, spec, due, now)
+                next_run_at, normal_due_at = _updated_slots(
+                    previous, spec, due, now, normalized_due(task["raw_normal_due"])
+                )
             scope_change = {}
             if previous is not None and previous.fare_scope != spec.fare_scope:
                 # A legacy report slot has no scope suffix. Keep its original
@@ -640,6 +699,7 @@ class Store(Observations):
                     **scope_change,
                     spec=spec.model_dump(mode="json"),
                     next_run_at=next_run_at,
+                    normal_due_at=normal_due_at,
                 )
             )
             return dict(
@@ -664,6 +724,7 @@ class Store(Observations):
                     version=version + 1,
                     deleted=True,
                     next_run_at=None,
+                    normal_due_at=None,
                 )
             )
 
@@ -718,6 +779,7 @@ class Store(Observations):
                 tasks.c.version,
                 tasks.c.spec.cast(LargeBinary).label("raw_spec"),
                 slot.cast(LargeBinary).label("raw_due"),
+                tasks.c.normal_due_at.cast(LargeBinary).label("raw_normal_due"),
             ).where(*scheduled)
             due = (
                 conn.execute(
@@ -740,16 +802,16 @@ class Store(Observations):
             result = []
             for task in [*due, *future]:
                 key = task["id"]
-                next_run_at = None
+                next_run_at = normal_due_at = None
                 try:
                     spec = TaskSpec.model_validate_json(task["raw_spec"])
-                    parsed_due = _parse_due(normalized_due(task["raw_due"]))
-                    if (
-                        parsed_due is not None
-                        and spec.enabled
-                        and not spec.expired(now)
-                        and not spec.expired(parsed_due)
-                    ):
+                    raw_due = normalized_due(task["raw_due"])
+                    fallback = normalized_due(task["raw_normal_due"])
+                    effective = _effective_due(spec, raw_due, fallback, now)
+                    parsed_due = _parse_due(effective)
+                    if parsed_due is not None:
+                        if effective == raw_due:
+                            normal_due_at = fallback
                         if parsed_due > now:
                             if utc(parsed_due).encode() == task["raw_due"]:
                                 continue
@@ -764,7 +826,7 @@ class Store(Observations):
                                 logging.getLogger(__name__).warning(
                                     "Invalid active run for task %s", key
                                 )
-                            next_run_at = _next_interval(spec, now)
+                            next_run_at, normal_due_at = _next_slots(spec, now)
                         else:
                             next_run_at = utc(parsed_due)
                 except _INVALID_CONFIG:
@@ -772,7 +834,7 @@ class Store(Observations):
                 conn.execute(
                     tasks.update()
                     .where(tasks.c.id == key)
-                    .values(next_run_at=next_run_at)
+                    .values(next_run_at=next_run_at, normal_due_at=normal_due_at)
                 )
         self._legacy_swept = swept
         self._future_cursor = future[-1]["id"] if len(future) == 100 else ""
