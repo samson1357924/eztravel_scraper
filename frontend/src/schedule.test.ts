@@ -84,3 +84,14 @@ it("round trips browser-local expiry minutes", () => {
   expect(new Date(localMinute(iso)).toISOString()).toBe(iso)
   expect(localMinute(null)).toBe("")
 })
+
+it("does not present an unswept promotion slot as the next normal run", () => {
+  const promotion = {
+    start_at:"2028-02-29T14:00:00Z", end_at:now.toISOString(), timezone:"Asia/Taipei", interval_minutes:5,
+  }
+  const spec = {...task.spec, promotion}
+  const early = {spec, next_run_at:"2028-02-29T14:05:00Z"}
+  expect(scheduleLabel(early, now)).toBe("促銷已結束，待背景服務核對排程")
+  expect(scheduleLabel(early, new Date(promotion.start_at))).toContain("下次")
+  expect(scheduleLabel({spec, next_run_at:promotion.end_at}, now)).toContain("下次")
+})
