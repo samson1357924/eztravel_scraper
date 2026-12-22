@@ -523,3 +523,72 @@ def test_request_failure_classifies_urllib3_stream_errors_and_catalog_has_no_dea
     assert scraper._request_failure(ProtocolError("disconnected")) == "network_error"
     assert scraper._request_failure(SSLError("bad tls")) == "network_error"
     assert not hasattr(scraper._OfferCatalog(), "deadline")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("waits,expected_ok", [
+    ((False, 42), False), (("0", 42), False), ((0.0, 42), False),
+    ((42, False), False), ((0, "150"), False), ((150.0, 0), False),
+    ((-1, 150), False), ((150, -1), False), ((None, -1), False),
+    ((None, None), True), (("", " "), True), ((None, 0), True), ((0, None), True),
+])
+def test_legacy_wait_claims_checked_even_without_a_sentinel(post, enabled, waits, expected_ok):
+    route = connecting(1)
+    for sector, wait in zip(route["sectors"], waits):
+        sector["transferStayMinutes"] = wait
+    result = query(post, [route], enabled=enabled)
+    if expected_ok:
+        assert result == (True, 383400, None) and not result.causes
+    else:
+        assert result == (False, None, "invalid_response") and result.causes
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("wait", [0, None, "absent"])
+@pytest.mark.parametrize("arrival,departure,expected_ok", [
+    ("2030-01-01 23:00", "2030-01-01 22:59", False),
+    ("2030-01-01 23:00", "2030-01-02 01:30", True),
+    ("2030-01-01 23:00+08:00", "2030-01-01 23:30+09:00", False),
+    ("2030-01-01 23:00+08:00", "2030-01-01 22:30+07:00", True),
+    ("2030-01-01 23:00", "2030-01-01 22:30+07:00", True),
+])
+def test_legacy_connection_order_independent_of_wait(post, enabled, wait, arrival, departure, expected_ok):
+    route = connecting(1)
+    first, second = route["sectors"]
+    first.update(toTime=arrival)
+    second.update(goTime=departure, departureDate=departure[:10])
+    for sector in route["sectors"]:
+        if wait == "absent":
+            del sector["transferStayMinutes"]
+        else:
+            sector["transferStayMinutes"] = wait
+    result = query(post, [route], enabled=enabled)
+    if expected_ok:
+        assert result == (True, 383400, None) and not result.causes
+    else:
+        assert result == (False, None, "invalid_response") and result.causes
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("representation", ["segments", "sectors"])
+@pytest.mark.parametrize("clock_label", [True, False])
+def test_legacy_connection_order_applies_beyond_four_legs(post, enabled, representation, clock_label):
+    from v3_tests.test_itinerary import leg as make_leg
+
+    airports = ["BKI", "KUL", "SIN", "HKG", "MFM", "TPE"]
+    legs = [
+        make_leg(origin, destination, f"2030-01-01 {2*i:02}:00", f"2030-01-01 {2*i+1:02}:00")
+        for i, (origin, destination) in enumerate(zip(airports, airports[1:]))
+    ]
+    if representation == "segments" or clock_label:
+        for leg in legs:
+            leg["departureTime"] = leg.pop("goTime")
+            leg["arrivalTime"] = leg.pop("toTime")
+            if clock_label:
+                leg.update(goTime=leg["departureTime"][-5:], toTime=leg["arrivalTime"][-5:])
+    route = {representation: legs, "prices": [dict(price=42)]}
+    assert query(post, [route], enabled=enabled) == (True, 4200, None)
+    legs[-1]["departureTime" if "departureTime" in legs[-1] else "goTime"] = "2030-01-01 06:59"
+    if clock_label:
+        legs[-1]["goTime"] = "06:59"
+    assert query(post, [route], enabled=enabled) == (False, None, "invalid_response")
