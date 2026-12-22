@@ -3,28 +3,28 @@
 import hashlib
 import json
 import re
-from contextlib import contextmanager
+import sqlite3
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, date, datetime, timedelta
 from itertools import islice
 
 from sqlalchemy import select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError
 
-from .catalog_policy import read_policy
-from .catalog import validate_observation_catalog
+from .catalog_policy import InvalidPolicy, read_policy
+from .catalog import MAX_CATALOG_OFFERS, validate_observation_catalog
 from .catalog_read import _observations, _source
 from .contracts import (
-    DetailDiagnostic,
     TaskSpec,
     checked_itineraries,
     validate_offers,
-    validate_scope,
+    validate_projections,
 )
 from .database import Conflict, utc, _get
 from .enrichment_jobs import _queue
 from .maintenance import _check_retention_schema
-from .observations import ENRICHMENT_FIELDS
-from .schema import fare_catalog_entries as entries, price_observations, runs
+from .observations import ENRICHMENT_FIELDS, LEGACY_PROOF_PREFIX, summary_proof
+from .schema import fare_catalog_entries as entries, fare_catalogs, price_observations, runs
 
 _BATCH = 10
 _SAFE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -52,6 +52,39 @@ class RetentionBlocked(ValueError):
         super().__init__(detail)
 
 
+class RetentionBusy(ValueError):
+    """Storage is temporarily unavailable. Re-read state before retrying."""
+
+
+class RetentionStorageError(ValueError):
+    """Check disk space, permissions and committed changes before proceeding."""
+
+
+@contextmanager
+def database_errors():
+    """Cover connection setup, schema and policy reads, validation and commits."""
+    try:
+        yield
+    except InvalidPolicy as exc:
+        raise RetentionBlocked("invalid_catalog_policy") from exc
+    except DBAPIError as exc:
+        # Extended SQLite result codes retain the primary code in the low byte.
+        # Python's malformed UTF-8 errors have no SQLite code.
+        code = getattr(exc.orig, "sqlite_errorcode", 0) & 0xFF
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise RetentionBusy(
+                "catalog_retention_busy: check storage and preview again later"
+            ) from exc
+        if code in (
+            sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN,
+            sqlite3.SQLITE_READONLY, sqlite3.SQLITE_PERM,
+        ):
+            raise RetentionStorageError(
+                "catalog_retention_storage: check disk space, access and committed changes"
+            ) from exc
+        raise RetentionBlocked("unreadable_catalog_row", "damaged catalog batch") from exc
+
+
 def _verify_schema(conn):
     try:
         _check_retention_schema(conn)
@@ -77,9 +110,15 @@ def _cutoff(now, days):
 
 @contextmanager
 def _manual(store, now, *, lock_missing=False):
-    with _queue(
-        store.path.parent, now, readonly=True, lock_missing=lock_missing
-    ) as jobs:
+    # Only translate failures opening the mailbox, never failures from the
+    # transaction inside the lock.
+    with ExitStack() as stack:
+        try:
+            jobs = stack.enter_context(
+                _queue(store.path.parent, now, readonly=True, lock_missing=lock_missing)
+            )
+        except (ValueError, OSError, OverflowError) as exc:
+            raise RetentionBlocked("unreadable_manual_queue") from exc
         yield {
             job["task_id"]
             for job in jobs.values()
@@ -128,18 +167,64 @@ def _protected(conn):
     return protected
 
 
-def _original_offer(offer, candidates):
-    # Enrichment can add conditions to a selected offer after ingestion.
-    # Match the original list facts without requiring those additions there.
-    if offer in candidates:
-        return offer
-    # Same additive fields as observations._enrich_offers.
-    for candidate in candidates:
-        if offer.keys() - candidate.keys() - ENRICHMENT_FIELDS:
-            continue
-        if all(offer.get(key) == value for key, value in candidate.items()):
-            return candidate
-    return offer
+def _original_offers(proof, offers):
+    # The list may already include conditions. Remove only keys absent at
+    # ingestion, then verify every original value and its supplier rank.
+    if not isinstance(proof, str) or len(proof) > 2048:
+        raise ValueError("invalid summary proof")
+    _, fields = json.loads(proof)
+    original = [
+        {k: v for k, v in item.items() if k not in ENRICHMENT_FIELDS or k in keys}
+        for item, keys in zip(offers or (), fields, strict=True)
+    ] or None
+    if summary_proof(original) != proof:
+        raise ValueError("inconsistent summary proof")
+    return original
+
+
+def _legacy_offers(spec, projections, candidates, truncated):
+    # 0014 did not save the original field names. Immutable siblings may
+    # still contain a selected tie that fell outside the canonical cap.
+    offers = projections[spec.fare_scope]["offers"]
+    if not offers:
+        return None, False
+    capped = truncated and len(candidates) == MAX_CATALOG_OFFERS
+    if spec.retain_connecting:
+        siblings = [
+            item for scope, summary in projections.items() if scope != spec.fare_scope
+            for item in summary["offers"] or ()
+        ]
+        candidates = siblings + candidates
+    elif spec.fare_scope == "all" and not any("itinerary" in o for o in offers):
+        # Dedicated all-flight summaries can omit legs (see _check_ranking).
+        candidates = [
+            {k: v for k, v in item.items() if k != "itinerary"}
+            for item in candidates
+        ]
+    result = []
+    unproven_tie = False
+    for offer in offers:
+        original = offer
+        if offer not in candidates:
+            for candidate in candidates:
+                if offer.keys() - candidate.keys() - ENRICHMENT_FIELDS:
+                    continue
+                if all(offer.get(k) == v for k, v in candidate.items()):
+                    original = candidate
+                    break
+            else:
+                if (
+                    capped
+                    and projections[spec.fare_scope]["complete"]
+                    and spec.enrichment_policy != "never"
+                    and offer["price_minor"] == candidates[-1]["price_minor"]
+                    and offer.keys() & ENRICHMENT_FIELDS
+                ):
+                    # An old addition may move this tie across the cap.
+                    # Never infer that all conditions were added later.
+                    unproven_tie = True
+        result.append(original)
+    return result, unproven_tie
 
 
 def _validate_batch_item(conn, row):
@@ -166,7 +251,7 @@ def _validate_batch_item(conn, row):
         )
     ]
     projections = {}
-    coverage = None
+    evidence = {}
     scopes = (
         ("all", "direct", "connecting")
         if spec.retain_connecting
@@ -190,7 +275,7 @@ def _validate_batch_item(conn, row):
         if (
             (has_offers and not offers)
             or (has_flight and not flight)
-            or (has_diagnostic and diagnostic is None)
+            or (has_diagnostic and not isinstance(diagnostic, dict))
         ):
             raise ValueError("damaged summary evidence")
         if offers:
@@ -203,38 +288,48 @@ def _validate_batch_item(conn, row):
             raise ValueError("inconsistent summary price")
         if offers and offers[0].get("flight") != flight:
             raise ValueError("inconsistent summary flight")
-        if scope == spec.fare_scope and diagnostic is not None:
-            if not isinstance(diagnostic, dict):
-                raise ValueError("damaged summary diagnostic")
-            facts = DetailDiagnostic.model_validate(diagnostic)
-            coverage = facts.model_dump(mode="json", exclude_none=True).get("coverage")
-            if coverage is not None and not spec.retain_connecting:
-                raise ValueError("unexpected scope evidence")
-        matching = candidates
-        # Dedicated all-flight summaries can omit catalog legs (see _check_ranking).
-        if (
-            offers
-            and not spec.retain_connecting
-            and scope == "all"
-            and not any("itinerary" in offer for offer in offers)
-        ):
-            matching = [
-                {k: v for k, v in item.items() if k != "itinerary"}
-                for item in candidates
-            ]
+        # _DiagnosticData already validates every non-null value against
+        # DetailDiagnostic and returns None on unreadable evidence.
+        evidence[scope] = diagnostic.get("coverage") if has_diagnostic else None
         projections[scope] = dict(
             status=summary.status,
             complete=summary.complete,
             price_minor=summary.price_minor,
-            offers=[_original_offer(o, matching) for o in offers or []]
-            if summary.selected and offers
-            else offers,
+            offers=offers,
             flight=flight,
         )
-        if spec.retain_connecting:
-            validate_scope(
-                scope, projections[scope], row.source, spec, row.departure_date
-            )
+
+    coverage = evidence[spec.fare_scope]
+    if any(item != coverage for item in evidence.values()):
+        raise ValueError("inconsistent sibling coverage")
+    if coverage is not None and not spec.retain_connecting:
+        raise ValueError("unexpected scope evidence")
+
+    proof = conn.scalar(
+        select(fare_catalogs.c.summary_proof)
+        .where(fare_catalogs.c.observation_id == owner.id)
+    )
+    selected = projections[spec.fare_scope]
+    legacy = proof is None or (
+        isinstance(proof, str) and proof.startswith(LEGACY_PROOF_PREFIX)
+    )
+    if proof is not None:
+        selected["offers"] = _original_offers(
+            proof.removeprefix(LEGACY_PROOF_PREFIX), selected["offers"]
+        )
+    unproven_tie = False
+    if legacy:
+        selected["offers"], unproven_tie = _legacy_offers(
+            spec, projections, candidates, owner.truncated
+        )
+    if spec.retain_connecting:
+        validate_projections(
+            projections, row.source, spec, row.departure_date, coverage=coverage
+        )
+    elif selected["offers"]:
+        validate_offers(selected["offers"], row.source, owner.price_minor)
+    if unproven_tie:
+        return None
     validate_observation_catalog(
         dict(offers=candidates, truncated=owner.truncated),
         row.source,
@@ -249,39 +344,28 @@ def _validate_batch_item(conn, row):
 def _candidates(conn, cutoff, manual):
     # Matching handles live only 15 minutes. Even the shortest policy is
     # one day, measured from BOTH the export and the end of collection.
-    try:
-        blocked = _protected(conn) | manual
-        rows = conn.exec_driver_sql(
-            """
-            SELECT h.*, p.task_id, p.source, p.run_id, p.departure_date
-            FROM fare_catalogs h JOIN price_observations p ON p.id=h.observation_id
-            JOIN runs r ON r.id=p.run_id AND r.task_id=p.task_id
-            JOIN monitor_tasks t ON t.id=p.task_id
-            WHERE h.pruned=0 AND h.offer_count BETWEEN 1 AND 500
-              AND h.detail_bytes BETWEEN 1 AND 4194304 AND h.truncated IN (0,1)
-              AND p.selected=1 AND p.mode='detail'
-              AND r.status IN ('succeeded','empty','scope_gap','partial','failed')
-              AND r.cancel_requested=0
-              AND p.observed_at=normalized_due(CAST(p.observed_at AS BLOB))
-              AND r.finished_at=normalized_due(CAST(r.finished_at AS BLOB))
-              AND p.observed_at<=r.finished_at AND r.finished_at<?
-            ORDER BY h.observation_id
-        """,
-            (cutoff,),
-        )
-    except OperationalError as exc:
-        raise RetentionBlocked("unreadable_catalog_row", "damaged catalog batch") from exc
+    blocked = _protected(conn) | manual
+    rows = conn.exec_driver_sql(
+        """
+        SELECT h.observation_id, h.offer_count, h.truncated, h.detail_bytes, h.pruned,
+               p.task_id, p.source, p.run_id, p.departure_date
+        FROM fare_catalogs h JOIN price_observations p ON p.id=h.observation_id
+        JOIN runs r ON r.id=p.run_id AND r.task_id=p.task_id
+        JOIN monitor_tasks t ON t.id=p.task_id
+        WHERE h.pruned=0 AND h.offer_count BETWEEN 1 AND 500
+          AND h.detail_bytes BETWEEN 1 AND 4194304 AND h.truncated IN (0,1)
+          AND p.selected=1 AND p.mode='detail'
+          AND r.status IN ('succeeded','empty','scope_gap','partial','failed')
+          AND r.cancel_requested=0
+          AND p.observed_at=normalized_due(CAST(p.observed_at AS BLOB))
+          AND r.finished_at=normalized_due(CAST(r.finished_at AS BLOB))
+          AND p.observed_at<=r.finished_at AND r.finished_at<?
+        ORDER BY h.observation_id
+    """,
+        (cutoff,),
+    )
     checked = 0
-    cursor = iter(rows)
-    while True:
-        try:
-            row = next(cursor)
-        except StopIteration:
-            break
-        except OperationalError as exc:
-            raise RetentionBlocked(
-                "unreadable_catalog_row", "damaged catalog batch"
-            ) from exc
+    for row in rows:
         if row.task_id in blocked:
             continue
         # Estimates beyond this confirmation use immutable header accounting.
@@ -289,13 +373,14 @@ def _candidates(conn, cutoff, manual):
         if checked < _BATCH:
             try:
                 digest = _validate_batch_item(conn, row)
+                if digest is None:
+                    continue  # Keep unverifiable 0014 ties out of this batch.
             except (
                 ValueError,
                 TypeError,
                 OverflowError,
                 RecursionError,
                 AttributeError,
-                OperationalError,
             ) as exc:
                 raise RetentionBlocked(
                     "damaged_catalog_batch",
@@ -347,6 +432,7 @@ def _preview(conn, now, manual):
     )
 
 
+@database_errors()
 def preview(store, now, *, conn=None):
     with _manual(store, now) as active:
         manual = active
@@ -380,6 +466,7 @@ def _delete(conn, item):
         raise Conflict("catalog changed during cleanup")
 
 
+@database_errors()
 def prune(store, now, *, version, cutoff, batch_token, limit=_BATCH):
     if type(version) is not int or type(limit) is not int or not 1 <= limit <= _BATCH:
         raise ValueError("invalid retention arguments")
