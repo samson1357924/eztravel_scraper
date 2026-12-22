@@ -12,64 +12,63 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  probe:
-    if: github.ref == 'refs/heads/main' && github.repository == 'samson1357924/eztravel_scraper'
+  invalid-dispatch:
+    if: github.event_name == 'workflow_dispatch' && (github.ref != 'refs/heads/main' || github.repository != 'samson1357924/eztravel_scraper' || vars.DAILY_FLIGHT_ENABLED != 'true')
+    permissions: {}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    steps:
+      - run: |
+          echo "::error::Use the upstream main branch and explicitly enable the daily probe first."
+          exit 1
+
+  probe:
+    if: github.ref == 'refs/heads/main' && github.repository == 'samson1357924/eztravel_scraper' && vars.DAILY_FLIGHT_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
     permissions:
       contents: read
     outputs:
+      attempt: ${{ steps.identity.outputs.attempt }}
       summary: ${{ steps.query.outputs.summary }}
       day: ${{ steps.query.outputs.day }}
     steps:
+      - id: identity
+        run: echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
         with:
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        timeout-minutes: 2
         with:
           python-version: '3.12'
       - run: python -m pip install --require-hashes -r requirements.lock.txt
+        timeout-minutes: 3
       - id: query
+        timeout-minutes: 3
+        env:
+          PROBE_STATE_REPO: ${{ vars.PROBE_STATE_REPO }}
+          PROBE_STATE_TOKEN: ${{ secrets.PROBE_STATE_TOKEN }}
         run: python -m scripts.daily_flight_probe
 
   report:
     needs: probe
-    if: always() && needs.probe.result == 'failure'
+    if: always() && (needs.probe.result == 'failure' || needs.probe.result == 'cancelled') && github.ref == 'refs/heads/main' && github.repository == 'samson1357924/eztravel_scraper' && vars.DAILY_FLIGHT_ENABLED == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 3
+    timeout-minutes: 5
     permissions:
+      contents: read
       issues: write
     steps:
-      - name: Create or update the matching open issue
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - name: Report once per category and run
+        timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
+          PROBE_ATTEMPT: ${{ needs.probe.outputs.attempt }}
           SUMMARY: ${{ needs.probe.outputs.summary || 'workflow-error' }}
           DAY: ${{ needs.probe.outputs.day || 'unknown' }}
-        run: |
-          set -euo pipefail
-          kind="${SUMMARY##* }"
-          title="[Daily flight] $kind"
-          body="$SUMMARY · 出發日 $DAY · [查看 CI 執行紀錄]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
-          endpoint="repos/$GITHUB_REPOSITORY/issues"
-          # Match this workflow's current and legacy titles, never a PR or human issue.
-          matches=$(gh api --paginate "$endpoint?state=open&per_page=100" |
-            jq -sr --arg title "$title" --arg kind "$kind" '
-              [.[][] | select(.pull_request == null and .user.login == "github-actions[bot]")
-               | select(.title == $title or
-                   ((.title | startswith("[Daily flight] ")) and
-                    ((.title | ltrimstr("[Daily flight] ") | split(" ")) as $parts |
-                    ($parts | length) == 3 and ($parts[0] | test("^TPE-[A-Z]{3}$")) and
-                    ($parts[1] == "Ct" or $parts[1] == "EzTravel") and $parts[2] == $kind)))
-               | .number] | sort | .[]')
-          if [[ -z "$matches" ]]; then
-            gh api --silent "$endpoint" -f title="$title" -f body="$body"
-            exit 0
-          fi
-          mapfile -t issues <<< "$matches"
-          primary=${issues[0]}
-          gh api --silent "$endpoint/$primary/comments" -f body="$body"
-          for duplicate in "${issues[@]:1}"; do
-            gh api --silent "$endpoint/$primary/comments" -f body="同類歷史紀錄見 #$duplicate"
-            gh api --silent "$endpoint/$duplicate/comments" -f body="後續追蹤請見 #$primary"
-            gh api --silent --method PATCH "$endpoint/$duplicate" -f state=closed
-          done
+        run: python3 -m scripts.daily_flight_report

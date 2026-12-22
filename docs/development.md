@@ -130,6 +130,19 @@ dev lock 檔頭雖記有 `--constraint requirements.lock.txt`，但其根套件�
 
 ## 每日真實航班查詢
 
-合併到 main 後，GitHub Actions 的 Daily flight probe 預定每天台北時間 09:17 執行，也可在 main 手動觸發。每次從 TYO、OSA、SEL、HKG、BKK、SIN、SGN、LAX、LON、SYD 隨機選一個目的地，再抽 Ct 或 EzTravel，查詢台北出發、45 天後的單程。每次僅一次 POST，不重試。這個獨立的 CI 請求不共用部署環境的請求帳本。
+Daily flight probe 預設不查價。只有上游 main 且儲存庫變數 `DAILY_FLIGHT_ENABLED=true` 才允許台北時間每日 09:17 的排程與手動執行。其他分支、fork 或未啟用時手動觸發會明確失敗，不查價也不建立 Issue。每輪從 TYO、OSA、SEL、HKG、BKK、SIN、SGN、LAX、LON、SYD 抽一個目的地和 Ct 或 EzTravel 一個來源，查詢台北出發、45 天後的單程，最多一次 POST，不重試。
 
-查詢失敗或解析器回報部分異常時，工作會失敗，並依錯誤類別跨航線及來源彙整 GitHub Issue。每次失敗會在最早仍開啟的同類 Actions 機器人 Issue 留言，列出本次航線及來源，並雙向連結後關閉其餘同類機器人 Issue。有效的空結果不告警。安裝或執行環境失敗統一歸為 workflow-error。報告工作需要 Issues 寫入權限，請勿將原始回應貼到公開 Issue。離線測試可執行 `python -m pytest v3_tests/test_daily_flight_probe.py -q`。
+### 啟用條件與停查
+
+先確認服務方允許自動查詢及限制的適用範圍。CI 有獨立狀態，不會讀取或更新部署環境的帳本。如果任何帳戶或全域限制可能跨環境生效，應保持關閉，直到確認可獨立執行。不要為了驗證設定直接重跑真實查詢。
+
+1. 由維護者準備專用的私有 GitHub 儲存庫，在 main 的根目錄建立 `probe.json`，初始內容為 `{"status":"ready"}`。僅允許受信任的管理員及探測工作寫入。將 `owner/repo` 設為本專案 Actions 變數 `PROBE_STATE_REPO`。
+2. 使用只授權該私有庫、只有 Contents 讀寫和必要中繼資料讀取權限的細粒度權杖，存為 Actions secret `PROBE_STATE_TOKEN`。不要授權寫入此公開專案。確認設定、存取許可及沒有待處理限制後，才由維護者啟用上述開關。
+3. 每次執行（含重跑）先讀取狀態並以檔案 SHA 條件寫入唯一的 `in_flight` 預約。檔案缺失、格式錯誤、寫入失敗、版本衝突或上輪未確認結束時，禁止新請求。401、403、不可驗證或過長的限制須人工處理。有效 429、503 等待時間至少 300 秒，跨日仍有效。預約或結果寫入中斷時不自動重設。
+4. 人工復原時先停用開關，確認所有工作已結束，核對私有庫版本紀錄、服務方許可和完整等待期限。無法核對就保持停查。只有確認可以恢復後才將狀態改回初始值。關閉公開 Issue 不會解除停查。
+
+### 回報與離線測試
+
+查詢使用 60 秒期限，另有安裝及查詢步驟時限。正常空結果不告警。部分解析異常仍會失敗，例如 OSA 回應可能含未核對的 UKB 航程。安裝失敗、工作逾時或取消且沒有診斷時，報告工作使用 `workflow-error`。手動取消也可能回報；若整個 workflow 被強制取消、報告工作本身無法啟動或 GitHub API 無法使用，不能保證建立 Issue，請核對 Actions 紀錄。
+
+報告工作只讀程式碼並寫入 Issues。每種錯誤以最早未鎖定且開啟的同類 Actions 機器人 Issue 追蹤，依執行 ID 與查詢工作的嘗試次數避免重複留言，僅重跑報告時不重複紀錄。合併舊 Issue 前先雙向連結，部分失敗可重跑報告工作補齊。請勿公開原始回應、票價或權杖。離線驗證使用 `python -m pytest v3_tests/test_daily_flight*.py -q`。
