@@ -2367,10 +2367,10 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         else:
             secs = None
             _retry_after = '有標頭，無法驗證' if has_header else '無標頭，無法驗證'
+        _evidence = 'unreadable' if _headers_failed else (_cooldown_info or {}).get('evidence')
         _stop_message = f'HTTP {_status} 限流/拒絕停止（Retry-After: {_retry_after}，片段: ***）'
         _close_quietly(response)
         # raise 前刪除原始標頭與 response 等區域參考，避免原始值進 traceback frame locals
-        _evidence = 'unreadable' if _headers_failed else (_cooldown_info or {}).get('evidence')
         del has_header, secs, _raw_retry_after, _headers, headers, response, _cooldown_info, _issued_now, payload
         raise _RateLimitedError(
             _stop_message,

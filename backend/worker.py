@@ -18,6 +18,8 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
+import state_util
+
 from . import stops
 from .calendar import ExportCache, OfflineCalendar
 from .channels import Channels, ConfigUnavailable
@@ -954,6 +956,26 @@ class Worker:
             _log("heartbeat_error")
         return now
 
+    def _notify_orphan(self, status):
+        # The provider holds this same lock throughout a normal detail round.
+        # Keep it until the state has been rechecked and the alert reserved.
+        if status.kind != "in_flight" or not isinstance(self.channels, Channels):
+            return
+        if state_util.fcntl is None:
+            return
+        fd = None
+        try:
+            fd = state_util.try_acquire_lock(self.data_dir / stops.STATE)
+            if fd is not None:
+                current = stops.current(self.data_dir)
+                if current.kind == "in_flight":
+                    self.channels.warn_orphan(current.now)
+        except (ConfigUnavailable, *DATA_ERRORS, *STORAGE_ERRORS):
+            _log("orphan_warning_error")
+        finally:
+            if fd is not None:
+                os.close(fd)
+
     def _notify_stop(self, status):
         if status.kind not in ("blocked", "cooldown", "unknown") or not isinstance(self.channels, Channels):
             return
@@ -1032,6 +1054,7 @@ class Worker:
         try:
             status = stops.current(self.data_dir)
             self._notify_stop(status)
+            self._notify_orphan(status)
             if status.kind == "clear":
                 self.store.enqueue_due(self.now())
             else:
