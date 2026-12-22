@@ -43,6 +43,70 @@ class ErrorResponse(BaseModel):
     error: Error
 
 
+class CatalogPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=1, le=2**53 - 1)
+    days: int | None = Field(ge=1, le=3650)
+
+
+class CatalogPolicyUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=1, le=2**53 - 2)
+    days: int | None = Field(ge=1, le=3650)
+
+
+class CatalogCapacity(BaseModel):
+    active_catalogs: int
+    active_offers: int
+    active_bytes: int
+    pruned_catalogs: int
+    summary_only_observations: int
+    growth_bytes_per_day: float
+    forecast_30d_bytes: int
+    growth_basis_days: float | None
+    db_bytes: int
+    wal_bytes: int
+    free_bytes: int
+
+
+class CatalogRetention(BaseModel):
+    policy: CatalogPolicy
+    capacity: CatalogCapacity
+
+
+class CatalogPreview(CatalogPolicy):
+    cutoff: str | None
+    eligible_catalogs: int
+    eligible_offers: int
+    eligible_bytes: int
+    not_eligible_catalogs: int
+    batch_token: str
+    batch_catalogs: int
+    batch_offers: int
+    batch_bytes: int
+
+
+class CatalogPrune(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=1, le=2**53 - 1)
+    cutoff: str = Field(max_length=32, pattern=r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{6})?\+00:00$")
+    batch_token: str = Field(pattern="^[a-f0-9]{64}$")
+    confirm: Literal[True]
+
+    @field_validator("confirm", mode="before")
+    @classmethod
+    def require_confirmation(cls, value):
+        if value is not True:
+            raise ValueError("explicit confirmation required")
+        return value
+
+
+class CatalogPruned(BaseModel):
+    pruned_catalogs: int
+    pruned_offers: int
+    pruned_bytes: int
+
+
 class BudgetPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
     version: int = Field(ge=0, le=2**53 - 1)
@@ -326,6 +390,7 @@ class PriceObservation(Observation):
 
 
 class Price(PriceObservation):
+    catalog_status: Literal["available", "pruned", "summary_only"] | None = None
     offer_comparison_available: bool = False
     run_status: RunStatus
     comparison_eligible: bool

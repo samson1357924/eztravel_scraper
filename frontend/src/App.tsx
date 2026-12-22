@@ -1,3 +1,4 @@
+import CatalogRetention from "./CatalogRetention"
 import { useCallback, useEffect, useState, type FormEvent } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, NavLink, Navigate, Route, Routes, useMatch } from "react-router-dom"
@@ -189,6 +190,7 @@ function Workspace({ signOut }: { signOut: () => void }) {
           <NavLink to="/" className={({ isActive }) => isActive || task ? "active" : ""}>監控總覽</NavLink>
           <NavLink to="/runs">執行紀錄</NavLink>
           <NavLink to="/notifications">通知設定</NavLink>
+          <NavLink to="/catalog-retention">清單容量</NavLink>
         </nav>
         <div className="flex items-center gap-4 ml-auto">
           <Worker/>
@@ -205,6 +207,7 @@ function Workspace({ signOut }: { signOut: () => void }) {
         <Route path="/tasks/:id" element={<Dashboard/>}/>
         <Route path="/runs" element={<Runs/>}/>
         <Route path="/notifications" element={<Notifications/>}/>
+        <Route path="/catalog-retention" element={<CatalogRetention/>}/>
         <Route path="*" element={<Navigate to="/" replace/>}/>
       </Routes>
     </main>

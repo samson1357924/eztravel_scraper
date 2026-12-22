@@ -62,6 +62,10 @@ def _validate_snapshot(db: sqlite3.Connection) -> None:
     }
     if actual != expected:
         raise ValueError("application schema does not match revision")
+    if "catalog_policy" in required and db.execute(
+        "SELECT COUNT(*) FROM catalog_policy WHERE id = 1"
+    ).fetchone() != (1,):
+        raise ValueError("missing catalog policy")
 
 
 def _check_destination(path: Path) -> None:
@@ -661,6 +665,36 @@ def retention_status(store):
         )
 
 
+def _catalog_command(args):
+    from datetime import datetime, timezone
+
+    from backend.catalog_policy import capacity
+    from backend.catalog_retention import preview, prune
+    from backend.database import Database
+
+    store = Database(args.database)
+    try:
+        if not store.schema_ready():
+            raise ValueError("cannot verify current schema; check availability and migrations")
+        now = datetime.now(timezone.utc)
+        if args.command == "catalog-prune":
+            return prune(
+                store, now, version=args.version, cutoff=args.cutoff,
+                batch_token=args.batch_token,
+            )
+        with store.engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN")
+            result = preview(store, now, conn=conn)
+            cap = capacity(store, now, conn=conn)
+        return {
+            "policy": {"version": result["version"], "days": result["days"]},
+            "capacity": cap,
+            "preview": result,
+        }
+    finally:
+        store.engine.dispose()
+
+
 def main(argv=None):
     """Offline maintenance CLI; no operation contacts a travel provider."""
     import argparse
@@ -688,6 +722,13 @@ def main(argv=None):
     for flag in ("task-id", "origin", "destination", "source"):
         legacy.add_argument("--" + flag, required=True)
     sub.add_parser("status").add_argument("database", type=Path)
+    sub.add_parser("catalog-preview", allow_abbrev=False).add_argument("database", type=Path)
+    catalog_prune = sub.add_parser("catalog-prune", allow_abbrev=False)
+    catalog_prune.add_argument("database", type=Path)
+    catalog_prune.add_argument("--version", type=int, required=True)
+    catalog_prune.add_argument("--cutoff", required=True)
+    catalog_prune.add_argument("--batch-token", required=True)
+    catalog_prune.add_argument("--confirm", action="store_true", required=True)
     retention = sub.add_parser("retain", allow_abbrev=False)
     retention.add_argument("--runs-before", help="optional timezone-aware run cutoff")
     mode = retention.add_mutually_exclusive_group()
@@ -712,11 +753,27 @@ def main(argv=None):
 
     if not args.database.is_file():
         parser.error("database does not exist")
+    if args.command in ("catalog-preview", "catalog-prune"):
+        from backend.catalog_retention import RetentionBlocked, database_errors
+        from backend.database import Conflict
+
+        try:
+            with database_errors():
+                result = _catalog_command(args)
+        except RetentionBlocked as exc:
+            suffix = f" ({exc.observation_id})" if exc.observation_id else ""
+            parser.error(f"{exc.reason}{suffix}")
+        except (Conflict, ValueError) as exc:
+            parser.error(str(exc))
+        except OSError:
+            parser.error("cannot access storage; check permissions and available space")
+        print(json.dumps(result))
+        return
     store = Database(args.database)
     try:
         if args.command in ("status", "retain") and not store.schema_ready():
             parser.error(
-                "status and retain require the current schema; back up and migrate first"
+                "maintenance requires the current schema; back up and migrate first"
             )
         if args.command == "import-legacy":
             from datetime import timezone

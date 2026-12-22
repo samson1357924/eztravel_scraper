@@ -47,6 +47,11 @@ RULES = {
     "summary",
 }
 CHANNELS = {"line", "telegram", "email"}
+ENRICHMENT_FIELDS = frozenset({
+    "checked_baggage", "baggage_kg", "refundable", "change_fee_minor",
+    "condition_status", "baggage_evidence", "penalties_status",
+    "change_currency", "baggage", "penalties", "refund_tag", "change_tag",
+})
 
 
 def _positive(value):
@@ -231,13 +236,28 @@ class UnreadableIntent(Conflict):
     """A damaged prior notification still reserves its deduplication key."""
 
 
-def _same_catalog(conn, observation_id, catalog):
+LEGACY_PROOF_PREFIX = "0014:"
+
+
+def summary_proof(offers):
+    """Bind rank and original conditions without duplicating the summary."""
+    encoded = json.dumps(offers, sort_keys=True, separators=(",", ":")).encode()
+    fields = [sorted(o.keys() & ENRICHMENT_FIELDS) for o in offers or ()]
+    return json.dumps([sha256(encoded).hexdigest(), fields], separators=(",", ":"))
+
+
+def _same_catalog(conn, observation_id, catalog, offers):
     header = conn.execute(select(fare_catalogs).where(
         fare_catalogs.c.observation_id == observation_id
     )).mappings().first()
     if catalog is None:
         return header is None
     expected, entries = catalog_rows(observation_id, catalog)
+    if header is None:
+        return False
+    expected["summary_proof"] = (
+        summary_proof(offers) if header["summary_proof"] is not None else None
+    )
     if header != expected:
         return False
     stored = conn.execute(select(fare_catalog_entries).where(
@@ -392,7 +412,7 @@ class Observations(Database):
                     item["scope"] not in old
                     or any(old[item["scope"]][k] != v for k, v in item.items())
                     for item in records
-                ) or not _same_catalog(conn, old[scope]["id"], catalog):
+                ) or not _same_catalog(conn, old[scope]["id"], catalog, offers):
                     raise Conflict("observation already recorded")
                 return dict(old[scope])
             rows = [dict(id=uuid4().hex, **item) for item in records]
@@ -401,6 +421,7 @@ class Observations(Database):
             if catalog is not None:
                 # All projections share one list. Only the selected row owns it.
                 header, entries = catalog_rows(row["id"], catalog)
+                header["summary_proof"] = summary_proof(offers)
                 conn.execute(fare_catalogs.insert(), header)
                 if entries:
                     conn.execute(fare_catalog_entries.insert(), entries)
@@ -444,11 +465,7 @@ class Observations(Database):
                 self._enrich_offers(conn, run_id, day, source, offers, deferred=deferred)
 
     def _enrich_offers(self, conn, run_id, day, source, offers, *, deferred):
-        allowed = {
-            "checked_baggage", "baggage_kg", "refundable", "change_fee_minor",
-            "condition_status", "baggage_evidence", "penalties_status",
-            "change_currency", "baggage", "penalties", "refund_tag", "change_tag",
-        }
+        allowed = ENRICHMENT_FIELDS
         run = _get(conn, runs, run_id)
         spec = TaskSpec.model_validate(run["snapshot"])
         if deferred is None:
@@ -500,6 +517,16 @@ class Observations(Database):
             ]
         if updated == row.offers:
             return
+        # A pre-0015 summary could already include enrichment. Bind its
+        # current ranking before the first new update, without claiming
+        # that conditions added on 0014 were original list facts.
+        conn.execute(
+            fare_catalogs.update().where(
+                fare_catalogs.c.observation_id == row.id,
+                fare_catalogs.c.summary_proof.is_(None),
+                fare_catalogs.c.pruned.is_(False),
+            ).values(summary_proof=LEGACY_PROOF_PREFIX + summary_proof(row.offers))
+        )
         conn.execute(prices.update().where(prices.c.id == row.id).values(offers=updated))
 
     def list_prices(

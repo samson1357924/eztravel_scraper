@@ -279,6 +279,41 @@ def test_snapshot_rejects_same_owner_content_replacement_between_pages(client):
     )
 
 
+def test_snapshot_rejects_owner_observation_time_change_between_pages(client):
+    from backend.schema import price_observations
+
+    store, key, run = start(client, sources=("Ct",))
+    items = [offer(100), offer(200)]
+    row = store.record_price(
+        run, DAY, "Ct", NOW, "price", 100, offers=items, catalog=catalog(*items),
+    )
+    store.finish(run, "succeeded", NOW, completed=1)
+    args = params(run, limit=1)
+    first = read(client, path(key), **args)
+    assert first["sources"][0]["observed_at"] == first["offers"][0]["observed_at"]
+
+    with store.write() as conn:
+        conn.execute(
+            price_observations.update().where(price_observations.c.id == row["id"]).values(
+                observed_at=(NOW - timedelta(seconds=1)).isoformat(),
+            )
+        )
+
+    current = read(client, path(key), **args)
+    assert current["sources"][0]["status"] == first["sources"][0]["status"]
+    assert current["sources"][0]["offer_count"] == first["sources"][0]["offer_count"]
+    assert current["sources"][0]["observed_at"] != first["sources"][0]["observed_at"]
+    assert current["offers"][0]["observed_at"] != first["offers"][0]["observed_at"]
+
+    error(
+        client.get(
+            path(key),
+            params=args | {"offset": 1, "snapshot": first["snapshot"]},
+        ),
+        409,
+    )
+
+
 def test_source_filtered_snapshot_ignores_unrelated_content_replacement(client):
     store, key, run = start(client, sources=("Ct", "EzTravel"))
     ct = offer(100, ticketing_minutes=1)

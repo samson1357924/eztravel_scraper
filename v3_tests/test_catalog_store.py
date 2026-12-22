@@ -8,6 +8,7 @@ from sqlalchemy.exc import IntegrityError
 
 from backend.catalog import validate_observation_catalog
 from backend.database import Conflict, migrate
+from backend.observations import summary_proof
 from backend.schema import fare_catalog_entries as entries, fare_catalogs as catalogs
 from backend.store import Store
 from v3_tests import test_scope_record
@@ -55,6 +56,7 @@ def test_one_catalog_for_three_scopes_and_exact_replay(active):
     header, rows = stored(store)
     assert header == [dict(
         observation_id=selected["id"], offer_count=3, truncated=False, pruned=False,
+        summary_proof=summary_proof(selected["offers"]),
         detail_bytes=sum(len(row["payload"]) for row in rows),
     )]
     assert [row["ordinal"] for row in rows] == [0, 1, 2]
