@@ -63,9 +63,12 @@ def test_ambiguous_rollback_keeps_retry_record_and_hides_terms(tmp_path, monkeyp
 
 def test_unreadable_or_unwritten_revocation_masks_delivery_reads(tmp_path, monkeypatch):
     import sqlite3
+    import subprocess
+    import sys
     from unittest.mock import Mock
 
-    from backend import expansion_jobs as jobs
+    import pytest
+    from backend import expansion_jobs as jobs, maintenance
 
     worker, _, _ = setup(tmp_path, monkeypatch)
     store = worker.store
@@ -82,14 +85,24 @@ def test_unreadable_or_unwritten_revocation_masks_delivery_reads(tmp_path, monke
         worker._finish_expansion(Mock(revoked=True, revoked_offers=[(original, enriched)]),
                                  task, run, DAY, 1, 0)
         assert store.list_prices(task)[0]["offers"] == [original]
+        assert type(store)(store.path).list_prices(task)[0]["offers"] == [original]
+        script = (
+            "import json,sys; from backend.store import Store; "
+            "print(json.dumps(Store(sys.argv[1]).list_prices(sys.argv[2])[0]['offers']))"
+        )
+        import json
+        output = subprocess.check_output([sys.executable, "-c", script, str(store.path), task], text=True)
+        assert json.loads(output) == [original]
+        with pytest.raises(ValueError, match="pending revocation"):
+            maintenance.backup_database(store.path, tmp_path / "blocked-backup")
+    worker._flush_revocations()
+    assert not worker._mem_revocations
     # No in-memory state on a second reader. A damaged journal must still fail closed.
     path = tmp_path / ".pending-revocations.json"
     path.write_text("{")
     path.chmod(0o600)
     assert type(store)(store.path).list_prices(task)[0]["offers"] == [original]
     path.unlink()
-    worker._flush_revocations()
-    assert not worker._mem_revocations
     assert type(store)(store.path).list_prices(task)[0]["offers"] == [original]
 
 

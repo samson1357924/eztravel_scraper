@@ -1,6 +1,7 @@
 """Single-process persistent worker. Network access is opt-in."""
 
 import argparse
+import fcntl
 from contextlib import contextmanager
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta, timezone
@@ -112,6 +113,8 @@ class Worker:
         self._fares = PendingFares()
         self._expansions = PendingExpansions()
         self._mem_revocations = self.store.local_revocations = {}
+        from .revocations import open_guard
+        self._revocation_guard = open_guard(self.data_dir, create=True)
         self._exports = ExportCache()
         self._next_report = 0
         self._manual_error = False
@@ -468,6 +471,17 @@ class Worker:
             else:
                 self._mem_revocations.pop(scope, None)
 
+        if not self._mem_revocations:
+            try:
+                fcntl.flock(self._revocation_guard, fcntl.LOCK_UN)
+            except OSError:
+                _log("revocation_guard_unavailable")
+        else:
+            try:
+                fcntl.flock(self._revocation_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                _log("revocation_guard_unavailable")
+
         try:
             pending = expansion_jobs.list_revocations(self.data_dir)
         except STORAGE_ERRORS + DATA_ERRORS:
@@ -526,6 +540,18 @@ class Worker:
 
                 scope = (task_id, run_id, day.isoformat(), version)
                 pairs = list(entry.revoked_offers)
+                for attempt in range(100):
+                    try:
+                        fcntl.flock(self._revocation_guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if attempt == 99:
+                            _log("revocation_guard_unavailable", run_id=run_id)
+                        else:
+                            time.sleep(0.001)
+                    except OSError:
+                        _log("revocation_guard_unavailable", run_id=run_id)
+                        break
                 try:
                     expansion_jobs.record_revocation(
                         self.data_dir, task_id, run_id, day.isoformat(), version, pairs

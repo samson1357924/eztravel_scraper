@@ -112,6 +112,10 @@ def _copy_pages(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
 def _check_revocations(source: Path) -> None:
     # A database-only copy cannot carry the pending withdrawal overlay.
     from .expansion_jobs import _REVOCATIONS_FILE, list_revocations
+    from .revocations import guard_pending
+
+    if guard_pending(source.parent):
+        raise ValueError("pending revocation; retry backup after worker cleanup")
 
     try:
         (source.parent / _REVOCATIONS_FILE).lstat()

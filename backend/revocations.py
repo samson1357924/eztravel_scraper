@@ -1,5 +1,9 @@
 """Project pending condition withdrawals before SQLite cleanup succeeds."""
 
+import fcntl
+import os
+import stat
+
 from .database import Conflict
 from .expansion_jobs import list_revocations
 
@@ -9,10 +13,46 @@ ENRICHMENT_FIELDS = frozenset({
     "change_currency", "baggage", "penalties", "refund_tag", "change_tag",
 })
 
+_GUARD = ".revocation-memory.lock"
+
+
+def open_guard(directory, *, create=False):
+    flags = os.O_RDWR if create else os.O_RDONLY
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | os.O_NONBLOCK
+    if create:
+        flags |= os.O_CREAT
+    fd = os.open(directory / _GUARD, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_mode & 0o077 or info.st_uid != os.getuid()):
+            raise OSError("unsafe revocation guard")
+        return os.fdopen(fd, "rb+" if create else "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def guard_pending(directory):
+    try:
+        guard = open_guard(directory)
+    except FileNotFoundError:
+        return False  # Older installations without a worker yet.
+    try:
+        try:
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        guard.close()
+
 
 def pending_db(db, task_id):
     """Snapshot before SELECT: an ack after SELECT could hide a just-committed withdrawal."""
     try:
+        if guard_pending(db.path.parent):
+            return None
         entries = list_revocations(db.path.parent)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return None  # Unreadable evidence makes all supplemental terms suspect.
