@@ -116,6 +116,29 @@ python -m backend.maintenance status "$db"
 
 觀察期報表結案後不再每分鐘重讀該任務的歷史。每日摘要仍需檢查兩段歷史。歷史與報表紀錄會隨任務和運行天數增長，請監控磁碟空間，勿自行移除舊紀錄。遇到 `report_history_error` 時依日誌中的任務 ID 核對該任務與配對去程的歷史；受影響的報表暫停，其他任務仍可處理。若出現 `report_error`，請檢查檔案、設定和儲存狀態，修復前勿刪除去重檔。
 
+### 離線壓縮報表紀錄
+
+Worker 與資料庫清理都不會自動壓縮。先看[合成資料量測](report-retention-benchmark.md)，再按實際預覽決定是否升級。即使沒有可合併的日期，首次套用也會把 v1 升級成 v2。v2 每次寫入都要保存兩份相同內容，小檔或日期分散時可能更占空間。
+
+只將值恰為 `"closed"`、任務 ID 為 32 位小寫十六進位、日期為有效 `YYYY-MM-DD` 且明列 `all`、`direct` 或 `connecting` 的 daily 紀錄，按任務與 scope 合併為含首尾的連續日期區間 `daily_ranges`。不填補缺日。即使任務已停用或刪除，也永久保留去重證據，回撥時鐘、重啟或切回原 scope 仍視為已處理。
+
+未標 scope 的舊紀錄、end、auto 指向、retry、unsent、收件版本與無法辨識的個別紀錄都原樣保留。發送中的預約受發送鎖保護。當機後留下的 `"closed"` 仍算已處理，不能據此推斷已送達。整份 JSON、版本或區間結構無效時中止。
+
+1. 停止排程、Web、Worker、CLI 與所有發送程序。依[復原演練](recovery.md)另存同一時間點的完整備份。確認本機磁碟支援檔案鎖、硬連結與目錄同步，預留雙檔、備份、暫存及 inode 空間。
+2. 在專案根目錄用服務帳號執行。參數是已有 `reports.json` 的私有目錄（0700），目錄與檔案須由該帳號擁有。狀態與鎖檔用一般檔案（建議 0600），不得有其他硬連結、符號連結或群組及其他使用者寫入權限。預設等同 `--dry-run`，不建鎖也不寫檔。
+
+```bash
+python -m backend.maintenance compact-reports /private/data
+```
+
+3. 比較 JSON 的 `before` 和 `after`。總大小為 `primary_bytes` 加 `mirror_bytes`，不含備份。`slots` 是實體筆數，`ranges` 是區間數，`slots + archived_days` 應保持不變。`retry`、`unsent`、`legacy`、`unrecognized` 可能重疊，逐項核對，先查明未知紀錄。確認所有程序均支援 v2 才套用。
+
+```bash
+python -m backend.maintenance compact-reports /private/data --apply
+```
+
+4. 套用依序取得 Worker、發送與報表狀態鎖。遇忙先查明占用者，勿刪鎖。`changed=true` 時先在原目錄建立並驗證主檔原始副本 `reports.json.bak.<隨機識別碼>`，再先寫 `reports.current.json`、後寫 `reports.json`，逐檔同步並讀回驗證。記錄輸出的 `backup` 檔名，私下保管。無變更時不另備份。再次預覽應為 `changed=false`，核對計數及雙檔後才重啟。任何失敗都先保持停機，依復原文件處理。
+
 ## 升級至 0010
 
 先停機備份，將 Web 和 Worker 一起升級。遷移會為明細觀測加上可空的 `offers` 欄位。每個來源至多保留三個報價，與原觀測一起備份和清理。資料庫大小可能增加。舊資料和舊快取仍可顯示原最低價，無法還原其他方案。請等待正常快取到期，不要重置請求帳本。

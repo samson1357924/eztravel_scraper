@@ -69,7 +69,7 @@ docker compose up -d --no-build --wait
 docker compose ps
 ```
 
-在後續維護、重啟及還原時也要保留同一個 `MONITOR_IMAGE` 設定，可存放在受保護的部署環境檔。回滾前停止服務並保留失敗現場，按[復原手冊](recovery.md)還原相容的升級前備份，保留最新帳本及停查限制。切回舊版 Compose 檔與原專案名稱，重新指定先前的索引摘要並下載舊映像，或取用先前保存的本機映像。核對資料與待送通知後再執行 `docker compose up -d --no-build --wait`。切勿刪除正式資料卷。
+在後續維護、重啟及還原時也要保留同一個 `MONITOR_IMAGE` 設定，可存放在受保護的部署環境檔。回滾前停止服務並保留失敗現場，按[復原手冊](recovery.md)還原相容的升級前資料庫，保留最新帳本及停查限制，並依[報表狀態復原演練](recovery.md#報表狀態復原演練)確認最新報表紀錄與舊映像相容。無法確認時保持 Worker 停機，勿執行下方整組啟動命令。切回舊版 Compose 檔與原專案名稱，重新指定先前的索引摘要並下載舊映像，或取用先前保存的本機映像。核對資料與待送通知後再執行 `docker compose up -d --no-build --wait`。切勿刪除正式資料卷。
 
 ### 匯入日曆與查價限制
 
@@ -110,9 +110,11 @@ docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --wait
 
 **請保留最新的請求限制。** 不論還原或回退，先停止所有相關程序，包括舊 CLI。另存目前的 `.request_ledger.json`、`.scraper_state.json` 與相關鎖檔。請核對備份之後的請求紀錄，避免以舊快照覆蓋新用量、停查、冷卻或 `detail_in_flight` 標記。確認限制完整保留且回退版本能正確遵守所有現有停查和冷卻標記後才能恢復外部查價。還原驗收時也要停用通知並停止 Worker，因為停用查價不會停用通知。無法確認時請保持 `EZTRAVEL_ALLOW_LIVE=0`、停止舊 CLI，並依[未完成請求的復原流程](detail.md)處理。舊快照中的待送通知也可能重送，請在啟動 Worker 前核對管道與待送事件。
 
+**報表狀態不可隨資料庫直接回退。** 停機後另存最新的 `reports.json`，v2 須同時保存 `reports.current.json`。依[報表狀態復原演練](recovery.md#報表狀態復原演練)核對外部版本及投遞紀錄。雙檔一起回退仍可能完全一致，舊映像也可能無法辨識 v2 或 `unsent`。無法證明報表狀態最新且與目標映像相容時，保持 Worker 停機。
+
 還原時停止 web、worker 及任何其他資料庫使用者，先保存目前資料，再將相容版本的完整備份還原到私有本機 volume，確保目錄 0700、檔案僅擁有者可讀寫，容器 UID/GID 為 10001。SQLite 的 `restore SOURCE DESTINATION` 要求目的地為新檔；切換前不要留下舊資料庫的 WAL/SHM 檔。還原登入資料可能恢復舊密碼及工作階段，重新開放前依上方命令重設密碼。確認 migration 成功、健康狀態和任務資料後再開放存取。
 
-升級時先保存備份與舊版映像，再建置新版，停止服務，執行一次 migration 並啟動；失敗時保留日誌。回退程式碼不保證能讀取新版 schema：停止服務，將升級前的完整備份與舊版映像一起還原，不要直接對新版資料庫啟動舊版。勿使用 `docker compose down -v`，除非確定要刪除資料 volume。
+升級時先停機備份並保留舊版映像，再建置新版，執行一次 migration 並啟動。失敗時保留日誌。回退時停止服務，搭配舊版映像還原相容的升級前資料庫，依上節核對最新請求限制與報表狀態後才可啟動 Worker。不要直接對新版資料庫啟動舊版。勿使用 `docker compose down -v`，除非確定要刪除資料 volume。
 
 ## systemd 非容器部署
 

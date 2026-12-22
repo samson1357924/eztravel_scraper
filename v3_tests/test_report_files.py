@@ -1,0 +1,178 @@
+"""Sender integration across explicit report compaction and interrupted writes."""
+
+from datetime import timedelta
+import json
+
+import pytest
+
+from backend import report_files, reports
+from backend.channels import ConfigUnavailable
+from backend.report_retention import compact
+from backend.reports import send_reports
+from backend.store import Store, migrate
+from v3_tests.test_reports import HOUR, NOW, Telegram, _edit, create
+
+DAY = timedelta(days=1)
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    db = tmp_path / "monitor.sqlite3"
+    migrate(db)
+    return Store(db), Telegram(), tmp_path / "reports.json"
+
+
+def compress(path):
+    with report_files.sender_lock(path):
+        saved = compact(report_files.read(path, required=True))
+        report_files.publish(path, saved)
+    assert path.read_bytes() == path.with_name("reports.current.json").read_bytes()
+    return json.loads(path.read_text())
+
+
+def test_restart_scope_roundtrip_reenable_and_clock_rollback(ledger):
+    store, telegram, path = ledger
+    direct = create(store)
+    key = create(store, direct)
+    for day in (NOW, NOW + DAY):
+        assert send_reports(store, telegram, day) == 1
+    assert json.loads(path.read_text())["version"] == 1
+    assert not path.with_name("reports.current.json").exists()
+    saved = compress(path)
+    assert saved["daily_ranges"] and not saved["slots"]
+    store = Store(store.path)
+    assert not send_reports(store, telegram, NOW + DAY)
+    assert not send_reports(store, telegram, NOW)
+    other = create(store)
+    _edit(store, other, NOW, direct_only=False)
+    _edit(store, key, NOW, direct_only=False, pair_with=other)
+    assert send_reports(store, telegram, NOW) == 1
+    assert not compress(path)["slots"]
+    _edit(store, key, NOW, direct_only=True, pair_with=direct)
+    _edit(store, key, NOW, enabled=False)
+    assert not send_reports(store, telegram, NOW)
+    _edit(store, key, NOW, enabled=True)
+    telegram.revision = "new"
+    assert not send_reports(Store(store.path), telegram, NOW + HOUR)
+    assert len(telegram.messages) == 3
+    assert send_reports(store, telegram, NOW + 2 * DAY) == 1
+
+
+@pytest.mark.parametrize("unsent", [True, False])
+def test_bound_daily_attempt_survives_compaction(ledger, unsent, monkeypatch):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    due = NOW + DAY
+
+    def unavailable(*args, **kwargs):
+        raise ConfigUnavailable()
+
+    with monkeypatch.context() as patch:
+        if unsent:
+            patch.setattr(telegram, "send_bound", unavailable)
+        else:
+            patch.setattr(telegram, "success", False)
+        assert not send_reports(store, telegram, due)
+    saved = compress(path)
+    marker, = saved["slots"].values()
+    assert saved["daily_ranges"] and marker["revision"] == telegram.revision
+    if unsent:
+        assert marker["status"] == "unsent"
+    else:
+        assert marker["attempt"] == 1
+        assert not send_reports(store, telegram, due + timedelta(minutes=4))
+        due += timedelta(minutes=5)
+    store = Store(store.path)
+    telegram.revision = "rotated"
+    assert not send_reports(store, telegram, due)
+    telegram.revision = "binding"
+    assert send_reports(store, telegram, due) == 1
+    assert not send_reports(Store(store.path), telegram, due)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_end_and_auto_survive_compaction(ledger, automatic, monkeypatch):
+    store, telegram, path = ledger
+    create(store, observe=True, observe_until=None if automatic else NOW)
+    end = NOW + 7 * DAY
+    assert send_reports(store, telegram, end) == 1
+    before = json.loads(path.read_text())["slots"]
+    assert "closed" in before.values()
+    assert any(key.startswith("auto:") for key in before) == automatic
+    assert compress(path)["slots"] == before
+    monkeypatch.setattr(reports, "samples", lambda *_: pytest.fail("rescanned closed summary"))
+    assert not send_reports(Store(store.path), telegram, end + HOUR)
+
+
+@pytest.mark.parametrize("damage", ["restore", "rollback", "lost", "missing", "broken", "stale"])
+def test_inconsistent_pair_blocks_sender_without_overwrite(ledger, damage):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    old = path.read_bytes()
+    compress(path)
+    mirror = path.with_name("reports.current.json")
+    previous = mirror.read_bytes()
+    assert send_reports(store, telegram, NOW + DAY) == 1
+    if damage == "restore":
+        path.write_bytes(old)
+    elif damage == "rollback":
+        path.write_bytes(previous)
+    elif damage == "lost":
+        path.unlink()
+    elif damage == "missing":
+        mirror.unlink()
+    elif damage == "broken":
+        mirror.write_bytes(b"{")
+    else:
+        mirror.write_bytes(previous)
+
+    def snapshot():
+        return tuple(p.read_bytes() if p.exists() else None for p in (path, mirror))
+
+    before = snapshot()
+    with pytest.raises((ValueError, OSError)):
+        send_reports(Store(store.path), telegram, NOW + DAY * 2)
+    assert before == snapshot()
+    assert len(telegram.messages) == 2
+
+
+def test_interrupted_primary_after_durable_mirror(ledger, monkeypatch):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    compress(path)
+    old = path.read_bytes()
+    writer = reports.atomic_write_json
+
+    def interrupt(target, saved, **kwargs):
+        assert kwargs["require_dir_sync"]
+        if target == path:
+            raise OSError("interrupted")
+        writer(target, saved, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reports, "atomic_write_json", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            send_reports(store, telegram, NOW + DAY)
+    assert path.read_bytes() == old != path.with_name("reports.current.json").read_bytes()
+    with pytest.raises(ValueError):
+        send_reports(Store(store.path), telegram, NOW + DAY)
+    assert len(telegram.messages) == 1
+
+
+def test_reservation_blocks_maintenance_until_retry_is_durable(ledger, monkeypatch):
+    store, telegram, path = ledger
+    create(store, create(store))
+
+    def during_send(*args, **kwargs):
+        assert list(report_files.read(path)["slots"].values()) == ["closed"]
+        with pytest.raises(BlockingIOError):
+            compress(path)
+        return False
+
+    monkeypatch.setattr(telegram, "send_bound", during_send)
+    assert not send_reports(store, telegram, NOW)
+    marker, = compress(path)["slots"].values()
+    assert marker["attempt"] == 1
