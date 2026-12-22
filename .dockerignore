@@ -79,6 +79,7 @@
 !frontend/src/App.tsx
 !frontend/src/Dashboard.tsx
 !frontend/src/History.tsx
+!frontend/src/FareExpansion.tsx
 !frontend/src/Notifications.tsx
 !frontend/src/Prices.tsx
 !frontend/src/ReliabilityPanel.tsx
@@ -93,3 +94,10 @@
 !backend/catalog_retention.py
 !migrations/versions/0015_catalog_policy.py
 !frontend/src/CatalogRetention.tsx
+
+!backend/expansion.py
+
+!backend/expansion_lookup.py
+!backend/pending_expansions.py
+!backend/expansion_jobs.py
+!backend/revocations.py

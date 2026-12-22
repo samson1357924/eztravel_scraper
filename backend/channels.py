@@ -543,7 +543,12 @@ class Channels:
 
             status = current(self.root)
             incident = self._stop_identity(status) if status.kind in ("blocked", "cooldown") else None
-            if stop_covered or (incident and self._reserved(incident)):
+            try:
+                reserved = stop_covered or (incident and self._reserved(incident))
+            except (OSError, ValueError):
+                # An unreadable Telegram claim must not suppress other channels.
+                reserved = True
+            if reserved:
                 channels.pop("telegram", None)
             elif incident:
                 claim["incident"] = incident

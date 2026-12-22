@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from inspect import signature
 import re
 import sqlite3
 from zoneinfo import ZoneInfo
@@ -662,10 +663,18 @@ class FareView:
 
     @property
     def price(self):
-        return f"{self.source_mode}　{self.amount}"
+        return f"{self.amount}　{self.source_mode}"
 
     def plain_text(self):
         return "\n".join((self.route_date, self.price, "", *self.details, "", self.disclaimer, self.url))
+
+
+def _matches_observation(row, payload):
+    return (
+        row["source"] == payload["source"]
+        and row["price_minor"] == payload["price_minor"]
+        and utc(datetime.fromisoformat(row["observed_at"])) == utc(datetime.fromisoformat(payload["observed_at"]))
+    )
 
 
 def _actual_airports(store, event, spec):
@@ -681,8 +690,7 @@ def _actual_airports(store, event, spec):
         )
         if (
             row["scope"] != spec.fare_scope or not row["complete"]
-            or utc(datetime.fromisoformat(row["observed_at"])) != utc(datetime.fromisoformat(payload["observed_at"]))
-            or row["price_minor"] != payload["price_minor"] or not row["offers"]
+            or not _matches_observation(row, payload) or not row["offers"]
         ):
             return None
         projection = {k: row[k] for k in ("status", "complete", "price_minor", "flight")}
@@ -714,7 +722,7 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
         route_date = f"{airports[0]} → {airports[1]}　{day.isoformat()} 出發"
     elif taipei_detail:
         route_date = "城市搜尋 " + route_date
-    source_mode = f"{payload['source']} {mode}"
+    source_mode = mode
     labels = _LABELS | {"relative_drop": "達降價門檻"} if configurable else _LABELS
     lines = ["、".join(labels[r] for r in reasons)]
     if payload.get("summary_count"):
@@ -745,7 +753,7 @@ def fare_view(payload, *, direct_only=False, connecting_only=False, configurable
         lines.append(
             f"{label} {_money(baseline)}，{direction} {_money(delta)}（{Decimal(delta * 100) / baseline:.2f}%）"
         )
-    lines.append(f"觀測時間 {payload['observed_at']}")
+    lines.append(f"來源 {payload['source']} · 觀測時間 {payload['observed_at']}")
     disclaimer = (
         "票價未保證可下單，請以訂購頁為準。"
         if payload["verified"]
@@ -767,22 +775,120 @@ def format_alert(payload, *, direct_only=False):
     return fare_view(payload, direct_only=direct_only).plain_text()
 
 
-def _condition_lines(item):
+_BAG_LABEL = {True: "含免費託運行李", False: "不含免費託運行李", None: "行李資訊未知"}
+
+
+def _adult_bag_inclusion(item):
+    # The projection retains at most eight rows. A missing row could change
+    # inclusion even if every visible segment has an allowance.
+    rows = item.get("baggage", ())
+    legs = (item.get("itinerary") or {}).get("legs", ())
+    if not legs or len(rows) >= 8 or item.get("condition_status") not in ("matched", "partial", "conflict"):
+        return None
+    adult = [row for row in rows if row["passenger"] == "adult" and row.get("check_in")]
+    if {row["segment"] for row in adult} != set(range(1, len(legs) + 1)):
+        return None
+    values = {row["check_in"] != "無" for row in adult}
+    return values.pop() if len(values) == 1 else None
+
+
+def _effective_notify_baggage(store, task_id, spec):
+    """Respect an operator turning notify_baggage off after an event was queued."""
+    if not spec.notify_baggage:
+        return False
+    try:
+        with store.engine.connect() as conn:
+            raw = conn.scalar(select(tasks.c.spec.cast(LargeBinary)).where(tasks.c.id == task_id))
+        if raw is None:
+            return False
+        current_spec = TaskSpec.model_validate_json(raw)
+    except (
+        OSError, sqlite3.OperationalError, OperationalError,
+        ValueError, TypeError, OverflowError, RecursionError,
+    ):
+        return False
+    return current_spec.notify_baggage
+
+
+def _bag_summary(item, detailed):
+    evidence = item.get("baggage_evidence")
+    included = item.get("checked_baggage")
+    code = item.get("baggage_code")
+    if evidence == "conflict":
+        included = None
+    elif included is None:
+        if item.get("baggage_kg"):
+            included = True
+        elif evidence == "detail":
+            included = _adult_bag_inclusion(item)
+    if not detailed:
+        if (
+            included is None
+            and evidence not in ("conflict", "detail")
+            and type(code) is int
+            and code in (1, 3)
+        ):
+            return f"託運未確認（清單代碼 {code}，僅供參考，請向供應商核對）"
+        return _BAG_LABEL[included]
+    if item.get("condition_status") in ("matched", "partial", "conflict"):
+        if evidence == "conflict":
+            return "託運行李額度未確認（衝突／未知）"
+        if evidence == "unavailable" and any(row.get("check_in") for row in item.get("baggage", ())):
+            return "成人託運行李額度未確認"
+        if evidence not in ("detail", "tag"):
+            return "託運行李額度未確認"
+        if included is False:
+            scoped = any(row["passenger"] != "adult" for row in item.get("baggage", ()))
+            return ("成人" if scoped else "") + _BAG_LABEL[False]
+        if evidence == "tag" and item.get("baggage_kg"):
+            return f"成人免費託運行李 {item['baggage_kg']} kg"
+        if any(row.get("check_in") for row in item.get("baggage", ())):
+            return "免費託運行李按旅客與航段列示"
+    return "託運行李額度未確認"
+
+
+_PASSENGERS = {"adult": "成人", "child": "兒童", "infant": "嬰兒"}
+
+
+def _bag_lines(item, *, compact=False):
+    if item.get("condition_status") in ("matched", "partial", "conflict"):
+        evidence = item.get("baggage_evidence")
+        for bag in item.get("baggage", ()):
+            parts = [f"航段 {bag['segment']}", _PASSENGERS[bag["passenger"]]]
+            if "sequence" in bag:
+                parts.append(f"序號 {bag['sequence']}")
+            value = bag.get("check_in")
+            # Evidence grades the adult summary. Other travelers can have
+            # uncontested scoped allowances even with no adult detail, an adult
+            # tag, or an adult/tag conflict (conditions drops internally
+            # conflicted allowances before storing baggage[]).
+            dependent = bag["passenger"] != "adult" and evidence in ("tag", "unavailable", "conflict")
+            if not value or (evidence != "detail" and not dependent):
+                parts.append(
+                    "託運行李額度衝突／未知" if evidence == "conflict" else "託運行李額度未確認"
+                )
+            elif value == "無":
+                parts.append(_BAG_LABEL[False])
+            else:
+                amount = value.replace("件每件", " 件，每件 ").replace("KG", " kg")
+                if value.endswith("件"):
+                    amount = value[:-1] + " 件"
+                parts.append(f"免費託運行李 {amount}")
+            if compact:
+                yield " · ".join(parts)
+                continue
+            for key, label in (("carry_on", "手提"), ("personal", "個人物品")):
+                parts.append(f"{label} {bag.get(key, '未知')}")
+            if "combined_kg" in bag:
+                parts.append(f"手提與個人物品合計上限 {bag['combined_kg']} kg")
+            yield " · ".join(parts)
+
+
+def _condition_lines(item, detailed=False):
     if not item.get("condition_status"):
         yield "購票條件 · 尚未補查或無補查紀錄"
-    passengers = {"adult": "成人", "child": "兒童", "infant": "嬰兒"}
-    if item.get("penalties") and not item.get("baggage"):
-        yield "行李明細未知"
-    for bag in item.get("baggage", ()):
-        parts = [f"航段 {bag['segment']}", passengers[bag["passenger"]]]
-        if "sequence" in bag:
-            parts.append(f"序號 {bag['sequence']}")
-        for key, label in (("check_in", "託運"), ("carry_on", "手提"), ("personal", "個人物品")):
-            parts.append(f"{label} {bag.get(key, '未知')}")
-        if "combined_kg" in bag:
-            parts.append(f"手提與個人物品合計上限 {bag['combined_kg']} kg")
-        yield " · ".join(parts)
-
+    if detailed:
+        yield from _bag_lines(item)
     actions = {"change": "改票", "refund": "退票"}
     if item.get("baggage") and not item.get("penalties"):
         yield "退改明細未知"
@@ -793,7 +899,7 @@ def _condition_lines(item):
             action = actions.get(rule.get("service_for"), "用途未知 · ")
             yield f"{usage} · {action}服務費 {rule.get('fee', '未知')}"
             continue
-        passenger = passengers.get(rule.get("passenger"), "旅客未知")
+        passenger = _PASSENGERS.get(rule.get("passenger"), "旅客未知")
         period = rule.get("period", "時段未知")
         action = actions[rule["kind"]]
         if rule.get("allowed") is False:
@@ -807,12 +913,8 @@ def _condition_lines(item):
         yield f"{usage} · {passenger} · {period} · {status}"
 
 
-def _condition_summary(item):
-    baggage = {True: "含託運，重量未知", False: "無免費託運"}.get(item.get("checked_baggage"), "託運未知")
-    if item.get("baggage_evidence") == "conflict":
-        baggage = "託運未知"
-    elif item.get("baggage_kg"):
-        baggage = f"託運 {item['baggage_kg']} kg"
+def _condition_summary(item, detailed=False):
+    baggage = _bag_summary(item, detailed)
     refund = {True: "可退票", False: "不可退票"}.get(item.get("refundable"), "退票未知")
     if item.get("refund_tag"):
         refund += f" · 退票費 {item['refund_tag']}"
@@ -820,12 +922,6 @@ def _condition_summary(item):
     change = f"改票 {_money(fee)} 起" if fee else "改票費未知"
     if tag := item.get("change_tag"):
         change = tag if tag == "不可改票" else f"改票費 {tag}"
-    evidence = {
-        "detail": "按旅客與航段", "tag": "供應商摘要",
-        "conflict": "行李證據衝突，請核對", "unavailable": "未取得託運明細",
-    }.get(item.get("baggage_evidence"))
-    if evidence:
-        baggage += f"（{evidence}）"
     rules = f"{refund} · {change}"
     detail = {
         "provided": "已取得補充條件", "unavailable": "供應商未提供可核對的補充條件",
@@ -841,14 +937,14 @@ def _condition_summary(item):
     return baggage, rules, f"購票條件 · {status}\n" if status else ""
 
 
-def _winner_view(store, event, current, view, *, legacy=False):
+def _winner_view(store, event, current, view, *, legacy=False, detailed=False):
     """Only describe the alerted source's own winner, never a cheaper companion."""
     payload = event["payload"]
 
     def unknown(reason="無法核對本次報價"):
-        if legacy:
-            return view
-        line = f"購票條件 · {reason}，行李與退改條件未知"
+        if legacy and not detailed:
+            return replace(view, details=(*view.details, _BAG_LABEL[None]))
+        line = f"購票條件 · {reason}，退改條件未知 · {_bag_summary({}, detailed)}"
         return replace(view, details=(*view.details, line))
 
     try:
@@ -856,59 +952,70 @@ def _winner_view(store, event, current, view, *, legacy=False):
             store, payload["task_id"], event["run_id"], payload["departure_date"], fresh_at=current,
         )
         winner = next((o for o in group["offers"] if o["source"] == payload["source"]), None)
+        if not winner:
+            winner = group.get("source_winners", {}).get(payload["source"])
         if (not winner and payload["source"] in group["covered_sources"]
                 and len(group["offers"]) == 3
                 and all(o["price_minor"] < payload["price_minor"] for o in group["offers"])):
             return unknown("本來源報價未列入同輪前三名")
-        if (not winner or winner["price_minor"] != payload["price_minor"]
-                or utc(datetime.fromisoformat(winner["observed_at"]))
-                != utc(datetime.fromisoformat(payload["observed_at"]))):
+        if not winner or not _matches_observation(winner, payload):
             return unknown()
-        baggage, rules, status = _condition_summary(winner)
+        baggage, rules, status = _condition_summary(winner, detailed)
         lines = [status.strip() or "購票條件 · 尚未補查或無補查紀錄", baggage, rules]
         if status:
-            details = list(_condition_lines(winner))
-            lines.extend(details[:6])
-            if len(details) > 6:
-                lines.append("其餘行李與退改條件請至 WebUI 查看。")
-        return replace(view, details=(*view.details, *lines))
-    except (NotFound, ValueError, TypeError, LookupError, OverflowError, RecursionError,
+            details = list(_condition_lines(winner, detailed))
+            lines.extend(details[:8])
+            if len(details) > 8:
+                lines.append("其餘購票條件請至 WebUI 查看。")
+        return replace(view, details=(*_flight_lines(winner), _supplier(winner), *lines, *view.details))
+    except (NotFound, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError,
             OSError, sqlite3.OperationalError, OperationalError):
         return unknown()
 
 
-def _offer_line(rank, item):
-    flight = item.get("flight") or {}
-    number = flight.get("flight_number", "")
-    if not re.fullmatch(r"[A-Z0-9]{1,8}", number):
-        number = "班號未知"
-    airline = flight.get("airline", "")
-    if re.fullmatch(r"[A-Z0-9]{2,3}", airline) and not number.startswith(airline):
-        number = f"{airline} {number}"
+def _supplier(item):
+    return "海外供應商" if item.get("overseas") is True else "供應商未知"
 
-    def stamp(key):
-        value = flight.get(key)
-        if not value:
-            return "未知"
-        try:
-            return datetime.fromisoformat(value).isoformat(" ", timespec="minutes")
-        except ValueError:
-            return "未知"
 
-    route = f"{number} {stamp('departure')} → {stamp('arrival')}"
-    itinerary = item.get("itinerary")
-    if itinerary and itinerary["kind"] == "connecting":
-        legs = itinerary["legs"]
-        route = "轉機 " + " → ".join([legs[0]["departure_airport"], *(leg["arrival_airport"] for leg in legs)])
-        route += " · " + " / ".join(leg.get("flight_number") or "班號未知" for leg in legs)
-    elif itinerary and itinerary["kind"] == "direct":
-        leg = itinerary["legs"][0]
-        route += f" · {leg['departure_airport']} → {leg['arrival_airport']}"
-    elif itinerary and itinerary["kind"] == "stopover":
-        route += " · 經停"
+def _flight_lines(item):
+    legs = (item.get("itinerary") or {}).get("legs") or []
+    for index, flight in enumerate(legs or [item.get("flight") or {}]):
+        number = flight.get("flight_number")
+        airline = flight.get("airline")
+        carrier = isinstance(airline, str) and re.fullmatch(r"[A-Z0-9]{2,3}", airline)
+        if not isinstance(number, str) or not re.fullmatch(r"(?:[A-Z0-9]{2,3})?[0-9]{1,4}[A-Z]?", number):
+            number = f"航空公司 {airline} · 班號未知" if carrier else "班號未知"
+        elif carrier and not number.startswith(airline):
+            number = f"{airline} {number}"
+
+        def endpoint(key):
+            value = flight.get(key)
+            try:
+                stamp = datetime.fromisoformat(value).isoformat(" ", timespec="minutes")
+            except (TypeError, ValueError):
+                stamp = "時間未知"
+            return stamp
+
+        label = "航段與機場未知"
+        if legs:
+            label = "直飛" if len(legs) == 1 else f"轉機 第 {index + 1} 段"
+            transfer = flight.get("transfer_minutes")
+            if index and transfer is not None:
+                label += f"（轉機 {transfer} 分鐘）"
+            stops = flight.get("stop_count")
+            if stops:
+                label = (label + " · " if len(legs) > 1 else "") + f"經停 {stops} 次"
+            dep_airport = flight.get("departure_airport") or "機場未知"
+            arr_airport = flight.get("arrival_airport") or "機場未知"
+            label += f" · {dep_airport} → {arr_airport}"
+        yield f"{number} · {label} · {endpoint('departure')} → {endpoint('arrival')}"
+
+
+def _offer_line(rank, item, detailed=False):
+    route = "\n".join(_flight_lines(item))
     tax = {True: "含稅", False: "未稅"}.get(item.get("tax_included"), "稅費未知")
-    supplier = "海外供應商" if item.get("overseas") else "供應商未知"
-    baggage, rules, status = _condition_summary(item)
+    supplier = _supplier(item)
+    baggage, rules, status = _condition_summary(item, detailed)
     minutes = item.get("ticketing_minutes")
     issue = "出票時間未知"
     if minutes:
@@ -916,36 +1023,73 @@ def _offer_line(rank, item):
         issue = f"付款後 {delay}出票"
     observed = datetime.fromisoformat(item["observed_at"]).isoformat(" ", timespec="minutes")
     return (
-        f"#{rank} {_money(item['price_minor'])} · {item['source']} · {supplier} · {tax}\n"
+        f"#{rank} {_money(item['price_minor'])} · {supplier} · {tax}\n"
         f"{route}\n"
-        f"{baggage} · {rules} · {issue}\n{status}查價 {observed}"
+        f"{baggage} · {rules} · {issue}\n{status}查價 {observed} · 來源 {item['source']}"
     )
 
 
-def _telegram_variants(store, event, current, text):
+def _telegram_variants(store, event, current, text, notify_baggage=False, *, winner_text=None):
     """Only enrich the existing delivery. Do not refresh or enqueue fares."""
     payload = event["payload"]
     day = payload["departure_date"]
     try:
         group = comparison(store, payload["task_id"], event["run_id"], day, fresh_at=current)
-    except (NotFound, ValueError, TypeError, OverflowError, RecursionError):
-        # Historical observations may have been pruned. The original alert
-        # still carries its own validated payload and expiry.
+        rows = group["offers"]
+        if not rows:
+            return (), []
+        displaced = False
+        if winner_text:
+            ranked = next((item for item in rows if item["source"] == payload["source"]), None)
+            displaced = ranked is None
+            if ranked is not None and not _matches_observation(ranked, payload):
+                # Do not replace the alert with a ranking for a different observation.
+                return (), []
+        title = "同輪最低方案" if group["complete"] else "同輪方案（資料不完整）"
+        lines = [_offer_line(i, item, notify_baggage) for i, item in enumerate(rows, 1)]
+        detailed = [
+            "\n".join([summary, *_condition_lines(item, notify_baggage)])
+            for summary, item in zip(lines, rows)
+        ]
+        # Keep scoped checked allowances when long penalty tables do not fit.
+        compact_lines = [
+            "\n".join([summary, *_bag_lines(item, compact=True)])
+            for summary, item in zip(lines, rows)
+        ] if notify_baggage else lines
+        coverage = group["coverage"]
+    except (NotFound, ValueError, TypeError, LookupError, AttributeError, OverflowError, RecursionError):
+        # Historical observations may have been pruned or malformed. The original
+        # alert still carries its own validated payload and expiry.
         return (), []
-    rows = group["offers"]
-    if not rows:
-        return (), []
-    title = "同輪最低方案" if group["complete"] else "同輪方案（資料不完整）"
-    lines = [_offer_line(i, item) for i, item in enumerate(rows, 1)]
+    if displaced:
+        text = winner_text
     body, link = text.rsplit("\n", 1)
-    detailed = [
-        "\n".join([summary, *_condition_lines(item)])
-        for summary, item in zip(lines, rows)
-    ]
-    notice = "行李與退改明細過長，請至 WebUI 查看。"
+    if winner_text:
+        if displaced:
+            # Keep displaced winner facts above rankings, while moving
+            # observation metadata and the trailing disclaimer below them.
+            footer_parts = []
+            if body.count("\n\n") >= 2:
+                body, disclaimer = body.rsplit("\n\n", 1)
+                footer_parts.append(disclaimer)
+            if "source" in payload and "observed_at" in payload and "\n\n" in body:
+                obs_line = f"來源 {payload['source']} · 觀測時間 {payload['observed_at']}"
+                header, details = body.split("\n\n", 1)
+                detail_lines = details.split("\n")
+                if obs_line in detail_lines:
+                    detail_lines.remove(obs_line)
+                    body = header + "\n\n" + "\n".join(detail_lines) if detail_lines else header
+                    footer_parts.insert(0, obs_line)
+            if footer_parts:
+                link = "\n\n".join(footer_parts) + "\n" + link
+        elif "\n\n" in body:
+            # Show the ranked fares before observation metadata and the disclaimer.
+            body, footer = body.split("\n\n", 1)
+            link = footer + "\n" + link
+    notice = "購票條件明細過長，請至 WebUI 查看。"
     full = "\n".join([body, "", title, "\n\n".join(detailed), "", link])
-    compact = "\n".join([body, "", title, "\n\n".join(lines), notice, "", link])
-    return (full, compact), group["coverage"]
+    compact = "\n".join([body, "", title, "\n\n".join(compact_lines), notice, "", link])
+    return (full, compact), coverage
 
 
 def _prepare_alert(channel, view, text, variants=(), coverage=()):
@@ -974,6 +1118,10 @@ _RETRIES = (timedelta(minutes=1), timedelta(minutes=5))
 
 class DeliveryDeferError(Exception):
     """Only the delivery queue failed to persist a postponement."""
+
+
+class DeliveryMailboxError(Exception):
+    """Only the delivery queue failed to update an invalid delivery row."""
 
 
 class DeliveryReadError(Exception):
@@ -1016,7 +1164,7 @@ def deliver_due(
     except (OSError, sqlite3.OperationalError, OperationalError) as exc:
         raise DeliveryReadError from exc
     results = []
-    for raw in due:
+    for index, raw in enumerate(due):
         reason = None
         try:
             # Decode inside the per-delivery guard, even for invalid SQLite TEXT.
@@ -1040,7 +1188,10 @@ def deliver_due(
             RecursionError,
             OverflowError,
         ):
-            result = store.fail_invalid_delivery(raw, now)
+            try:
+                result = store.fail_invalid_delivery(raw, now)
+            except (OSError, sqlite3.OperationalError, OperationalError, Conflict, NotFound) as exc:
+                raise DeliveryMailboxError from exc
             if result is not None:
                 results.append(result)
                 if on_invalid:
@@ -1092,7 +1243,18 @@ def deliver_due(
                 raise AlertExpired
             channel = row["channel"]
             bound = isinstance(sender, Channels)
-            if supplement is not None and spec.mode == "detail" and spec.enrichment_policy == "notify":
+            detailed_baggage = (
+                _effective_notify_baggage(store, payload["task_id"], spec)
+                if spec.mode == "detail"
+                else False
+            )
+            should_supplement = (
+                supplement is not None
+                and spec.mode == "detail"
+                and spec.notify_conditions
+                and (spec.enrichment_policy != "never" or detailed_baggage)
+            )
+            if should_supplement:
                 def eligible():
                     if bound:
                         sender.check_recipient(channel, row["channel_revision"])
@@ -1103,25 +1265,95 @@ def deliver_due(
                 # Only an eligible delivery may trigger optional network I/O.
                 # The worker consumes each run/day match once across channels.
                 try:
-                    supplement(
-                        payload["task_id"], event["run_id"],
-                        date.fromisoformat(payload["departure_date"]), guard=eligible,
-                    )
+                    if "targets" in signature(supplement).parameters:
+                        targets = [(payload["source"], payload["price_minor"])]
+                        seen_targets = set(targets)
+                        scope_key = (payload["task_id"], event["run_id"], payload["departure_date"])
+                        # Look beyond this dispatch batch before consuming the
+                        # one-shot expansion for the run. Bound the read and fail
+                        # closed if its scope cannot be fully enumerated.
+                        # Detail runs combine reasons per selected fare: at most
+                        # 62 days × 2 sources × 3 channels = 372 deliveries.
+                        # Decode the date after bounding even damaged JSON rows.
+                        scoped_query = delivery_query().where(
+                            d.status.in_(("pending", "retry")), due_time <= utc(now),
+                            events.c.task_id == payload["task_id"],
+                            events.c.run_id == event["run_id"],
+                        ).order_by(due_time, d.id).limit(501)
+                        with store.engine.connect() as conn:
+                            scoped_due = conn.execute(scoped_query).mappings().all()
+                        if len(scoped_due) > 500:
+                            raise ValueError("too many scoped deliveries")
+                        for other_raw in scoped_due:
+                            if len(targets) >= len(spec.sources):
+                                break
+                            try:
+                                other_row = decode_delivery(other_raw)
+                                other_event, other_spec = decode_event(other_raw)
+                                other_payload = other_event["payload"]
+                                other_created = other_event["created_at"]
+                                if (
+                                    other_spec is None or other_created is None
+                                    or (other_payload["task_id"], other_event["run_id"],
+                                        other_payload["departure_date"]) != scope_key
+                                    or not other_spec.notify_conditions
+                                    or (
+                                        other_spec.enrichment_policy == "never"
+                                        and not _effective_notify_baggage(
+                                            store, other_payload["task_id"], other_spec
+                                        )
+                                    )
+                                ):
+                                    continue
+                                if not other_spec.alert_fresh(
+                                    other_payload, current, created_at=other_created
+                                ):
+                                    continue
+                                if other_spec.best_fare and not best_fare.coverage_fresh(
+                                    store, other_payload["task_id"], other_event["run_id"],
+                                    other_spec, current,
+                                ):
+                                    continue
+                                if bound:
+                                    sender.check_recipient(
+                                        other_row["channel"], other_row["channel_revision"]
+                                    )
+                            except Exception:
+                                continue
+                            pair = (other_payload["source"], other_payload["price_minor"])
+                            if pair not in seen_targets:
+                                seen_targets.add(pair)
+                                targets.append(pair)
+                        supplement(
+                            payload["task_id"], event["run_id"],
+                            date.fromisoformat(payload["departure_date"]),
+                            guard=eligible, targets=tuple(targets),
+                        )
+                    else:
+                        supplement(
+                            payload["task_id"], event["run_id"],
+                            date.fromisoformat(payload["departure_date"]), guard=eligible,
+                        )
                 except Exception:
                     # A failed lookup must not cause a retry of the fare alert.
                     # Never log exceptions containing upstream data.
                     pass
                 if not eligible():
                     raise AlertExpired
+                detailed_baggage = _effective_notify_baggage(store, payload["task_id"], spec)
             variants, coverage = (), ()
+            base_text = text
+            if spec.mode == "detail":
+                view = _winner_view(store, event, current, view, legacy=spec.enrichment is None,
+                                    detailed=detailed_baggage)
+                text = view.plain_text()
             if channel == "telegram" and spec.mode == "detail":
                 try:
-                    variants, coverage = _telegram_variants(store, event, current, text)
+                    variants, coverage = _telegram_variants(
+                        store, event, current, base_text, detailed_baggage, winner_text=text,
+                    )
                 except (OSError, sqlite3.OperationalError, OperationalError):
                     pass
-            elif spec.mode == "detail":
-                view = _winner_view(store, event, current, view, legacy=spec.enrichment is None)
-                text = view.plain_text()
             body, rich, companions = _prepare_alert(
                 channel, view if bound else None, text, variants, coverage
             )

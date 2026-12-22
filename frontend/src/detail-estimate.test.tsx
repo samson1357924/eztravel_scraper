@@ -141,3 +141,10 @@ it("distinguishes the general budget pause from a full stop", () => {
   expect(html).toContain("剩餘額度僅供通知補查")
   expect(html).not.toContain("暫停對外查詢")
 })
+
+it("estimates baggage-only notification requests separately for never", () => {
+  const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, enrichment:"never", notify_baggage:true}}/>)
+  expect(html).toContain("每輪另計最多 3 筆")
+  expect(html).toContain("每日另計最多 864 筆")
+  expect(html).toContain("每日約 576 筆")
+})

@@ -1,11 +1,12 @@
 """Application queries shared by local adapters. No scheduler or provider imports."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 import json
 import stat
 from threading import Lock
 import time
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import LargeBinary, func, select, text
 from sqlalchemy.exc import OperationalError
@@ -14,14 +15,15 @@ import cli_policy
 import request_ledger
 import state_util
 
-from . import enrichment_jobs
+from . import enrichment_jobs, expansion_jobs
+from .expansion_lookup import lookup_offer
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
 from .catalog_read import catalog_page
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
 from .database import _get
 from .history import calendar_rows, scope_counts
-from .offers import comparison
+from .offers import _checked_offers, comparison
 from .reliability import summarize
 from .schema import (
     deliveries,
@@ -40,6 +42,27 @@ def _history_scope(spec, scope):
     if scope is not None and spec.mode != "detail":
         raise ValueError("scopes require detail searches")
     return scope or spec.fare_scope
+
+
+_REQUIRED_SUMMARY_KEYS = ("status", "departure_date", "observed_at", "source", "price_minor", "complete", "offers")
+
+
+def _summary_offer(row, original, scope):
+    for key in _REQUIRED_SUMMARY_KEYS:
+        if key not in row:
+            raise KeyError(key)
+    offers = row["offers"]
+    if original is None or row["status"] != "price" or not isinstance(offers, list) or not offers:
+        return None
+    try:
+        valid = _checked_offers(row, original, scope, date.fromisoformat(row["departure_date"]))
+        # Partial legacy rows may lose unstructured quotes during validation.
+        # Never promote a sibling, even if it has the same price.
+        if valid and valid[0] == offers[0]:
+            return dict(valid[0], observed_at=row["observed_at"])
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+        return None
+    return None
 
 
 def _same_offer_search(current, original, scope):
@@ -151,6 +174,10 @@ def _task_metrics(conn, now, demand_task_id=None):
                 costs["retry"] += runs_per_day
             if spec.enrichment_policy != "never":
                 costs[spec.enrichment_policy] += departures * 6
+            elif spec.notify_baggage:
+                # Only prices for the three displayed offers. Shared flights
+                # can reduce actual demand and no penalties calls are needed.
+                costs["notify"] += departures * 3
         # task_version_runs orders each task version by insertion, even if the
         # wall clock moved backwards. Stop at the first non-partial result.
         with recent_results(conn, task_id, version, 100) as recent:
@@ -413,6 +440,39 @@ class MonitorService(Store):
         self.get_task(task_id, version=task["version"])
         return result
 
+    def fare_expansion(self, task_id, request, *, enqueue=False):
+        self.get_task(task_id)
+        day = request.departure_date
+        now = datetime.now(UTC)
+        key = (self.path.parent, task_id, request.run_id, day.isoformat(),
+               request.version, request.source, request.ordinal, request.page, now)
+        try:
+            existing = expansion_jobs.lookup(*key)
+            if existing is not None and existing["status"] not in ("queued", "running"):
+                if not enqueue or not expansion_jobs.is_retryable_unsent(existing):
+                    return existing
+            spec, _, oldest = lookup_offer(
+                self, task_id, request.run_id, day, version=request.version,
+                source=request.source, ordinal=request.ordinal,
+            )
+            if not enqueue:
+                return existing
+            if existing is not None and existing["status"] in ("queued", "running"):
+                return existing
+            eligible_window = (
+                timedelta() <= now - oldest < timedelta(minutes=15)
+                and day >= now.astimezone(ZoneInfo(spec.timezone)).date()
+            )
+            if existing is not None:
+                if not eligible_window:
+                    return existing
+                return expansion_jobs.enqueue(*key, retry_unsent=True, require_previous=True)
+            if not eligible_window:
+                raise Conflict("expired expansion")
+            return expansion_jobs.enqueue(*key, require_previous=True)
+        except ValueError:
+            raise OSError("invalid expansion queue") from None
+
     def enrichment(self, task_id, run_id, departure_date, version, *, enqueue=False):
         """Admit one explicit request. Only the worker may contact a supplier."""
         task = self.get_task(task_id, version=version)
@@ -512,9 +572,10 @@ class MonitorService(Store):
                 for run_id, snapshot in snapshots:
                     try:
                         original = TaskSpec.model_validate_json(snapshot)
-                        compatible[run_id] = _same_offer_search(current, original, scope)
+                        if _same_offer_search(current, original, scope):
+                            compatible[run_id] = original
                     except (ValueError, TypeError, RecursionError):
-                        compatible[run_id] = False
+                        continue
         catalogs = {}
         if current.mode == "detail" and run_ids:
             with self.engine.connect() as conn:
@@ -545,6 +606,8 @@ class MonitorService(Store):
                 elif owner.status in ("price", "sold_out", "scope_gap"):
                     status = "summary_only"
             row["catalog_status"] = status
-            row["offer_comparison_available"] = compatible.get(row["run_id"], False)
+            original = compatible.get(row["run_id"])
+            row["offer_comparison_available"] = original is not None
+            row["summary_offer"] = _summary_offer(row, original, scope)
         self.get_task(task_id, version=task["version"])
         return rows

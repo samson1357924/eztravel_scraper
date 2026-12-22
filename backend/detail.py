@@ -29,6 +29,9 @@ TIMEOUT_CACHE_TTL = timedelta(seconds=60)
 MIN_DELAY_SECONDS = 1.0
 RETRY_DELAY_SECONDS = 2.0
 MAX_CONDITION_BYTES = 2_000_000
+# Unlike a transport failure, a rejected prices body can conceal duplicate IDs.
+# Pass a non-list to the matching layer so it blocks unverifiable joins.
+OVERSIZED_PRICES = object()
 MAX_CATALOG_CACHE_BYTES = 4 * 1024 * 1024
 _IN_FLIGHT = "detail_in_flight"
 
@@ -422,6 +425,7 @@ class DetailProvider:
         if self._fd is None:
             raise StopQuery("provider")
         self._stop = None
+        self._budget_deferred = False
         self.extra_requests = 0
         self._retried = False
         self._referer = None
@@ -431,7 +435,7 @@ class DetailProvider:
         fd, self._fd = self._fd, None
         os.close(fd)
 
-    def fetch(self, spec: TaskSpec, day: date, source: str, now: datetime, *, matching=None) -> dict:
+    def fetch(self, spec: TaskSpec, day: date, source: str, now: datetime, *, matching=None, expansion=None) -> dict:
         if self._fd is None:
             raise StopQuery("provider")
         if self._stop:
@@ -449,7 +453,7 @@ class DetailProvider:
         self._prior_attempts = 0
         try:
             self.prepare_conditions(spec)
-            return self._fetch(spec, day, source, now.astimezone(timezone.utc), matching)
+            return self._fetch(spec, day, source, now.astimezone(timezone.utc), matching, expansion)
         except StopQuery as exc:
             self._stop = exc.reason
             exc.requests = self._prior_attempts + self._attempted
@@ -482,7 +486,7 @@ class DetailProvider:
 
     def prepare_conditions(self, spec, *, notification=False):
         # Only Worker.supplement opts in after checking delivery eligibility.
-        self._notification = notification and spec.enrichment_policy == "notify"
+        self._notification = notification and spec.notify_conditions
         self._referer = (
             "https://flight.eztravel.com.tw/tickets-oneway-"
             f"{spec.origin.lower()}-{spec.destination.lower()}/"
@@ -490,14 +494,28 @@ class DetailProvider:
 
     def post_matched(self, endpoint, data):
         """Preserve the distinction between data=null and a failed exchange."""
-        from .fare_matching import NO_REQUEST, REQUEST_FAILED
+        from .fare_matching import BUDGET_DEFERRED, NO_REQUEST, REQUEST_FAILED
 
         before = self.extra_requests
         self._valid_reply = False
-        value = self.post(endpoint, data)
+        self._budget_deferred = False
+        self._oversized_prices = False
+        self._received_prices = False
+        try:
+            value = self.post(endpoint, data)
+        except StopQuery as exc:
+            # Pacing writes or the deadline can stop a request after its body
+            # arrives. Preserve the stop and signal that IDs could not be checked.
+            if self._received_prices:
+                exc.unscannable_prices = True
+            raise
+        if self._oversized_prices:
+            return OVERSIZED_PRICES
         if value is not None or self._valid_reply:
             return value
-        return NO_REQUEST if self.extra_requests == before else REQUEST_FAILED
+        if self.extra_requests == before:
+            return BUDGET_DEFERRED if self._budget_deferred else NO_REQUEST
+        return REQUEST_FAILED
 
     def post(self, endpoint, data):
         """Only for in-memory matches from this live provider, never replayed."""
@@ -563,7 +581,12 @@ class DetailProvider:
             else:
                 chunks = response.iter_content(chunk_size=16384)
             for chunk in chunks:
-                if len(raw) + len(chunk) > MAX_CONDITION_BYTES or not self._remaining():
+                if endpoint == "prices" and chunk:
+                    self._received_prices = True
+                if len(raw) + len(chunk) > MAX_CONDITION_BYTES:
+                    self._oversized_prices = endpoint == "prices"
+                    return None
+                if not self._remaining():
                     return None
                 raw.extend(chunk)
             body = json.loads(
@@ -645,6 +668,8 @@ class DetailProvider:
             )
         except request_ledger.BudgetExhausted:
             _finish_request(self._state)
+            if not notification:
+                self._budget_deferred = True
             if optional:
                 raise _SkipOptionalRequest() from None
             raise StopQuery("budget") from None
@@ -677,7 +702,7 @@ class DetailProvider:
             )
         )
 
-    def _fetch(self, spec, day, source, now, matching):
+    def _fetch(self, spec, day, source, now, matching, expansion=None):
         _check_cooldown(_read(self._state))
         key = f"{spec.origin}>{spec.destination}|{day}|{source}"
         if spec.retain_connecting:
@@ -761,6 +786,7 @@ class DetailProvider:
                     direct_only=spec.direct_only and not spec.retain_connecting,
                     **({"fare_scope": spec.fare_scope} if spec.retain_connecting else {}),
                     **({"matching": matching} if matching is not None else {}),
+                    **({"expansion": expansion} if expansion is not None else {}),
                     **({"collect_catalog": True} if self.collect_catalog else {}),
                     to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
                     get_timeout=self._retry_timeout if retry else self._request_timeout,

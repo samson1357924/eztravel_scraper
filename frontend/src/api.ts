@@ -111,7 +111,10 @@ async function request<T>(
   if (generation !== sessionGeneration) throw new StaleSessionError();
   if (!response.ok) {
     let code: string | undefined;
-    if (response.status === 503 && (path === "/catalog-retention" || path === "/catalog-retention/preview" || path === "/catalog-retention/prune")) {
+    const catalogConflict = response.status === 409 && path.includes("/fare-catalog?");
+    const retentionUnavailable = response.status === 503 &&
+      ["/catalog-retention", "/catalog-retention/preview", "/catalog-retention/prune"].includes(path);
+    if (catalogConflict || retentionUnavailable) {
       code = await structuredErrorCode(response);
       if (generation !== sessionGeneration) throw new StaleSessionError();
     }
@@ -250,6 +253,32 @@ export const api = {
     request<CalendarRow[]>(
       query("/tasks/" + key(id) + "/calendar", { start, end, version, scope }),
     ),
+  catalog: (
+    id: string,
+    run_id: string,
+    departure_date: string,
+    version: number,
+    offset: number,
+    signal: AbortSignal,
+    options?: { limit?: number; snapshot?: string },
+  ) =>
+    request<Models["FareCatalogPage"]>(
+      query("/tasks/" + key(id) + "/fare-catalog", {
+        run_id,
+        departure_date,
+        version,
+        offset,
+        limit: options?.limit ?? 20,
+        snapshot: options?.snapshot,
+      }),
+      "GET",
+      undefined,
+      signal,
+    ),
+  expansion: (id: string, params: Models["ExpansionRequest"], signal: AbortSignal) =>
+    request<Models["Job"] | null>(query("/tasks/" + key(id) + "/fare-expansion", params), "GET", undefined, signal),
+  requestExpansion: (id: string, params: Models["ExpansionRequest"]) =>
+    request<Models["Job"]>("/tasks/" + key(id) + "/fare-expansion", "POST", params),
   enrichment: (id: string, run_id: string, departure_date: string, version: number, signal?: AbortSignal) =>
     request<Models["EnrichmentJob"] | null>(query("/tasks/" + key(id) + "/enrichment", { run_id, departure_date, version }), "GET", undefined, signal),
   requestEnrichment: (id: string, run_id: string, departure_date: string, version: number) =>

@@ -337,11 +337,11 @@ it("renders each connection with local times, transfers and stops without invent
           stop_count:1,airline:"XX",flight_number:"XX56"},
         {departure_city:"KUL", departure_airport:"KUL", arrival_city:"BKI", arrival_airport:"BKI",
           departure:"2028-03-01T01:30:00+08:00", arrival:"2028-03-01T04:00:00+08:00",
-          stop_count:0,transfer_minutes:150},
+          stop_count:0,transfer_minutes:150,airline:"XA"},
       ]},
     }],
   }}))
-  for (const value of ["TYO（NRT）", "XX56", "經停 1 次", "KUL 轉機等待 150 分鐘", "班號未提供",
+  for (const value of ["TYO（NRT）", "XX56", "經停 1 次", "KUL 轉機等待 150 分鐘", "航段 2 · XA · 班號未提供",
     "2028-02-29 17:00:00+09:00", "2028-03-01 01:30:00+08:00"]) expect(html).toContain(value)
   expect(html.indexOf("XX56")).toBeLessThan(html.indexOf("班號未提供"))
 })
