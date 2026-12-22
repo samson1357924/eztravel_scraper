@@ -32,7 +32,7 @@ it("marks offline settings as historical and distinguishes unknown usage from ze
   const offline: Health = {...data, worker_status:"offline", daily_used:null, daily_remaining:null,
     blocked:true, pause_reasons:["ledger","live_disabled"], live_enabled:false, partial_warning_threshold:0}
   const html = renderToStaticMarkup(<WorkerReport data={offline} now={now}/>)
-  for (const label of ["服務離線","最後回報","— / 800","帳本無法驗證","明細查價未啟用","已關閉"])
+  for (const label of ["服務離線","最後回報","— / 800","帳本無法驗證","連線查價未啟用","已關閉"])
     expect(html).toContain(label)
   const editor = renderToStaticMarkup(<DetailEstimate spec={{
     enabled:true, rolling_days:4, start_date:null, end_date:null, timezone:"UTC", sources:["Ct","EzTravel"],

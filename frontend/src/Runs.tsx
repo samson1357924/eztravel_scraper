@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useSearchParams } from "react-router-dom"
 import { type Run, api } from "./api"
-import { active, runLabel, stamp } from "./format"
+import { active, fareMode, runLabel, stamp } from "./format"
 import { Feedback, Pager } from "./ui"
 
 const errors: Record<string, string> = {
@@ -14,12 +14,14 @@ const stopLabels: Record<string, string> = {
   http_429: "HTTP 429 查詢頻率受限",
   http_503: "HTTP 503 服務暫時無法使用",
   cooldown: "查詢冷卻中",
-  detail_in_flight: "前次明細請求尚未確認結束，已停查。請檢查工作程序與狀態檔",
+  detail_in_flight: "前次連線請求尚未確認結束，已停查。請檢查工作程序與狀態檔",
   blocked: "已停查，請檢查共用停查狀態",
 }
 
 function runReason(run: Run) {
   if (!run.error) return null
+  if (run.snapshot.live_calendar && run.error === "provider") return "無法取得或確認易遊網日曆，請核對查詢條件與服務設定"
+  if (run.snapshot.live_calendar && run.error === "config") return "請核對即時日曆設定及連線查價開關"
   if (run.error === "provider" && run.snapshot.mode === "detail") return "查價來源或本機帳本無法使用"
   if (run.error === "rate_limited" && run.stop_detail && Object.hasOwn(stopLabels, run.stop_detail)) {
     const source = run.stop_origin === "response" && (run.stop_source === "Ct" || run.stop_source === "EzTravel") ? run.stop_source + " · " : ""
@@ -48,7 +50,9 @@ export function RunStatus({ run }: { run: Run }) {
   const reason = runReason(run)
   return <span className={run.error || ["interrupted", "partial", "failed", "config_error"].includes(run.status) ? "warning" : "accent"}>
     {runLabel(run)}{reason && (run.snapshot.mode === "detail" ? " · 本輪停止 · " : " · ") + reason}
-    {run.snapshot.mode === "calendar" && !run.error && run.requests === 0 && run.completed > 0 &&
+    {run.snapshot.live_calendar && (run.status === "failed" || run.status === "partial") &&
+      <small className="block">即時日曆只採用本輪可確認的網站參考價。未取得價格的日期不代表售罄，不會以本機匯入檔補價。</small>}
+    {run.snapshot.mode === "calendar" && !run.snapshot.live_calendar && !run.error && run.requests === 0 && run.completed > 0 &&
       (run.status === "failed" || run.status === "partial") &&
       <small className="block">本輪只讀取本機日曆。進度表示已檢查的日期，並非取得票價的天數。請在任務頁「檢查日曆匯入狀態」，核對航線、日期、{run.snapshot.direct_only ? "僅限直飛" : "不限直飛"}與資料有效期。</small>}
     {run.snapshot.mode === "detail" && run.completed > 0 && (run.status === "failed" || run.status === "partial") &&
@@ -87,7 +91,7 @@ function RunItem({ run }: { run: Run }) {
           <p>執行 ID&emsp;{run.id}</p>
           <p>開始&emsp;{stamp(run.started_at, true)}</p>
           <p>結束&emsp;{stamp(run.finished_at, true)}</p>
-          <p>{task.mode === "detail" ? "明細票價" : "日曆參考價"} · {task.sources.join("、")}</p>
+          <p>{fareMode(task)} · {task.sources.join("、")}</p>
           <Link to={"/runs?task=" + run.task_id}>此任務的紀錄</Link>
         </div>
       </details>

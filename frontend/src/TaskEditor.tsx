@@ -16,6 +16,10 @@ export function ScopeHistoryTime({ firstAt, total }: { firstAt: string | null, t
   return <>{total === 0 ? "尚無紀錄" : firstAt ? stamp(firstAt, true) + " 起" : "觀測時間不明"}</>
 }
 
+function LiveCalendarNotice() {
+  return <p className="warning">每次執行會連線易遊網，逐個雙月視窗查詢，每個視窗最多 60 筆請求。與明細共用額度及停查限制，查詢失敗不會改讀匯入檔。同一任務會沿用相同航線與範圍的日曆歷史，若要分開比價請複製為新任務。</p>
+}
+
 function EnableEstimate({task}: {task: Task}) {
   const {current, now} = useHealth(task.id)
   const enabledSpec = {...task.spec, enabled:true}
@@ -27,7 +31,8 @@ function EnableEstimate({task}: {task: Task}) {
     gcTime:0,
   })
   return <>
-    <DetailEstimate spec={enabledSpec} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>
+    {task.spec.live_calendar ? <LiveCalendarNotice/> :
+      <DetailEstimate spec={enabledSpec} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>}
     {task.spec.promotion && (preview.error ? <p role="alert">無法確認啟用後的促銷需求，請先核對共享額度。</p> :
       preview.data ? <PromotionResult data={preview.data}/> : <p role="status">正在估算促銷需求…</p>)}
   </>
@@ -64,7 +69,7 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
       ? "請先取消或完成執行。刪除後無法復原任務，歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。"
       : enabled ? "停止後續排程，已排隊或執行中的工作仍會繼續，待送通知仍可能送出。"
         : schedulePreview({...task.spec, enabled:true},task)}</p>
-    {!remove && !enabled && !cannotEnable && task.spec.mode === "detail" && <EnableEstimate task={task}/>}
+    {!remove && !enabled && !cannotEnable && (task.spec.mode === "detail" || task.spec.live_calendar) && <EnableEstimate task={task}/>}
     {blocked ? <p role="alert">{blocked}</p> : <Feedback error={mutation.error}/>}
     <div className="actions">
       <button onClick={close}>返回</button>
@@ -217,6 +222,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const [to, setTo] = useState(spec?.destination ?? "")
   const [custom,setCustom] = useState(!!spec?.rules)
   const [calendar, setCalendar] = useState(spec?.mode !== "detail")
+  const [liveDraft, setLiveDraft] = useState(spec?.live_calendar ?? false)
+  const liveCalendar = calendar && liveDraft
   const [hasDetailDraft, setHasDetailDraft] = useState(spec?.mode === "detail")
   const [bestDraft, setBest] = useState(spec?.best_fare ?? false)
   const best = !calendar && bestDraft
@@ -271,7 +278,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     : null
   function switchMode(toCalendar: boolean) {
     if (toCalendar && best && !window.confirm(
-      "日曆只讀取網站匯出的參考價。儲存後會停用跨來源最低價提醒、觀察期及去回程配對，請重新核對日期與通知條件。確定切換嗎？"
+      "日曆僅提供網站參考價。儲存後會停用跨來源最低價提醒、觀察期及去回程配對，請重新核對日期與通知條件。確定切換嗎？"
     )) return
     if (!toCalendar) setHasDetailDraft(true)
     setCalendar(toCalendar)
@@ -443,7 +450,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       ...(custom || spec?.rules ? {rules: options} : {}),
       observe:best && observe, observe_until:expiry ?? null, pair_with:best && pair || null,
       name: field("name"), origin, destination, timezone: field("timezone"),
-      mode, sources: selectedSources,
+      mode, sources: selectedSources, live_calendar: liveCalendar,
       retain_connecting: !calendar && retain,
       connecting_only: !calendar && connecting,
       retry_timeouts: !calendar && retry,
@@ -496,7 +503,14 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         </select></label>
         {modeLock && <p className="muted">{modeLock}</p>}
         {calendar ? <div>
-          <p>易遊網日曆參考價</p>
+          <label>日曆資料來源<select value={liveCalendar ? "live" : "offline"} onChange={e => setLiveDraft(e.target.value === "live")}>
+            <option value="offline">本機匯入</option>
+            <option value="live">即時查詢易遊網</option>
+          </select></label>
+          {liveCalendar ? <>
+            <LiveCalendarNotice/>
+            {health?.live_enabled === false && <p className="warning">背景服務未啟用連線查價，請先核對服務設定。</p>}
+          </> : <p className="muted">只讀本機日曆。即使按「立即執行」也不會連線。</p>}
           <p className="muted">網站日曆不提供來源選擇，無法確認每筆價格都已比對 Ct 和 EzTravel。可在通知條件勾選「歷史新低」。</p>
           {hasDetailDraft && inactiveDetails.length > 0 && <p className="warning" role="status">
             儲存日曆任務會停用{inactiveDetails.join("、")}。儲存前切回明細可還原設定。
@@ -515,7 +529,9 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           <label><input type="checkbox" checked={directOnly} disabled={!!lock || retain || !canSwitch}
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
           {calendar && <>
-            <p className="muted">{directOnly ? "只讀取標示為直飛的日曆，缺少資料時不會改用不限票價。" : "不限直飛或轉機。勾選後需另外匯入直飛日曆。"}</p>
+            {liveCalendar
+              ? <p className="muted">{directOnly ? "只採用網站套用直飛條件後的價格，無法逐段驗證。" : "不限直飛或轉機。"}日曆顯示未驗證的每位成人參考價。</p>
+              : <p className="muted">{directOnly ? "只讀取標示為直飛的日曆，缺少資料時不會改用不限票價。" : "不限直飛或轉機。勾選後需另外匯入直飛日曆。"}</p>}
             {lock && <p className="muted">{filterReasons[lock]}</p>}
           </>}
         </div>
@@ -622,7 +638,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           {preview && <p aria-live="polite">排程預覽 · {preview}
             {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
           </p>}
-          最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
+          最多 {limit} 天。{liveCalendar ? "實際可查日期依網站日曆顯示範圍而定。" : calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
             <DetailEstimate health={health} now={new Date(now)} previous={task?.spec} previousVersion={task?.version} spec={{
               interval_minutes:interval, timezone:timezone.trim(), enabled, sources, retry_timeouts:retry,
               enrichment, enrich_conditions:enrichment === "always", notify_baggage:notifyBaggage,
@@ -645,7 +661,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       <h3>通知時效與觀察期</h3>
       <label>票價通知時效（分鐘）<input required name="ttl" type="number" min="1" max="10080"
         aria-describedby="ttl-help" defaultValue={spec ? spec.alert_ttl_minutes ?? 1440 : 60}/></label>
-      <p id="ttl-help" className="muted">請輸入 1 至 10080 的整數。從原始觀測時間起算，快取不重新計時。{calendar && "日曆匯入資料可顯示七日，但須在通知期限內執行查詢才能收到提醒。"}達到期限或超出任務時區的出發日即停止投遞。此設定不改變查價間隔、通知冷卻或已排隊的通知。</p>
+      <p id="ttl-help" className="muted">請輸入 1 至 10080 的整數。從原始觀測時間起算，快取不重新計時。{calendar && !liveCalendar && "日曆匯入資料可顯示七日，但須在通知期限內執行查詢才能收到提醒。"}達到期限或超出任務時區的出發日即停止投遞。此設定不改變查價間隔、通知冷卻或已排隊的通知。</p>
       {!best && <p className="muted">開啟明細票價的跨來源最低價提醒後，可設定一次性觀察期與去回程配對。</p>}
       <fieldset className="fields" hidden={!best} disabled={!best}>
         <legend>票價觀察與配對</legend>

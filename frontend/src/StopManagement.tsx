@@ -6,8 +6,8 @@ import { stamp } from "./format"
 import { Feedback, Modal } from "./ui"
 
 const titles = {
-  blocked: "明細查價持續停查", cooldown: "明細查價冷卻中", clear: "目前沒有停查限制",
-  in_flight: "明細請求保護中", unknown: "無法確認停查狀態",
+  blocked: "連線查價持續停查", cooldown: "連線查價冷卻中", clear: "目前沒有停查限制",
+  in_flight: "連線請求保護中", unknown: "無法確認停查狀態",
 }
 const reasons = {
   http_401: "HTTP 401 驗證失敗", http_403: "HTTP 403 拒絕存取",
@@ -37,7 +37,7 @@ export function Restriction({status, now}: {status: StopStatus, now: number}) {
     {status.wait_verified && status.wait_source === "provider" && <p>已依服務方的 Retry-After 計算等待期限。</p>}
     {until && (kind !== "blocked" || status.wait_verified) && <p>等待至 {stamp(until,true)} · <b className="tabular-nums">
       {Date.parse(until) > now ? "剩餘 " + remaining(until,now) : "等待期已滿"}</b></p>}
-    {kind === "cooldown" && <p>冷卻期間略過到期的明細排程。已排隊的工作可在期滿後立即執行。</p>}
+    {kind === "cooldown" && <p>冷卻期間略過到期的明細與即時日曆排程。已排隊的工作可在期滿後立即執行。</p>}
     {kind === "blocked" && <p>等待期滿仍會停查。請先停止 Worker 和所有查價程序，並確認服務方允許存取。</p>}
     {kind === "in_flight" && <p>請等待請求結束。若長時間未更新，請檢查工作程序與狀態檔。</p>}
     {(kind === "unknown" || (kind === "blocked" && (!status.wait_verified || !issued || !until || !["http_401","http_403"].includes(reason ?? "")))) &&

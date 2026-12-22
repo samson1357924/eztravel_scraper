@@ -939,3 +939,28 @@ it("keeps companion source catalog entry visible when filtering History by a sum
     client.clear()
   }
 })
+
+it("keeps imported calendars offline and labels live read costs on edit, copy, and enable", () => {
+  const spec = {...editorTask.spec, mode:"calendar" as const, interval_minutes:60, direct_only:true, enabled:false}
+  const offline = renderEditor({task:{...editorTask,spec}})
+  expect(offline).toContain("只讀本機日曆")
+  expect(offline).not.toContain("逐個雙月視窗")
+  const live = {...spec,live_calendar:true}
+  for (const props of [{task:{...editorTask,spec:live}},{initialSpec:copyTaskSpec(live)}]) {
+    const html = renderEditor(props)
+    expect(html).toContain("每個視窗最多 60 筆請求")
+    expect(html).toContain("未驗證的每位成人參考價")
+    expect(html).not.toContain("import-calendar")
+    expect(html).not.toContain("日曆匯入資料可顯示七日")
+  }
+  const client = new QueryClient()
+  try {
+    const html = renderToStaticMarkup(<MemoryRouter><QueryClientProvider client={client}>
+      <TaskAction task={{...editorTask,spec:live}} close={vi.fn()}/>
+    </QueryClientProvider></MemoryRouter>)
+    expect(html).toContain("共用額度及停查限制")
+    expect(html).not.toContain("每日基礎")
+  } finally {
+    client.clear()
+  }
+})

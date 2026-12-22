@@ -153,7 +153,7 @@ it("distinguishes access denials, cooldowns and guards without leaking unexpecte
   expect(render("http_429")).toContain("HTTP 429 查詢頻率受限")
   expect(render("http_503")).toContain("HTTP 503")
   expect(render("cooldown")).toContain("冷卻中")
-  expect(render("detail_in_flight")).toContain("前次明細請求")
+  expect(render("detail_in_flight")).toContain("前次連線請求")
   expect(render("blocked")).toContain("共用停查")
   expect(render("secret" as Run["stop_detail"])).not.toContain("secret")
   expect(render("http_403", "secret" as Run["stop_source"])).not.toContain("secret")
@@ -198,4 +198,15 @@ it("explains offline calendar progress without attributing all failures to missi
   expect(html).toContain("已檢查的日期")
   expect(renderToStaticMarkup(<RunStatus run={{...run,error:"timeout"}}/>)).not.toContain("本輪只讀取")
   expect(renderToStaticMarkup(<RunStatus run={{...run,requests:1}}/>)).not.toContain("本輪只讀取")
+})
+
+it("does not tell a live calendar user to inspect offline imports", () => {
+  const run = {id:"abc", snapshot:{mode:"calendar",live_calendar:true}, status:"failed",
+    error:null, completed:31, planned:31, requests:0} as Run
+  const render = (error: Run["error"]) => renderToStaticMarkup(<RunStatus run={{...run,error}}/>)
+  expect(render(null)).toContain("即時日曆")
+  expect(render(null)).not.toContain("檢查日曆匯入狀態")
+  expect(render("provider")).toContain("易遊網日曆")
+  expect(render("config")).toContain("連線查價開關")
+  expect(render("budget")).toContain("請求額度受限")
 })

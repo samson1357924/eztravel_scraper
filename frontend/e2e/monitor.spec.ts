@@ -2911,3 +2911,59 @@ test("promotion rejects skipped DST times and discards late previews", async ({ 
   await expect(preview).toBeDisabled();
   await expect(result).toBeHidden();
 });
+
+test("explicit live calendar choice survives save and clears when switching to detail", async ({page, baseURL}) => {
+  const unexpected: string[] = [];
+  await page.route("**/*", route => {
+    const request = route.request();
+    if (new URL(request.url()).origin === baseURL && !(request.method() === "POST" && new URL(request.url()).pathname.endsWith("/runs")))
+      return route.continue();
+    unexpected.push(request.url());
+    return route.abort();
+  });
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  const label = (name:string) => page.getByLabel(name);
+  const mode = label("查詢模式");
+  const source = label("日曆資料來源");
+  const article = page.locator("article");
+  await page.goto("/");
+  await label("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  await expect(source).toHaveValue("offline");
+  await label("任務名稱").fill("札幌直飛即時日曆");
+  await label("出發地").fill("SPK");
+  await label("目的地").fill("TPE");
+  await label("啟用排程").uncheck();
+  await label("日期區間").selectOption("fixed");
+  await label("開始日期").fill("2099-03-01");
+  await label("結束日期").fill("2099-03-31");
+  await label("僅限直飛").check();
+  await source.selectOption("live");
+  await expect(page.getByText(/每個視窗最多 60 筆/)).toBeVisible();
+  await mode.selectOption("detail");
+  await expect(source).toHaveCount(0);
+  await mode.selectOption("calendar");
+  await expect(source).toHaveValue("live");
+  await expect(label("僅限直飛")).toBeChecked();
+  await click("建立任務");
+  await expect(article).toContainText("即時日曆參考價 · 僅直飛");
+  await expect(page.getByRole("button",{name:"檢查日曆匯入狀態"})).toHaveCount(0);
+  const saved = async () => (await (await page.request.get("/api/v1" + new URL(page.url()).pathname)).json()).spec;
+  expect(await saved()).toMatchObject({mode:"calendar", live_calendar:true, direct_only:true,
+    sources:["EzTravel"], start_date:"2099-03-01", end_date:"2099-03-31", enabled:false});
+  await page.reload();
+  await click("編輯任務");
+  await expect(source).toHaveValue("live");
+  await source.selectOption("offline");
+  await click("儲存變更");
+  await expect(page.getByRole("button",{name:"檢查日曆匯入狀態"})).toBeVisible();
+  expect((await saved()).live_calendar).toBeFalsy();
+  await click("編輯任務");
+  await source.selectOption("live");
+  await mode.selectOption("detail");
+  await click("儲存變更");
+  await expect(article).toContainText("明細票價 · 僅直飛");
+  expect((await saved()).live_calendar).toBeFalsy();
+  expect(unexpected).toEqual([]);
+});
