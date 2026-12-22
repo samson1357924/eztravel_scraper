@@ -78,6 +78,10 @@ def test_confirmed_batch(client, ready, monkeypatch):
         dict(confirm=1),
         dict(limit=100),
         dict(cutoff="invalid"),
+        dict(cutoff="2030-02-30T00:00:00+00:00"),
+        dict(cutoff="2030-01-01T24:00:00+00:00"),
+        dict(cutoff="2030-01-01T00:00:00.000000+00:00"),
+        dict(cutoff="2099-01-01T00:00:00+00:00"),
         dict(batch_token=""),
     ]:
         error(client.post(PRUNE, json=args | changes), 422)
