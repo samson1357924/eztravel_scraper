@@ -1484,6 +1484,7 @@ export interface components {
              * @enum {string}
              */
             status: "price" | "sold_out" | "scope_gap" | "blank" | "not_loaded" | "missing" | "error" | "stale" | "unknown";
+            summary_offer?: components["schemas"]["RankedOffer"] | null;
             /** Task Id */
             task_id: string;
             /** Verified */

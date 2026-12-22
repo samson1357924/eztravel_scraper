@@ -1,4 +1,4 @@
-import { Conditions, FareExpansion, Flight } from "./FareExpansion"
+import { Conditions, FareExpansion, FareSummary, Flight, Itinerary } from "./FareExpansion"
 import { type ReactNode, useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight } from "lucide-react"
@@ -77,9 +77,7 @@ function OfferList({offers,candidate=false}: {offers:Offer[],candidate?:boolean}
     {offers.map((offer,index) => {
       return <li key={index}>
         <strong>{candidate ? "候選" : "#" + (index+1)} · TWD {money(offer.price_minor)}</strong>
-        <p>{offer.source} · {offer.overseas ? "海外供應商" : "供應商未知"}</p>
         <Conditions offer={offer}/>
-        <small className="muted">查價 <time dateTime={offer.observed_at} title={offer.observed_at}>{stamp(offer.observed_at,true)}</time></small>
       </li>
     })}
   </List>
@@ -93,13 +91,17 @@ const sourceLabels = {
 export function OfferCards({comparison}: {comparison: OfferComparison}) {
   const missing = comparison.sources.filter(source => !comparison.received_sources.includes(source))
   return <>
-    {!comparison.complete && <>
-      <p className="warning">來源資料不完整{missing.length ? "（缺少 " + missing.join("、") + "）" : ""}，無法確認全來源最低價。</p>
+    {comparison.complete
+      ? <p>完整涵蓋 · {comparison.sources.length} 個來源</p>
+      : <p className="warning">{comparison.covered_sources.length ? "部分涵蓋" : "無完整涵蓋來源"} · 來源資料不完整，無法確認全來源最低價。</p>}
+    <details className="fare-source">
+      <summary>來源涵蓋與診斷</summary>
+      {!!missing.length && <p>缺少 {missing.join("、")}</p>}
       <p>收到回應 · {comparison.received_sources.join("、") || "無"} ｜ 完整涵蓋 · {comparison.covered_sources.join("、") || "無"}</p>
       <p className="muted mb-2">{comparison.sources.map(source =>
-        source + " · " + (sourceLabels[comparison.source_status[source]] ?? "狀態未知")
+        source + " · " + (sourceLabels[comparison.source_status?.[source]] ?? "狀態未知")
       ).join(" ｜ ")}</p>
-    </>}
+    </details>
     {!!comparison.offers.length && <OfferList offers={comparison.offers}/>}
     {!!comparison.candidates.length && <>
       <h4 className="mt-4">候選報價</h4>
@@ -138,6 +140,7 @@ function ManualConditions({task, run, day, processed}: {task:Task, run:string, d
     if (terminal) {
       void client.invalidateQueries({queryKey:["expansion",task.id,task.version,run,day]})
       void client.invalidateQueries({queryKey:["offers",task.id,task.version,run,day]})
+      void client.invalidateQueries({queryKey:["prices",task.id,day]})
     }
   }, [client, task.id, task.version, run, day, terminal])
   if (lookup.error) return <div><Feedback error={lookup.error}/>
@@ -203,7 +206,10 @@ export function Trend({rows,sources,aggregate=false,candidates=false}: {
 
   return <figure className="trend">
     <figcaption>{aggregate ? "全期高低點" : candidates ? "本頁走勢（含不可比較票價）" : "本頁可比較票價走勢"}
-      {sources.map(source => <span className={"key " + source} key={source}>{source}</span>)}
+      <details open>
+        <summary>圖表來源</summary>
+        {sources.map(source => <span className={"key " + source} key={source}>{source}</span>)}
+      </details>
     </figcaption>
     <div className="graph">
       <div className="scale">{high === low ? money(low) : <><span>{money(high)}</span><span>{money(low)}</span></>}</div>
@@ -222,7 +228,7 @@ export function Trend({rows,sources,aggregate=false,candidates=false}: {
             const x = duration === 0 ? 300 : 6 + (Date.parse(row.observed_at)-Date.parse(first)) / duration * 588
             const y = high === low ? 55 : 102 - Number(BigInt(row.price_minor)-low)/Number(high-low)*94
             const point = x + "," + y
-            const title = `${source} · ${stamp(row.observed_at,true)} (${row.observed_at}) · ${money(row.price_minor)}${row.comparison_eligible ? "" : " · 不可比較"}`
+            const title = `${money(row.price_minor)}${row.comparison_eligible ? "" : " · 不可比較"} · ${stamp(row.observed_at,true)} (${row.observed_at}) · ${source}`
             if (row.comparison_eligible) {
               if (!aggregate && previous) {
                 lines.push(<path key={"line-" + row.id} d={"M" + previous + "L" + point} strokeWidth="2" fill="none"/>)
@@ -280,12 +286,22 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
     <div className="flex flex-wrap gap-x-6 mt-2">
       {rows.map(row => {
         const comparison = currentComparison(row,spec.interval_minutes,today)
-        return <div key={row.id}>
-          <span>{row.source} 歷史最低&emsp;{money(row.low_minor)} · {hasObservation(row)
+        const matched = data?.find(item =>
+          item.id === row.id &&
+          item.run_id === row.run_id &&
+          item.source === row.source &&
+          item.departure_date === row.departure_date &&
+          item.observed_at === row.observed_at
+        )
+        return <div key={row.id} className="min-w-0">
+          <p><strong>{comparison ?? "目前無可比較票價"}</strong></p>
+          <span>歷史最低&emsp;{money(row.low_minor)} · {hasObservation(row)
             ? <>最新觀測 {stamp(row.observed_at,true)}{isStale(row,spec.interval_minutes) && <strong className="warning">（已過期或時間異常）</strong>}</>
             : "本輪缺漏"}</span>
-          <p>{comparison ?? "目前無可比較票價"}</p>
-          {comparison && row.mode === "detail" && <Flight flight={row.flight}/>}
+          {comparison && row.mode === "detail" && (matched?.summary_offer?.itinerary
+            ? <Itinerary offer={matched.summary_offer}/>
+            : <Flight flight={row.flight} airportLabel="此摘要未提供機場"/>)}
+          <details className="muted"><summary>查價來源</summary>{row.source}</details>
         </div>
       })}
       {rows.length === 0 && <p className="muted">目前無可比較票價</p>}
@@ -315,22 +331,36 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
       {spec.mode === "detail" && <CompareRuns scope={scope} key={[revision,range,offset].join()} task={task} day={day} revision={revision} data={data}/>}
       <Trend rows={data} sources={sources} aggregate={aggregate} candidates={candidates && !aggregate}/>
       <div className="overflow-x-auto">
-      <table aria-label="票價歷史" className={spec.mode === "detail" ? "detail-history" : undefined}>
-        <thead><tr><th>資料時間</th><th>來源與輪次</th><th>完整性與資格</th><th>票價</th>{spec.mode === "detail" && <th>查詢診斷</th>}</tr></thead>
+      <table aria-label="票價歷史" className="detail-history">
+        <thead><tr><th>資料時間</th><th>{spec.mode === "detail" ? "票價與航程" : "票價"}</th><th>完整性與資格</th><th>{spec.mode === "detail" ? "來源與診斷" : "來源與輪次"}</th></tr></thead>
         <tbody>{data.map(row => {
           const validSoldOut = row.status === "sold_out" && row.complete && ["succeeded", "partial", "empty"].includes(row.run_status)
           return <tr key={row.id}>
             <td>{row.status === "missing" ? "—" : <time dateTime={row.observed_at} title={row.observed_at}>{stamp(row.observed_at,true)}</time>}</td>
-            <td>{row.source}<small className="block">{status[row.run_status]}</small>
+            <td className="history-fare">
+              {row.price_minor == null ? status[row.status] : <>
+                <strong>{money(row.price_minor)}</strong>
+                {!row.comparison_eligible && <span className="warning"> · 候選價</span>}
+                {row.mode === "detail" && (row.summary_offer
+                  ? <FareSummary offer={row.summary_offer} deferDetails={aggregate}/>
+                  : <><Flight flight={row.flight}/><small className="block muted">行李與退改條件未知</small></>)}
+              </>}
+            </td>
+            <td className={row.comparison_eligible || validSoldOut ? "" : "warning"}>
+              {row.complete ? "完整" : row.status === "missing" ? "缺漏" : "不完整"}
+              <small className="block">{row.comparison_eligible ? "可比較" : "不可比較"}</small>
+              {!row.verified && row.price_minor !== null && <small className="block">未驗證</small>}
               {row.catalog_status === "pruned" && <small className="block warning">清單已清理</small>}
               {row.catalog_status === "summary_only" && <small className="block muted">僅有票價摘要</small>}
-              {spec.mode === "detail" && <small className="block muted wrap-anywhere" title={row.run_id}>{row.run_id.slice(0,8)}</small>}</td>
-            <td className={row.comparison_eligible || validSoldOut ? "" : "warning"}>{row.complete ? "完整" : "不完整"}
-              <small className="block">{row.comparison_eligible ? "可比較" : "不可比較"}</small>
-              {!row.verified && row.price_minor !== null && <small className="block">未驗證</small>}</td>
-            <td>{row.price_minor == null ? status[row.status] : money(row.price_minor)}
-              {row.mode === "detail" && row.price_minor != null && <Flight flight={row.flight}/>}</td>
-            {spec.mode === "detail" && <td className="diagnostic"><Diagnostic row={row}/></td>}
+            </td>
+            <td className="diagnostic">
+              <details>
+                <summary>來源與輪次 · {status[row.run_status]}</summary>
+                {row.source}
+                {spec.mode === "detail" && <small className="block muted wrap-anywhere" title={row.run_id}>{row.run_id.slice(0,8)}</small>}
+              </details>
+              {spec.mode === "detail" && <Diagnostic row={row}/>}
+            </td>
           </tr>
         })}</tbody>
       </table>

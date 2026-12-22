@@ -151,11 +151,14 @@ def test_history_catalog_owner_time_is_bytes_safe_and_utc_normalized(tmp_path, m
     service = MonitorService(tmp_path)
     history_rows = [
         dict(run_id=run_ids[0], source="Ct", departure_date=HISTORY_DAY.isoformat(),
-             observed_at="2020-01-01T00:00:00+00:00", status="price"),
+             observed_at="2020-01-01T00:00:00+00:00", status="price",
+             price_minor=100, complete=True, offers=None),
         dict(run_id=run_ids[1], source="Ct", departure_date=(HISTORY_DAY + timedelta(days=1)).isoformat(),
-             observed_at="2020-01-01T01:00:00+00:00", status="price"),
+             observed_at="2020-01-01T01:00:00+00:00", status="price",
+             price_minor=100, complete=True, offers=None),
         dict(run_id=run_ids[1], source="Ct", departure_date=(HISTORY_DAY + timedelta(days=2)).isoformat(),
-             observed_at="2020-01-01T01:00:00+00:00", status="missing"),
+             observed_at="2020-01-01T01:00:00+00:00", status="missing",
+             price_minor=None, complete=False, offers=None),
     ]
     with source.engine.begin() as conn:
         conn.exec_driver_sql(
@@ -178,5 +181,7 @@ def test_history_catalog_owner_time_is_bytes_safe_and_utc_normalized(tmp_path, m
     assert by_day[days[2]]["catalog_status"] is None
     # Non-TWD owner rows are ignored even when status is not 'missing'.
     history_rows[2]["status"] = "price"
+    history_rows[2]["price_minor"] = 100
+    history_rows[2]["complete"] = True
     rows = service.prices(key, None, None, None, 50, 0)
     assert {r["departure_date"]: r["catalog_status"] for r in rows}[days[2]] is None

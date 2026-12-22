@@ -3302,6 +3302,16 @@
             "title": "Status",
             "type": "string"
           },
+          "summary_offer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RankedOffer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "task_id": {
             "title": "Task Id",
             "type": "string"

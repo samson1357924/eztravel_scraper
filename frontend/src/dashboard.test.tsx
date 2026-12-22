@@ -4,9 +4,10 @@ import { expect, it, vi } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
 import { MemoryRouter } from "react-router-dom"
 import { CalendarCheck, copyTaskSpec, ImportSummary, liveEditorTask, PreviousRun } from "./Dashboard"
-import History, { Diagnostic, Trend } from "./History"
+import History, { Diagnostic, OfferCards, Trend } from "./History"
+import { Conditions, FareSummary } from "./FareExpansion"
 import TaskEditor, { TaskAction } from "./TaskEditor"
-import { ApiError, type Price, type Run, type Task } from "./api"
+import { ApiError, type CalendarRow, type Price, type Run, type Task } from "./api"
 import { stamp, rules } from "./format"
 
 vi.mock("@radix-ui/react-dialog", () => ({
@@ -234,7 +235,7 @@ it("renders History missing cells, non-warning valid sold_out, observed_since ba
     )
     expect(tableHtml).toContain("<td>—</td>")
     expect(tableHtml).toContain('<td class="">完整<small class="block">不可比較</small></td>')
-    expect(tableHtml).toContain('<td class="warning">不完整<small class="block">不可比較</small></td>')
+    expect(tableHtml).toContain('<td class="warning">缺漏<small class="block">不可比較</small></td>')
     expect(tableHtml).toContain("圖表包含不可比較票價")
 
     const since = "2028-01-15T00:00:00Z"
@@ -663,5 +664,221 @@ it("separates conditional and scheduled request estimates for the selected sourc
     expect(html).toContain("每輪最多 15 筆請求")
     expect(html).toContain("每輪另計最多 42 筆")
     expect(html).toContain(enrichment === "manual" ? "以下估算不含手動補查" : "以下估算不含通知補查")
+  }
+})
+
+it("renders scoped-only baggage and penalties inside FareSummary without duplicating them in OfferCards", () => {
+  const offer = {
+    source: "Ct" as const,
+    observed_at: "2028-01-01T00:00:00Z",
+    price_minor: 450000,
+    refundable: null,
+    checked_baggage: null,
+    baggage_kg: null,
+    baggage_code: 3,
+    baggage: [{ segment: 1, passenger: "child" as const, check_in: "10 kg" }],
+    penalties: [{ kind: "change" as const, passenger: "child" as const, allowed: true, fee: "TWD 500" }],
+  }
+  const summaryHtml = renderToStaticMarkup(<FareSummary offer={offer}/>)
+  expect(summaryHtml).toContain("行李與退改明細")
+  expect(summaryHtml).toContain("託運未知")
+  expect(summaryHtml).toContain("退票條件未知")
+  expect(summaryHtml).toContain("航段 1 · 兒童")
+  expect(summaryHtml).toContain("改票 TWD 500")
+  expect(summaryHtml).toContain("託運未確認 · 清單代碼 3 不代表重量或權益（僅供參考，請向供應商核對）")
+  expect(summaryHtml).not.toContain('class="fare-source"')
+
+  const cardHtml = renderToStaticMarkup(<OfferCards comparison={{
+    task_id: "t1", run_id: "r1", departure_date: "2028-02-01", direct_only: true,
+    complete: true, sources: ["Ct"], covered_sources: ["Ct"], received_sources: ["Ct"],
+    candidates: [], source_status: { Ct: "complete" }, offers: [offer],
+  }}/>)
+  expect(cardHtml.match(/class="fare-conditions"/g)).toHaveLength(1)
+  expect(cardHtml.match(/清單代碼 3 不代表重量或權益/g)).toHaveLength(1)
+  const offerCard = cardHtml.split('aria-label="票價方案"')[1].split('class="fare-source"')[0]
+  expect(offerCard).toContain("託運未確認 · 清單代碼 3 不代表重量或權益")
+
+  // Conflict evidence takes precedence even when checked_baggage is true, without duplicating inside fare-source.
+  const conflictHtml = renderToStaticMarkup(<OfferCards comparison={{
+    task_id: "t1", run_id: "r1", departure_date: "2028-02-01", direct_only: true,
+    complete: true, sources: ["Ct"], covered_sources: ["Ct"], received_sources: ["Ct"],
+    candidates: [], source_status: { Ct: "complete" },
+    offers: [{ ...offer, baggage_evidence: "conflict" as const, checked_baggage: true }],
+  }}/>)
+  expect(conflictHtml).toContain("託運未知 · 證據衝突")
+  expect(conflictHtml).not.toContain("含託運")
+  expect(conflictHtml).toContain("託運未確認 · 清單代碼 3 不代表重量或權益")
+  expect(conflictHtml.match(/清單代碼 3 不代表重量或權益/g)).toHaveLength(1)
+  const conflictSourceDetails = conflictHtml.split('aria-label="票價方案"')[1].split('class="fare-source"')[1]
+  expect(conflictSourceDetails).not.toContain("清單代碼 3")
+})
+
+it("marks conflicting adult baggage in history, comparison cards and expanded quotes", () => {
+  // merge_conditions retains scoped facts when the provider tag says 無免費託運行李.
+  const quote = {
+    price_minor: 450000, source: "Ct" as const, ticketing_minutes: 120,
+    condition_status: "conflict" as const, baggage_evidence: "conflict" as const,
+    penalties_status: "unavailable" as const, checked_baggage: true, baggage_kg: 20,
+    baggage: [
+      {segment: 1, passenger: "adult" as const, check_in: "20KG", carry_on: "7KG", personal: "1件"},
+      {segment: 1, passenger: "child" as const, check_in: "10KG"},
+      {segment: 1, passenger: "infant" as const, check_in: "5KG"},
+    ],
+  }
+  const offer = {...quote, observed_at: "2028-01-01T00:00:00Z"}
+  const row = makePrice({price_minor: offer.price_minor, summary_offer: offer, task_id: editorTask.id})
+  const day = row.departure_date
+  const client = new QueryClient()
+  client.setQueryData(["prices", editorTask.id, day, "", 0, "rev", false, undefined], [row])
+  const history = renderToStaticMarkup(
+    <QueryClientProvider client={client}>
+      <History task={editorTask} day={day} rows={[]} source="" revision="rev"/>
+    </QueryClientProvider>,
+  )
+  client.clear()
+  const cards = renderToStaticMarkup(<OfferCards comparison={{
+    task_id: editorTask.id, run_id: row.run_id, departure_date: day, direct_only: false,
+    complete: true, sources: ["Ct"], covered_sources: ["Ct"], received_sources: ["Ct"],
+    candidates: [], source_status: {Ct: "complete"}, offers: [offer],
+  }}/>)
+  const expanded = renderToStaticMarkup(<Conditions offer={quote}/>)
+  for (const html of [history, cards, expanded]) {
+    expect(html).toContain("託運未知 · 證據衝突")
+    expect(html).not.toMatch(/20 ?kg/i)
+    expect(html).toContain("託運行李額度衝突／未知 · 手提 7KG · 個人物品 1件")
+    expect(html).toContain("託運 10KG")
+    expect(html).toContain("託運 5KG")
+    expect(html.match(/付款後 2 小時出票/g)).toHaveLength(1)
+    expect(html.match(/退改補查 · /g)).toHaveLength(1)
+  }
+})
+
+it("keeps verified checked baggage during a cabin conflict and preserves airlines without flight numbers", () => {
+  const offer = {
+    source: "Ct" as const, observed_at: "2028-01-01T00:00:00Z", price_minor: 450000,
+    condition_status: "conflict" as const, baggage_evidence: "detail" as const, baggage_kg: 20,
+    baggage: [{segment: 1, passenger: "adult" as const, check_in: "20KG"}],
+    flight: {airline: "XA"},
+  }
+  const summary = renderToStaticMarkup(<FareSummary offer={offer}/>)
+  expect(summary).toContain("託運 20 kg · 航段明細")
+  expect(summary).toContain("託運 20KG · 手提 未知")
+  expect(summary).toContain("航空公司 XA · 班號未提供")
+})
+
+it("reuses verified airports only for the exact same observation in History and keeps Trend legend open", () => {
+  const client = new QueryClient()
+  const nowIso = new Date().toISOString()
+  const olderIso = new Date(Date.now() - 60_000).toISOString()
+  const day = new Date(Date.now() + 7 * 86400_000).toISOString().slice(0, 10)
+  const task = {
+    id: "task-airports",
+    version: 1,
+    spec: {
+      origin: "TPE",
+      destination: "TYO",
+      mode: "detail",
+      sources: ["Ct"],
+      timezone: "Asia/Taipei",
+      interval_minutes: 60,
+    },
+  } as Task
+  const revision = "1,,"
+  const flight = {
+    airline: "XA", flight_number: "XA123",
+    departure: `${day}T09:00:00`, arrival: `${day}T12:00:00`,
+  }
+  const calendarRow: CalendarRow = {
+    ...makePrice({ id: "obs-1", run_id: "run-1", departure_date: day, observed_at: nowIso, price_minor: 450000, flight }),
+    low_minor: 450000,
+  }
+  const matchedItinerary = {
+    kind: "direct" as const,
+    legs: [{
+      ...flight,
+      departure_city: "TPE", departure_airport: "TSA",
+      arrival_city: "TYO", arrival_airport: "HND",
+      stop_count: 0,
+    }],
+  }
+  try {
+    client.setQueryData(["prices", task.id, day, "", 0, revision, false, undefined], [
+      makePrice({
+        id: "obs-1", run_id: "run-1", departure_date: day, observed_at: nowIso, price_minor: 450000, flight,
+        summary_offer: {
+          source: "Ct", observed_at: nowIso, price_minor: 450000, itinerary: matchedItinerary,
+        },
+      }),
+      makePrice({
+        id: "obs-0", run_id: "run-0", departure_date: day, observed_at: olderIso, price_minor: 440000, flight,
+      }),
+    ])
+    const matchedHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[calendarRow]} source="" revision={revision}/>
+      </QueryClientProvider>,
+    )
+    expect(matchedHtml).toContain("起飛 TPE（TSA）")
+    expect(matchedHtml).toContain("抵達 TYO（HND）")
+    expect(matchedHtml).not.toContain("此摘要未提供機場")
+    expect(matchedHtml).toContain("<details open=\"\"><summary>圖表來源</summary>")
+    expect(matchedHtml).toContain("<th>來源與診斷</th>")
+
+    // Different observation ID / timestamp with same price and flight must NOT borrow airports.
+    client.setQueryData(["prices", task.id, day, "", 0, revision, false, undefined], [
+      makePrice({
+        id: "obs-other", run_id: "run-other", departure_date: day, observed_at: olderIso, price_minor: 450000, flight,
+        summary_offer: {
+          source: "Ct", observed_at: olderIso, price_minor: 450000, itinerary: matchedItinerary,
+        },
+      }),
+    ])
+    const unmatchedHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[calendarRow]} source="" revision={revision}/>
+      </QueryClientProvider>,
+    )
+    const summarySection = unmatchedHtml.split('aria-label="歷史觀測範圍"')[0]
+    expect(summarySection).toContain("此摘要未提供機場")
+    expect(summarySection).not.toContain("TPE（TSA）")
+    expect(summarySection).not.toContain("起降機場未知")
+
+    // Single-field mismatch (same id, run_id, source, departure_date, price_minor, flight; only observed_at differs).
+    client.setQueryData(["prices", task.id, day, "", 0, revision, false, undefined], [
+      makePrice({
+        id: "obs-1", run_id: "run-1", departure_date: day, observed_at: olderIso, price_minor: 450000, flight,
+        summary_offer: {
+          source: "Ct", observed_at: olderIso, price_minor: 450000, itinerary: matchedItinerary,
+        },
+      }),
+    ])
+    const tsMismatchHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[calendarRow]} source="" revision={revision}/>
+      </QueryClientProvider>,
+    )
+    const tsMismatchSummary = tsMismatchHtml.split('aria-label="歷史觀測範圍"')[0]
+    expect(tsMismatchSummary).toContain("此摘要未提供機場")
+    expect(tsMismatchSummary).not.toContain("TPE（TSA）")
+
+    // Exact match without summary_offer.itinerary falls back to 此摘要未提供機場.
+    client.setQueryData(["prices", task.id, day, "", 0, revision, false, undefined], [
+      makePrice({
+        id: "obs-1", run_id: "run-1", departure_date: day, observed_at: nowIso, price_minor: 450000, flight,
+        summary_offer: {
+          source: "Ct", observed_at: nowIso, price_minor: 450000, flight,
+        },
+      }),
+    ])
+    const noItineraryHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <History task={task} day={day} rows={[calendarRow]} source="" revision={revision}/>
+      </QueryClientProvider>,
+    )
+    const noItinerarySummary = noItineraryHtml.split('aria-label="歷史觀測範圍"')[0]
+    expect(noItinerarySummary).toContain("此摘要未提供機場")
+    expect(noItinerarySummary).not.toContain("起降機場未知")
+  } finally {
+    client.clear()
   }
 })

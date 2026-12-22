@@ -97,7 +97,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 `comparison_eligible=true` 表示可用於歷史低價與提醒基準的完整票價。每一出發日、來源、航線、航程範圍、模式與幣別各自按輪次建立順序判定。成功、部分成功或航程缺價（`scope_gap`）輪次的完整票價及有效售罄紀錄會推進觀測時間，只有時間嚴格前進的票價可比較。重讀相同匯出仍可作為日曆當前資料，不會再次建立低點。進行中、已取消、中斷或觀測時間回退的紀錄均不能建立新基準。若所有來源都已處理，整輪沒有停查錯誤，但因通知範圍缺價而失敗，其他範圍的完整價格仍可建立各自的基準。先判斷資格，再套用觀測時間與分頁條件。資格不代表目前仍可購買或符合即時通知期限，請另查 `verified`、`observed_at` 及[提醒規則](alerts.md)。
 
-`price-trend` 只回傳可比較的實際觀測，格式與排序同 `prices`。從最新可比較觀測所在的 UTC 月份往前共 120 個月，各月每來源保留最低與最高各一筆。更早的資料合併為一個時段。相同金額取最早觀測，最低與最高為同筆時只回傳一次。雙來源最多 484 筆，無資料的月份不補值。需要查核個別候選價或完整資料時，請使用 `prices` 分頁查閱。
+`price-trend` 只回傳可比較的實際觀測，格式與排序同 `prices`。從最新可比較觀測所在的 UTC 月份往前共 120 個月，各月每來源保留最低與最高各一筆。更早的資料合併為一個時段。相同金額取最早觀測，最低與最高為同筆時只回傳一次。雙來源最多 484 筆（保留 `summary_offer` 摘要欄位，供與走勢圖並陳的歷史明細表使用，非走勢圖 SVG 本身使用），無資料的月份不補值。需要查核個別候選價或完整資料時，請使用 `prices` 分頁查閱。
 
 回應中的票價及比較基準以分計。金額不超過 9007199254740991 時為 JSON 整數，超過時以十進位字串表示。JavaScript 用戶端應使用 `BigInt` 或保留原始字串，避免轉成浮點數造成精度損失。
 
@@ -213,6 +213,12 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 結果包括驗證、SQLite 查詢和 API 序列化，不含網路、其他頁面查詢或 Worker 同時寫入的影響。四個分頁各每 15 秒輪詢一次，平均每秒約 0.27 次健康查詢。此樣本支持保留現有刷新間隔，實際負載仍取決於任務數、歷史量及磁碟速度。
 
+## 歷史票價摘要
+
+`GET /tasks/{id}/prices` 的 `summary_offer` 提供同一筆觀測、同一來源排名第一的方案。航段的 `departure_airport` 與 `arrival_airport` 才是實際機場。請勿用城市碼代替。僅在 `overseas=true` 時標示海外供應商。
+
+是否可比較仍依 `comparison_eligible` 判斷。部分資料的方案只供查閱。舊紀錄缺少方案、查詢範圍不相容或無法驗證時，摘要為 null，不能借用同價方案的條件。查閱摘要不會發起查價或補查。
+
 ## 單輪明細方案
 
 登入後以 `GET /api/v1/tasks/{id}/offers?run_id=…&departure_date=2030-03-31&version=1` 讀取[同日最低三筆](detail.md#同日最低三筆方案)。請沿用票價列的任務、執行 ID 和出發日。建議帶目前任務的 `version` 避免切換任務或編輯時錯配資料。此查詢只讀取本機資料庫。
@@ -298,7 +304,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 `missing` 表示沒有可供查閱的觀測，例如輪次未完成或出發日不在查詢範圍內。篩選任務沒有使用的來源也可能得到空頁。請核對 `sources`，勿將空頁當成售罄。`summary_only` 表示只有摘要，`pruned` 表示已清理明細，`truncated` 表示目錄被截斷。若有無法確認航程分類的報價，來源會標示為 `partial` 或 `truncated`。時間比較依 UTC 時刻判斷，來源與報價的 `observed_at` 統一以 UTC 回傳。
 
-篩選與分頁前會核對各來源的報價筆數、來源、價格、航程分類及去重後的排序。完成輪次或相關觀測的時間若無法解析或缺少時區、索引與已保存的內容不符，或任一頁的報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。時間有效但晚於該輪結束的觀測則排除在結果之外。
+篩選與分頁前會核對各來源的報價筆數、來源、價格、航程分類及去重後的排序。完成輪次或相關觀測的時間若無法解析或缺少時區、索引與已保存的內容不符，或任一頁的報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。時間有效但晚於該輪結束的觀測則排除在結果之外。`offers[]` 的金額欄位採 `MoneyMinor`（`price_minor` 為 `integer | string`，`change_fee_minor` 為可省略或 `null` 的 `integer | string | null`），超過 JavaScript 安全整數（9007199254740991）時以十進位字串回傳。
 
 ## 票價目錄留存 API
 
@@ -321,7 +327,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 }
 ```
 
-`GET` 同一路徑，以相同六欄作查詢參數，只讀取工作或回傳 null。重複提交相同參數會沿用尚在佇列的工作；若工作已結束且未被撤銷，即使任務版本更新、目錄清理或配對期限已過，`GET` 仍可讀回該筆結果（`POST` 亦直接回傳不可重試的已結束工作；排隊中、執行中或可重試的未認領逾時工作仍會先透過 `lookup_offer` 重新核對目錄與版本），但任務不存在仍回傳 404。若排隊中的工作從未被認領且在未發出任何請求下逾時（`status="unavailable"`、`requests=0`、`claimed=false`），在 15 分鐘配對期限內且通過完整資格檢查時，可再次 `POST` 重新排隊。新增 `page > 0` 時須先完成 `page - 1`（`complete` 或 `partial` 且 `result.has_more=true`），否則回傳 409。每頁三筆，依 `result.has_more` 決定是否讓使用者要求下一頁。首次每航程最多 1 次 prices，每頁最多 3 次 penalties，另計一般額度。`requests` 為本工作實際請求數，無法確認時為 null。狀態從 queued、running 到 complete、partial、unavailable 或 failed。`result.candidates[].offer` 與 `result.quotes[].offer` 的 `price_minor`、`change_fee_minor` 與方案比較一致，超過 JavaScript 安全整數（9007199254740991）時以十進位字串回傳。請一併檢查 result 和每筆條件。
+`GET` 同一路徑，以相同六欄作查詢參數，只讀取工作或回傳 null。重複提交相同參數會沿用尚在佇列的工作；若工作已結束且未被撤銷，即使任務版本更新、目錄清理或配對期限已過，`GET` 仍可讀回該筆結果（`POST` 亦直接回傳不可重試的已結束工作；排隊中、執行中或可重試的未認領逾時工作仍會先透過 `lookup_offer` 重新核對目錄與版本），但任務不存在仍回傳 404。若排隊中的工作從未被認領且在未發出任何請求下逾時（`status="unavailable"`、`requests=0`、`claimed=false`），在 15 分鐘配對期限內且通過完整資格檢查時，可再次 `POST` 重新排隊。新增 `page > 0` 時須先完成 `page - 1`（`complete` 或 `partial` 且 `result.has_more=true`），否則回傳 409。每頁三筆，依 `result.has_more` 決定是否讓使用者要求下一頁。首次每航程最多 1 次 prices，每頁最多 3 次 penalties，另計一般額度。`requests` 為本工作實際請求數，無法確認時為 null。狀態從 queued、running 到 complete、partial、unavailable 或 failed。`result.candidates[].offer` 與 `result.quotes[].offer` 的金額採 `MoneyMinor`（`price_minor` 為 `integer | string`，`change_fee_minor` 為可省略或 `null` 的 `integer | string | null`），與方案比較一致，超過 JavaScript 安全整數（9007199254740991）時以十進位字串回傳。請一併檢查 result 和每筆條件。
 
 - `result.candidates` 保留清單報價。verified 表示同輪核對成功，missing 表示未返回，changed 表示價格或關聯變更，ambiguous 表示無法唯一核對，unavailable 表示無法取得。
 - `result.quotes` 為當頁展開報價。new 表示展開新增，unknown_source 表示來源不明。只有 verified 能對照原方案，只有 verified 和來源明確的 new 才可能另查退改。未取得詳細規定時仍可保留已知欄位。

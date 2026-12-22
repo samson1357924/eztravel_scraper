@@ -2,17 +2,17 @@ import { useEffect, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { api, ApiError, type FareScope, type OfferComparison, type Price, type Task } from "./api"
 import type { components } from "./schema"
-import { money } from "./format"
+import { money, stamp } from "./format"
 import { Feedback } from "./ui"
 
 type Models = components["schemas"]
-export function Flight({flight}: {flight: Price["flight"]}) {
+export function Flight({flight, airportLabel="起降機場未知"}: {flight: Price["flight"], airportLabel?: string}) {
   if (!flight) return <small className="block muted">無單段航班摘要</small>
-  const airline = flight.airline && !flight.flight_number?.startsWith(flight.airline) ? flight.airline : null
   return <small className="block wrap-anywhere">
-    {[airline, flight.flight_number || "班號未提供"].filter(Boolean).join(" ")}
-     · 起飛 {flight.departure?.replace("T"," ") ?? "未知"}
-     · 抵達 {flight.arrival?.replace("T"," ") ?? "未知"}
+    <b>{flight.airline ? "航空公司 " + flight.airline : "航空公司未知"} · {flight.flight_number ? "班號 " + flight.flight_number : "班號未提供"}</b>
+    <span className="block">起飛 {flight.departure?.replace("T"," ") ?? "未知"}</span>
+    <span className="block">抵達 {flight.arrival?.replace("T"," ") ?? "未知"}</span>
+    <span className="muted">{airportLabel}</span>
   </small>
 }
 
@@ -34,22 +34,29 @@ function penaltyText(rule: Rule) {
   return rule.fee ? label + " " + rule.fee : "可" + label + " · 費用未知"
 }
 
-function FareConditions({offer}: {offer: Offer | Models["QuoteOffer"]}) {
+function FareConditions({offer, defer}: {offer: Offer | Models["QuoteOffer"]; defer:boolean}) {
+  const [open, setOpen] = useState(false)
   if (!offer.baggage?.length && !offer.penalties?.length) return null
-  return <details className="fare-conditions">
+  const { conflicted } = baggageIsUnknown(offer)
+  // The conflict grades the adult summary. Uncontested child and infant rows remain valid.
+  const checked = (bag: Models["Baggage"]) => conflicted && (bag.passenger === "adult" || !bag.check_in)
+    ? "託運行李額度衝突／未知" : "託運 " + (bag.check_in ?? "未知")
+  return <details className="fare-conditions" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>行李與退改明細</summary>
-    {!offer.baggage?.length && <p className="muted">行李明細未知</p>}
-    {offer.baggage?.map((bag,i) => <div key={i}>
-      <p className="muted">航段 {bag.segment} · {passenger[bag.passenger]}{bag.sequence != null && " · 序號 " + bag.sequence}</p>
-      <p>託運 {bag.check_in ?? "未知"} · 手提 {bag.carry_on ?? "未知"} · 個人物品 {bag.personal ?? "未知"}</p>
-      {bag.combined_kg != null && <p>手提與個人物品合計上限 {bag.combined_kg} kg</p>}
-    </div>)}
-    {!offer.penalties?.length && <p className="muted">退改明細未知</p>}
-    {offer.penalties?.map((rule,i) => <div key={i}>
-      <p className="muted">{rule.usage ?? "使用狀態未知"}{rule.kind !== "service" &&
-        <> · {rule.passenger ? passenger[rule.passenger] : "旅客未知"} · {rule.period ?? "時段未知"}</>}</p>
-      <p>{penaltyText(rule)}</p>
-    </div>)}
+    {(!defer || open) && <>
+      {!offer.baggage?.length && <p className="muted">行李明細未知</p>}
+      {offer.baggage?.map((bag,i) => <div key={i}>
+        <p className="muted">航段 {bag.segment} · {passenger[bag.passenger]}{bag.sequence != null && " · 序號 " + bag.sequence}</p>
+        <p>{checked(bag)} · 手提 {bag.carry_on ?? "未知"} · 個人物品 {bag.personal ?? "未知"}</p>
+        {bag.combined_kg != null && <p>手提與個人物品合計上限 {bag.combined_kg} kg</p>}
+      </div>)}
+      {!offer.penalties?.length && <p className="muted">退改明細未知</p>}
+      {offer.penalties?.map((rule,i) => <div key={i}>
+        <p className="muted">{rule.usage ?? "使用狀態未知"}{rule.kind !== "service" &&
+          <> · {rule.passenger ? passenger[rule.passenger] : "旅客未知"} · {rule.period ?? "時段未知"}</>}</p>
+        <p>{penaltyText(rule)}</p>
+      </div>)}
+    </>}
   </details>
 }
 
@@ -79,12 +86,16 @@ const conditionMessages = {
 const baggageSources = { detail:"航段明細", tag:"供應商摘要", conflict:"證據衝突", unavailable:"無明確資料" }
 const penaltySources = { provided:"已取得", unavailable:"未取得更多資料", skipped:"已跳過", failed:"補查失敗" }
 
-export function Conditions({offer}: {offer:Offer | Models["QuoteOffer"]}) {
-  const minutes = offer.ticketing_minutes
-  const duration = minutes && minutes % 60 === 0 ? minutes / 60 + " 小時" : minutes + " 分鐘"
+function baggageIsUnknown(offer: Offer | Models["QuoteOffer"]) {
   // A carry-on disagreement need not invalidate independently checked baggage.
   const confirmed = offer.baggage_evidence === "detail" || offer.baggage_evidence === "tag"
-  const baggage = offer.baggage_evidence === "conflict" || (offer.condition_status === "conflict" && !confirmed) ? "託運未知"
+  const conflicted = offer.baggage_evidence === "conflict" || (offer.condition_status === "conflict" && !confirmed)
+  return { conflicted, unknown: conflicted || (offer.baggage_kg == null && offer.checked_baggage == null) }
+}
+
+function FareTerms({offer}: {offer:Offer | Models["QuoteOffer"]}) {
+  const { conflicted, unknown } = baggageIsUnknown(offer)
+  const baggage = conflicted ? "託運未知"
     : offer.baggage_kg != null ? "託運 " + offer.baggage_kg + " kg"
     : offer.checked_baggage == null ? "託運未知" : offer.checked_baggage ? "含託運，重量未知" : "不含免費託運"
   const refund = offer.refundable == null ? "退票條件未知" : offer.refundable ? "可退票" : "不可退票"
@@ -92,17 +103,40 @@ export function Conditions({offer}: {offer:Offer | Models["QuoteOffer"]}) {
     : offer.change_tag ? "改票費 " + offer.change_tag
     : offer.change_fee_minor != null && offer.change_currency
     ? "改票費 " + offer.change_currency + " " + money(offer.change_fee_minor) + " 起" : "改票費未知"
-  return <>
-    <p>{offer.tax_included == null ? "含稅狀態未知" : offer.tax_included ? "含稅" : "未含稅"}</p>
-    {"observed_at" in offer && <Itinerary offer={offer}/>}
-    <p className="mt-2">{offer.condition_status ? conditionMessages[offer.condition_status] : "尚未補查或舊紀錄狀態未知"}</p>
+  return <div className="fare-terms">
     <p>{baggage}{offer.baggage_evidence && " · " + baggageSources[offer.baggage_evidence]}</p>
-    {offer.baggage_code != null && <small className="muted">清單代碼 {offer.baggage_code} 不代表重量或權益</small>}
+    {unknown && offer.baggage_code != null && (
+      <small className="block muted">託運未確認 · 清單代碼 {offer.baggage_code} 不代表重量或權益（僅供參考，請向供應商核對）</small>
+    )}
     <p>{refund}{offer.refund_tag && " · 退票費 " + offer.refund_tag}</p>
     <p>{change}</p>
+    <p>{offer.overseas === true ? "海外供應商" : "供應商未知"} · {offer.tax_included == null ? "含稅狀態未知" : offer.tax_included ? "含稅" : "未含稅"}</p>
+    <p className="muted">{offer.condition_status ? conditionMessages[offer.condition_status] : "尚未補查或舊紀錄狀態未知"}</p>
+  </div>
+}
+
+export function FareSummary({offer, deferDetails=false}: {offer:Offer | Models["QuoteOffer"]; deferDetails?:boolean}) {
+  const minutes = offer.ticketing_minutes
+  const duration = minutes && minutes % 60 === 0 ? minutes / 60 + " 小時" : minutes + " 分鐘"
+  return <>
+    {"observed_at" in offer && <Itinerary offer={offer}/>}
+    <FareTerms offer={offer}/>
     {offer.penalties_status && <small className="muted">退改補查 · {!("observed_at" in offer) && offer.penalties_status === "unavailable" ? "供應商無詳細規定" : penaltySources[offer.penalties_status]}</small>}
-    <FareConditions offer={offer}/>
+    <FareConditions offer={offer} defer={deferDetails}/>
     <p>{minutes ? "付款後 " + duration + "出票" : "出票時間未知"}</p>
+  </>
+}
+
+export function Conditions({offer}: {offer:Offer | Models["QuoteOffer"]}) {
+  const { unknown } = baggageIsUnknown(offer)
+  return <>
+    <FareSummary offer={offer}/>
+    <details className="fare-source">
+      <summary>來源與查價資訊</summary>
+      <p>來源 · {offer.source ?? "來源未知"}</p>
+      {"observed_at" in offer && <p>查價 <time dateTime={offer.observed_at} title={offer.observed_at}>{stamp(offer.observed_at,true)}</time></p>}
+      {offer.baggage_code != null && !unknown && <small className="muted">清單代碼 {offer.baggage_code} 不代表重量或權益</small>}
+    </details>
   </>
 }
 
@@ -122,7 +156,7 @@ type Job = Models["Job"]
 
 function ResultRow({row}: {row:Models["Candidate"] | Models["Quote"]}) {
   return <li>
-    <b>{row.offer.source ?? "來源未知"} · TWD {money(row.offer.price_minor)}</b> · {association[row.status]}
+    <b>TWD {money(row.offer.price_minor)}</b> · {association[row.status]}
     <Conditions offer={row.offer}/>
   </li>
 }
@@ -184,6 +218,7 @@ function Expand({task,run,day,target}:Props & {target:Target}) {
     invalidated.current = submit.submittedAt
     const scope = [task.id,task.version,run,day]
     void client.invalidateQueries({queryKey:["offers",...scope]})
+    void client.invalidateQueries({queryKey:["prices",task.id,day]})
     void client.invalidateQueries({
       queryKey:["expansion",...scope],
       predicate:q => {
@@ -276,8 +311,9 @@ export function FareExpansion(props:Props) {
   const data = catalog.error ? undefined : catalog.data
   const current = spec.connecting_only ? "connecting" : spec.direct_only ? "direct" : "all"
   const policy = spec.enrichment ?? (spec.enrich_conditions ? "always" : "never")
+  const fullCoverage = spec.sources.every(source => data?.sources.some(s => s.source === source && s.status === "full" && !s.truncated))
   const eligible = reliable && policy !== "never" && (!scope || current === scope)
-    && spec.sources.every(source => data?.sources.some(s => s.source === source && s.status === "full" && !s.truncated))
+    && fullCoverage
   return <div className="fare-catalog">
     <button aria-expanded={open} onClick={() => { setSnapshotReset(false); setOpen(!open) }}>{open ? "收合清單候選" : "查看清單候選"}</button>
     {open && <>
@@ -286,7 +322,10 @@ export function FareExpansion(props:Props) {
       {catalog.error && <button disabled={catalog.isFetching} onClick={() => { setSnapshotReset(false); void catalog.refetch() }}>重新讀取清單</button>}
       {data && <>
         <p role="status">全部航程 · 共 {data.total} 筆 · 第 {offset/20+1} 頁</p>
-        <p>{data.sources.map(s => s.source+" · "+coverage[s.status]).join(" ｜ ")}</p>
+        <details className="fare-source">
+          <summary>清單來源 · {fullCoverage ? "完整涵蓋" : "涵蓋不完整"}</summary>
+          <p>{data.sources.map(s => s.source+" · "+coverage[s.status]).join(" ｜ ")}</p>
+        </details>
         <p className="muted">清單與展開報價僅供參考，不會更新歷史低價或通知。</p>
         <p>{eligible ? "按下展開才會連外，首次每航程最多 1 次報價查詢，每頁最多 3 次退改查詢，使用一般額度。排隊上限 10 分鐘，配對有效 15 分鐘。" : "僅供查閱。展開需啟用補查、選擇目前提醒範圍並具備完整且可靠的清單。"}</p>
         <div className="flex flex-wrap gap-2">
@@ -303,8 +342,8 @@ export function FareExpansion(props:Props) {
           }}>下一頁候選</button>}
         </div>
         <ul aria-label="清單候選">{data.offers.map(offer => <li key={[offer.source,offer.ordinal].join()}>
-          <b>{offer.source} · TWD {money(offer.price_minor)}</b>
-          <Itinerary offer={offer}/>
+          <b>候選 · TWD {money(offer.price_minor)}</b>
+          <Conditions offer={offer}/>
           {eligible && offer.itinerary && offer.kind !== "unknown" && (current==="all" || current===offer.kind) &&
             <Expand {...props} target={{source:offer.source,ordinal:offer.ordinal}}/>}
         </li>)}</ul>
