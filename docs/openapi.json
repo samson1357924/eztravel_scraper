@@ -1,6 +1,62 @@
 {
   "components": {
     "schemas": {
+      "Action": {
+        "properties": {
+          "actor": {
+            "const": "admin",
+            "default": "admin",
+            "title": "Actor",
+            "type": "string"
+          },
+          "at": {
+            "format": "date-time",
+            "title": "At",
+            "type": "string"
+          },
+          "id": {
+            "pattern": "^[0-9a-f]{32}$",
+            "title": "Id",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "http_401",
+                  "http_403"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "result": {
+            "enum": [
+              "started",
+              "released",
+              "busy",
+              "changed",
+              "unconfirmed",
+              "unavailable",
+              "backup_failed",
+              "uncertain"
+            ],
+            "title": "Result",
+            "type": "string"
+          }
+        },
+        "required": [
+          "at",
+          "result",
+          "id"
+        ],
+        "title": "Action",
+        "type": "object"
+      },
       "Baggage": {
         "additionalProperties": false,
         "properties": {
@@ -1112,6 +1168,36 @@
         "title": "CatalogPolicy",
         "type": "object"
       },
+      "CatalogPolicyUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "days": {
+            "anyOf": [
+              {
+                "maximum": 3650.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Days"
+          },
+          "version": {
+            "maximum": 9007199254740990.0,
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "days"
+        ],
+        "title": "CatalogPolicyUpdate",
+        "type": "object"
+      },
       "CatalogPreview": {
         "additionalProperties": false,
         "properties": {
@@ -1167,8 +1253,8 @@
             "title": "Eligible Offers",
             "type": "integer"
           },
-          "protected_catalogs": {
-            "title": "Protected Catalogs",
+          "not_eligible_catalogs": {
+            "title": "Not Eligible Catalogs",
             "type": "integer"
           },
           "version": {
@@ -1185,7 +1271,7 @@
           "eligible_catalogs",
           "eligible_offers",
           "eligible_bytes",
-          "protected_catalogs",
+          "not_eligible_catalogs",
           "batch_token",
           "batch_catalogs",
           "batch_offers",
@@ -1892,6 +1978,25 @@
             ],
             "title": "Http Status"
           },
+          "parse_issue": {
+            "anyOf": [
+              {
+                "enum": [
+                  "json",
+                  "body",
+                  "head",
+                  "code",
+                  "data",
+                  "routings"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parse Issue"
+          },
           "reason": {
             "anyOf": [
               {
@@ -2320,6 +2425,10 @@
             "title": "Run Id",
             "type": "string"
           },
+          "snapshot": {
+            "title": "Snapshot",
+            "type": "string"
+          },
           "sources": {
             "items": {
               "$ref": "#/components/schemas/CatalogSource"
@@ -2345,7 +2454,8 @@
           "total",
           "limit",
           "offset",
-          "offers"
+          "offers",
+          "snapshot"
         ],
         "title": "FareCatalogPage",
         "type": "object"
@@ -3048,6 +3158,17 @@
       "Job": {
         "additionalProperties": false,
         "properties": {
+          "claimed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -3181,6 +3302,7 @@
         "type": "object"
       },
       "OfferComparison": {
+        "description": "Catalog flags describe the entire run and day, independently of history filters.",
         "properties": {
           "candidates": {
             "items": {
@@ -3189,6 +3311,51 @@
             "maxItems": 6,
             "title": "Candidates",
             "type": "array"
+          },
+          "catalog_available": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalog Available"
+          },
+          "catalog_cached": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Any cached source. Null if no cache hit is known but evidence is incomplete.",
+            "title": "Catalog Cached"
+          },
+          "catalog_current_version": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalog Current Version"
+          },
+          "catalog_summary_only": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalog Summary Only"
           },
           "complete": {
             "title": "Complete",
@@ -4181,6 +4348,26 @@
         "title": "Readiness",
         "type": "object"
       },
+      "Release": {
+        "additionalProperties": false,
+        "properties": {
+          "permission_confirmed": {
+            "title": "Permission Confirmed",
+            "type": "boolean"
+          },
+          "revision": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Revision",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revision",
+          "permission_confirmed"
+        ],
+        "title": "Release",
+        "type": "object"
+      },
       "Reliability": {
         "properties": {
           "end": {
@@ -4532,6 +4719,56 @@
             "title": "Status",
             "type": "string"
           },
+          "stop_detail": {
+            "anyOf": [
+              {
+                "enum": [
+                  "http_401",
+                  "http_403",
+                  "http_429",
+                  "http_503",
+                  "cooldown",
+                  "detail_in_flight",
+                  "blocked"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Detail"
+          },
+          "stop_origin": {
+            "anyOf": [
+              {
+                "enum": [
+                  "response",
+                  "local_guard"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Origin"
+          },
+          "stop_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Ct",
+                  "EzTravel"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Source"
+          },
           "task_id": {
             "title": "Task Id",
             "type": "string"
@@ -4803,6 +5040,138 @@
           "average_duration_ms"
         ],
         "title": "SourceReliability",
+        "type": "object"
+      },
+      "Status": {
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/Action"
+            },
+            "title": "Actions",
+            "type": "array"
+          },
+          "history_available": {
+            "default": true,
+            "title": "History Available",
+            "type": "boolean"
+          },
+          "issued": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Issued"
+          },
+          "kind": {
+            "enum": [
+              "clear",
+              "blocked",
+              "cooldown",
+              "in_flight",
+              "unknown"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "now": {
+            "format": "date-time",
+            "title": "Now",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "http_401",
+                  "http_403",
+                  "http_429",
+                  "http_503",
+                  "clock_unavailable",
+                  "retry_after_out_of_range",
+                  "detail_in_flight"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "releasable": {
+            "default": false,
+            "title": "Releasable",
+            "type": "boolean"
+          },
+          "revision": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Revision"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "Ct",
+                  "EzTravel"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "until": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Until"
+          },
+          "wait_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "provider",
+                  "local"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Source"
+          },
+          "wait_verified": {
+            "default": false,
+            "title": "Wait Verified",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "Status",
         "type": "object"
       },
       "Task": {
@@ -5569,6 +5938,7 @@
           },
           "telegram_offer_count": {
             "default": 3,
+            "description": "Telegram-only same-round comparison count (1–10, default 3). PUT omission preserves the existing value. Values >3 require EZTRAVEL_FARE_CATALOG=1 and verified complete local catalogs (otherwise falls back to 3). Ignored by calendar tasks.",
             "maximum": 10.0,
             "minimum": 1.0,
             "title": "Telegram Offer Count",
@@ -6127,7 +6497,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CatalogPolicy"
+                "$ref": "#/components/schemas/CatalogPolicyUpdate"
               }
             }
           },
@@ -8705,6 +9075,332 @@
         "summary": "Session"
       }
     },
+    "/api/v1/stop": {
+      "get": {
+        "operationId": "stop_status_api_v1_stop_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "411": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Length Required"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Stop Status"
+      }
+    },
+    "/api/v1/stop/release": {
+      "post": {
+        "operationId": "release_stop_api_v1_stop_release_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-CSRF-Token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Release"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OK"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Bad Request"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "405": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Method Not Allowed"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Conflict"
+          },
+          "411": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Length Required"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Request Entity Too Large"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unsupported Media Type"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Too Many Requests"
+          },
+          "500": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Internal Server Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "security": [
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Release Stop"
+      }
+    },
     "/api/v1/tasks": {
       "get": {
         "operationId": "tasks_api_v1_tasks_get",
@@ -10489,6 +11185,29 @@
             }
           },
           {
+            "description": "Optional history scope for compatible legacy runs and filtering multi-scope catalogs. Read-only; does not relax expansion eligibility.",
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "all",
+                    "direct",
+                    "connecting"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional history scope for compatible legacy runs and filtering multi-scope catalogs. Read-only; does not relax expansion eligibility.",
+              "title": "Scope"
+            }
+          },
+          {
             "in": "query",
             "name": "limit",
             "required": false,
@@ -10501,15 +11220,36 @@
             }
           },
           {
+            "description": "Page offset. Any offset > 0 requires the snapshot returned from offset=0.",
             "in": "query",
             "name": "offset",
             "required": false,
             "schema": {
               "default": 0,
+              "description": "Page offset. Any offset > 0 requires the snapshot returned from offset=0.",
               "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing.",
+            "in": "query",
+            "name": "snapshot",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing.",
+              "title": "Snapshot"
             }
           }
         ],

@@ -14,7 +14,7 @@ from pydantic import (
     model_validator,
 )
 
-from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, TaskSpec, iso_date
+from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, StopDetail, StopOrigin, TaskSpec, iso_date
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
@@ -75,6 +75,12 @@ class CatalogPolicy(BaseModel):
     days: int | None = Field(ge=1, le=3650)
 
 
+class CatalogPolicyUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=1, le=2**53 - 2)
+    days: int | None = Field(ge=1, le=3650)
+
+
 class CatalogCapacity(BaseModel):
     active_catalogs: int
     active_offers: int
@@ -99,7 +105,7 @@ class CatalogPreview(CatalogPolicy):
     eligible_catalogs: int
     eligible_offers: int
     eligible_bytes: int
-    protected_catalogs: int
+    not_eligible_catalogs: int
     batch_token: str
     batch_catalogs: int
     batch_offers: int
@@ -269,6 +275,9 @@ class Run(BaseModel):
     snapshot: TaskSnapshot
     trigger: Literal["manual", "scheduled", "cli"]
     status: RunStatus
+    stop_origin: StopOrigin | None = None
+    stop_detail: StopDetail | None = None
+    stop_source: Source | None = None
     created_at: AwareDatetime
     started_at: AwareDatetime | None
     finished_at: AwareDatetime | None
@@ -348,6 +357,7 @@ class FareCatalogPage(BaseModel):
     limit: int = Field(ge=1, le=100)
     offset: int = Field(ge=0)
     offers: list[CatalogOffer] = Field(max_length=100)
+    snapshot: str
 
 
 class ScopeSummary(BaseModel):
@@ -369,6 +379,14 @@ class FareScopes(BaseModel):
 
 
 class OfferComparison(BaseModel):
+    """Catalog flags describe the entire run and day, independently of history filters."""
+
+    catalog_available: bool | None = None
+    catalog_summary_only: bool | None = None
+    catalog_cached: bool | None = Field(
+        default=None, description="Any cached source. Null if no cache hit is known but evidence is incomplete."
+    )
+    catalog_current_version: bool | None = None
     task_id: str
     run_id: str
     departure_date: date

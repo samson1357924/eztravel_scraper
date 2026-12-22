@@ -9,6 +9,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import LargeBinary, func, select, text
+from sqlalchemy.exc import OperationalError
 
 import cli_policy
 import request_ledger
@@ -17,7 +18,7 @@ import state_util
 from . import enrichment_jobs, expansion_jobs
 from .expansion_lookup import lookup_offer
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
-from .catalog_read import catalog_page
+from .catalog_read import catalog_flags, catalog_page
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
 from .database import _get
@@ -43,16 +44,23 @@ def _history_scope(spec, scope):
     return scope or spec.fare_scope
 
 
+_REQUIRED_SUMMARY_KEYS = ("status", "departure_date", "observed_at", "source", "price_minor", "complete", "offers")
+
+
 def _summary_offer(row, original, scope):
-    if original is None or row["status"] != "price" or not row.get("offers"):
+    for key in _REQUIRED_SUMMARY_KEYS:
+        if key not in row:
+            raise KeyError(key)
+    offers = row["offers"]
+    if original is None or row["status"] != "price" or not isinstance(offers, list) or not offers:
         return None
     try:
         valid = _checked_offers(row, original, scope, date.fromisoformat(row["departure_date"]))
         # Partial legacy rows may lose unstructured quotes during validation.
         # Never promote a sibling, even if it has the same price.
-        if valid and valid[0] == row["offers"][0]:
+        if valid and valid[0] == offers[0]:
             return dict(valid[0], observed_at=row["observed_at"])
-    except (ValueError, TypeError, RecursionError, OverflowError):
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         return None
     return None
 
@@ -414,39 +422,68 @@ class MonitorService(Store):
         return task, run, original, scope
 
     def fare_catalog(
-        self, task_id, run_id, departure_date, *, version=None, source=None, kind=None, limit=50, offset=0
+        self,
+        task_id,
+        run_id,
+        departure_date,
+        *,
+        version=None,
+        source=None,
+        kind=None,
+        scope=None,
+        limit=50,
+        offset=0,
+        snapshot=None,
     ):
-        task, run, original, _ = self._offer_search(task_id, run_id, version, None)
-        result = catalog_page(
-            self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset,
-        )
-        self.get_task(task_id, version=task["version"])
-        return result
+        try:
+            task, run, original, _ = self._offer_search(task_id, run_id, version, scope)
+            result = catalog_page(
+                self, run, original, departure_date, source=source, kind=kind,
+                scope=scope, limit=limit, offset=offset, snapshot=snapshot,
+            )
+            self.get_task(task_id, version=task["version"])
+            return result
+        except OperationalError as exc:
+            raise OSError("invalid stored run") from exc
 
     def offers(self, task_id, run_id, departure_date, *, version=None, scope=None):
-        task, _, _, scope = self._offer_search(task_id, run_id, version, scope)
+        task, run, original, scope = self._offer_search(task_id, run_id, version, scope)
         result = comparison(self, task_id, run_id, departure_date, scope=scope)
+        result.update(catalog_flags(self, run, original, date.fromisoformat(result["departure_date"])))
+        result["catalog_current_version"] = run["task_version"] == task["version"]
         self.get_task(task_id, version=task["version"])
         return result
 
     def fare_expansion(self, task_id, request, *, enqueue=False):
+        self.get_task(task_id)
         day = request.departure_date
-        spec, _, oldest = lookup_offer(
-            self, task_id, request.run_id, day, version=request.version,
-            source=request.source, ordinal=request.ordinal,
-        )
         now = datetime.now(UTC)
         key = (self.path.parent, task_id, request.run_id, day.isoformat(),
                request.version, request.source, request.ordinal, request.page, now)
         try:
             existing = expansion_jobs.lookup(*key)
-            self.get_task(task_id, version=request.version)
-            if not enqueue or existing:
+            if existing is not None and existing["status"] not in ("queued", "running"):
+                if not enqueue or not expansion_jobs.is_retryable_unsent(existing):
+                    return existing
+            spec, _, oldest = lookup_offer(
+                self, task_id, request.run_id, day, version=request.version,
+                source=request.source, ordinal=request.ordinal,
+            )
+            if not enqueue:
                 return existing
-            if (not timedelta() <= now - oldest < timedelta(minutes=15)
-                    or day < now.astimezone(ZoneInfo(spec.timezone)).date()):
+            if existing is not None and existing["status"] in ("queued", "running"):
+                return existing
+            eligible_window = (
+                timedelta() <= now - oldest < timedelta(minutes=15)
+                and day >= now.astimezone(ZoneInfo(spec.timezone)).date()
+            )
+            if existing is not None:
+                if not eligible_window:
+                    return existing
+                return expansion_jobs.enqueue(*key, retry_unsent=True, require_previous=True)
+            if not eligible_window:
                 raise Conflict("expired expansion")
-            return expansion_jobs.enqueue(*key)
+            return expansion_jobs.enqueue(*key, require_previous=True)
         except ValueError:
             raise OSError("invalid expansion queue") from None
 
@@ -558,7 +595,8 @@ class MonitorService(Store):
             with self.engine.connect() as conn:
                 keys = [[row["run_id"], row["source"], row["departure_date"]] for row in rows]
                 owners = conn.execute(text("""
-                    SELECT p.run_id, p.source, p.departure_date, p.observed_at,
+                    SELECT p.run_id, p.source, p.departure_date,
+                           normalized_due(CAST(p.observed_at AS BLOB)) AS observed_at,
                            p.status, h.observation_id, h.pruned
                     FROM json_each(:keys) AS k
                     CROSS JOIN price_observations AS p
@@ -568,7 +606,7 @@ class MonitorService(Store):
                       AND p.departure_date = json_extract(k.value, '$[2]')
                       AND p.selected = 1 AND p.task_id = :task_id
                       AND p.mode = 'detail' AND p.origin = :origin
-                      AND p.destination = :destination
+                      AND p.destination = :destination AND p.currency = 'TWD'
                 """), dict(keys=json.dumps(keys), task_id=task_id,
                            origin=spec["origin"], destination=spec["destination"]))
                 for owner in owners:
@@ -576,7 +614,7 @@ class MonitorService(Store):
         for row in rows:
             owner = catalogs.get((row["run_id"], row["source"], row["departure_date"]))
             status = None
-            if owner and owner.observed_at == row["observed_at"]:
+            if row["status"] != "missing" and owner and owner.observed_at == row["observed_at"]:
                 if owner.observation_id is not None:
                     status = "pruned" if owner.pruned else "available"
                 elif owner.status in ("price", "sold_out", "scope_gap"):

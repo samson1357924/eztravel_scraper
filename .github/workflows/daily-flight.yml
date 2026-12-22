@@ -1,0 +1,95 @@
+name: Daily flight probe
+
+on:
+  schedule:
+    - cron: '17 1 * * *' # 09:17 Taipei
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: daily-flight-probe
+  cancel-in-progress: false
+
+jobs:
+  invalid-dispatch:
+    if: github.event_name == 'workflow_dispatch' && (github.ref != 'refs/heads/main' || github.repository != 'samson1357924/eztravel_scraper' || vars.DAILY_FLIGHT_ENABLED != 'true')
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "::error::Use the upstream main branch and explicitly enable the daily probe first."
+          exit 1
+
+  authorize:
+    if: github.ref == 'refs/heads/main' && github.repository == 'samson1357924/eztravel_scraper' && vars.DAILY_FLIGHT_ENABLED == 'true'
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check exact branch and opt-in before granting access
+        env:
+          ENABLED: ${{ vars.DAILY_FLIGHT_ENABLED }}
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF" == refs/heads/main && "$ENABLED" == true ]]
+
+  probe:
+    needs: authorize
+    environment:
+      name: daily-flight-state
+      deployment: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    outputs:
+      attempt: ${{ steps.identity.outputs.attempt }}
+      summary: ${{ steps.query.outputs.summary }}
+      day: ${{ steps.query.outputs.day }}
+    steps:
+      - id: identity
+        shell: bash
+        env:
+          ENABLED: ${{ vars.DAILY_FLIGHT_ENABLED }}
+        run: |
+          # Failed-job reruns can reuse the previous successful authorize job.
+          [[ "$GITHUB_REF" == refs/heads/main && "$ENABLED" == true ]] || exit 1
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        timeout-minutes: 2
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --require-hashes -r requirements.lock.txt
+        timeout-minutes: 3
+      - id: query
+        timeout-minutes: 3
+        env:
+          PROBE_STATE_REPO: ${{ vars.PROBE_STATE_REPO }}
+          PROBE_STATE_TOKEN: ${{ secrets.PROBE_STATE_TOKEN }}
+        run: python -m scripts.daily_flight_probe
+
+  report:
+    needs: [authorize, probe]
+    if: always() && needs.authorize.result == 'success' && (needs.probe.result == 'failure' || needs.probe.result == 'cancelled') && github.ref == 'refs/heads/main' && github.repository == 'samson1357924/eztravel_scraper' && vars.DAILY_FLIGHT_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 2
+        with:
+          persist-credentials: false
+      - name: Report once per category and run
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROBE_ATTEMPT: ${{ needs.probe.outputs.attempt }}
+          SUMMARY: ${{ needs.probe.outputs.summary || 'workflow-error' }}
+          DAY: ${{ needs.probe.outputs.day || 'unknown' }}
+        run: python3 -m scripts.daily_flight_report

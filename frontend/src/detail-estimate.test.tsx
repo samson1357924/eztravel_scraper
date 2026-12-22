@@ -130,7 +130,7 @@ it("separates run-level stops from source failures without displaying raw errors
   expect(html).toContain("舊設定或已移出目前範圍的資料可能無法顯示")
   expect(html).toContain("全部來源核對輪次")
   expect(html).not.toContain("本輪停止")
-  expect(renderToStaticMarkup(<RunStatus run={{...run,error:"rate_limited"}}/>)).toContain("本輪停止 · 查詢頻率受限")
+  expect(renderToStaticMarkup(<RunStatus run={{...run,error:"rate_limited"}}/>)).toContain("本輪停止 · 查詢受限，未記錄具體原因")
   expect(renderToStaticMarkup(<RunStatus run={{...run,error:"secret" as Run["error"]}}/>)).not.toContain("secret")
 })
 
@@ -142,9 +142,49 @@ it("distinguishes the general budget pause from a full stop", () => {
   expect(html).not.toContain("暫停對外查詢")
 })
 
+it("distinguishes access denials, cooldowns and guards without leaking unexpected diagnostics", () => {
+  const run = {snapshot:{mode:"detail"}, status:"failed", completed:0, requests:0, error:"rate_limited"} as Run
+  const render = (stop_detail: Run["stop_detail"], stop_source?: Run["stop_source"]) =>
+    renderToStaticMarkup(<RunStatus run={{...run,stop_detail,stop_source, requests:stop_source ? 1 : 0, stop_origin:stop_source ? "response" : undefined}}/>)
+  expect(render("http_403", "Ct")).toContain("Ct · HTTP 403 拒絕存取")
+  expect(render("http_403")).toContain("人工解除")
+  expect(render("http_403")).toContain("未送出請求")
+  expect(render("http_401")).toContain("HTTP 401")
+  expect(render("http_429")).toContain("HTTP 429 查詢頻率受限")
+  expect(render("http_503")).toContain("HTTP 503")
+  expect(render("cooldown")).toContain("冷卻中")
+  expect(render("detail_in_flight")).toContain("前次明細請求")
+  expect(render("blocked")).toContain("共用停查")
+  expect(render("secret" as Run["stop_detail"])).not.toContain("secret")
+  expect(render("http_403", "secret" as Run["stop_source"])).not.toContain("secret")
+})
+
+it("distinguishes a late local guard from an HTTP response regardless of prior request count", () => {
+  const run = {id:"sample", snapshot:{mode:"detail"}, status:"failed", completed:1, requests:1,
+    error:"rate_limited", stop_detail:"http_403"} as Run
+  const render = (stop_origin?: Run["stop_origin"]) =>
+    renderToStaticMarkup(<RunStatus run={{...run,stop_origin}}/>)
+  expect(render("local_guard")).toContain("本機保護 · HTTP 403")
+  expect(render("local_guard")).not.toContain("未送出請求")
+  expect(render("response")).toContain("本次回應 · HTTP 403")
+  expect(render()).toContain("發生位置未記錄")
+})
+
 it("estimates baggage-only notification requests separately for never", () => {
   const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, enrichment:"never", notify_baggage:true}}/>)
   expect(html).toContain("每輪另計最多 3 筆")
   expect(html).toContain("每日另計最多 864 筆")
   expect(html).toContain("每日約 576 筆")
+})
+
+it.each(["http_429","http_503"] as const)("explains persistent %s guards without assuming a source", stop_detail => {
+  const run = {id:"sample", snapshot:{mode:"detail"}, status:"failed", completed:1, requests:1,
+    error:"rate_limited", stop_detail, stop_source:"Ct"} as Run
+  const render = (stop_origin?: Run["stop_origin"]) =>
+    renderToStaticMarkup(<RunStatus run={{...run,stop_origin}}/>)
+  expect(render("local_guard")).toContain("持續停查")
+  expect(render("local_guard")).not.toContain("Ct")
+  expect(render()).not.toContain("Ct")
+  expect(render("response")).toContain("Ct")
+  expect(render("response")).not.toContain("持續停查")
 })

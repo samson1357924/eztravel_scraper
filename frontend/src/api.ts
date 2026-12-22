@@ -17,12 +17,14 @@ export type ChannelName = Channel["channel"];
 export type Delivery = Models["Delivery"];
 export type AlertEvent = Models["Event"];
 export type Health = Models["Health"];
+export type StopStatus = Models["Status"];
 export type Reliability = Models["Reliability"];
 
 export class ApiError extends Error {
   constructor(
     public status: number,
     message: string,
+    public code?: string,
   ) {
     super(message);
   }
@@ -41,6 +43,40 @@ function query(path: string, params: Params) {
   }
   return search.size ? path + "?" + search : path;
 }
+async function structuredErrorCode(response: Response): Promise<string | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const read = async () => {
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 4096) return undefined;
+        chunks.push(value);
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      const payload: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      const raw = (payload as { error?: { code?: unknown } } | null)?.error?.code;
+      return typeof raw === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(raw) ? raw : undefined;
+    };
+    return await Promise.race([read(), new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), 500);
+    })]);
+  } catch {
+    // Non-JSON or unreadable error bodies use local fallback messages.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    void reader.cancel().catch(() => {});
+  }
+  return undefined;
+}
+
 async function request<T>(
   path: string,
   method = "GET",
@@ -74,6 +110,14 @@ async function request<T>(
   }
   if (generation !== sessionGeneration) throw new StaleSessionError();
   if (!response.ok) {
+    let code: string | undefined;
+    const catalogConflict = response.status === 409 && path.includes("/fare-catalog?");
+    const retentionUnavailable = response.status === 503 &&
+      ["/catalog-retention", "/catalog-retention/preview", "/catalog-retention/prune"].includes(path);
+    if (catalogConflict || retentionUnavailable) {
+      code = await structuredErrorCode(response);
+      if (generation !== sessionGeneration) throw new StaleSessionError();
+    }
     // Logout owns session expiry while it refreshes a stale CSRF token.
     // A failed write still rejects, but cannot cancel that retry.
     if (
@@ -87,6 +131,9 @@ async function request<T>(
       window.dispatchEvent(new Event("session-expired"));
     }
     // Only display local messages, even when a proxy returns unexpected content.
+    if (path === "/stop/release" && [409,503].includes(response.status)) {
+      throw new ApiError(response.status, response.status === 409 ? "請確認查價程序已停止、等待期已滿，並重新核對停查狀態與操作紀錄。" : "無法確認解除結果，請檢查備份及操作紀錄。");
+    }
     const fallback: Record<number, string> = {
       401: "請確認管理密碼",
       403: "請重新登入",
@@ -109,6 +156,7 @@ async function request<T>(
     throw new ApiError(
       response.status,
       budgetWrite && response.status >= 500 ? unknownBudget : fallback[response.status] ?? "暫時無法完成操作，請稍後再試",
+      code,
     );
   }
   return result!;
@@ -191,9 +239,12 @@ export const api = {
   calendarStatus: (id: string, version: number) =>
     request<CalendarStatus>(query("/tasks/" + key(id) + "/calendar-status", { version })),
   retention: () => request<Models["CatalogRetention"]>("/catalog-retention"),
-  updateRetention: (body: Models["CatalogPolicy"]) => request<Models["CatalogPolicy"]>("/catalog-retention", "PUT", body),
+  updateRetention: (body: Models["CatalogPolicyUpdate"]) => request<Models["CatalogPolicy"]>("/catalog-retention", "PUT", body),
   previewRetention: () => request<Models["CatalogPreview"]>("/catalog-retention/preview", "POST"),
   pruneCatalogs: (body: Models["CatalogPrune"]) => request<Models["CatalogPruned"]>("/catalog-retention/prune", "POST", body),
+
+  stop: () => request<StopStatus>("/stop"),
+  releaseStop: (revision: string) => request<Models["OK"]>("/stop/release", "POST", {revision, permission_confirmed:true}),
   budget: () => request<Models["BudgetPolicy"]>("/budget"),
   updateBudget: (body: Models["BudgetUpdate"]) => request<Models["BudgetPolicy"]>("/budget", "PUT", body),
   fareScopes: (id: string, version: number) =>
@@ -202,8 +253,29 @@ export const api = {
     request<CalendarRow[]>(
       query("/tasks/" + key(id) + "/calendar", { start, end, version, scope }),
     ),
-  catalog: (id: string, run_id: string, departure_date: string, version: number, offset: number, signal: AbortSignal) =>
-    request<Models["FareCatalogPage"]>(query("/tasks/" + key(id) + "/fare-catalog", { run_id, departure_date, version, offset, limit:20 }), "GET", undefined, signal),
+  catalog: (
+    id: string,
+    run_id: string,
+    departure_date: string,
+    version: number,
+    offset: number,
+    signal: AbortSignal,
+    options?: { limit?: number; snapshot?: string; scope?: FareScope },
+  ) =>
+    request<Models["FareCatalogPage"]>(
+      query("/tasks/" + key(id) + "/fare-catalog", {
+        run_id,
+        departure_date,
+        version,
+        offset,
+        limit: options?.limit ?? 20,
+        snapshot: options?.snapshot,
+        scope: options?.scope,
+      }),
+      "GET",
+      undefined,
+      signal,
+    ),
   expansion: (id: string, params: Models["ExpansionRequest"], signal: AbortSignal) =>
     request<Models["Job"] | null>(query("/tasks/" + key(id) + "/fare-expansion", params), "GET", undefined, signal),
   requestExpansion: (id: string, params: Models["ExpansionRequest"]) =>

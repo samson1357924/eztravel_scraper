@@ -38,7 +38,7 @@ class TestChannels(Channels):
         return True
 
 
-def seed_offers(root, *, manual=False):
+def seed_offers(root, *, manual=False, conflict=False):
     """One task with legacy, partial and complete results, without provider I/O."""
     store = Store(root / "monitor.sqlite3")
     now = datetime.now(UTC) - timedelta(minutes=5)
@@ -71,7 +71,19 @@ def seed_offers(root, *, manual=False):
         ],
     )
     other = dict(source="EzTravel", price_minor=450000, flight=flight)
-    for kind in ("legacy", "partial", "full"):
+    if conflict:
+        from backend.conditions import merge_conditions
+
+        cheap.pop("checked_baggage")
+        cheap = merge_conditions(cheap, {
+            "baggageTag": "無免費託運行李",
+            "baggageFormats": [
+                dict(segmentNo=1, passengerType="成人", checkIn={"text": "20KG"}, carryOn={"text": "7KG"}),
+                dict(segmentNo=1, passengerType="兒童", checkIn={"text": "10KG"}),
+            ],
+        }, None, penalties_status="unavailable")
+        assert cheap["baggage_evidence"] == "conflict"
+    for kind in (("full",) if conflict else ("legacy", "partial", "full")):
         now += timedelta(minutes=1)
         rid = store.enqueue(key, now)["id"]
         assert store.claim(now)["id"] == rid
@@ -176,6 +188,13 @@ def seed_diagnostics(root):
         return rid
 
     store.finish(begin(now), "failed", now, error="rate_limited", completed=0, requests=1)
+    for attempts in (1, 0):
+        now += timedelta(seconds=10)
+        store.finish(
+            begin(now), "failed", now, error="rate_limited", completed=0, requests=attempts,
+            stop_origin="response" if attempts else "local_guard",
+            stop_detail="http_403", stop_source="EzTravel" if attempts else None,
+        )
     now += timedelta(minutes=1)
     rid = begin(now)
     store.record_price(rid, day, "EzTravel", now, "sold_out")
@@ -208,10 +227,63 @@ def seed_diagnostics(root):
     return key
 
 
+def seed_explorer(root, *, summary_only=False):
+    """Large deterministic TPE/KIX catalog for the offline fare explorer."""
+    store = Store(root / "monitor.sqlite3")
+    now = datetime.now(UTC) - timedelta(minutes=5)
+    day = now.date() + timedelta(days=30)
+    spec = TaskSpec(
+        name="航班探索器", origin="TPE", destination="KIX", direct_only=True,
+        start_date=day, end_date=day, enabled=False, sources=("Ct", "EzTravel"),
+    )
+    key = store.create_task(spec, now)["id"]
+    rid = store.enqueue(key, now)["id"]
+    assert store.claim(now)["id"] == rid
+    offers = {"Ct": [], "EzTravel": []}
+    for i in range(52):
+        origin = "TSA" if i % 3 == 0 else "TPE"
+        flight = dict(
+            departure_city="TPE", departure_airport=origin,
+            arrival_city="KIX", arrival_airport="KIX", airline="XA",
+            flight_number=f"XA{i + 101}",
+            departure=f"{day}T{6 + i % 12:02}:00:00",
+            arrival=f"{day}T{9 + i % 12:02}:30:00", stop_count=0,
+        )
+        itinerary = dict(kind="direct", legs=[flight])
+        # Two source fares for each journey, plus a second price from Ct.
+        baggage = (True, False, None)[i % 3]
+        common = dict(itinerary=itinerary, checked_baggage=baggage)
+        base = 720000 + i * 11300
+        offers["Ct"].append(dict(source="Ct", price_minor=base, **common))
+        offers["Ct"].append(dict(source="Ct", price_minor=base + 4500, **common))
+        offers["EzTravel"].append(dict(source="EzTravel", price_minor=base + 2500, **common))
+    for source in ("Ct", "EzTravel"):
+        items = offers[source]
+        store.record_price(
+            rid, day, source, now, "price", min(item["price_minor"] for item in items),
+            complete=True, offers=items[:3],
+            catalog=None if summary_only and source == "EzTravel" else dict(offers=items, truncated=False),
+        )
+    store.finish(rid, "succeeded", now, completed=2, requests=0)
+    store.evaluation_complete(rid)
+    return key
+
+
 def main():
     name = UUID(os.environ["WEB_TEST_ID"])
     port = int(sys.argv[1])
     root = Path(gettempdir()) / f"monitor-e2e-{name}-{port}"
+    if sys.argv[2:] == ["stop-fixture"]:
+        from state_util import atomic_write_json
+
+        now = datetime.now(UTC).timestamp()
+        atomic_write_json(root / ".scraper_state.json", {
+            "request_blocked": "http_403", "rate_limit_issued_at": now - 350,
+            "rate_limit_until": now - 50, "rate_limit_extended": False,
+            "detail_stop": {"issued": now - 350, "reason": "http_403", "source": "Ct",
+                            "id": "a"*32, "until": now - 50, "retry_after_evidence": "parsed", "clamped": False, "clock_unavailable": False},
+        })
+        return
     if sys.argv[2:] == ["report-due"]:
         now = datetime.now(UTC) - timedelta(minutes=5)
         day = now.date() + timedelta(days=30)
@@ -228,8 +300,14 @@ def main():
     if sys.argv[2:] == ["diagnostics"]:
         print(seed_diagnostics(root))
         return
+    if sys.argv[2:] in (["explorer"], ["explorer-summary"]):
+        print(seed_explorer(root, summary_only=sys.argv[2] == "explorer-summary"))
+        return
     if sys.argv[2:] == ["manual"]:
         print(seed_offers(root, manual=True))
+        return
+    if sys.argv[2:] == ["conflict"]:
+        print(seed_offers(root, conflict=True))
         return
     if sys.argv[2:] == ["offers"]:
         print(seed_offers(root))

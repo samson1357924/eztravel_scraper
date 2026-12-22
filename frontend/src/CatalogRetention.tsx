@@ -34,6 +34,45 @@ function Capacity({data:c}: {data: Models["CatalogCapacity"]}) {
   </div>
 }
 
+const RETENTION_BLOCKED_MESSAGE =
+  "偵測到異常或無法核對的資料庫資料，已停止清理。請勿重試，並檢查資料庫完整性與已驗證的備份。"
+
+export function normalizeDaysInput(value: string) {
+  if (value === "") return ""
+  if (!/^\d+$/.test(value)) return null
+  const parsed = Number(value)
+  return parsed >= 1 && parsed <= 3650 ? String(parsed) : null
+}
+
+export function formatUtcCutoff(cutoff: string) {
+  return cutoff.replace("T", " ").replace(/(?:Z|\+00:00)$/, "") + " UTC"
+}
+
+export function retentionErrorMessage(error: unknown, action: "save" | "preview" | "prune") {
+  if (
+    error instanceof ApiError &&
+    error.status === 503 &&
+    error.code === "catalog_retention_blocked"
+  ) {
+    return RETENTION_BLOCKED_MESSAGE
+  }
+  if (error instanceof ApiError && error.status === 503 && error.code === "catalog_retention_busy") {
+    return "資料庫忙碌。若正在清理，本批可能已部分完成。請稍後重新讀取設定、核對已清理的清單並重新預覽。"
+  }
+  if (error instanceof ApiError && error.status === 503 && error.code === "catalog_retention_storage") {
+    return "儲存裝置異常，操作可能只完成一部分。請暫停清理，檢查磁碟空間、讀寫權限及備份，再核對已清理的清單。"
+  }
+  if (error instanceof ApiError && error.status === 503) {
+    return "無法確認服務異常原因或操作結果。請暫停清理，檢查伺服器狀態與備份。"
+  }
+  if (error instanceof ApiError && error.status === 409) {
+    return "設定或清單已變更，請重新讀取後再操作。"
+  }
+  return action === "preview"
+    ? "無法預覽清理，請重新讀取。"
+    : "無法確認操作結果，請重新讀取並核對設定與用量。"
+}
+
 export default function CatalogRetention() {
   const client = useQueryClient()
   const queryKey = ["catalog-retention"]
@@ -50,7 +89,9 @@ export default function CatalogRetention() {
   const data = query.data
   const saved = String(data?.policy.days ?? "")
   const value = draft ?? saved
-  const valid = value === "" || (/^\d+$/.test(value) && +value >= 1 && +value <= 3650)
+  const normalized = normalizeDaysInput(value)
+  const valid = normalized !== null
+  const unchanged = normalized === saved
   const pending = busy || query.isFetching
 
   function reset() {
@@ -65,7 +106,8 @@ export default function CatalogRetention() {
     reset()
     try {
       if (action === "save") {
-        const policy = await api.updateRetention({days:value === "" ? null : +value, version:data.policy.version})
+        if (normalized === null) return
+        const policy = await api.updateRetention({days:normalized === "" ? null : Number(normalized), version:data.policy.version})
         client.setQueryData(queryKey,{...data,policy})
         setDraft(undefined)
         setMessage("已儲存保留設定。")
@@ -81,9 +123,7 @@ export default function CatalogRetention() {
         await query.refetch()
       }
     } catch (e) {
-      setError(e instanceof ApiError && e.status === 409 ? "設定或清單已變更，請重新讀取後再操作。" :
-        action === "preview" ? "無法預覽清理，請重新讀取。" :
-        "無法確認操作結果，請重新讀取並核對設定與用量。")
+      setError(retentionErrorMessage(e, action))
     } finally {
       if (action === "prune") void client.invalidateQueries({queryKey:["prices"]})
       setBusy(false)
@@ -101,7 +141,7 @@ export default function CatalogRetention() {
       }}>重新讀取</button>
     </div>
     <p role="status">{pending ? "處理中…" : message}</p>
-    {(error || query.error) && <p role="alert" className="warning">{error || "無法取得容量與設定，請重新讀取。"}</p>}
+    {(error || query.error) && <p role="alert" className="warning">{error || retentionErrorMessage(query.error, "preview")}</p>}
     {data && !query.error && <>
       <Capacity data={data.capacity}/>
       <fieldset className="calendar space-y-4 min-w-0" disabled={pending || !!error}>
@@ -113,15 +153,15 @@ export default function CatalogRetention() {
               reset()
               setDraft(event.target.validity.badInput ? "invalid" : event.target.value)
             }}/></label>
-          <button disabled={!valid || saved === value} onClick={() => perform("save")}>儲存保留設定</button>
-          <button className="primary" disabled={!saved || saved !== value} onClick={() => perform("preview")}>預覽清理</button>
+          <button disabled={!valid || unchanged} onClick={() => perform("save")}>儲存保留設定</button>
+          <button className="primary" disabled={!saved || !unchanged} onClick={() => perform("preview")}>預覽清理</button>
         </div>
         {!valid && <p role="alert" className="warning">請輸入 1 至 3650 的整數或留空。</p>}
         {preview && <section className="space-y-2 border-t pt-4" aria-live="polite">
           <h3>清理預覽 · 每批最多 10 份</h3>
-          <p className="wrap-anywhere">截止時間（不含）<time>{preview.cutoff}</time></p>
+          <p className="wrap-anywhere">截止時間（不含）<time dateTime={preview.cutoff ?? undefined}>{preview.cutoff ? formatUtcCutoff(preview.cutoff) : "—"}</time></p>
           <p>預估符合條件 {preview.eligible_catalogs} 份清單 · {preview.eligible_offers} 筆報價 · {bytes(preview.eligible_bytes)}</p>
-          <p>受保護 {preview.protected_catalogs} 份。排隊、執行、待評估、通知待送或手動補查中的任務會略過。</p>
+          <p>未符合清理條件 {preview.not_eligible_catalogs} 份（包含設定停用、未到期、空清單、受保護或無效／未選取資料）。</p>
           <p className="font-semibold">已驗證本批 {preview.batch_catalogs} 份清單 · {preview.batch_offers} 筆報價 · {bytes(preview.batch_bytes)}</p>
           {preview.batch_catalogs > 0 && preview.cutoff ? <>
             <p className="warning">清理將永久刪除本批報價明細，保留歷史票價摘要。請先完成資料庫備份並驗證還原。</p>

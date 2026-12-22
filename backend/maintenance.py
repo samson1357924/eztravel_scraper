@@ -109,6 +109,22 @@ def _copy_pages(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
     src.backup(dst, pages=256, progress=progress, sleep=0.05)
 
 
+def _check_revocations(source: Path) -> None:
+    # A database-only copy cannot carry the pending withdrawal overlay.
+    from .expansion_jobs import _REVOCATIONS_FILE, list_revocations
+    from .revocations import guard_pending
+
+    if guard_pending(source.parent):
+        raise ValueError("pending revocation; retry backup after worker cleanup")
+
+    try:
+        (source.parent / _REVOCATIONS_FILE).lstat()
+    except FileNotFoundError:
+        return
+    if any(row["db_pending"] for row in list_revocations(source.parent)):
+        raise ValueError("pending revocation; retry backup after worker cleanup")
+
+
 def backup_database(source: Path, destination: Path) -> None:
     """Publish a validated SQLite snapshot including committed WAL pages."""
     from tempfile import TemporaryDirectory
@@ -125,6 +141,7 @@ def backup_database(source: Path, destination: Path) -> None:
     }:
         raise FileExistsError(resolved_destination)
     _check_destination(destination)
+    _check_revocations(source)
     with TemporaryDirectory(dir=destination.parent, prefix=".backup-") as staging:
         snapshot = Path(staging) / "snapshot"
         snapshot.touch(mode=0o600, exist_ok=False)
@@ -138,6 +155,7 @@ def backup_database(source: Path, destination: Path) -> None:
         with snapshot.open("rb") as stream:
             os.fsync(stream.fileno())
         _check_destination(destination)
+        _check_revocations(source)
         # link atomically fails if another publisher won the race.
         os.link(snapshot, destination)
         if os.name != "posix":
@@ -665,6 +683,36 @@ def retention_status(store):
         )
 
 
+def _catalog_command(args):
+    from datetime import datetime, timezone
+
+    from backend.catalog_policy import capacity
+    from backend.catalog_retention import preview, prune
+    from backend.database import Database
+
+    store = Database(args.database)
+    try:
+        if not store.schema_ready():
+            raise ValueError("cannot verify current schema; check availability and migrations")
+        now = datetime.now(timezone.utc)
+        if args.command == "catalog-prune":
+            return prune(
+                store, now, version=args.version, cutoff=args.cutoff,
+                batch_token=args.batch_token,
+            )
+        with store.engine.connect() as conn:
+            conn.exec_driver_sql("BEGIN")
+            result = preview(store, now, conn=conn)
+            cap = capacity(store, now, conn=conn)
+        return {
+            "policy": {"version": result["version"], "days": result["days"]},
+            "capacity": cap,
+            "preview": result,
+        }
+    finally:
+        store.engine.dispose()
+
+
 def main(argv=None):
     """Offline maintenance CLI; no operation contacts a travel provider."""
     import argparse
@@ -723,36 +771,28 @@ def main(argv=None):
 
     if not args.database.is_file():
         parser.error("database does not exist")
+    if args.command in ("catalog-preview", "catalog-prune"):
+        from backend.catalog_retention import RetentionBlocked, database_errors
+        from backend.database import Conflict
+
+        try:
+            with database_errors():
+                result = _catalog_command(args)
+        except RetentionBlocked as exc:
+            suffix = f" ({exc.observation_id})" if exc.observation_id else ""
+            parser.error(f"{exc.reason}{suffix}")
+        except (Conflict, ValueError) as exc:
+            parser.error(str(exc))
+        except OSError:
+            parser.error("cannot access storage; check permissions and available space")
+        print(json.dumps(result))
+        return
     store = Database(args.database)
     try:
-        if args.command in ("status", "retain", "catalog-preview", "catalog-prune") and not store.schema_ready():
+        if args.command in ("status", "retain") and not store.schema_ready():
             parser.error(
                 "maintenance requires the current schema; back up and migrate first"
             )
-        if args.command in ("catalog-preview", "catalog-prune"):
-            from datetime import timezone
-            from backend.database import Conflict
-            from backend.catalog_policy import capacity
-            from backend.catalog_retention import preview, prune
-
-            now = datetime.now(timezone.utc)
-            if args.command == "catalog-preview":
-                result = preview(store, now)
-                print(json.dumps({
-                    "policy": {"version": result["version"], "days": result["days"]},
-                    "capacity": capacity(store, now),
-                    "preview": result,
-                }))
-            else:
-                try:
-                    result = prune(
-                        store, now, version=args.version, cutoff=args.cutoff,
-                        batch_token=args.batch_token,
-                    )
-                except (Conflict, ValueError) as exc:
-                    parser.error(str(exc))
-                print(json.dumps(result))
-            return
         if args.command == "import-legacy":
             from datetime import timezone
 

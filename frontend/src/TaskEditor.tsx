@@ -527,7 +527,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           <input name="telegramOfferCount" type="number" min={1} max={10} step={1} required disabled={calendar}
             defaultValue={spec?.telegram_offer_count ?? 3} aria-describedby="telegram-offer-help"/>
         </label>
-        <p id="telegram-offer-help" className="muted">請輸入 1 至 10 的整數，預設為 3。只列出通知範圍內已有且排名已確認的方案，不會額外查價。訊息過長時會減少列出的方案，保留每筆完整內容。</p>
+        <p id="telegram-offer-help" className="muted">請輸入 1 至 10 的整數，預設為 3。只列出通知範圍內已有且排名已確認的方案，不會額外查價。超過 3 筆須啟用 EZTRAVEL_FARE_CATALOG=1 且具備完整、無歧義、未截斷的本機方案目錄，否則自動退回 3 筆；日曆模式會忽略此設定（切換為日曆模式後儲存將沿用原任務值，新任務為 3）。訊息過長時會減少列出的方案，保留每筆完整內容。</p>
       </div>
       <h3>頻率與額度</h3>
       <div className="fields">

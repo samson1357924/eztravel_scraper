@@ -44,6 +44,7 @@
 !backend/schema.py
 !backend/services.py
 !backend/store.py
+!backend/stops.py
 !backend/worker.py
 !migrations/env.py
 !migrations/versions/0001_tasks_runs_prices.py
@@ -60,6 +61,7 @@
 !migrations/versions/0012_scoped_fares.py
 !migrations/versions/0013_enrichment.py
 !migrations/versions/0014_fare_catalog.py
+!migrations/versions/0016_stop_detail.py
 !deploy/worker_health.py
 !frontend/.node-version
 !frontend/package.json
@@ -79,10 +81,13 @@
 !frontend/src/Dashboard.tsx
 !frontend/src/History.tsx
 !frontend/src/FareExpansion.tsx
+!frontend/src/fare-groups.ts
+!frontend/src/catalog-loader.ts
 !frontend/src/Notifications.tsx
 !frontend/src/Prices.tsx
 !frontend/src/ReliabilityPanel.tsx
 !frontend/src/Runs.tsx
+!frontend/src/StopManagement.tsx
 !frontend/src/TaskEditor.tsx
 !frontend/src/DetailEstimate.tsx
 !frontend/src/fare-import.ts
@@ -98,3 +103,4 @@
 !backend/expansion_lookup.py
 !backend/pending_expansions.py
 !backend/expansion_jobs.py
+!backend/revocations.py
