@@ -2054,6 +2054,15 @@ test("admin confirms an offline denial without starting a query", async ({page,b
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+async function exposeSavedCatalog(page: Page) {
+  await page.route("**/api/v1/tasks/*/offers?*", async route => {
+    const response = await route.fetch();
+    const comparison = await response.json();
+    await route.fulfill({response, json:{...comparison, catalog_available:true,
+      catalog_summary_only:false, catalog_current_version:true, catalog_cached:false}});
+  });
+}
+
 test("catalog browsing is passive and each expanded page requires a click", async ({page,baseURL}) => {
   const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "manual"],
     {cwd:"..", encoding:"utf8"}).trim();
@@ -2066,12 +2075,7 @@ test("catalog browsing is passive and each expanded page requires a click", asyn
   const observed_at = new Date().toISOString();
   const first = {source:"Ct", price_minor:420000};
   const missing = {source:"EzTravel", price_minor:450000, baggage_code:3};
-  await page.route("**/api/v1/tasks/*/prices?*", async route => {
-    const response = await route.fetch();
-    const rows = await response.json();
-    for (const row of rows) row.catalog_status = "available";
-    await route.fulfill({response, json:rows});
-  });
+  await exposeSavedCatalog(page);
   await page.route("**/api/v1/tasks/*/fare-catalog?*", route => {
     const query = new URL(route.request().url()).searchParams;
     const departure_date = query.get("departure_date");
@@ -2231,12 +2235,7 @@ test("paging alternatives keeps the cheapest separate across source changes", as
     {cwd:"..", encoding:"utf8"}).trim();
   const observed_at = new Date().toISOString();
   const posts:string[] = [];
-  await page.route("**/api/v1/tasks/*/prices?*", async route => {
-    const response = await route.fetch();
-    const rows = await response.json();
-    for (const row of rows) row.catalog_status = "available";
-    await route.fulfill({response, json:rows});
-  });
+  await exposeSavedCatalog(page);
   await page.route("**/api/v1/tasks/*/fare-catalog?*", route => {
     const query = new URL(route.request().url()).searchParams;
     const departure_date = query.get("departure_date");
@@ -2313,12 +2312,7 @@ test("catalog loader pins snapshot across pages and reports snapshot changes dis
   let pageZeroReads = 0;
   let mode: "stale" | "version" | "ok" = "stale";
   const observed_at = new Date().toISOString();
-  await page.route("**/api/v1/tasks/*/prices?*", async route => {
-    const response = await route.fetch();
-    const rows = await response.json();
-    for (const row of rows) row.catalog_status = "available";
-    await route.fulfill({response, json:rows});
-  });
+  await exposeSavedCatalog(page);
   const firstToken = "a".repeat(64);
   const freshToken = "b".repeat(64);
   await page.route("**/api/v1/tasks/*/fare-catalog?*", route => {
@@ -2391,12 +2385,7 @@ test("catalog explorer does not poll or reset state and supports manual refresh 
   const observed_at = new Date().toISOString();
   let catalogFetches = 0;
   let pruned = false;
-  await page.route("**/api/v1/tasks/*/prices?*", async route => {
-    const response = await route.fetch();
-    const rows = await response.json();
-    for (const row of rows) row.catalog_status = "available";
-    await route.fulfill({response, json:rows});
-  });
+  await exposeSavedCatalog(page);
   await page.route("**/api/v1/tasks/*/fare-catalog?*", route => {
     catalogFetches++;
     const query = new URL(route.request().url()).searchParams;
@@ -2465,6 +2454,7 @@ test("catalog explorer does not poll or reset state and supports manual refresh 
   await expect(page.getByText(/Ct · 已清理/)).toBeVisible();
   await expect(page.getByText("沒有符合條件的候選")).toBeVisible();
   expect(catalogFetches).toBe(2);
+  await page.unrouteAll({behavior:"wait"});
 });
 
 test("conflicting adult baggage stays unknown in comparison and deferred trend details", async ({page, baseURL}) => {
@@ -2489,4 +2479,22 @@ test("conflicting adult baggage stays unknown in comparison and deferred trend d
     await expect(view.getByText(/託運 10KG/)).toBeVisible();
     await expect(view).not.toContainText("託運 20KG");
   }
+});
+
+test("summary-only history filter keeps the other source's catalog visible", async ({page,baseURL}) => {
+  const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "explorer-summary"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  await page.route("**/*", route => new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/"+task);
+  await page.getByLabel("票價來源").selectOption("EzTravel");
+  const history = page.getByRole("table", {name:"票價歷史"});
+  await expect(history).toContainText("僅有票價摘要");
+  await expect(history).not.toContainText("7,200");
+  await page.getByRole("button", {name:"查看清單候選"}).click();
+  await expect(page.getByRole("list", {name:"清單候選"})).toContainText("7,200");
+  await expect(page.getByRole("combobox", {name:"來源", exact:true}).locator("option")).toHaveText(["全部", "Ct"]);
 });

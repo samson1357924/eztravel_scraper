@@ -3009,6 +3009,7 @@
         "type": "object"
       },
       "OfferComparison": {
+        "description": "Catalog flags describe the entire run and day, independently of history filters.",
         "properties": {
           "candidates": {
             "items": {
@@ -3017,6 +3018,51 @@
             "maxItems": 6,
             "title": "Candidates",
             "type": "array"
+          },
+          "catalog_available": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalog Available"
+          },
+          "catalog_cached": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Any cached source. Null if no cache hit is known but evidence is incomplete.",
+            "title": "Catalog Cached"
+          },
+          "catalog_current_version": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalog Current Version"
+          },
+          "catalog_summary_only": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Catalog Summary Only"
           },
           "complete": {
             "title": "Complete",

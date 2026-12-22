@@ -227,7 +227,7 @@ def seed_diagnostics(root):
     return key
 
 
-def seed_explorer(root):
+def seed_explorer(root, *, summary_only=False):
     """Large deterministic TPE/KIX catalog for the offline fare explorer."""
     store = Store(root / "monitor.sqlite3")
     now = datetime.now(UTC) - timedelta(minutes=5)
@@ -261,7 +261,8 @@ def seed_explorer(root):
         items = offers[source]
         store.record_price(
             rid, day, source, now, "price", min(item["price_minor"] for item in items),
-            complete=True, offers=items[:3], catalog=dict(offers=items, truncated=False),
+            complete=True, offers=items[:3],
+            catalog=None if summary_only and source == "EzTravel" else dict(offers=items, truncated=False),
         )
     store.finish(rid, "succeeded", now, completed=2, requests=0)
     store.evaluation_complete(rid)
@@ -299,8 +300,8 @@ def main():
     if sys.argv[2:] == ["diagnostics"]:
         print(seed_diagnostics(root))
         return
-    if sys.argv[2:] == ["explorer"]:
-        print(seed_explorer(root))
+    if sys.argv[2:] in (["explorer"], ["explorer-summary"]):
+        print(seed_explorer(root, summary_only=sys.argv[2] == "explorer-summary"))
         return
     if sys.argv[2:] == ["manual"]:
         print(seed_offers(root, manual=True))
