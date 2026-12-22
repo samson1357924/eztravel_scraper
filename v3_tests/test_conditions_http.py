@@ -266,3 +266,39 @@ def test_rejected_prices_marker_is_per_exchange(active, monkeypatch):
     assert provider.post_matched("prices", {}) == [{}]
     assert provider.post_matched("penalties", {}) is REQUEST_FAILED
     assert provider.post_matched("prices", {}) is REQUEST_FAILED
+
+
+@pytest.mark.parametrize("catalog", [False, True])
+@pytest.mark.parametrize("oversized", [False, True])
+def test_timeout_after_prices_body_still_revokes_conflicting_terms(worker, http, monkeypatch, catalog, oversized):
+    from v3_tests.test_catalog_worker import run, task
+    from v3_tests.test_fare_matching import expanded, offer
+    from v3_tests.test_itinerary import nonstop
+    from v3_tests.test_worker_expansion import reply as prices_reply
+
+    worker.collect_catalog = catalog
+    monkeypatch.setattr(detail, "MAX_CONDITION_BYTES", 1024)
+    finish = DetailProvider._finish_attempt
+
+    def expire_after_body(provider, cache):
+        finish(provider, cache)
+        if http.call_count == 4:
+            provider.deadline = 0
+
+    monkeypatch.setattr(DetailProvider, "_finish_attempt", expire_after_body)
+    key = task(worker, enrichment="always", direct_only=True)
+    a, b = offer(100), offer(150)
+    http.side_effect = [
+        response([
+            dict(sectors=[dict(nonstop(), flightNo="XX1111")], prices=[a]),
+            dict(sectors=[nonstop()], prices=[b]),
+        ]),
+        prices_reply([expanded(a, "成人20KG")]), prices_reply(None),
+        prices_reply([dict(expanded(a), padding="x" * (1024 if oversized else 0))]),
+    ]
+    run(worker, key)
+    saved, = worker.store.list_prices(key)
+    assert saved["price_minor"] == 10000
+    assert "baggage_kg" not in saved["offers"][0]
+    assert "refundable" not in saved["offers"][0]
+    assert http.call_count == 4
