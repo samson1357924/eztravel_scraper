@@ -425,7 +425,10 @@ class TaskSpec(BaseModel):
     relative_drop_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
     rearm_pct: int | None = Field(default=None, ge=1, le=100, strict=True)
     cooldown_minutes: int = Field(default=0, ge=0, le=525600, strict=True)
-    alert_ttl_minutes: AlertTTLMinutes = 1440
+    alert_ttl_minutes: AlertTTLMinutes = Field(
+        default_factory=lambda: 1440,
+        description="PUT omission preserves the existing value. Legacy records without this field use 1440 minutes.",
+    )
     notify_first: bool = Field(default=False, strict=True)
 
     @model_validator(mode="before")

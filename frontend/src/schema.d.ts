@@ -1132,6 +1132,7 @@ export interface components {
             target_price_minor?: number | null;
             /**
              * Telegram Offer Count
+             * @description Telegram-only same-round comparison count (1–10, default 3). PUT omission preserves the existing value. Values >3 require EZTRAVEL_FARE_CATALOG=1 and verified complete local catalogs (otherwise falls back to 3). Ignored by calendar tasks.
              * @default 3
              */
             telegram_offer_count: number;
@@ -2151,7 +2152,7 @@ export interface components {
         TaskSnapshot: {
             /**
              * Alert Ttl Minutes
-             * @default 1440
+             * @description PUT omission preserves the existing value. Legacy records without this field use 1440 minutes.
              */
             alert_ttl_minutes: number;
             /**
@@ -2289,9 +2290,9 @@ export interface components {
         TaskSpec: {
             /**
              * Alert Ttl Minutes
-             * @default 1440
+             * @description PUT omission preserves the existing value. Legacy records without this field use 1440 minutes.
              */
-            alert_ttl_minutes: number;
+            alert_ttl_minutes?: number;
             /**
              * Best Fare
              * @default false

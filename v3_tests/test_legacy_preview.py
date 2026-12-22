@@ -64,6 +64,8 @@ def test_real_worker_uses_previewed_first_hit_policy(
     assert main(legacy + flags) == 0
     created = json.loads(capsys.readouterr().out)
     assert created["spec"] == preview["spec"]
+    assert created["spec"]["alert_ttl_minutes"] == 60
+    assert any("60 分鐘" in note and "觀測時間" in note for note in preview["notes"])
     assert created["spec"]["notify_first"] is first
     channels = Mock()
     channels.enabled.return_value = ["line"]
