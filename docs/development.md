@@ -127,3 +127,9 @@ uv pip compile requirements-audit.txt --generate-hashes --universal --python-ver
 ```
 
 dev lock 檔頭雖記有 `--constraint requirements.lock.txt`，但其根套件與 runtime 根套件實際不交疊（見 `requirements-dev.txt` 檔頭註解），故無交疊版本可供約束；三份 lock 的一致性由 CI 分別安裝並以 `scripts/check_lock.py` 分別驗證保證，不依賴該 constraint 參數。重產後請依 CI 流程跑 `check_lock.py` 三組檢查再提交。
+
+## 每日真實航班查詢
+
+合併到 main 後，GitHub Actions 的 Daily flight probe 預定每天台北時間 09:17 執行，也可在 main 手動觸發。每次從 TYO、OSA、SEL、HKG、BKK、SIN、SGN、LAX、LON、SYD 隨機選一個目的地，再抽 Ct 或 EzTravel，查詢台北出發、45 天後的單程。每次僅一次 POST，不重試。這個獨立的 CI 請求不共用部署環境的請求帳本。
+
+查詢失敗或解析器回報部分異常時，工作會失敗，並以航線、來源及錯誤類別建立 GitHub Issue。若已有相同標題且未關閉的 Actions 機器人 Issue，則追加留言。有效的空結果不告警。安裝或執行環境失敗統一歸為 workflow-error。報告工作需要 Issues 寫入權限，請勿將原始回應貼到公開 Issue。離線測試可執行 `python -m pytest v3_tests/test_daily_flight_probe.py -q`。

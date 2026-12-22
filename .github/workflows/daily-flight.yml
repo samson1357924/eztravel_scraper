@@ -1,0 +1,61 @@
+name: Daily flight probe
+
+on:
+  schedule:
+    - cron: '17 1 * * *' # 09:17 Taipei
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: daily-flight-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main' && github.repository == 'samson1357924/eztravel_scraper'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      summary: ${{ steps.query.outputs.summary }}
+      day: ${{ steps.query.outputs.day }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --require-hashes -r requirements.lock.txt
+      - id: query
+        run: python -m scripts.daily_flight_probe
+
+  report:
+    needs: probe
+    if: always() && needs.probe.result == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      issues: write
+    steps:
+      - name: Create or update the matching open issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUMMARY: ${{ needs.probe.outputs.summary || 'workflow-error' }}
+          DAY: ${{ needs.probe.outputs.day || 'unknown' }}
+        run: |
+          set -euo pipefail
+          title="[Daily flight] $SUMMARY"
+          body="出發日 $DAY · [查看 CI 執行紀錄]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          endpoint="repos/$GITHUB_REPOSITORY/issues"
+          number=$(gh api --paginate "$endpoint?state=open&per_page=100" |
+            jq -sr --arg title "$title" '[.[][] | select(.pull_request == null and .user.login == "github-actions[bot]" and .title == $title)][0].number // empty')
+          if [[ -n "$number" ]]; then
+            endpoint="$endpoint/$number/comments"
+          else
+            gh api --silent "$endpoint" -f title="$title" -f body="$body"
+            exit 0
+          fi
+          gh api --silent "$endpoint" -f body="$body"
