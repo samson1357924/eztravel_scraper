@@ -75,6 +75,12 @@ class CatalogPolicy(BaseModel):
     days: int | None = Field(ge=1, le=3650)
 
 
+class CatalogPolicyUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version: int = Field(ge=1, le=2**53 - 2)
+    days: int | None = Field(ge=1, le=3650)
+
+
 class CatalogCapacity(BaseModel):
     active_catalogs: int
     active_offers: int
@@ -99,7 +105,7 @@ class CatalogPreview(CatalogPolicy):
     eligible_catalogs: int
     eligible_offers: int
     eligible_bytes: int
-    protected_catalogs: int
+    not_eligible_catalogs: int
     batch_token: str
     batch_catalogs: int
     batch_offers: int
@@ -170,6 +176,9 @@ class Health(BaseModel):
     ]
     daily_remaining: int | None
     daily_demand: int | None
+    daily_demand_at: AwareDatetime
+    task_daily_demand: int | None
+    demand_task_version: int | None
     daily_base_demand: int | None
     daily_retry_demand: int | None
     daily_always_demand: int | None
@@ -344,6 +353,7 @@ class FareCatalogPage(BaseModel):
     limit: int = Field(ge=1, le=100)
     offset: int = Field(ge=0)
     offers: list[CatalogOffer] = Field(max_length=100)
+    snapshot: str
 
 
 class ScopeSummary(BaseModel):

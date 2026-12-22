@@ -21,24 +21,20 @@ def seed(active, count):
             store.enqueue(key, NOW)
             run = store.claim(NOW)["id"]
         offers = others(383400)["all"]["offers"]
-        record((store, key, run), catalog=catalog(*offers))
         if count > 1:
-            with store.write() as conn:
-                oid = conn.exec_driver_sql(
-                    "SELECT observation_id FROM fare_catalogs ORDER BY rowid DESC LIMIT 1"
-                ).scalar_one()
-                price, kind, payload = conn.exec_driver_sql(
-                    "SELECT price_minor, kind, payload FROM fare_catalog_entries WHERE observation_id=? LIMIT 1",
-                    (oid,),
-                ).one()
-                conn.exec_driver_sql(
-                    "INSERT INTO fare_catalog_entries (observation_id, ordinal, price_minor, kind, payload) VALUES (?, ?, ?, ?, ?)",
-                    [(oid, n, price, kind, payload) for n in range(2, 500)],
-                )
-                conn.exec_driver_sql(
-                    "UPDATE fare_catalogs SET offer_count=500, detail_bytes=(SELECT sum(length(payload)) FROM fare_catalog_entries WHERE observation_id=?) WHERE observation_id=?",
-                    (oid, oid),
-                )
+            direct = offers[1]
+            offers = [
+                *offers,
+                *(
+                    dict(
+                        direct,
+                        price_minor=direct["price_minor"] + offset,
+                        ticketing_minutes=offset,
+                    )
+                    for offset in range(1, 499)
+                ),
+            ]
+        record((store, key, run), catalog=catalog(*offers))
         store.finish(run, "succeeded", NOW, completed=1)
         store.evaluation_complete(run)
     with store.engine.connect() as conn:

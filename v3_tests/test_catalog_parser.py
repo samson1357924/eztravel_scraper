@@ -82,15 +82,26 @@ def test_late_low_price_and_duplicates_at_cap(post, scope):
     full = query(post, [route], fare_scope=scope)
     assert len(full.catalog["offers"]) == 500 and not full.catalog["truncated"] and not full.causes
     route["prices"].append(dict(price=1))
-    capped = query(post, [route], fare_scope=scope)
-    assert capped[1] == 100 and capped.causes and not capped.partial_candidates
+    match = Mock(disabled=False)
+    original = query(post, [route], enabled=False, fare_scope=scope, matching=match)
+    calls = match.mock_calls
+    match.reset_mock()
+    capped = query(post, [route], fare_scope=scope, matching=match)
+    assert capped == original == (True, 100, None)
+    assert not capped.causes and capped.partial_candidates == original.partial_candidates
+    assert capped.offers == original.offers and match.mock_calls == calls
     assert capped.catalog["truncated"]
     assert [o["price_minor"] for o in capped.catalog["offers"]] == list(range(100, 50100, 100))
     if scope:
-        assert not any(r["complete"] for r in capped.other_scopes.values())
-        assert all(r["issues"] == {"truncated": 1} for r in capped.diagnostic["coverage"].values())
+        assert capped.other_scopes == original.other_scopes
+        assert capped.other_scopes["all"]["complete"]
+        assert capped.other_scopes["connecting"]["status"] == "scope_gap"
+        assert capped.diagnostic["coverage"] == original.diagnostic["coverage"]
     route["prices"].reverse()
     assert query(post, [route], fare_scope=scope).catalog == capped.catalog
+    partial = query(post, [route], fare_scope=scope, metadata={"hasMore": True})
+    assert partial.causes and partial.partial_candidates
+    assert partial.catalog == capped.catalog
 
 
 def test_preserves_scope_gap_and_empty_catalog(post):
@@ -226,7 +237,7 @@ def test_stream_rejects_ambiguous_json(post, fields):
     assert result == (False, None, "invalid_response") and not hasattr(result, "catalog")
 
 
-@pytest.mark.parametrize("damage", ["endpoint", "day", "header", "connection"])
+@pytest.mark.parametrize("damage", ["endpoint", "day", "header", "connection", "arrival", "stops"])
 def test_unscoped_contradictory_routes_do_not_become_legacy_prices(post, damage):
     bad = connecting(1)
     if damage == "endpoint":
@@ -236,11 +247,16 @@ def test_unscoped_contradictory_routes_do_not_become_legacy_prices(post, damage)
         bad["sectors"][0].update(goTime="2030-01-02 21:00", departureDate="2030-01-02")
     elif damage == "header":
         bad = dict(departureCityCode="KUL", departureAirportCode="KUL")
+    elif damage in ("arrival", "stops"):
+        bad = direct()
+        bad["sectors"][0].update({"arrivalDate": "2030-01-01"} if damage == "arrival" else {"stopCount": 2})
     else:
         bad["sectors"][1].update(transferStayMinutes=42)
     bad["prices"] = [dict(price=1)]
     for routes in ([bad, direct()], [direct(), bad]):
+        original = query(post, routes, enabled=False)
         result = query(post, routes)
+        assert result == original and result.offers == original.offers and original.causes == result.causes
         assert result[1] == 408200 and result.causes and not result.partial_candidates
         assert len(result.catalog["offers"]) == 4
         assert result.catalog["offers"][0]["price_minor"] == 408200
@@ -263,3 +279,247 @@ def test_missing_direct_proof_never_hides_later_candidates(post, unknown):
     assert validate_catalog(result.catalog, "Ct", spec, DAY.isoformat()) == result.catalog
     assert query(post, routes[::-1], direct_only=True).catalog == result.catalog
     assert query(post, [unknown, direct(), cheaper], direct_only=True).catalog == result.catalog
+
+
+@pytest.mark.parametrize("direct_only", [False, True])
+@pytest.mark.parametrize("sector", [False, True])
+def test_missing_optional_time_preserves_legacy_price(post, direct_only, sector):
+    if sector:
+        route = direct()
+        del route["sectors"][0]["toTime"]
+    else:
+        route = dict(isDirectFlight=True, departureTime="12:34", arrivalTime="16:34")
+    route["prices"] = [dict(price=99)]
+    match = Mock(disabled=False)
+    original = query(post, [route], enabled=False, direct_only=direct_only, matching=match)
+    calls = match.mock_calls
+    match.reset_mock()
+    actual = query(post, [route], direct_only=direct_only, matching=match)
+    assert actual == original == (True, 9900, None)
+    assert actual.causes == original.causes == set()
+    assert actual.offers == original.offers and actual.flight == original.flight
+    assert match.mock_calls == calls and match.capture.call_count == 1
+    assert actual.catalog == {"offers": original.offers, "truncated": False}
+    assert "itinerary" not in actual.catalog["offers"][0]
+
+
+@pytest.mark.parametrize("scope", [None, "direct"])
+@pytest.mark.parametrize("step", ["classify_itinerary", "_fare_offer"])
+def test_deadline_during_catalog_scan_aborts_without_partial_ranking(post, monkeypatch, scope, step):
+    now = Mock(return_value=0)
+    monkeypatch.setattr(scraper.time, "monotonic", now)
+    original = getattr(scraper, step)
+
+    def expire(*args, **kwargs):
+        now.return_value = 2
+        return original(*args, **kwargs)
+
+    scan = Mock(side_effect=expire)
+    monkeypatch.setattr(scraper, step, scan)
+    result = query(post, [direct(), direct()], fare_scope=scope, deadline=2)
+    assert scan.call_count == post.call_count == 1
+    assert result.deadline_timed_out and not result[0] and not result.offers
+    assert not hasattr(result, "catalog")
+
+
+@pytest.mark.parametrize("routes", [None, []])
+def test_scoped_empty_list_preserves_scope_gap(post, routes):
+    result = query(post, routes, fare_scope="direct")
+    assert result == (True, None, None) and not result.causes
+    assert all(r["status"] == "scope_gap" for r in result.other_scopes.values())
+    assert result.catalog == {"offers": [], "truncated": False}
+    partial = query(post, routes, fare_scope="direct", metadata={"hasMore": True})
+    assert not partial[0] and partial.causes and partial.catalog == {"offers": [], "truncated": True}
+
+
+@pytest.mark.parametrize("key", ["segments", "sectors"])
+def test_legacy_connection_missing_arrival_remains_eligible(post, key):
+    legs = connecting(0)["sectors"]
+    del legs[-1]["toTime"]
+    route = {key: legs, "prices": [dict(price=42)]}
+    original = query(post, [route], enabled=False)
+    actual = query(post, [route])
+    assert actual == original == (True, 4200, None)
+    assert actual.causes == original.causes == set()
+    assert actual.offers == original.offers == actual.catalog["offers"]
+    assert "itinerary" not in actual.offers[0]
+    legs[1]["arrivalCityCode"] = legs[1]["arrivalAirportCode"] = "NRT"
+    assert query(post, [route], enabled=False) == query(post, [route]) == (False, None, "invalid_response")
+
+
+def test_scoped_null_data_respects_pagination_outside_data(post):
+    reply = response()
+    reply.json.return_value["data"] = None
+    post.side_effect = [reply, reply]
+    clean = query(post, [], fare_scope="all")
+    assert clean == (True, None, None) and not clean.causes
+    assert clean.catalog == {"offers": [], "truncated": False}
+    assert all(row["status"] == "scope_gap" for row in clean.other_scopes.values())
+    reply.json.return_value["hasMore"] = True
+    partial = query(post, [], fare_scope="all")
+    assert not partial[0] and partial.causes and partial.catalog == {"offers": [], "truncated": True}
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("direct_only", [False, True])
+@pytest.mark.parametrize("target,field,bad_value", [
+    ("header", "arrivalTime", "2030-01-01T01:00:00"),
+    ("header", "arrivalDate", "2030-01-01"),
+    ("header", "departureTime", "2030-01-01T22:00:00"),
+    ("header", "departureDate", "1月2日"),
+    ("header", "goTime", "2030-01-01 22:00:00"),
+    ("header", "toTime", "2030-01-02 01:00:00"),
+    ("sector", "arrivalTime", "2030-01-01T01:00:00"),
+    ("sector", "arrivalDate", "2030-01-01"),
+    ("sector", "departureTime", "2030-01-01T22:00:00"),
+    ("sector", "departureDate", "2030-01-02"),
+    ("sector", "stopCount", 2),
+])
+@pytest.mark.parametrize("variant", ["absent", "null", "empty", "blank", "mismatch"])
+def test_optional_legacy_fields_matrix(post, enabled, direct_only, target, field, bad_value, variant):
+    route = direct()
+    route["sectors"][0]["stopList"] = []
+    owner = route if target == "header" else route["sectors"][0]
+    if variant == "absent":
+        owner.pop(field, None)
+    elif variant == "null":
+        owner[field] = None
+    elif variant == "empty":
+        owner[field] = ""
+    elif variant == "blank":
+        owner[field] = "   "
+    else:
+        owner[field] = bad_value
+
+    result = query(post, [route], enabled=enabled, direct_only=direct_only)
+    strict_direct_required = direct_only and (
+        (target == "sector" and field == "departureDate" and variant in ("absent", "null", "empty", "blank"))
+        or (target == "sector" and field == "stopCount" and variant in ("null", "empty", "blank"))
+        or (target == "header" and field in ("departureDate", "goTime") and variant in ("null", "empty", "blank"))
+    )
+    should_accept = variant != "mismatch" and not strict_direct_required
+    if should_accept:
+        assert result == (True, 408200, None)
+        assert not result.causes
+    else:
+        assert result == (False, None, "invalid_response")
+        assert result.causes
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("direct_only", [False, True])
+@pytest.mark.parametrize("stop_count,non_direct_ok", [(None, True), (0, False), (False, False)])
+def test_legacy_stop_count_with_nonempty_stoplist(post, enabled, direct_only, stop_count, non_direct_ok):
+    route = direct()
+    route["sectors"][0]["stopList"] = [{}]
+    route["sectors"][0]["stopCount"] = stop_count
+    result = query(post, [route], enabled=enabled, direct_only=direct_only)
+    if not direct_only and non_direct_ok:
+        assert result == (True, 408200, None)
+        assert not result.causes
+    else:
+        assert result == (False, None, "invalid_response")
+        assert result.causes
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("direct_only", [False, True])
+@pytest.mark.parametrize("value,expected_ok", [("1月1日", True), ("1月2日", False)])
+def test_legacy_header_localized_departure_date(post, enabled, direct_only, value, expected_ok):
+    route = direct()
+    route["departureDate"] = value
+    result = query(post, [route], enabled=enabled, direct_only=direct_only)
+    if expected_ok:
+        assert result == (True, 408200, None)
+        assert not result.causes
+    else:
+        assert result == (False, None, "invalid_response")
+        assert result.causes
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("direct_only", [False, True])
+def test_flat_legacy_route_keeps_malformed_optional_flight_metadata(post, enabled, direct_only):
+    route = {
+        "stopCount": 0, "airlineCode": "A\nK", "flightNo": "9" * 500,
+        "arrivalTime": "2030-02-30T12:45", "departureTime": "hidden",
+        "prices": [{"price": 5000}],
+    }
+    result = query(post, [route], enabled=enabled, direct_only=direct_only)
+    assert result == (True, 500000, None)
+    assert not result.causes
+    assert result.flight is None
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("direct_only", [False, True])
+def test_tpe_tsa_legacy_fallback_respects_direct_only(post, enabled, direct_only):
+    leg = dict(
+        nonstop(),
+        departureCityCode="TPE", departureAirportCode="TSA",
+        arrivalCityCode="BKI", arrivalAirportCode="BKI",
+    )
+    del leg["toTime"]
+    route = {
+        "departureCityCode": "TPE", "departureAirportCode": "TSA",
+        "arrivalCityCode": "BKI", "arrivalAirportCode": "BKI",
+        "sectors": [leg], "prices": [{"price": 4200}],
+    }
+    post.return_value = response([route])
+    result = scraper.query_detail(
+        DAY, "Ct", origin="TPE", destination="BKI",
+        to_minor=lambda n: legacy_price_minor(n, 2**63 - 1),
+        direct_only=direct_only, collect_catalog=enabled,
+    )
+    if direct_only:
+        assert result == (False, None, "invalid_response")
+        assert result.causes
+    else:
+        assert result == (True, 420000, None)
+        assert not result.causes
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("waits,expected_ok", [
+    ((0, 0), True),
+    ((0, 42), False),
+    ((42, 0), False),
+    ((0, -10), False),
+    ((0, 42, 0), False),
+    ((42, 0, 0), False),
+    ((0, 120, 0), True),
+])
+def test_legacy_transfer_stay_minutes_zero_sentinel(post, enabled, waits, expected_ok):
+    from v3_tests.test_itinerary import leg as make_leg
+
+    if len(waits) == 2:
+        route = connecting(1)
+    else:
+        route = {
+            "sectors": [
+                make_leg("BKI", "KUL", "2030-01-01 18:00", "2030-01-01 20:00"),
+                make_leg("KUL", "HKG", "2030-01-01 22:00", "2030-01-02 01:00"),
+                make_leg("HKG", "TPE", "2030-01-02 03:30", "2030-01-02 05:30"),
+            ],
+            "prices": [{"price": 3834}],
+        }
+    for leg, wait in zip(route["sectors"], waits):
+        leg["transferStayMinutes"] = wait
+    # Force legacy fallback while keeping all leg timestamps valid.
+    del route["sectors"][-1]["stopList"]
+    result = query(post, [route], enabled=enabled)
+    if expected_ok:
+        assert result == (True, route["prices"][0]["price"] * 100, None)
+        assert not result.causes
+    else:
+        assert result == (False, None, "invalid_response")
+        assert result.causes
+
+
+def test_request_failure_classifies_urllib3_stream_errors_and_catalog_has_no_deadline():
+    from urllib3.exceptions import DecodeError, ProtocolError, SSLError
+
+    assert scraper._request_failure(DecodeError("bad gzip")) == "invalid_response"
+    assert scraper._request_failure(ProtocolError("disconnected")) == "network_error"
+    assert scraper._request_failure(SSLError("bad tls")) == "network_error"
+    assert not hasattr(scraper._OfferCatalog(), "deadline")

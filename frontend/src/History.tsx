@@ -1,4 +1,4 @@
-import { Conditions, FareExpansion, FareSummary, Flight } from "./FareExpansion"
+import { Conditions, FareExpansion, FareSummary, Flight, Itinerary } from "./FareExpansion"
 import { type ReactNode, useEffect, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowUpRight } from "lucide-react"
@@ -66,7 +66,7 @@ export function Diagnostic({row}: {row: Price}) {
       http != null && Number.isInteger(http) && http >= 100 && http <= 599 && "HTTP " + http,
       ms != null && Number.isSafeInteger(ms) && ms >= 0 && "耗時 " + ms + " ms",
     ].filter(Boolean).join(" · ")}</small>
-    {(needsReason || code || info.cached || !row.complete) && expiry && <small className="block muted">原請求快取到期 <time dateTime={info.cache_expires_at ?? undefined}>{expiry}</time>，重新查詢仍受停查、冷卻與額度限制。</small>}
+    {(needsReason || code || info.cached || !row.complete) && expiry && <small className="block muted">本輪讀取所用快取到期 <time dateTime={info.cache_expires_at ?? undefined}>{expiry}</time>，重新查詢仍受停查、冷卻與額度限制。</small>}
   </>
 }
 
@@ -206,7 +206,7 @@ export function Trend({rows,sources,aggregate=false,candidates=false}: {
 
   return <figure className="trend">
     <figcaption>{aggregate ? "全期高低點" : candidates ? "本頁走勢（含不可比較票價）" : "本頁可比較票價走勢"}
-      <details>
+      <details open>
         <summary>圖表來源</summary>
         {sources.map(source => <span className={"key " + source} key={source}>{source}</span>)}
       </details>
@@ -286,12 +286,21 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
     <div className="flex flex-wrap gap-x-6 mt-2">
       {rows.map(row => {
         const comparison = currentComparison(row,spec.interval_minutes,today)
+        const matched = data?.find(item =>
+          item.id === row.id &&
+          item.run_id === row.run_id &&
+          item.source === row.source &&
+          item.departure_date === row.departure_date &&
+          item.observed_at === row.observed_at
+        )
         return <div key={row.id} className="min-w-0">
           <p><strong>{comparison ?? "目前無可比較票價"}</strong></p>
           <span>歷史最低&emsp;{money(row.low_minor)} · {hasObservation(row)
             ? <>最新觀測 {stamp(row.observed_at,true)}{isStale(row,spec.interval_minutes) && <strong className="warning">（已過期或時間異常）</strong>}</>
             : "本輪缺漏"}</span>
-          {comparison && row.mode === "detail" && <Flight flight={row.flight}/>}
+          {comparison && row.mode === "detail" && (matched?.summary_offer?.itinerary
+            ? <Itinerary offer={matched.summary_offer}/>
+            : <Flight flight={row.flight} airportLabel="此摘要未提供機場"/>)}
           <details className="muted"><summary>查價來源</summary>{row.source}</details>
         </div>
       })}
@@ -323,7 +332,7 @@ export default function History({task,day,rows,source,revision,scope,defaultRang
       <Trend rows={data} sources={sources} aggregate={aggregate} candidates={candidates && !aggregate}/>
       <div className="overflow-x-auto">
       <table aria-label="票價歷史" className="detail-history">
-        <thead><tr><th>資料時間</th><th>{spec.mode === "detail" ? "票價與航程" : "票價"}</th><th>完整性與資格</th><th>{spec.mode === "detail" ? "查詢診斷" : "來源與輪次"}</th></tr></thead>
+        <thead><tr><th>資料時間</th><th>{spec.mode === "detail" ? "票價與航程" : "票價"}</th><th>完整性與資格</th><th>{spec.mode === "detail" ? "來源與診斷" : "來源與輪次"}</th></tr></thead>
         <tbody>{data.map(row => {
           const validSoldOut = row.status === "sold_out" && row.complete && ["succeeded", "partial", "empty"].includes(row.run_status)
           return <tr key={row.id}>

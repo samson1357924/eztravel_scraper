@@ -61,3 +61,38 @@ def test_expansion_amounts_remain_integers_in_queue():
         for name in ("price_minor", "change_fee_minor"):
             assert offer.model_dump()[name] == amount
             assert offer.model_dump(mode="json")[name] == str(amount)
+
+
+def test_malformed_offers_in_summary_offer_degrade_to_none(client):
+    from datetime import timedelta
+    import pytest
+    from backend.contracts import TaskSpec
+    from backend.services import _summary_offer
+
+    spec = TaskSpec(
+        name="malformed", origin="TPE", destination="KIX",
+        start_date=NOW.date() + timedelta(days=30), end_date=NOW.date() + timedelta(days=30),
+        mode="detail", sources=["Ct"],
+    )
+    base = {
+        "status": "price",
+        "departure_date": "2028-02-01",
+        "observed_at": NOW.isoformat(),
+        "source": "Ct",
+        "price_minor": 100,
+        "complete": True,
+    }
+    with pytest.raises(KeyError):
+        _summary_offer({"status": "price", "offers": [{}]}, spec, "all")
+    for bad_offers in ({"price_minor": 100}, [None], ["bad"], [{}]):
+        assert _summary_offer(base | {"offers": bad_offers}, spec, "all") is None
+
+    store = client.app.state.monitor
+    key, rid, _ = seed(store)
+    p = price_observations
+    with store.engine.begin() as conn:
+        match = (p.c.run_id == rid) & (p.c.source == "Ct") & (p.c.scope == "all")
+        conn.execute(p.update().where(match).values(offers=[None]))
+    rows = history(client, key, "?scope=all")
+    assert rows["Ct"]["summary_offer"] is None
+    assert rows["EzTravel"]["summary_offer"] is not None

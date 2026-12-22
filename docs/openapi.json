@@ -1112,6 +1112,36 @@
         "title": "CatalogPolicy",
         "type": "object"
       },
+      "CatalogPolicyUpdate": {
+        "additionalProperties": false,
+        "properties": {
+          "days": {
+            "anyOf": [
+              {
+                "maximum": 3650.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Days"
+          },
+          "version": {
+            "maximum": 9007199254740990.0,
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "days"
+        ],
+        "title": "CatalogPolicyUpdate",
+        "type": "object"
+      },
       "CatalogPreview": {
         "additionalProperties": false,
         "properties": {
@@ -1167,8 +1197,8 @@
             "title": "Eligible Offers",
             "type": "integer"
           },
-          "protected_catalogs": {
-            "title": "Protected Catalogs",
+          "not_eligible_catalogs": {
+            "title": "Not Eligible Catalogs",
             "type": "integer"
           },
           "version": {
@@ -1185,7 +1215,7 @@
           "eligible_catalogs",
           "eligible_offers",
           "eligible_bytes",
-          "protected_catalogs",
+          "not_eligible_catalogs",
           "batch_token",
           "batch_catalogs",
           "batch_offers",
@@ -2027,6 +2057,10 @@
             "title": "Run Id",
             "type": "string"
           },
+          "snapshot": {
+            "title": "Snapshot",
+            "type": "string"
+          },
           "sources": {
             "items": {
               "$ref": "#/components/schemas/CatalogSource"
@@ -2052,7 +2086,8 @@
           "total",
           "limit",
           "offset",
-          "offers"
+          "offers",
+          "snapshot"
         ],
         "title": "FareCatalogPage",
         "type": "object"
@@ -2236,6 +2271,11 @@
             ],
             "title": "Daily Demand"
           },
+          "daily_demand_at": {
+            "format": "date-time",
+            "title": "Daily Demand At",
+            "type": "string"
+          },
           "daily_limit": {
             "anyOf": [
               {
@@ -2312,6 +2352,17 @@
               }
             ],
             "title": "Daily Warning Percent"
+          },
+          "demand_task_version": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Demand Task Version"
           },
           "detail_in_flight": {
             "title": "Detail In Flight",
@@ -2549,6 +2600,17 @@
             ],
             "title": "Running Planned"
           },
+          "task_daily_demand": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task Daily Demand"
+          },
           "worker_status": {
             "enum": [
               "offline",
@@ -2572,6 +2634,9 @@
           "pause_reasons",
           "daily_remaining",
           "daily_demand",
+          "daily_demand_at",
+          "task_daily_demand",
+          "demand_task_version",
           "daily_base_demand",
           "daily_retry_demand",
           "daily_always_demand",
@@ -2725,6 +2790,17 @@
       "Job": {
         "additionalProperties": false,
         "properties": {
+          "claimed": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Claimed"
+          },
           "created_at": {
             "title": "Created At",
             "type": "string"
@@ -5789,7 +5865,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CatalogPolicy"
+                "$ref": "#/components/schemas/CatalogPolicyUpdate"
               }
             }
           },
@@ -7188,6 +7264,24 @@
     "/api/v1/health": {
       "get": {
         "operationId": "health_api_v1_health_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "task_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Task Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -10145,15 +10239,36 @@
             }
           },
           {
+            "description": "Page offset. Any offset > 0 requires the snapshot returned from offset=0.",
             "in": "query",
             "name": "offset",
             "required": false,
             "schema": {
               "default": 0,
+              "description": "Page offset. Any offset > 0 requires the snapshot returned from offset=0.",
               "maximum": 9223372036854775807,
               "minimum": 0,
               "title": "Offset",
               "type": "integer"
+            }
+          },
+          {
+            "description": "Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing.",
+            "in": "query",
+            "name": "snapshot",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{64}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing.",
+              "title": "Snapshot"
             }
           }
         ],

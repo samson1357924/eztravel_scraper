@@ -6,36 +6,34 @@ from copy import deepcopy
 from dataclasses import dataclass, field
 
 import scraper
-from .conditions import merge_conditions, unattributed_conditions
+from .conditions import bounded_terms as _terms, merge_conditions, unattributed_conditions
 from .contracts import FareOffer
-from .fare_matching import MAX_DAILY_QUOTES, NO_REQUEST, _SourceConflicts, _consistent_route, _handle, _key, _same_quote, _segment
+from .fare_matching import (
+    BUDGET_DEFERRED,
+    MAX_DAILY_QUOTES,
+    NO_REQUEST,
+    REQUEST_FAILED,
+    _SourceConflicts,
+    _consistent_route,
+    _handle,
+    _key,
+    _same_quote,
+    _segment,
+)
 from .maintenance import legacy_price_minor
 
 MAX_BYTES = 8 * 1024 * 1024
 MAX_QUOTES = 500
+_MAX_SCAN_ITEMS = 100_000
 TOKENS = {"Ct": "ctripToken", "EzTravel": "eztravelToken"}
 
 
-_TERM_FIELDS = frozenset("""
-    baggageTag refundTag rebookTag baggageFormats passengerType segmentNo sequenceNo
-    checkIn carryOn personal weightPieceText text penaltyFormat ticketUsagePenalties
-    usageDesc serviceFees desc title penaltyDetails paxType refundPenalties
-    reissuePenalties penaltyFees timeDesc penaltyDesc allow
-""".split())
-
-
-def _terms(value, depth=0):
-    """Keep only inputs used by conditions when the second response arrives."""
-    if depth > 12:
-        return None
-    if isinstance(value, dict):
-        return {k: _terms(v, depth + 1) for k, v in value.items() if k in _TERM_FIELDS}
-    if isinstance(value, list):
-        if len(value) > 32:
-            raise ValueError("oversized fare terms")
-        return [_terms(v, depth + 1) for v in value]
-    if type(value) in (int, bool) or isinstance(value, str) and len(value) <= 128:
-        return value
+def _unsent_budget_stop(exc):
+    return (
+        type(exc).__name__ == "StopQuery"
+        and getattr(exc, "reason", None) == "budget"
+        and getattr(exc, "requests", None) == 0
+    )
 
 
 @dataclass(repr=False)
@@ -55,6 +53,7 @@ class _Quote:
     engine: str | None
     leg_count: int
     attempted: bool = False
+    budget_blocked: bool = False
     offer: dict = field(default_factory=dict)
 
     def reconcile(self, rules, status):
@@ -64,14 +63,24 @@ class _Quote:
         self.offer = merge_conditions(self.original, self.terms, rules, penalties_status=status,
                                       legacy_leg_count=self.leg_count)
 
-    def enrich(self, post):
-        if self.attempted or not self.engine:
+    def enrich(self, post, *, allow_budget_retry=False):
+        if not self.engine or (self.attempted and not (self.budget_blocked and allow_budget_retry)):
             return
         self.attempted = True
+        self.budget_blocked = False
         self.reconcile(None, "failed")
-        rules = post("penalties", dict(remarkid=self.remark, engineType=self.engine,
-                                       resourceType=self.original["source"], scroll=True))
-        if rules is NO_REQUEST:
+        try:
+            rules = post("penalties", dict(remarkid=self.remark, engineType=self.engine,
+                                           resourceType=self.original["source"], scroll=True))
+        except Exception as exc:
+            if _unsent_budget_stop(exc):
+                self.budget_blocked = True
+                self.reconcile(None, "skipped")
+            raise
+        if rules is BUDGET_DEFERRED:
+            self.budget_blocked = True
+            self.reconcile(None, "skipped")
+        elif rules is NO_REQUEST:
             self.reconcile(None, "skipped")
         elif rules is None or isinstance(rules, dict) and not rules:
             self.reconcile(None, "unavailable")
@@ -89,6 +98,7 @@ class _Group:
     candidates: list = field(default_factory=list)
     quotes: list = field(default_factory=list)
     status: str | None = None
+    budget_blocked: bool = False
 
 
 class Expansion:
@@ -176,10 +186,49 @@ class Expansion:
         entry = self._index.get(_key(offer))
         return entry[0] if entry else None
 
-    def _load(self, segment, post):
+    def _revoke_remark(self, remark):
+        owner, previous = self._expanded[remark]
+        if previous and previous.status in ("verified", "new"):
+            self.revoked = True
+            owner.status = "partial"
+            for candidate in owner.candidates:
+                if candidate.quote is previous:
+                    candidate.status = "ambiguous"
+                    if candidate.offer != previous.offer:
+                        self.revoked_offers.append((candidate.offer, previous.offer))
+                    candidate.quote = None
+            previous.status = "ambiguous"
+            previous.engine = None
+            # Discard any inherited list facts and penalties.
+            previous.original = {k: v for k, v in previous.original.items()
+                                 if k in ("source", "price_minor")}
+            previous.reconcile(None, "skipped")
+
+    def _revoke_all_expanded(self):
+        for remark in list(self._expanded):
+            self._revoke_remark(remark)
+
+    def _revoke_collisions(self, items):
+        if not self._expanded:
+            return
+        if not isinstance(items, list) or len(items) > _MAX_SCAN_ITEMS:
+            self._revoke_all_expanded()
+            return
+        try:
+            for item in items:
+                if isinstance(item, dict):
+                    remark = _handle(item.get("remarkId"))
+                    if remark and remark in self._expanded:
+                        self._revoke_remark(remark)
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            self._revoke_all_expanded()
+
+    def _load(self, segment, post, *, allow_budget_retry=False):
         group = self._groups[segment]
         if group.status:
-            return group
+            if not (group.status == "skipped" and group.budget_blocked and allow_budget_retry):
+                return group
+            group.budget_blocked = False
         group.status = "failed"
         if segment in self._conflicts.segments:
             return group
@@ -188,19 +237,34 @@ class Expansion:
             return group
         payload = dict(self._search)
         payload.update({TOKENS[s]: group.tokens[s] for s in sources})
-        items = post("prices", payload)
+        try:
+            items = post("prices", payload)
+        except Exception as exc:
+            if _unsent_budget_stop(exc):
+                group.status = "skipped"
+                group.budget_blocked = True
+            raise
+        if items is BUDGET_DEFERRED:
+            group.status = "skipped"
+            group.budget_blocked = True
+            return group
         if items is None or items is NO_REQUEST:
             group.status = "skipped" if items is NO_REQUEST else "unavailable"
             return group
+        if items is REQUEST_FAILED:
+            return group
         if not isinstance(items, list) or len(items) > MAX_QUOTES:
+            self._revoke_collisions(items)
             return group
         # Reserve space for each final sanitized projection before following
         # any penalties links. Do not truncate a response before counting IDs.
         try:
             size = len(json.dumps(items, default=str)) + 12288 * len(items)
-        except (ValueError, TypeError, RecursionError):
+        except (ValueError, TypeError, RecursionError, OverflowError):
+            self._revoke_collisions(items)
             return group
         if size + self.retained_bytes > MAX_BYTES:
+            self._revoke_collisions(items)
             return group
         self.retained_bytes += size
         counts = Counter(_handle(i.get("remarkId")) for i in items if isinstance(i, dict))
@@ -222,21 +286,7 @@ class Expansion:
             count = counts[remark]
             if remark and remark in self._expanded:
                 count += 1
-                owner, previous = self._expanded[remark]
-                if previous and previous.status in ("verified", "new"):
-                    self.revoked = True
-                    owner.status = "partial"
-                    for candidate in owner.candidates:
-                        if candidate.quote is previous:
-                            candidate.status = "ambiguous"
-                            self.revoked_offers.append((candidate.offer, previous.offer))
-                            candidate.quote = None
-                    previous.status = "ambiguous"
-                    previous.engine = None
-                    # Discard any inherited list facts and penalties.
-                    previous.original = {k: v for k, v in previous.original.items()
-                                         if k in ("source", "price_minor")}
-                    previous.reconcile(None, "skipped")
+                self._revoke_remark(remark)
             quote = self._match(item, remark, candidates, sources, count,
                                 group.candidates[0].offer["itinerary"])
             if remark:
@@ -305,30 +355,30 @@ class Expansion:
             candidate.quote = quote
         return quote
 
-    def detail(self, offer, post, *, penalties=True):
+    def detail(self, offer, post, *, penalties=True, allow_budget_retry=False):
         entry = self._index.get(_key(offer))
         if not entry:
             return None
         segment, candidate = entry
-        self._load(segment, post)
+        self._load(segment, post, allow_budget_retry=allow_budget_retry)
         if not candidate.quote:
             return None
         if penalties:
-            candidate.quote.enrich(post)
+            candidate.quote.enrich(post, allow_budget_retry=allow_budget_retry)
         result = deepcopy(candidate.quote.offer)
         if "itinerary" not in offer:
             result.pop("itinerary", None)
         return result
 
-    def expand(self, offer, post, *, page=0, penalties=True):
+    def expand(self, offer, post, *, page=0, penalties=True, allow_budget_retry=False):
         if type(page) is not int or page < 0:
             raise ValueError("invalid page")
         segment = self.resolve(offer)
-        group = self._load(segment, post) if segment else _Group(status="unmatched")
+        group = self._load(segment, post, allow_budget_retry=allow_budget_retry) if segment else _Group(status="unmatched")
         quotes = group.quotes[3 * page:3 * page + 3]
         if penalties:
             for quote in quotes:
-                quote.enrich(post)
+                quote.enrich(post, allow_budget_retry=allow_budget_retry)
         status = group.status
         if status == "ok" and any(q.status == "ambiguous" or q.offer.get("penalties_status") == "failed"
                                   for q in quotes):

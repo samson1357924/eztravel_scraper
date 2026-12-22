@@ -8,6 +8,28 @@ from pydantic import ValidationError
 from .contracts import PENALTY_PERIOD, Baggage, FareOffer, Penalty
 
 
+TERM_FIELDS = frozenset("""
+    baggageTag refundTag rebookTag baggageFormats passengerType segmentNo sequenceNo
+    checkIn carryOn personal weightPieceText text penaltyFormat ticketUsagePenalties
+    usageDesc serviceFees desc title penaltyDetails paxType refundPenalties
+    reissuePenalties penaltyFees timeDesc penaltyDesc allow
+""".split())
+
+
+def bounded_terms(value, depth=0):
+    """Keep only bounded inputs used by conditions; reject oversized lists."""
+    if depth > 12:
+        return None
+    if isinstance(value, dict):
+        return {k: bounded_terms(v, depth + 1) for k, v in value.items() if k in TERM_FIELDS}
+    if isinstance(value, list):
+        if len(value) > 32:
+            raise ValueError("oversized fare terms")
+        return [bounded_terms(v, depth + 1) for v in value]
+    if type(value) in (int, bool) or isinstance(value, str) and len(value) <= 128:
+        return value
+
+
 def _items(value):
     return [x for x in value[:32] if isinstance(x, dict)] if isinstance(value, list) else []
 
