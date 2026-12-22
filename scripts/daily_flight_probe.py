@@ -1,42 +1,81 @@
 """One live listing request. Only fixed diagnostics may leave the process."""
 import os
 import secrets
+import time
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 
 import scraper
 from backend.maintenance import legacy_price_minor
+from scripts.daily_flight_state import Guard, StateError
 
 DESTINATIONS = "TYO OSA SEL HKG BKK SIN SGN LAX LON SYD".split()
 
 
-def probe(day, destination, source):
-    try:
-        with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-            result = scraper.query_detail(
-                day, source, origin="TPE", destination=destination,
-                to_minor=lambda value: legacy_price_minor(value, 2**63 - 1),
-                collect_catalog=True,
-            )
-    except scraper._RateLimitedError as exc:
-        return f"http-{exc.status_code}"
-    except Exception:
-        return "probe-error"
-    status = result.diagnostic.get("http_status")
-    if not status:
+CAUSES = {"currency_excluded", "price_parse_failed", "routing_structure", "other_query_failure"}
+PARSE_ISSUES = {"json", "body", "head", "code", "data", "routings"}
+
+
+def classify(result):
+    if result.deadline_timed_out:
+        return "timeout"
+    diagnostic = result.diagnostic
+    status = diagnostic.get("http_status")
+    if status is None:
         return "transport-error"
+    if type(status) is not int or not 100 <= status <= 599:
+        return "invalid-response"
     if not 200 <= status < 300:
         return f"http-{status}"
+    if diagnostic.get("reason") in ("connect_timeout", "read_timeout", "network_error"):
+        return "transport-error"
+    issue = diagnostic.get("parse_issue")
+    if issue in PARSE_ISSUES:
+        return f"parse-{issue}"
     if result.causes:
+        if not result.causes <= CAUSES:
+            return "invalid-response"
         return "+".join(sorted(result.causes))
     return "ok" if result[0] else "invalid-response"
+
+
+def probe(day, destination, source):
+    deadline = time.monotonic() + 60
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        return min(scraper.API_TIMEOUT, seconds)
+
+    try:
+        result = scraper.query_detail(
+            day, source, origin="TPE", destination=destination,
+            to_minor=lambda value: legacy_price_minor(value, 2**63 - 1),
+            collect_catalog=True, deadline=deadline, get_timeout=remaining,
+        )
+    except scraper._RateLimitedError as exc:
+        if type(exc.status_code) is not int or exc.status_code not in (401, 403, 429, 503):
+            raise
+        return f"http-{exc.status_code}", exc
+    return classify(result), None
 
 
 def main():
     destination = secrets.choice(DESTINATIONS)
     source = secrets.choice(("Ct", "EzTravel"))
     day = datetime.now(timezone(timedelta(hours=8))).date() + timedelta(days=45)
-    outcome = probe(day, destination, source)
+    with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+        try:
+            guard = Guard()
+            guard.reserve()
+            outcome, refusal = probe(day, destination, source)
+            guard.finish(refusal)
+        except StateError:
+            outcome = "state-error"
+        except Exception:
+            # Leave the reservation in place when the provider decision is unknown.
+            outcome = "probe-error"
     summary = f"TPE-{destination} {source} {outcome}"
     print(day, summary)
     if outcome != "ok" and "GITHUB_OUTPUT" in os.environ:
