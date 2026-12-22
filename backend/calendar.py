@@ -26,6 +26,7 @@ class Criteria(BaseModel):
     cabin: Literal["Any"] = "Any"
     adults: Literal[1] = 1
     source: Literal["EzTravel"] = "EzTravel"
+    direct_only: bool = Field(default=False, strict=True)
 
     @model_validator(mode="after")
     def distinct_airports(self):

@@ -216,14 +216,16 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const [from, setFrom] = useState(spec?.origin ?? "")
   const [to, setTo] = useState(spec?.destination ?? "")
   const [custom,setCustom] = useState(!!spec?.rules)
-  const [best, setBest] = useState(spec?.best_fare ?? false)
+  const [calendar, setCalendar] = useState(spec?.mode !== "detail")
+  const [hasDetailDraft, setHasDetailDraft] = useState(spec?.mode === "detail")
+  const [bestDraft, setBest] = useState(spec?.best_fare ?? false)
+  const best = !calendar && bestDraft
   const [observe, setObserve] = useState(spec?.observe ?? false)
   const [until, setUntil] = useState(localMinute(spec?.observe_until))
   const [pair, setPair] = useState(spec?.pair_with ?? "")
   const [created] = useState(() => task ? new Date(task.created_at) : new Date())
   const [remove, setRemove] = useState(false)
   const [message, setMessage] = useState("")
-  const [calendar, setCalendar] = useState(spec?.mode !== "detail")
   const [retry, setRetry] = useState(spec?.retry_timeouts ?? false)
   const [enrichment, setEnrichment] = useState<Enrichment>(
     spec ? spec.enrichment ?? (spec.enrich_conditions ? "always" : "never") : "notify"
@@ -254,6 +256,27 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const end = best ? start : endDraft
   const frozenSeries = !!task?.spec.best_fare
   const lockSources = !!task && (task.custom_source_lock || (!!lock && (custom || !!task.spec.rules)))
+  const inactiveDetails = [
+    bestDraft && "跨來源最低價提醒、觀察期及配對",
+    sources.includes("Ct") && "Ct 來源",
+    retry && "明細逾時重試",
+    enrichment !== "never" && "補查購票條件",
+    notifyBaggage && "查詢託運行李額度",
+  ].filter(Boolean)
+  const modeLock = lock && frozenSeries ? filterReasons[lock] + " 如需改用日曆，請複製為新任務。"
+    : lockSources && task.spec.sources.includes("Ct") ? "目前來源已鎖定，請複製為新任務再切換日曆。"
+    : lock === "history" && task?.spec.retain_connecting
+      ? "已有歷史紀錄，請先關閉「同時保留轉機票價紀錄」並儲存，再重新編輯切換日曆。"
+    : retain ? "請先關閉「同時保留轉機票價紀錄」才能切換日曆。"
+    : null
+  function switchMode(toCalendar: boolean) {
+    if (toCalendar && best && !window.confirm(
+      "日曆只讀取網站匯出的參考價。儲存後會停用跨來源最低價提醒、觀察期及去回程配對，請重新核對日期與通知條件。確定切換嗎？"
+    )) return
+    if (!toCalendar) setHasDetailDraft(true)
+    setCalendar(toCalendar)
+    setMessage("")
+  }
   const selectedSources: TaskSpec["sources"] = calendar ? ["EzTravel"] : sources
   const sourceChanged = lockSources && (selectedSources.length !== task.spec.sources.length ||
     task.spec.sources.some(source => !selectedSources.includes(source)))
@@ -347,6 +370,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     setFrom(origin)
     setTo(destination)
     setName(origin + " → " + destination + " " + day)
+    setHasDetailDraft(true)
     setCalendar(false)
     setSources(["Ct","EzTravel"])
     setConnecting(false)
@@ -368,15 +392,14 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     setDirectOnly(task.spec.direct_only)
     if (sourceChanged) {
       setSources(task.spec.sources)
-      setCalendar(task.spec.mode === "calendar")
     }
     setBest(task.spec.best_fare)
-    if (task.spec.direct_only || task.spec.best_fare || task.spec.retain_connecting) setCalendar(false)
+    setCalendar(task.spec.mode === "calendar")
     setMessage("")
     save.reset()
   }
 
-  const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || (calendar && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
+  const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
   function submit(element: HTMLFormElement, previewOnly = false) {
     if (cannotSave) return
     const form = new FormData(element)
@@ -424,12 +447,12 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       retain_connecting: !calendar && retain,
       connecting_only: !calendar && connecting,
       retry_timeouts: !calendar && retry,
-      notify_baggage: notifyBaggage,
+      notify_baggage: !calendar && notifyBaggage,
       telegram_offer_count: calendar ? (spec?.telegram_offer_count ?? 3) : Number(field("telegramOfferCount")),
       enrich_conditions: !calendar && enrichment === "always",
       ...(!calendar && {enrichment}),
       start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
-      enabled, interval_minutes: interval, best_fare: best, direct_only: !calendar && directOnly,
+      enabled, interval_minutes: interval, best_fare: best, direct_only: directOnly,
       target_price_minor: amount("target"), min_drop_minor: amount("drop"),
       relative_drop_pct: Number(field("percent")) || null, rearm_pct: Number(field("rearm")) || null,
       alert_ttl_minutes: Number(field("ttl")),
@@ -468,22 +491,35 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <label className="col-span-full">任務名稱<input name="name" required maxLength={200} value={name} onChange={e => setName(e.target.value)}/></label>
         <label>出發地<input name="origin" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={frozenSeries} value={from} onChange={e => setFrom(e.target.value)} placeholder="TPE"/></label>
         <label>目的地<input name="destination" required className="uppercase" pattern="[A-Za-z]{3,4}" title="3 至 4 個英文字母" maxLength={4} readOnly={frozenSeries} value={to} onChange={e => setTo(e.target.value)} placeholder="KIX"/></label>
-        <label>查詢模式<select disabled={best || directOnly || retain || frozenSeries || (lockSources && task.spec.sources.includes("Ct"))} value={calendar ? "calendar" : "detail"} onChange={e => setCalendar(e.target.value === "calendar")}>
+        <label>查詢模式<select disabled={!!modeLock} value={calendar ? "calendar" : "detail"} onChange={e => switchMode(e.target.value === "calendar")}>
           <option value="detail">明細票價</option><option value="calendar">日曆參考價</option>
         </select></label>
-        <fieldset><legend>票價來源</legend>
+        {modeLock && <p className="muted">{modeLock}</p>}
+        {calendar ? <div>
+          <p>易遊網日曆參考價</p>
+          <p className="muted">網站日曆不提供來源選擇，無法確認每筆價格都已比對 Ct 和 EzTravel。可在通知條件勾選「歷史新低」。</p>
+          {hasDetailDraft && inactiveDetails.length > 0 && <p className="warning" role="status">
+            儲存日曆任務會停用{inactiveDetails.join("、")}。儲存前切回明細可還原設定。
+          </p>}
+        </div> : <fieldset><legend>票價來源</legend>
           <div className="checks">
             {(["Ct", "EzTravel"] as const).map(source => <label key={source}>
-              <input type="checkbox" disabled={calendar || frozenSeries || lockSources} checked={calendar ? source === "EzTravel" : sources.includes(source)}
+              <input type="checkbox" disabled={frozenSeries || lockSources} checked={sources.includes(source)}
                 onChange={e => setSources(e.target.checked ? [...sources, source] : sources.filter(v => v !== source))}/>{source}
             </label>)}
           </div>
           {lockSources && <p className="muted">變更自訂規則的票價來源請複製為新任務。</p>}
-          {!calendar && <p className="muted">Ct 和 EzTravel 是查價來源代碼。抽樣中 Ct 報價有「由海外供應商提供」標示，仍須逐筆核對。未標示時供應商身分未知。</p>}
-        </fieldset>
-        {!calendar && <div className="col-span-full">
+          <p className="muted">Ct 和 EzTravel 是查價來源代碼。抽樣中 Ct 報價有「由海外供應商提供」標示，仍須逐筆核對。未標示時供應商身分未知。</p>
+        </fieldset>}
+        <div className="col-span-full">
           <label><input type="checkbox" checked={directOnly} disabled={!!lock || retain || !canSwitch}
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
+          {calendar && <>
+            <p className="muted">{directOnly ? "只讀取標示為直飛的日曆，缺少資料時不會改用不限票價。" : "不限直飛或轉機。勾選後需另外匯入直飛日曆。"}</p>
+            {lock && <p className="muted">{filterReasons[lock]}</p>}
+          </>}
+        </div>
+        {!calendar && <div className="col-span-full">
           <label><input type="checkbox" checked={retain}
             disabled={(!canSwitch && !canStop) || connecting || (!!lock && scopeChanged)}
             onChange={e => setRetain(e.target.checked)}/>同時保留轉機票價紀錄</label>
@@ -521,7 +557,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           <label><input type="checkbox" checked={best} disabled={!!lock} onChange={e => setBest(e.target.checked)}/>跨來源最低價提醒</label>
           {best && <p className="muted">限固定單日。所有所選來源查詢完整後，{custom ? "依自訂通知規則判斷。" : "首次有價與其後嚴格創新低才通知。"}儲存後航線、日期、來源與時區固定。</p>}
           {best && !custom && (!spec?.best_fare || spec.rules) && <p className="muted">儲存時只保留開始日期，改用首次有價與歷史新低，清除其他條件與冷卻時間。</p>}
-          {!best && spec?.best_fare && <p className="muted">儲存後改為分來源提醒，會解除觀察期與去回程配對。{frozenSeries && "如需變更航線、查詢模式、日期、來源或時區，請先儲存再編輯。" }</p>}
+          {!best && spec?.best_fare && <p className="muted">儲存後改為分來源提醒，會解除觀察期與去回程配對。{frozenSeries && "如需變更航線、日期、來源或時區，請先儲存再編輯。" }</p>}
         </div>}
         <label>日期區間<select disabled={best || frozenSeries} value={rolling ? "rolling" : "fixed"} onChange={e => setRolling(e.target.value === "rolling")}>
           <option value="rolling">從今天起滾動</option><option value="fixed">固定日期</option>
@@ -650,7 +686,6 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <button type="button" disabled={save.isPending} onClick={restoreFilters}>還原直飛與最低價設定</button>
       </>
         : blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
-      {calendar && notifyBaggage && <p role="alert">日曆模式不支援查詢託運行李額度，請先切回明細模式取消勾選。</p>}
       <div className="actions">
         {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending || !!blocked} onClick={() => setRemove(true)}>刪除任務</button>}
         <button type="button" onClick={close}>取消</button>
