@@ -592,3 +592,51 @@ def test_legacy_connection_order_applies_beyond_four_legs(post, enabled, represe
     if clock_label:
         legs[-1]["goTime"] = "06:59"
     assert query(post, [route], enabled=enabled) == (False, None, "invalid_response")
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("representation", ["sectors", "segments"])
+@pytest.mark.parametrize("departure,arrival,expected_ok", [
+    ("2030-01-01 21:00+08:00", "2030-01-01 21:30+09:00", False),
+    ("2030-01-01 21:00+08:00", "2030-01-01 22:00+09:00", False),
+    ("2030-01-01 21:00+08:00", "2030-01-01 20:30+07:00", True),
+    ("2030-01-01 21:00", "2030-01-01 20:30", True),
+    ("2030-01-01 21:00+08:00", "2030-01-01 20:30", True),
+])
+def test_transfer_order_cannot_hide_invalid_leg_duration(post, enabled, representation, departure, arrival, expected_ok):
+    route = connecting(1)
+    first, second = route["sectors"]
+    first.update(goTime=departure, toTime=arrival)
+    second["transferStayMinutes"] = 0
+    if representation == "segments":
+        route["segments"] = route.pop("sectors")
+        first.update(departureTime=departure, arrivalTime=arrival, goTime=departure[11:16], toTime=arrival[11:16])
+    result = query(post, [route], enabled=enabled)
+    if expected_ok:
+        assert result == (True, 383400, None) and not result.causes
+    else:
+        assert result == (False, None, "invalid_response") and result.causes
+        ranked = query(post, [route, direct()], enabled=enabled)
+        assert ranked[1] == 408200 and ranked.causes
+        if enabled:
+            assert ranked.catalog["offers"][0]["price_minor"] == 408200
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("direct_only", [False, True])
+@pytest.mark.parametrize("shape", ["flat", "sector", "split"])
+def test_unambiguous_nonpositive_direct_duration_is_rejected(post, enabled, direct_only, shape):
+    route = dict(isDirectFlight=True, prices=[dict(price=42)])
+    departure, arrival = "2030-01-01T14:00+08:00", "2030-01-01T06:00Z"
+    if shape == "flat":
+        route.update(departureTime=departure, arrivalTime=arrival)
+    else:
+        leg = dict(nonstop(), goTime=departure, arrivalDate=DAY.isoformat())
+        route.update(sectors=[leg])
+        if shape == "split":
+            del leg["toTime"]
+            route.update(arrivalTime=arrival)
+        else:
+            leg.update(toTime=arrival)
+    result = query(post, [route], enabled=enabled, direct_only=direct_only)
+    assert result == (False, None, "invalid_response") and result.causes

@@ -1914,7 +1914,21 @@ def _legacy_times_match(obj, prefix, local, *, header=False):
     return _itinerary_times_match(filtered, prefix, local, header=header)
 
 
-def _legacy_sector_claims_match(route, sectors, deadline):
+def _legacy_timestamps(obj):
+    """Read full timestamps from either label, leaving clock-only claims for validation."""
+    times = _flight_info({'sectors': [obj]}) or {}
+    if 'departureTime' in obj or 'arrivalTime' in obj:
+        times.update(_flight_info({key: obj.get(key) for key in ('departureTime', 'arrivalTime')}) or {})
+    return {key: datetime.fromisoformat(times[key]) for key in ('departure', 'arrival') if key in times}
+
+
+def _legacy_time_order_valid(times):
+    # Local clocks at different airports cannot establish elapsed time.
+    start, end = times.get('departure'), times.get('arrival')
+    return not (start and end and start.tzinfo and end.tzinfo and end <= start)
+
+
+def _legacy_sector_claims_match(route, sectors, deadline, header):
     """Check explicit claims even when other labels needed for classification are absent."""
     # A zero on an endpoint indicates which adjacent leg owns each wait.
     # Independent claim and chronology checks still apply without this signal.
@@ -1935,20 +1949,20 @@ def _legacy_sector_claims_match(route, sectors, deadline):
             type(stop_count) is not int or stop_count != len(stops)
         ):
             return False
-        # Either time label may contain just a clock alongside a full timestamp.
-        times = _flight_info({'sectors': [sector]}) or {}
-        if 'departureTime' in sector or 'arrivalTime' in sector:
-            times.update(_flight_info({key: sector.get(key) for key in ('departureTime', 'arrivalTime')}) or {})
+        times = _legacy_timestamps(sector)
         for key, endpoint in (('departure', 0), ('arrival', len(sectors) - 1)):
+            if index == endpoint and key in header:
+                times.setdefault(key, header[key])
             if key not in times:
                 continue
-            local = datetime.fromisoformat(times[key])
-            if not _legacy_times_match(sector, key, local):
+            if not _legacy_times_match(sector, key, times[key]):
                 return False
-            if index == endpoint and not _legacy_times_match(route, key, local, header=True):
+            if index == endpoint and not _legacy_times_match(route, key, times[key], header=True):
                 return False
+        if not _legacy_time_order_valid(times):
+            return False
         if previous and 'departure' in times:
-            start = datetime.fromisoformat(times['departure'])
+            start = times['departure']
             # Offsets establish absolute order. Local clocks are comparable
             # only at the same airport, even if no wait was supplied.
             airport = sector.get('departureAirportCode')
@@ -1958,13 +1972,18 @@ def _legacy_sector_claims_match(route, sectors, deadline):
                 wait = minutes if first == 0 else previous_wait if last == 0 else None
                 if start < previous or (wait and (start - previous).total_seconds() != wait * 60):
                     return False
-        previous = datetime.fromisoformat(times['arrival']) if 'arrival' in times else None
+        previous = times.get('arrival')
         previous_wait = minutes
     return True
 
 
 def _legacy_route_matches(route, origin, destination, day, *, deadline, scoped=False):
-    """Check only the outer endpoints and the first local departure of a connection."""
+    """Check explicit times and endpoints without requiring a complete itinerary."""
+    header = _legacy_timestamps(route)
+    if not _legacy_time_order_valid(header) or any(
+        not _legacy_times_match(route, key, local, header=True) for key, local in header.items()
+    ):
+        return False
     departures, arrivals = [route], [route]
     for key in ('sectors', 'segments'):
         legs = route.get(key)
@@ -1974,7 +1993,7 @@ def _legacy_route_matches(route, origin, destination, day, *, deadline, scoped=F
             return False
         departures.append(legs[0])
         arrivals.append(legs[-1])
-        if not _legacy_sector_claims_match(route, legs, deadline):
+        if not _legacy_sector_claims_match(route, legs, deadline, header):
             return False
     for fields, prefix, expected in ((departures, 'departure', origin), (arrivals, 'arrival', destination)):
         if _matches_direct_endpoint(fields, prefix, expected, scoped=scoped) is not True:
