@@ -7,14 +7,16 @@ import logging
 import os
 import stat
 from uuid import uuid4
-from typing import get_args
 
 from pydantic import AwareDatetime, TypeAdapter
 from sqlalchemy import LargeBinary, bindparam, case, func, literal, literal_column, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from .contracts import StopDetail, TaskSpec
+from .contracts import TaskSpec
 from .database import (
+    STOP_FIELDS,
+    normalize_stop,
+    run_query,
     task_query,
     normalized_due,
     migrate,
@@ -784,11 +786,12 @@ class Store(Observations):
             return _get(conn, runs, run_id)
 
     def list_runs(self, task_id=None, limit=50, offset=0):
-        query = select(runs).order_by(*RUN_ORDER)
-        if task_id is not None:
-            query = query.where(runs.c.task_id == task_id)
         with self.engine.connect() as conn:
-            return _config_page(conn, query, _RUN_FIELDS, _decode_run, limit, offset)
+            query = run_query(conn).order_by(*RUN_ORDER)
+            if task_id is not None:
+                query = query.where(runs.c.task_id == task_id)
+            rows = _config_page(conn, query, _RUN_FIELDS, _decode_run, limit, offset)
+            return [normalize_stop(row) for row in rows]
 
     @contextmanager
     def worker_lock(self, now, *, live_enabled=None, partial_warning_threshold=None):
@@ -1013,7 +1016,7 @@ class Store(Observations):
 
     def finish(
         self, run_id, status, now, *, completed=None, requests=None, error=None,
-        stop_detail=None, stop_source=None,
+        stop_detail=None, stop_source=None, stop_origin=None,
     ):
         if status not in FINAL or (error is not None and error not in ERROR_CODES):
             raise ValueError("invalid final status or error code")
@@ -1024,8 +1027,9 @@ class Store(Observations):
             status=status,
             finished_at=utc(now),
             error=error,
-            stop_detail=stop_detail if stop_detail in get_args(StopDetail) else None,
-            stop_source=stop_source if stop_source in ("Ct", "EzTravel") else None,
+            stop_detail=stop_detail,
+            stop_source=stop_source,
+            stop_origin=stop_origin,
         )
 
     def _advance(self, run_id, completed, requests, **values):
@@ -1047,8 +1051,14 @@ class Store(Observations):
                 values["status"] = "cancelled"
             elif values.get("status") in ("succeeded", "empty", "partial", "scope_gap"):
                 has_price = _validate_result(conn, run, values)
-            if "status" in values and (values["status"] == "cancelled" or values.get("error") != "rate_limited"):
-                values.update(stop_detail=None, stop_source=None)
+            if "status" in values:
+                values.setdefault("requests", run["requests"])
+                normalize_stop(values)
+                if conn.get_execution_options().get("legacy_runs"):
+                    if any(values[key] is not None for key in STOP_FIELDS):
+                        raise Conflict("migrate before recording stop diagnostics")
+                    for key in STOP_FIELDS:
+                        del values[key]
             conn.execute(runs.update().where(runs.c.id == run_id).values(**values))
             if values.get("status") in ("succeeded", "partial") or (
                 values.get("status") == "scope_gap" and has_price

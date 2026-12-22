@@ -1539,6 +1539,8 @@ export interface components {
             status: "queued" | "running" | "succeeded" | "empty" | "partial" | "scope_gap" | "failed" | "cancelled" | "interrupted" | "config_error";
             /** Stop Detail */
             stop_detail?: ("http_401" | "http_403" | "http_429" | "http_503" | "cooldown" | "detail_in_flight" | "blocked") | null;
+            /** Stop Origin */
+            stop_origin?: ("response" | "local_guard") | null;
             /** Stop Source */
             stop_source?: ("Ct" | "EzTravel") | null;
             /** Task Id */

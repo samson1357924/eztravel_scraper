@@ -150,13 +150,13 @@ python -m backend.maintenance status "$db"
 
 ## 升級至 0016
 
-停止 Web 與 Worker，備份後先在隔離副本演練還原與遷移。執行 `python -m backend.maintenance migrate "$db"` 後，使用 `python -m backend.maintenance status "$db"` 核對版號，再一起更新兩個服務。0016 為執行紀錄加入停查原因與請求來源，既有紀錄不回填。升級不會解除共用停查標記。已有停查診斷時禁止直接降版，請依回滾流程還原備份並保留最新限制。
+停止 Web 與 Worker，備份後先在隔離副本演練還原與遷移。執行 `python -m backend.maintenance migrate "$db"` 後，使用 `python -m backend.maintenance status "$db"` 核對版號，再一起更新兩個服務。0016 為執行紀錄加入停查原因、發生位置與請求來源，既有紀錄不回填。升級不會解除共用停查標記。若執行含停查診斷或觀測含 `parse_issue`，禁止直接降版。舊版也可能無法辨識新版明細快取的解析診斷，請保留原始快取、共用停查狀態與帳本，請依回滾流程還原備份並保留最新限制。
 
 ## 升級至 0013
 
 停用 Web 和 Worker，備份後在隔離副本演練還原與升級，再一起更新兩個服務。0013 標記補查資料格式，不重寫資料。未指定 `enrichment` 的舊任務與執行快照仍依 `enrich_conditions` 判斷是否每輪補查。
 
-執行 `python -m backend.maintenance migrate "$db"` 後，以 `python -m backend.maintenance status "$db"` 確認版號為目前最新的 0015。
+執行 `python -m backend.maintenance migrate "$db"` 後，以 `python -m backend.maintenance status "$db"` 核對版號與目前映像的遷移版本相符。
 
 任務或執行快照含 `enrichment`，或任何歷史報價含 `condition_status`、`baggage_evidence`、`penalties_status` 時，禁止直接降至 0012。舊任務也可能產生這些報價。請勿手動修改版號。回滾請依上節流程在新路徑還原升級前備份，核對投遞與停查狀態。
 

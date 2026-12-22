@@ -57,6 +57,7 @@ class ScopeCoverage(BaseModel):
         return self
 
 
+StopOrigin = Literal["response", "local_guard"]
 StopDetail = Literal[
     "http_401", "http_403", "http_429", "http_503", "cooldown", "detail_in_flight", "blocked"
 ]

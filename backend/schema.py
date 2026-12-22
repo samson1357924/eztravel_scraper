@@ -135,6 +135,7 @@ runs = Table(
     Column("error", Text),
     Column("stop_detail", Text),
     Column("stop_source", Text),
+    Column("stop_origin", Text),
     CheckConstraint("0 <= completed AND completed <= planned AND requests >= 0"),
     Index("task_runs", "task_id", "created_at"),
     Index("task_version_runs", "task_id", "task_version"),

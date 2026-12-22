@@ -3503,6 +3503,21 @@
             ],
             "title": "Stop Detail"
           },
+          "stop_origin": {
+            "anyOf": [
+              {
+                "enum": [
+                  "response",
+                  "local_guard"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Stop Origin"
+          },
           "stop_source": {
             "anyOf": [
               {

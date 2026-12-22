@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
-from typing import Iterator
+from typing import Iterator, get_args
 
 from alembic import command
 from alembic.config import Config
@@ -16,10 +16,10 @@ from alembic.script import ScriptDirectory
 from alembic.util import CommandError
 from pydantic import AwareDatetime, TypeAdapter
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy import LargeBinary, Connection, create_engine, event, select
+from sqlalchemy import LargeBinary, Connection, case, create_engine, event, null, select
 from sqlalchemy.pool import NullPool
 
-from .contracts import TaskSpec
+from .contracts import StopDetail, StopOrigin, TaskSpec
 from .schema import metadata, monitor_tasks as tasks, runs
 
 MIGRATIONS = Path(__file__).resolve().parents[1] / "migrations"
@@ -223,15 +223,48 @@ def normalized_due(raw):
         return None
 
 
+STOP_FIELDS = {
+    "stop_detail": get_args(StopDetail),
+    "stop_source": ("Ct", "EzTravel"),
+    "stop_origin": get_args(StopOrigin),
+}
+
+
+def run_query(conn):
+    # Offline upgrade checks may inspect runs before the migration. For newer
+    # stores, filter damaged TEXT in SQLite before the driver decodes UTF-8.
+    legacy = conn.get_execution_options().get("legacy_runs")
+    return select(
+        *(c for c in runs.c if c.name not in STOP_FIELDS),
+        *(
+            (null() if legacy else case((runs.c[k].in_(allowed), runs.c[k]))).label(k)
+            for k, allowed in STOP_FIELDS.items()
+        ),
+    )
+
+
+def normalize_stop(row):
+    """Keep only consistent optional diagnostics, without guessing an origin."""
+    for key, allowed in STOP_FIELDS.items():
+        if row[key] not in allowed:
+            row[key] = None
+    detail = row["stop_detail"]
+    if not detail or row["status"] not in ("failed", "partial") or row["error"] != "rate_limited":
+        row.update(stop_detail=None, stop_origin=None, stop_source=None)
+    elif row["stop_origin"] == "local_guard":
+        row["stop_source"] = None
+    elif not detail.startswith("http_") or not row["requests"]:
+        row["stop_source"] = None
+        row["stop_origin"] = None
+    return row
+
+
 def _get(conn, table, key, version=_UNSET):
     query = select(table).where(table.c.id == key)
     if table is tasks:
         query = task_query().where(tasks.c.id == key, ~tasks.c.deleted)
-    elif table is runs and conn.get_execution_options().get("legacy_runs"):
-        # Offline upgrade checks can enqueue and inspect jobs before migration.
-        query = select(*(c for c in runs.c if c.name not in {"stop_detail", "stop_source"})).where(
-            runs.c.id == key
-        )
+    elif table is runs:
+        query = run_query(conn).where(runs.c.id == key)
     row = conn.execute(query).mappings().first()
     if not row:
         raise NotFound("resource not found")
@@ -242,4 +275,6 @@ def _get(conn, table, key, version=_UNSET):
     result = dict(row)
     if table is tasks:
         result["next_run_at"] = normalized_due(result["next_run_at"])
+    elif table is runs:
+        normalize_stop(result)
     return result
