@@ -16,7 +16,7 @@ from v3_tests.test_worker_expansion import reply
 def isolate_schedule(monkeypatch):
     from backend.store import Store
 
-    monkeypatch.setattr(Store, "enqueue_due", lambda *_: None)
+    monkeypatch.setattr(Store, "enqueue_due", lambda *_, **kw: None)
 
 
 def queue(worker, http, *penalties, queued_at=NOW):

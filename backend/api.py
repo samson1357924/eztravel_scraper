@@ -18,7 +18,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import AwareDatetime, BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
-from . import catalog_policy, catalog_retention, dto, enrichment_jobs, expansion_jobs
+from . import catalog_policy, catalog_retention, dto, enrichment_jobs, expansion_jobs, stops
 from .catalog_read import StaleCatalog
 import request_ledger
 from .auth import Auth, AuthError, validate_bind
@@ -315,6 +315,29 @@ def create_app(
             )
         except Conflict:
             return _error(409, "retention_conflict", "設定或清理範圍已變更，請重新預覽。")
+
+    @routes.get("/stop", response_model=stops.Status)
+    def stop_status(service: Service):
+        try:
+            return stops.report(service.path.parent)
+        except (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError):
+            return _error(503, "stop_unavailable", "無法讀取停查狀態與操作紀錄。")
+
+    @routes.post("/stop/release", response_model=dto.OK)
+    def release_stop(body: stops.Release, service: Service):
+        try:
+            stops.release(service.path.parent, body)
+        except stops.Refused as exc:
+            message = {
+                "busy": "請先停止 Worker 和所有查價程序，再重新確認。",
+                "changed": "停查狀態已變更，請重新確認。",
+                "unconfirmed": "請先確認服務方允許存取。",
+                "backup_failed": "備份驗證失敗，維持停查。",
+            }.get(exc.args[0], "等待期尚未結束或限制無法安全解除。")
+            return _error(409, "stop_conflict", message)
+        except (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError):
+            return _error(503, "stop_unavailable", "無法確認操作結果，請重新讀取狀態與紀錄。")
+        return dto.OK(ok=True)
 
     @routes.get("/budget", response_model=dto.BudgetPolicy)
     def budget(service: Service):

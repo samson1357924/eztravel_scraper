@@ -121,6 +121,7 @@ def _save_cooldown(path, error):
                 > scraper.LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS
             ),
         )
+    fields["detail_stop"] = scraper._stop_event(error, fields)
     _finish_request(path, **fields)
 
 
@@ -141,6 +142,7 @@ def _stop_response(response, started_ns):
         retry_after_seconds=values.get("seconds"),
         retry_after_deadline=values.get("deadline"),
         retry_after_issued_at=values.get("issued_at"),
+        retry_after_evidence=values.get("evidence", "unreadable"),
         retry_after_clamped=values.get("clamped"),
         clock_unavailable=info is None,
         redact=scraper._redact_without_config,
@@ -397,6 +399,19 @@ def _observation(result, now):
     return row
 
 
+def _condition_source(endpoint, data):
+    # Prices carry one source token, penalties an explicit resourceType.
+    # Never retain the token or assume the last list's source.
+    if type(data) is dict:
+        if endpoint == "penalties":
+            source = data.get("resourceType")
+            if type(source) is str and source in ("Ct", "EzTravel"):
+                return source
+        elif ("ctripToken" in data) != ("eztravelToken" in data):
+            return "Ct" if "ctripToken" in data else "EzTravel"
+    return None
+
+
 class DetailProvider:
     def __init__(self, data_dir: Path, *, allow_live: bool = False):
         self._state = Path(data_dir) / ".scraper_state.json"
@@ -603,7 +618,8 @@ class DetailProvider:
             if type(code) is int and code == 0 and "data" in body:
                 self._valid_reply = True
                 return body["data"]
-        except scraper._RateLimitedError:
+        except scraper._RateLimitedError as exc:
+            exc.list_source = _condition_source(endpoint, data)
             raise
         except (requests.RequestException, HTTPError, TimeoutError) as exc:
             if timeout < scraper.API_TIMEOUT and scraper._is_timeout_error(exc):

@@ -18,6 +18,9 @@ from zoneinfo import ZoneInfo
 
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
+import state_util
+
+from . import stops
 from .calendar import ExportCache, OfflineCalendar
 from .channels import Channels, ConfigUnavailable
 from .contracts import TaskSpec
@@ -977,11 +980,45 @@ class Worker:
             _log("heartbeat_error")
         return now
 
-    def _warn(self, finished):
+    def _notify_orphan(self, status):
+        # The provider holds this same lock throughout a normal detail round.
+        # Keep it until the state has been rechecked and the alert reserved.
+        if status.kind != "in_flight" or not isinstance(self.channels, Channels):
+            return
+        if state_util.fcntl is None:
+            return
+        try:
+            fd = state_util.try_acquire_lock(self.data_dir / stops.STATE)
+            if fd is None:
+                return
+            try:
+                current = stops.current(self.data_dir)
+                if current.kind != "in_flight":
+                    return
+                _, recipient = self.channels.reserve_operational(current.now, "orphan")
+            finally:
+                os.close(fd)
+            if recipient:
+                self.channels.send_operational("orphan", recipient)
+        except (ConfigUnavailable, *DATA_ERRORS, *STORAGE_ERRORS):
+            _log("orphan_warning_error")
+
+    def _notify_stop(self, status):
+        if status.kind not in ("blocked", "cooldown", "unknown") or not isinstance(self.channels, Channels):
+            return
+        try:
+            return self.channels.warn_stop(status)
+        except (ConfigUnavailable, *DATA_ERRORS, *STORAGE_ERRORS):
+            _log("stop_warning_error")
+
+    def _warn(self, finished, stop_covered=False):
         try:
             if finished["status"] in ("failed", "config_error"):
                 self._heartbeat("warning")
-                self.channels.warn_failure(finished, self.now())
+                if isinstance(self.channels, Channels):
+                    self.channels.warn_failure(finished, self.now(), stop_covered=bool(stop_covered))
+                else:
+                    self.channels.warn_failure(finished, self.now())
             elif finished["status"] == "partial" and self.partial_warning_threshold:
                 warn = getattr(self.channels, "warn_partial", None)
                 threshold = self.partial_warning_threshold
@@ -999,7 +1036,10 @@ class Worker:
                     if not spec.enabled or spec.expired(self.now()):
                         return
                     self._heartbeat("warning")
-                    warn(finished, self.now(), threshold)
+                    if isinstance(self.channels, Channels):
+                        warn(finished, self.now(), threshold, stop_covered=bool(stop_covered))
+                    else:
+                        warn(finished, self.now(), threshold)
         except (Conflict, NotFound):
             # A newer version or deletion superseded the completed run.
             return
@@ -1039,7 +1079,13 @@ class Worker:
             self._heartbeat("evaluating")
             self.evaluate(run_id)
         try:
-            self.store.enqueue_due(self.now())
+            status = stops.current(self.data_dir)
+            self._notify_stop(status)
+            self._notify_orphan(status)
+            if status.kind == "clear":
+                self.store.enqueue_due(self.now())
+            else:
+                self.store.enqueue_due(self.now(), pause_detail=True)
         except STORAGE_ERRORS:
             _log("schedule_error")
         try:
@@ -1055,7 +1101,11 @@ class Worker:
                 if self.store.get_run(self._interrupted)["status"] == "running":
                     self.store.finish(self._interrupted, "interrupted", self.now())
                 self._interrupted = None
-            run = self.store.claim(self._heartbeat())
+            status = stops.current(self.data_dir)
+            if status.kind == "clear":
+                run = self.store.claim(self._heartbeat())
+            else:
+                run = self.store.claim(self._heartbeat(), pause_detail=True)
         except STORAGE_ERRORS:
             _log("claim_error")
         finished = None
@@ -1080,7 +1130,9 @@ class Worker:
             )
         if not self.stop.is_set():
             if finished:
-                self._warn(finished)
+                status = stops.current(self.data_dir)
+                covered = self._notify_stop(status)
+                self._warn(finished, covered)
             sender = (
                 self.channels
                 if isinstance(self.channels, Channels)

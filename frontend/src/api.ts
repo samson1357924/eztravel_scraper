@@ -17,6 +17,7 @@ export type ChannelName = Channel["channel"];
 export type Delivery = Models["Delivery"];
 export type AlertEvent = Models["Event"];
 export type Health = Models["Health"];
+export type StopStatus = Models["Status"];
 export type Reliability = Models["Reliability"];
 
 export class ApiError extends Error {
@@ -130,6 +131,9 @@ async function request<T>(
       window.dispatchEvent(new Event("session-expired"));
     }
     // Only display local messages, even when a proxy returns unexpected content.
+    if (path === "/stop/release" && [409,503].includes(response.status)) {
+      throw new ApiError(response.status, response.status === 409 ? "請確認查價程序已停止、等待期已滿，並重新核對停查狀態與操作紀錄。" : "無法確認解除結果，請檢查備份及操作紀錄。");
+    }
     const fallback: Record<number, string> = {
       401: "請確認管理密碼",
       403: "請重新登入",
@@ -238,6 +242,9 @@ export const api = {
   updateRetention: (body: Models["CatalogPolicyUpdate"]) => request<Models["CatalogPolicy"]>("/catalog-retention", "PUT", body),
   previewRetention: () => request<Models["CatalogPreview"]>("/catalog-retention/preview", "POST"),
   pruneCatalogs: (body: Models["CatalogPrune"]) => request<Models["CatalogPruned"]>("/catalog-retention/prune", "POST", body),
+
+  stop: () => request<StopStatus>("/stop"),
+  releaseStop: (revision: string) => request<Models["OK"]>("/stop/release", "POST", {revision, permission_confirmed:true}),
   budget: () => request<Models["BudgetPolicy"]>("/budget"),
   updateBudget: (body: Models["BudgetUpdate"]) => request<Models["BudgetPolicy"]>("/budget", "PUT", body),
   fareScopes: (id: string, version: number) =>

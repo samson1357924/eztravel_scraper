@@ -44,6 +44,7 @@
 !backend/schema.py
 !backend/services.py
 !backend/store.py
+!backend/stops.py
 !backend/worker.py
 !migrations/env.py
 !migrations/versions/0001_tasks_runs_prices.py
@@ -84,6 +85,7 @@
 !frontend/src/Prices.tsx
 !frontend/src/ReliabilityPanel.tsx
 !frontend/src/Runs.tsx
+!frontend/src/StopManagement.tsx
 !frontend/src/TaskEditor.tsx
 !frontend/src/DetailEstimate.tsx
 !frontend/src/fare-import.ts
