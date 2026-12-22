@@ -64,7 +64,7 @@ class CalendarGuard:
         if pending and exc[0] is None:
             raise detail.StopQuery("provider", self.requests)
 
-    def reserve(self, *, on_attempt=None):
+    def reserve(self, *, on_attempt=None, checkpoint=None):
         if self._phase != "ready":
             raise detail.StopQuery("provider", self.requests)
         self._phase = "stopped"
@@ -79,8 +79,29 @@ class CalendarGuard:
         try:
             if on_attempt is not None:
                 on_attempt()
-        except BaseException:
-            detail._finish_request(provider._state)
+            # Both the ledger and the progress write can block. Revalidate
+            # after those writes, while we still know nothing was sent.
+            provider._check_cancelled()
+            if checkpoint is not None and checkpoint is not provider.cancelled and checkpoint():
+                raise detail.StopQuery("cancelled")
+            self._check_enabled()
+            if not provider._remaining():
+                raise detail.StopQuery("timeout")
+            state = detail._read(provider._state)
+            if state.get("request_blocked") != detail._IN_FLIGHT:
+                detail._check_cooldown(state)
+                raise detail.StopQuery("provider")
+            del state["request_blocked"]
+            detail._check_cooldown(state)
+        except BaseException as exc:
+            # Preserve a replacement stop and never mask the original error.
+            # _finish_request rechecks ownership atomically under state_lock.
+            try:
+                detail._finish_request(provider._state)
+            except (OSError, ValueError):
+                pass
+            if isinstance(exc, detail.StopQuery):
+                exc.requests = self.requests
             raise
         self._started = time.monotonic_ns()
         self._phase = "pending"

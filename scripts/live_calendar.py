@@ -38,9 +38,9 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
         tripType="oneway", fromCity=criteria.origin, toCity=criteria.destination,
         fromAirport="", toAirport="", direct=criteria.direct_only,
     )
-    if checkpoint:
-        checkpoint()
-    guard.reserve(on_attempt=on_attempt)
+    if checkpoint is not None and checkpoint():
+        raise StopQuery("cancelled")
+    guard.reserve(on_attempt=on_attempt, checkpoint=checkpoint)
     deadline = time.monotonic() + 120
     with session.request(
         "POST", URL, json=payload, timeout=(5, 10), allow_redirects=False, stream=True,
@@ -54,8 +54,8 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
         for chunk in response.iter_content(65536):
             if len(data) + len(chunk) > 8_000_000 or time.monotonic() >= deadline:
                 raise CaptureError()
-            if checkpoint:
-                checkpoint()
+            if checkpoint is not None and checkpoint():
+                raise StopQuery("cancelled", guard.requests)
             data.extend(chunk)
     if status == 200 and _HTML_START.match(data) and _INCAPSULA.search(data):
         guard.access_page(headers)
