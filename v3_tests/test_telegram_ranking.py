@@ -7,16 +7,18 @@ import pytest
 from backend import offers as offers_module
 from backend.alerts import _offer_line
 from backend.contracts import TaskSpec
+from backend.expansion_jobs import record_revocation
 from backend.offers import comparison
 from backend.schema import fare_catalog_entries as entries, fare_catalogs as headers, price_observations
 from backend.store import Store, migrate
-from v3_tests import test_catalog_store
+from v3_tests import test_catalog_parser, test_catalog_store
 from v3_tests.test_catalog_store import catalog, offer
 from v3_tests.test_itinerary import classify, leg, nonstop, via
 from v3_tests.test_scope_record import DAY, NOW, others, record
 
 dedicated = test_catalog_store.dedicated
 active = test_catalog_store.active
+post = test_catalog_parser.post
 
 
 def test_selected_scope_enrichment_and_limits(active):
@@ -63,7 +65,7 @@ def test_merge_and_fallback(dedicated, damage):
     assert set(result["source_winners"]) == {"Ct", "EzTravel"}
     expected = (
         [100, 200, 300, 320, 340, 360, 380, 400]
-        if damage in (None, "absent_itinerary")
+        if damage is None
         else [100, 200, 300]
     )
     assert [item["price_minor"] for item in result["offers"]] == expected
@@ -242,16 +244,11 @@ def test_truncated_catalog_falls_back_to_three(dedicated):
 
 def test_explicit_unknown_itinerary_falls_back_to_three(dedicated):
     store, _, run = dedicated
-    rows = [offer(100 + i) for i in range(5)]
+    rows = [offer(100 + i, itinerary=classify([nonstop()])) for i in range(5)]
     store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=rows[:3], catalog=catalog(*rows))
     store.record_price(run, DAY, "EzTravel", NOW, "sold_out")
     store.finish(run, "succeeded", NOW, completed=2)
     bad = offer(103, itinerary={"kind": "unknown", "legs": []})
-    spec = TaskSpec(name="sample", origin="BKI", destination="TPE", start_date=DAY, end_date=DAY)
-    owner = type("Owner", (), {"truncated": False, "complete": True, "status": "price"})()
-    assert not offers_module._complete_catalog_for_ranking(
-        spec, owner, owner, {"status": "partial"}, {"offers": [bad]}
-    )
     payload = json.dumps(bad, sort_keys=True, separators=(",", ":")).encode("utf-8")
     with store.write() as conn:
         old_bytes = conn.execute(
@@ -263,3 +260,60 @@ def test_explicit_unknown_itinerary_falls_back_to_three(dedicated):
     result = comparison(*dedicated, DAY, fresh_at=NOW, telegram_limit=5)
     assert result["complete"]
     assert [item["price_minor"] for item in result["offers"]] == [100, 101, 102]
+
+
+@pytest.mark.parametrize("damage", ["rank_swap", "proof", "supplement"])
+def test_unproven_supplier_order_or_catalog_conditions_fall_back(dedicated, damage):
+    store, _, run = dedicated
+    rows = [offer(41000, itinerary=classify([nonstop()]), ticketing_minutes=i) for i in range(1, 6)]
+    if damage == "supplement":
+        # Only the mutable summary can carry results from a conditions request.
+        rows[3].update(condition_status="matched", baggage_evidence="detail", baggage_kg=23)
+    store.record_price(run, DAY, "Ct", NOW, "price", 41000, offers=rows[:3], catalog=catalog(*rows))
+    store.record_price(run, DAY, "EzTravel", NOW, "sold_out")
+    store.finish(run, "succeeded", NOW, completed=2)
+    with store.write() as conn:
+        if damage == "rank_swap":
+            conn.execute(price_observations.update().where(price_observations.c.source == "Ct")
+                         .values(offers=[rows[0], rows[2], rows[1]]))
+        elif damage == "proof":
+            conn.execute(headers.update().values(summary_proof="damaged"))
+    assert comparison(*dedicated, DAY, fresh_at=NOW, telegram_limit=5) == comparison(*dedicated, DAY, fresh_at=NOW)
+
+
+def test_pending_revocation_preserves_only_list_conditions(dedicated):
+    store, task, run = dedicated
+    rows = [offer(100 + i, itinerary=classify([nonstop()]), refundable=False) for i in range(5)]
+    store.record_price(run, DAY, "Ct", NOW, "price", 100, offers=rows[:3], catalog=catalog(*rows))
+    store.record_price(run, DAY, "EzTravel", NOW, "sold_out")
+    store.finish(run, "succeeded", NOW, completed=2)
+    enriched = dict(rows[0], condition_status="matched", baggage_kg=20)
+    store.enrich_offers(run, DAY, "Ct", [enriched, *rows[1:3]], deferred="manual")
+    assert comparison(*dedicated, DAY, fresh_at=NOW, telegram_limit=5)["offers"][0]["baggage_kg"] == 20
+    record_revocation(store.path.parent, task, run, DAY.isoformat(), 1, [(rows[0], enriched)])
+    result = comparison(*dedicated, DAY, fresh_at=NOW, telegram_limit=5)
+    assert [{k: v for k, v in item.items() if k != "observed_at"} for item in result["offers"]] == rows
+
+
+@pytest.mark.parametrize("direct_only", [False, True])
+def test_dedicated_listing_expands_to_ten_without_extra_requests(tmp_path, post, direct_only):
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    store = Store(path)
+    spec = TaskSpec(
+        name="dedicated", origin="BKI", destination="TPE", start_date=DAY, end_date=DAY,
+        direct_only=direct_only, sources=("Ct",),
+    )
+    key = store.create_task(spec, NOW)["id"]
+    run = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    route = test_catalog_parser.direct()
+    route["prices"] = [dict(price=i, refundable=False) for i in range(100, 110)]
+    fares = test_catalog_parser.query(post, [route], direct_only=direct_only)
+    store.record_price(run, DAY, "Ct", NOW, "price", 10000, flight=fares.flight,
+                       offers=fares.offers, catalog=fares.catalog)
+    store.finish(run, "succeeded", NOW, completed=1)
+    result = comparison(store, key, run, DAY, fresh_at=NOW, telegram_limit=10)
+    assert [o["price_minor"] for o in result["offers"]] == list(range(10000, 11000, 100))
+    assert all(o["refundable"] is False for o in result["offers"])
+    assert post.call_count == 1

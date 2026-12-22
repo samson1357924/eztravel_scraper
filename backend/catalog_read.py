@@ -14,7 +14,7 @@ from .history import utc_stamp
 from .schema import fare_catalog_entries as entries, fare_catalogs as headers, price_observations as prices
 
 
-def _observations(conn, run, spec, day, *, owners_only=False):
+def _observations(conn, run, spec, day, *, owners_only=False, with_proof=False):
     """The selected projection owns the list, even when another scope has the only fares."""
     if (
         run["status"] not in ("succeeded", "empty", "partial", "scope_gap", "failed")
@@ -44,6 +44,8 @@ def _observations(conn, run, spec, day, *, owners_only=False):
             p.departure_date == day.isoformat(), p.source.in_(spec.sources),
         )
     )
+    if with_proof:
+        query = query.add_columns(h.summary_proof)
     if owners_only:
         query = query.add_columns(p.diagnostic).where(p.scope == spec.fare_scope, p.selected)
     result = {}

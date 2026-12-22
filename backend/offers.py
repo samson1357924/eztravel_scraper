@@ -5,10 +5,18 @@ from operator import itemgetter
 
 from sqlalchemy.exc import SQLAlchemyError
 
-from .catalog import _json, matches_original
+from .catalog import _json
 from .catalog_read import _observations, _source
+from .catalog_retention import _compatible
 from .contracts import checked_itineraries, TaskSpec, iso_date, validate_offers, validate_scope
 from .database import NotFound
+from .observations import summary_proof
+from .revocations import ENRICHMENT_FIELDS
+
+# Only these conditions can come from scraper._fare_offer in the list itself.
+_SUPPLEMENT_ONLY = ENRICHMENT_FIELDS - {
+    "checked_baggage", "baggage_kg", "refundable", "change_fee_minor", "change_currency",
+}
 
 
 def _receipt(row):
@@ -40,11 +48,13 @@ def _checked_offers(row, spec, scope, day):
     return valid if row["complete"] else structured
 
 
-def _catalog_tail_from_validated(spec, summary, observed_at, catalog, limit):
+def _catalog_tail_from_validated(spec, summary, owner, catalog, limit):
     scope = spec.fare_scope
     kind = scope if spec.retain_connecting and scope != "all" else None
-    if observed_at != summary[0]["observed_at"]:
+    if owner.observed_at != summary[0]["observed_at"]:
         raise ValueError("catalog time mismatch")
+    if any(_SUPPLEMENT_ONLY.intersection(item) for item in catalog["offers"]):
+        raise ValueError("unexpected supplement in list response")
     rows = [
         item for item in catalog["offers"]
         if kind is None or item.get("itinerary", {}).get("kind", "unknown") == kind
@@ -77,33 +87,20 @@ def _catalog_tail_from_validated(spec, summary, observed_at, catalog, limit):
     if prices[:len(summary)] != [item["price_minor"] for item in summary]:
         raise ValueError("catalog ranking mismatch")
     used = set()
+    originals = []
     for item in summary:
         original = {k: v for k, v in item.items() if k != "observed_at"}
-        matches = [i for i, candidate in enumerate(projections) if matches_original(original, candidate)]
+        matches = [i for i, candidate in enumerate(projections) if _compatible(original, candidate)]
         if len(matches) != 1 or matches[0] in used:
             raise ValueError("ambiguous catalog match")
         used.add(matches[0])
+        originals.append(projections[matches[0]])
+    # Verify supplier order and list conditions before adding any ranks.
+    # Keep the revocation-aware summary for display, never the reconstructed copy.
+    if summary_proof(originals) != owner.summary_proof:
+        raise ValueError("unproven catalog ranking")
     return [dict(item, observed_at=summary[0]["observed_at"])
             for i, item in enumerate(original_rows) if i not in used]
-
-
-def _complete_catalog_for_ranking(spec, owner, overall, info, catalog):
-    if owner is None or overall is None or catalog is None:
-        return False
-    if info["status"] == "full":
-        return True
-    # PR #118 classifies catalogs with absent itinerary as "partial" in the
-    # HTTP catalog API. For non-retained dedicated searches, a complete,
-    # non-truncated price catalog without explicit unknown itineraries remains
-    # authoritative for Telegram price ranking.
-    return (
-        info["status"] == "partial"
-        and not spec.retain_connecting
-        and not owner.truncated
-        and overall.complete
-        and overall.status == "price"
-        and all(item.get("itinerary", {}).get("kind") != "unknown" for item in catalog["offers"])
-    )
 
 
 def _telegram_offers(store, run, spec, day, offers, limit):
@@ -120,17 +117,14 @@ def _telegram_offers(store, run, spec, day, offers, limit):
     try:
         with store.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
-            rows = _observations(conn, run, spec, day)
+            rows = _observations(conn, run, spec, day, with_proof=True)
             for source in needed:
                 catalogs = {}
                 info = _source(conn, rows, spec, source, day.isoformat(), catalogs=catalogs)
-                owner = rows.get((source, spec.fare_scope))
-                overall = (rows.get((source, "all")) if spec.retain_connecting else owner) if owner else None
-                catalog = catalogs.get(source)
-                if not _complete_catalog_for_ranking(spec, owner, overall, info, catalog):
+                if info["status"] != "full":
                     raise ValueError("missing complete catalog")
                 ranked.extend(_catalog_tail_from_validated(
-                    spec, summaries[source], owner.observed_at, catalog, limit
+                    spec, summaries[source], rows[source, spec.fare_scope], catalogs[source], limit
                 ))
     except (ValueError, TypeError, OverflowError, RecursionError, OSError, SQLAlchemyError):
         # Any unknown fourth fare could displace another source's results.
