@@ -1412,13 +1412,30 @@ def _unverified_direct(reason):
     return None
 
 
-# Only these city queries can be confirmed by a different airport code.
+# These city groups also constrain intermediate legs and stored itinerary data.
 # Require an explicit city field as well. Never infer a city from an airport.
 _DIRECT_CITY_AIRPORTS = {
     'SPK': {'CTS', 'OKD'},
     'TYO': {'NRT', 'HND'},
     'OSA': {'KIX', 'ITM'},
 }
+
+
+# These observed pairs authorize city queries only. They are not exhaustive
+# airport inventories for validating unrelated connections or airport searches.
+_OBSERVED_CITY_AIRPORTS = {
+    'SEL': {'ICN', 'GMP'},
+    'LON': {'LHR', 'LGW', 'STN', 'LCY'},
+}
+_SCOPED_CITY_ALTERNATES = {'TPE': 'TSA', 'BKK': 'DMK', 'LAX': 'ONT', 'SYD': 'WSI'}
+
+
+def _uses_city_alternate(routing, origin, destination):
+    return any(
+        expected in _SCOPED_CITY_ALTERNATES
+        and routing.get(key) == _SCOPED_CITY_ALTERNATES[expected]
+        for expected, key in ((origin, 'departureAirportCode'), (destination, 'arrivalAirportCode'))
+    )
 
 
 def _matches_direct_endpoint(fields, prefix, expected, *, scoped=False, stored=False):
@@ -1445,10 +1462,10 @@ def _matches_direct_endpoint(fields, prefix, expected, *, scoped=False, stored=F
             and all(city_key in obj and airport_key in obj for obj in fields)):
         # Both header and leg explicitly identify a different city/airport.
         return False
-    # TPE is both an airport code and a city search. Require a full
+    # Dual-use codes identify both an airport and a city search. Require a full
     # itinerary that retains the actual airport for display and comparison.
     # A stored projection has already passed the raw two-sided check.
-    if city == expected == 'TPE' and airport == 'TSA':
+    if city == expected and airport and airport == _SCOPED_CITY_ALTERNATES.get(city):
         if stored or (scoped and len(fields) > 1 and all(
             obj.get(city_key) == city and obj.get(airport_key) == airport for obj in fields
         )):
@@ -1456,7 +1473,9 @@ def _matches_direct_endpoint(fields, prefix, expected, *, scoped=False, stored=F
         return None
     if city == expected:
         # A city echo cannot override a different airport for an unknown code.
-        if not airport or airport == expected or airport in _DIRECT_CITY_AIRPORTS.get(city, ()):
+        if (not airport or airport == expected
+                or airport in _DIRECT_CITY_AIRPORTS.get(city, ())
+                or airport in _OBSERVED_CITY_AIRPORTS.get(city, ())):
             return True
         return None
     if city in _DIRECT_CITY_AIRPORTS and expected not in _DIRECT_CITY_AIRPORTS[city]:
@@ -2034,7 +2053,9 @@ def _legacy_route_matches(route, origin, destination, day, *, deadline, scoped=F
         if not _legacy_sector_claims_match(route, legs, deadline, header):
             return False
     for fields, prefix, expected in ((departures, 'departure', origin), (arrivals, 'arrival', destination)):
-        if _matches_direct_endpoint(fields, prefix, expected, scoped=scoped) is not True:
+        # Preserve the existing Taipei fallback. New dual-use city searches
+        # require a classified itinerary, even with consistent legacy fields.
+        if _matches_direct_endpoint(fields, prefix, expected, scoped=scoped and expected == 'TPE') is not True:
             return False
     for obj in departures:
         dep_date = obj.get('departureDate')
@@ -2562,6 +2583,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     min_price = None
     offers = []
     had_routings = False
+    rejected_priced_route = False
     saw_prices_list = False
     malformed_routings = 0
     currency_excluded = 0
@@ -2582,19 +2604,16 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if direct_only:
             # Only V3 can retain the actual airport. Require both the normal
             # direct checks and a fully verified itinerary for city expansion.
-            taipei_city = to_minor is not None and (
-                (origin == 'TPE' and routing.get('departureAirportCode') == 'TSA')
-                or (destination == 'TPE' and routing.get('arrivalAirportCode') == 'TSA')
-            )
+            city_expansion = to_minor is not None and _uses_city_alternate(routing, origin, destination)
             day = date_obj.strftime('%Y-%m-%d')
-            direct = _direct_status(routing, origin, destination, day, scoped=taipei_city)
+            direct = _direct_status(routing, origin, destination, day, scoped=city_expansion)
             if direct and to_minor is not None:
                 # Retain verified legs for incomplete direct-search candidates.
                 # Only the city expansion requires more than legacy direct proof.
                 route = classify_itinerary(routing, origin, destination, day)
                 if route['kind'] == 'direct':
                     itinerary = route
-                elif taipei_city or not _legacy_route_matches(routing, origin, destination, day, deadline=deadline):
+                elif city_expansion or not _legacy_route_matches(routing, origin, destination, day, deadline=deadline):
                     direct = _unverified_direct("itinerary")
             if direct is None:
                 if catalog is None:
@@ -2616,11 +2635,15 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             route = classify_itinerary(routing, origin, destination, day)
             if route['kind'] != 'unknown':
                 catalog_itinerary = route
+                if _uses_city_alternate(routing, origin, destination):
+                    # Keep the actual airport with the winner even without a catalog.
+                    itinerary = route
             elif not _legacy_route_matches(routing, origin, destination, day, deadline=deadline, scoped=True):
                 if (matching is not None and not matching.disabled and to_minor is not None
                         and price_list):
                     matching.route(payload['data'], routing, eligible=False, itinerary=None)
                 _expansion_route(expansion, payload['data'], routing, None)
+                rejected_priced_route = True
                 malformed_routings += 1
                 continue
         if (matching is not None and not matching.disabled and to_minor is not None
@@ -2754,6 +2777,10 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     if direct_only and routings and not saw_prices_list:
         _unverified_direct("structure" if malformed_routings else "no_matching_route")
         return result(False, None, "查無可驗證的直飛票價", {_CAUSE_STRUCT})
+    if rejected_priced_route:
+        error = "回應結構異常：部分 routings 有 prices 清單但無法驗證行程"
+        _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} {error}")
+        return result(False, None, error, {_CAUSE_STRUCT})
     if routings and not saw_prices_list:
         _report(f"警告：{date_obj.strftime('%Y-%m-%d')} {redact(resource_type, 200)} 有 routings 但無任何 prices 清單，ezTravel 回應格式可能已變更")
         return result(False, None, "回應結構異常：routings 無任何 prices 清單（ezTravel 回應格式可能已變更）", {_CAUSE_STRUCT})

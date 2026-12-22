@@ -22,11 +22,17 @@ def route(city, airport, price=45, **changes):
     return dict(codes, departureDate="3月30日", sectors=[leg], prices=[{"price": price}])
 
 
-def fetch(tmp_path, monkeypatch, destination, *routes, origin="SPK", source="Ct"):
+def full_route(city, airport, price=45):
+    result = route(city, airport, price)
+    result["sectors"][0].update(goTime="2030-03-30 08:00:00", toTime="2030-03-30 12:00:00")
+    return result
+
+
+def fetch(tmp_path, monkeypatch, destination, *routes, origin="SPK", source="Ct", direct_only=True):
     post = Mock(return_value=response(list(routes)))
     monkeypatch.setattr("requests.post", post)
     task = TaskSpec(name="test", origin=origin, destination=destination,
-                    rolling_days=1, direct_only=True)
+                    rolling_days=1, direct_only=direct_only)
     with DetailProvider(tmp_path, allow_live=True) as provider:
         row = provider.fetch(task, NOW.date(), source, NOW)
     post.assert_called_once()
@@ -153,3 +159,60 @@ def test_legacy_header_exact_airport_without_city(tmp_path, monkeypatch):
     header = {"arrivalAirportCode": "NRT", "isDirectFlight": True, "prices": [{"price": 1}]}
     row = fetch(tmp_path, monkeypatch, "NRT", route("TYO", "NRT"), header)
     assert row["complete"] and row["price_minor"] == 100
+
+
+@pytest.mark.parametrize("direct_only", [True, False])
+@pytest.mark.parametrize("city,airport", [
+    ("SEL", "ICN"), ("SEL", "GMP"),
+    ("LON", "LHR"), ("LON", "LGW"), ("LON", "STN"), ("LON", "LCY"),
+    ("BKK", "BKK"), ("BKK", "DMK"), ("LAX", "LAX"), ("LAX", "ONT"),
+    ("SYD", "SYD"), ("SYD", "WSI"),
+])
+def test_observed_city_airports(tmp_path, monkeypatch, city, airport, direct_only):
+    row = fetch(tmp_path, monkeypatch, city, full_route(city, airport), direct_only=direct_only)
+    assert row["complete"] and row["price_minor"] == 4500
+
+
+@pytest.mark.parametrize("direct_only", [True, False])
+def test_bangkok_sibling_airport_can_set_city_minimum(tmp_path, monkeypatch, direct_only):
+    row = fetch(tmp_path, monkeypatch, "BKK", route("BKK", "BKK", 100),
+                full_route("BKK", "DMK", 40), direct_only=direct_only)
+    assert row["complete"] and row["price_minor"] == 4000
+    assert row["offers"][0]["itinerary"]["legs"][-1]["arrival_airport"] == "DMK"
+
+
+@pytest.mark.parametrize("city,sibling", [("BKK", "DMK"), ("LAX", "ONT"), ("SYD", "WSI")])
+def test_sibling_query_excludes_primary_airport(tmp_path, monkeypatch, city, sibling):
+    row = fetch(tmp_path, monkeypatch, sibling, route(city, city, 1), route(city, sibling))
+    assert row["complete"] and row["price_minor"] == 4500
+
+
+@pytest.mark.parametrize("city,sibling", [("BKK", "DMK"), ("LAX", "ONT"), ("SYD", "WSI")])
+def test_dual_use_city_conflicting_leg_evidence_blocks_alert(tmp_path, monkeypatch, city, sibling):
+    bad = route(city, sibling, 1, arrivalCityCode="OSA")
+    row = fetch(tmp_path, monkeypatch, city, route(city, city), bad)
+    assert row["status"] == "error" and not row["complete"]
+    assert row["price_minor"] is None
+
+
+def test_unknown_route_with_prices_does_not_claim_prices_missing(tmp_path, monkeypatch, capsys):
+    row = fetch(tmp_path, monkeypatch, "ZZZ", route("ZZZ", "YYY"), direct_only=False)
+    assert row["status"] == "error" and not row["complete"]
+    diagnostic = capsys.readouterr().out
+    assert "無任何 prices 清單" not in diagnostic
+    assert "有 prices 清單但無法驗證行程" in diagnostic
+
+
+def test_unknown_london_airport_requires_exact_query(tmp_path, monkeypatch):
+    bad = full_route("LON", "LTN")
+    row = fetch(tmp_path, monkeypatch, "LON", bad)
+    assert row["status"] == "error" and not row["complete"]
+    row = fetch(tmp_path, monkeypatch, "LTN", bad)
+    assert row["complete"] and row["price_minor"] == 4500
+
+
+@pytest.mark.parametrize("city,sibling", [("BKK", "DMK"), ("LAX", "ONT"), ("SYD", "WSI")])
+@pytest.mark.parametrize("direct_only", [True, False])
+def test_dual_use_city_needs_complete_itinerary(tmp_path, monkeypatch, city, sibling, direct_only):
+    row = fetch(tmp_path, monkeypatch, city, route(city, sibling), direct_only=direct_only)
+    assert row["status"] == "error" and not row["complete"]
