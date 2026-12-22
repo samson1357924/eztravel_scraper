@@ -392,9 +392,19 @@ class Channels:
                 continue
 
     def _warn_unknown(self, now):
+        return self._warn_operational(
+            now, "unknown", "無法驗證共用停查狀態，已暫停明細排程。請檢查狀態檔及時鐘。"
+        )
+
+    def warn_orphan(self, now):
+        return self._warn_operational(
+            now, "orphan", "明細查價保護仍在，但查詢程序已未持鎖。已暫停明細排程，請人工檢查。"
+        )
+
+    def _warn_operational(self, now, kind, text):
         # Missing or damaged evidence can prevent any scheduled run from
         # existing. Keep a separate throttle so it cannot mask a known denial.
-        path = self.root / ".stop-telegram.json.unknown"
+        path = self.root / f".stop-telegram.json.{kind}"
         with state_lock(path):
             try:
                 previous = _read_dict_strict(path, max_bytes=4096)
@@ -406,7 +416,8 @@ class Channels:
             if not recipient:
                 return False
             atomic_write_json(path, {"sent": now.isoformat()}, require_dir_sync=True)
-        self._send_once("telegram", "無法驗證共用停查狀態，已暫停明細排程。請檢查狀態檔及時鐘。", recipient)
+        if not self._send_once("telegram", text, recipient):
+            print(json.dumps({"event": "stop_telegram_failed", "kind": kind}), file=sys.stderr)
         return True
 
     @staticmethod
@@ -419,21 +430,25 @@ class Channels:
             status.until.isoformat() if status.until else "",
         ))
 
+    @staticmethod
+    def _read_reservation(path):
+        state = _read_dict_strict(path, max_bytes=4096)
+        # General alerts may predate incident tracking or concern unrelated
+        # runs. Never overwrite a present but damaged incident field.
+        if path.name.startswith(".stop-") or "incident" in state:
+            if not isinstance(state.get("incident"), str) or not state["incident"].strip():
+                raise ValueError("invalid stop reservation")
+        return state
+
     def _reserved(self, incident):
         # A general failure/partial alert can take over if both dedicated
         # reservation files fail. Honour its claim even after storage recovers.
         for name in (".stop-telegram.json", ".stop-telegram.json.fallback",
                      ".worker-alert.json", ".worker-partial-alert.json"):
             try:
-                previous = _read_dict_strict(self.root / name, max_bytes=4096)
+                previous = self._read_reservation(self.root / name)
             except FileNotFoundError:
                 continue
-            except (OSError, ValueError):
-                if name.startswith(".stop-"):
-                    raise
-                continue
-            if name.startswith(".stop-") and not isinstance(previous.get("incident"), str):
-                raise ValueError("invalid stop reservation")
             if previous.get("incident") == incident:
                 return True
         return False
@@ -442,7 +457,7 @@ class Channels:
         """Return true only for an incident covered by a notification reservation."""
         from .stops import current
 
-        if status.kind == "unknown":
+        if status.kind == "unknown" or status.incident_unknown:
             return self._warn_unknown(status.now)
         if status.kind not in ("blocked", "cooldown") or not status.revision:
             return False
@@ -503,7 +518,7 @@ class Channels:
         cooling = False
         state = {}
         try:
-            state = _read_dict_strict(path, max_bytes=4096)
+            state = self._read_reservation(path)
             previous = datetime.fromisoformat(state["sent"])
             cooldown = (
                 timedelta(minutes=5)
@@ -544,7 +559,7 @@ class Channels:
             status = current(self.root)
             incident = self._stop_identity(status) if status.kind in ("blocked", "cooldown") else None
             try:
-                reserved = stop_covered or (incident and self._reserved(incident))
+                reserved = stop_covered or status.incident_unknown or (incident and self._reserved(incident))
             except (OSError, ValueError):
                 # An unreadable Telegram claim must not suppress other channels.
                 reserved = True
@@ -554,7 +569,20 @@ class Channels:
                 claim["incident"] = incident
         if channels:
             # Reserve before sending so a failed write or crash cannot flood recipients.
-            atomic_write_json(path, claim)
+            def reserve(data):
+                if "incident" in data:
+                    atomic_write_json(path, data, require_dir_sync=True)
+                else:
+                    atomic_write_json(path, data)
+
+            try:
+                reserve(claim)
+            except OSError:
+                if "incident" not in claim:
+                    raise
+                # Publication may have succeeded. Leave any visible claim intact.
+                print(json.dumps({"event": "stop_reservation_failed"}), file=sys.stderr)
+                return
             delivered = [
                 self._send_once(channel, text, revision)
                 for channel, revision in channels.items()
@@ -562,7 +590,7 @@ class Channels:
             if not any(delivered):
                 failure = dict(claim, failed=True)
                 try:
-                    atomic_write_json(path, failure)
+                    reserve(failure)
                 except OSError:
                     # One retry. A persistent error leaves the conservative reservation.
-                    atomic_write_json(path, failure)
+                    reserve(failure)

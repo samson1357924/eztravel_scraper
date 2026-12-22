@@ -1,5 +1,10 @@
+import json
+import os
+import stat
 from datetime import UTC, datetime
 from unittest.mock import Mock
+
+import pytest
 
 from backend import stops
 from backend.channels import Channels
@@ -196,4 +201,141 @@ def test_corrupt_reservation_is_not_replaced(tmp_path, monkeypatch):
         path.write_text(bad)
         assert not worker._notify_stop(stops.current(tmp_path))
         assert path.read_text() == bad
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_general_claim_directory_sync_failure(tmp_path, monkeypatch, capsys, partial):
+    from backend import channels as module
+    from v3_tests.test_stop_management import block
+
+    block(tmp_path)
+    channels = Channels(tmp_path)
+    send = Mock(return_value=True)
+    monkeypatch.setattr(channels, "enabled_revisions", lambda **kw: {"telegram": "fake"})
+    monkeypatch.setattr(channels, "_send_once", send)
+    fsync = os.fsync
+
+    def fail_directory(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError("private")
+        fsync(fd)
+
+    def fail_dedicated(path, *args, **kwargs):
+        if path.name.startswith(".stop-telegram"):
+            raise OSError("private")
+        state_util.atomic_write_json(path, *args, **kwargs)
+
+    status = stops.current(tmp_path)
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "atomic_write_json", fail_dedicated)
+        patch.setattr(os, "fsync", fail_directory)
+        assert not channels.warn_stop(status)
+        run = dict(id="r", status="partial" if partial else "failed", error="rate_limited", completed=1, planned=2)
+        if partial:
+            channels.warn_partial(run, datetime.now(UTC), 1)
+        else:
+            channels.warn_failure(run, datetime.now(UTC))
+    assert json.loads(capsys.readouterr().err) == {"event": "stop_reservation_failed"}
+    path = tmp_path / (".worker-partial-alert.json" if partial else ".worker-alert.json")
+    claim = path.read_bytes()
+    assert json.loads(claim)["incident"] == status.incident_id
+    assert channels.warn_stop(status)
+    assert path.read_bytes() == claim
+    send.assert_not_called()
+
+
+def test_unknown_failed_send_is_logged_and_throttled(tmp_path, monkeypatch, capsys):
+    channels = Channels(tmp_path)
+    send = Mock(return_value=False)
+    monkeypatch.setattr(channels, "enabled_revisions", lambda **kw: {"telegram": "private"})
+    monkeypatch.setattr(channels, "_send_once", send)
+    assert channels.warn_stop(stops.Status(kind="unknown"))
+    assert channels.warn_stop(stops.Status(kind="blocked", incident_unknown=True))
+    send.assert_called_once()
+    assert json.loads(capsys.readouterr().err) == {"event": "stop_telegram_failed", "kind": "unknown"}
+
+
+@pytest.mark.parametrize("bad", ["{", "{}"])
+def test_corrupt_unknown_claim_preserved(tmp_path, monkeypatch, bad):
+    from backend.store import migrate
+    from backend.worker import Worker
+
+    migrate(tmp_path / "monitor.sqlite3")
+    worker = Worker(tmp_path)
+    path = tmp_path / ".stop-telegram.json.unknown"
+    path.write_text(bad)
+    send = Mock()
+    monkeypatch.setattr(worker.channels, "enabled_revisions", lambda **kw: {"telegram": "fake"})
+    monkeypatch.setattr(worker.channels, "_send_once", send)
+    assert not worker._notify_stop(stops.Status(kind="unknown"))
+    assert path.read_text() == bad
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("partial", [False, True])
+@pytest.mark.parametrize("error", [OSError, ValueError])
+def test_unreadable_general_claim_blocks_only_telegram(tmp_path, monkeypatch, partial, error):
+    from backend import channels as module
+    from backend.store import migrate
+    from backend.worker import Worker
+    from v3_tests.test_stop_management import block
+
+    migrate(tmp_path / "monitor.sqlite3")
+    worker = Worker(tmp_path)
+    block(tmp_path)
+    status = stops.current(tmp_path)
+    send = Mock(return_value=True)
+    monkeypatch.setattr(worker.channels, "enabled_revisions", lambda **kw: {"telegram": "fake", "line": "fake"})
+    monkeypatch.setattr(worker.channels, "_send_once", send)
+    path = tmp_path / (".worker-partial-alert.json" if partial else ".worker-alert.json")
+    now = datetime.now(UTC)
+    state_util.atomic_write_json(path, {"incident": status.incident_id, "sent": now.isoformat()})
+    original = path.read_bytes()
+    read = module._read_dict_strict
+
+    def unavailable(target, **kwargs):
+        if target == path:
+            raise error("private")
+        return read(target, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_read_dict_strict", unavailable)
+        assert not worker._notify_stop(status)
+        run = dict(id="r", error="rate_limited", completed=1, planned=2)
+        if partial:
+            worker.channels.warn_failure(dict(run, status="failed"), now)
+        else:
+            worker.channels.warn_partial(dict(run, status="partial"), now, 1)
+    assert worker._notify_stop(status)
+    assert path.read_bytes() == original
+    assert not (tmp_path / ".stop-telegram.json").exists()
+    send.assert_called_once()
+    assert send.call_args.args[0] == "line"
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_expired_invalid_incident_preserved_with_both_channels(tmp_path, monkeypatch, partial):
+    from backend.store import migrate
+    from backend.worker import Worker
+    from v3_tests.test_stop_management import block
+
+    migrate(tmp_path / "monitor.sqlite3")
+    worker = Worker(tmp_path)
+    block(tmp_path)
+    status = stops.current(tmp_path)
+    send = Mock(return_value=True)
+    monkeypatch.setattr(worker.channels, "enabled_revisions", lambda **kw: {"telegram": "fake", "line": "fake"})
+    monkeypatch.setattr(worker.channels, "_send_once", send)
+    path = tmp_path / (".worker-partial-alert.json" if partial else ".worker-alert.json")
+    state_util.atomic_write_json(path, {"incident": None, "sent": "2000-01-01T00:00:00+00:00"})
+    original = path.read_bytes()
+    assert not worker._notify_stop(status)
+    run = dict(id="r", error="rate_limited", completed=1, planned=2)
+    if partial:
+        worker.channels.warn_partial(dict(run, status="partial"), datetime.now(UTC), 1)
+    else:
+        worker.channels.warn_failure(dict(run, status="failed"), datetime.now(UTC))
+    assert path.read_bytes() == original
+    assert not worker._notify_stop(status)
     send.assert_not_called()
