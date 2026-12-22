@@ -53,6 +53,16 @@ def _log(event, **fields):
         pass  # A broken log stream must not interrupt a run.
 
 
+def _denial(run_id, exc, requests, completed):
+    if exc.detail in ("http_401", "http_403") and exc.origin in ("response", "local_guard"):
+        _log(
+            "access_denied", run_id=run_id, source=exc.source, origin=exc.origin,
+            requests=requests, completed=completed, stop_detail=exc.detail,
+            http_status=int(exc.detail[-3:]) if exc.origin == "response" else None,
+            response_facts=exc.response_facts,
+        )
+
+
 class SchemaNotReady(RuntimeError):
     """The worker requires the current application schema."""
 
@@ -200,7 +210,7 @@ class Worker:
 
         run_id = run["id"]
         completed = requests = good = errors = prices = gaps = 0
-        error = stop_detail = stop_source = None
+        error = stop_detail = stop_source = stop_origin = None
         deadline = time.monotonic() + self.timeout
         pending = {}
 
@@ -304,23 +314,15 @@ class Worker:
                             _log("conditions_stopped", run_id=run_id, error=reason,
                                  stop_detail=exc.detail, response_facts=exc.response_facts)
                             if completed < run["planned"]:
-                                raise StopQuery(
-                                    reason, detail=exc.detail, source=exc.source,
-                                    response_facts=exc.response_facts,
-                                ) from None
+                                exc.requests = 0  # post() already counted the attempt
+                                raise
+                            _denial(run_id, exc, requests, completed)
                             break
         except StopQuery as exc:
             requests += exc.requests
             if exc.reason == "rate_limited":
-                stop_detail, stop_source = exc.detail, exc.source
-                if exc.detail == "http_403":
-                    _log(
-                        "access_denied", run_id=run_id, source=stop_source,
-                        origin="response" if exc.response_facts is not None else "local_guard",
-                        requests=requests, completed=completed,
-                        http_status=403 if exc.response_facts is not None else None,
-                        response_facts=exc.response_facts,
-                    )
+                stop_detail, stop_source, stop_origin = exc.detail, exc.source, exc.origin
+                _denial(run_id, exc, requests, completed)
             error = exc.reason if exc.reason in _STOP_REASONS else "provider"
             # StopQuery counts only this fetch. Two POSTs mean the retry
             # was sent but stopped before an observation could be recorded.
@@ -357,6 +359,7 @@ class Worker:
             error=error,
             stop_detail=stop_detail,
             stop_source=stop_source,
+            stop_origin=stop_origin,
         )
         if finished["status"] in ("succeeded", "partial", "scope_gap"):
             self._heartbeat("evaluating")
@@ -367,6 +370,7 @@ class Worker:
         """Consume one volatile join after a manual claim or a delivery preflight."""
         from .fare_matching import FareMatching
         from .offers import comparison
+        from .detail import StopQuery
 
         requests = 0
         preflight = True
@@ -458,6 +462,9 @@ class Worker:
                                 requests += provider.extra_requests - before
 
                         matching.enrich(rows, post)
+                except StopQuery as exc:
+                    _log("supplement_stopped", run_id=run_id, stop_detail=exc.detail, origin=exc.origin)
+                    _denial(run_id, exc, requests, run["completed"])
                 except Exception:
                     # Preserve partial trustworthy evidence even on a stop.
                     _log("supplement_stopped", run_id=run_id)
@@ -675,6 +682,7 @@ class Worker:
                 status=finished["status"],
                 error=finished["error"],
                 stop_detail=finished.get("stop_detail"),
+                stop_origin=finished.get("stop_origin"),
                 stop_source=finished.get("stop_source"),
                 completed=finished["completed"],
                 requests=finished["requests"],

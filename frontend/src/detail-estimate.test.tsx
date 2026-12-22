@@ -158,3 +158,14 @@ it("distinguishes access denials, cooldowns and guards without leaking unexpecte
   expect(render("secret" as Run["stop_detail"])).not.toContain("secret")
   expect(render("http_403", "secret" as Run["stop_source"])).not.toContain("secret")
 })
+
+it("distinguishes a late local guard from an HTTP response regardless of prior request count", () => {
+  const run = {id:"sample", snapshot:{mode:"detail"}, status:"failed", completed:1, requests:1,
+    error:"rate_limited", stop_detail:"http_403"} as Run
+  const render = (stop_origin?: Run["stop_origin"]) =>
+    renderToStaticMarkup(<RunStatus run={{...run,stop_origin}}/>)
+  expect(render("local_guard")).toContain("本機保護 · HTTP 403")
+  expect(render("local_guard")).not.toContain("未送出請求")
+  expect(render("response")).toContain("本次回應 · HTTP 403")
+  expect(render()).toContain("發生位置未記錄")
+})

@@ -24,7 +24,9 @@ function runReason(run: Run) {
   if (run.error === "rate_limited" && run.stop_detail && Object.hasOwn(stopLabels, run.stop_detail)) {
     const source = run.stop_source === "Ct" || run.stop_source === "EzTravel" ? run.stop_source + " · " : ""
     const local = run.requests === 0 ? "未送出請求 · " : ""
-    return local + source + stopLabels[run.stop_detail]
+    const origin = run.stop_origin === "response" ? "本次回應 · "
+      : run.stop_origin === "local_guard" ? "本機保護 · " : "發生位置未記錄 · "
+    return origin + local + source + stopLabels[run.stop_detail]
   }
   return Object.hasOwn(errors, run.error) ? errors[run.error] : "原因未記錄"
 }

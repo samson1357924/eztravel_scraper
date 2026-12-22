@@ -40,9 +40,10 @@ class _SkipOptionalRequest(Exception):
 class StopQuery(Exception):
     """Stop this round. Count even the HTTP request that caused a stop."""
 
-    def __init__(self, reason: str, requests: int = 0, *, detail=None, source=None, response_facts=None):
+    def __init__(self, reason: str, requests: int = 0, *, detail=None, source=None, response_facts=None, origin=None):
         super().__init__(reason)
         self.reason = reason
+        self.origin = origin
         self.response_facts = response_facts
         self.detail = detail
         self.source = source
@@ -63,11 +64,15 @@ def _check_cooldown(state):
     if "request_blocked" in state:
         marker = state["request_blocked"]
         detail = marker if marker in ("http_401", "http_403", _IN_FLIGHT) else "blocked"
-        raise StopQuery("rate_limited", detail=detail)
+        if marker in ("clock_unavailable", "retry_after_out_of_range"):
+            code = state.get("blocked_http_status")
+            if type(code) is int and code in (429, 503):
+                detail = f"http_{code}"
+        raise StopQuery("rate_limited", detail=detail, origin="local_guard")
     if not math.isfinite(now) or cli_policy._active_cooldown_state_unverifiable(state, now):
-        raise StopQuery("rate_limited", detail="blocked")
+        raise StopQuery("rate_limited", detail="blocked", origin="local_guard")
     if state.get("rate_limit_until", now) > now:
-        raise StopQuery("rate_limited", detail="cooldown")
+        raise StopQuery("rate_limited", detail="cooldown", origin="local_guard")
 
 
 def _reserve_request(path):
@@ -99,6 +104,8 @@ def _save_cooldown(path, error):
         fields["request_blocked"] = "retry_after_out_of_range"
     elif error.clock_unavailable:
         fields["request_blocked"] = "clock_unavailable"
+    if "request_blocked" in fields:
+        fields["blocked_http_status"] = error.status_code
     if not error.clock_unavailable:
         fields.update(
             rate_limit_until=max(
@@ -593,7 +600,7 @@ class DetailProvider:
             _save_cooldown(self._state, exc)
             raise StopQuery(
                 "rate_limited", self._attempted, detail=f"http_{exc.status_code}", source=source,
-                response_facts=getattr(exc, "stop_facts", None)
+                origin="response", response_facts=getattr(exc, "stop_facts", None)
             ) from None
         except (Exception, SystemExit):
             self._finish_attempt(cache)
@@ -610,12 +617,12 @@ class DetailProvider:
         _finish_request(self._state)
 
     def _begin_request(self, cache, *, retry=False, supplement=False):
-        last_response = cache.get("last_response_at", 0)
-        if type(last_response) not in (int, float) or not math.isfinite(last_response):
-            raise StopQuery("rate_limited")
+        last_response = cli_policy._finite_epoch_number(cache.get("last_response_at", 0))
+        if last_response is None:
+            raise StopQuery("rate_limited", detail="blocked", origin="local_guard")
         remaining = last_response + MIN_DELAY_SECONDS - time.time()
         if remaining > MIN_DELAY_SECONDS:
-            raise StopQuery("rate_limited")  # local clock rolled back
+            raise StopQuery("rate_limited", detail="blocked", origin="local_guard")  # local clock rolled back
         if remaining > 0:
             if remaining >= self._remaining():
                 raise StopQuery("timeout")

@@ -163,6 +163,7 @@ def test_stop_origin_and_later_local_guard(tmp_path, monkeypatch, code):
         assert saved.requests == int(live)
         assert saved.stop_detail == (f"http_{code}" if live or code in (401, 403) else "cooldown")
         assert saved.stop_source == ("Ct" if live else None)
+        assert saved.stop_origin == ("response" if live else "local_guard")
     assert http.call_count == 1
 
 
@@ -202,3 +203,97 @@ def test_403_log_separates_live_response_and_guard(tmp_path, monkeypatch, capsys
     assert local["run_id"] == second["id"] and local["origin"] == "local_guard"
     assert local["http_status"] is local["source"] is local["response_facts"] is None
     assert local["requests"] == 0
+
+
+@pytest.mark.parametrize("stamp", ["bad", 9999999999, 10**400])
+def test_invalid_pacing_stops_before_post(tmp_path, monkeypatch, stamp):
+    _, http, run = setup(tmp_path, monkeypatch, enabled=False)
+    (tmp_path / (STATE + ".detail")).write_text(json.dumps({"entries": {}, "last_response_at": stamp}))
+    done = run()
+    assert done["requests"] == 0 and done["stop_detail"] == "blocked"
+    assert done["stop_origin"] == "local_guard"
+    http.assert_not_called()
+
+
+@pytest.mark.parametrize("code", [401, 403])
+@pytest.mark.parametrize("mode", ["manual", "notify", "always", "early"])
+def test_denial_once_for_conditions(tmp_path, monkeypatch, capsys, code, mode):
+    from v3_tests.test_deferred_enrichment import collected
+    from v3_tests.test_worker_conditions import DAY as travel_day, reply
+
+    if mode in ("manual", "notify"):
+        worker, http, done = collected(tmp_path, monkeypatch, mode)
+        http.side_effect = [reply(status=code)]
+        worker.supplement(done["task_id"], done["id"], travel_day,
+                          **({"version": 1} if mode == "manual" else {"guard": lambda: True}))
+        done = worker.store.get_run(done["id"])
+    else:
+        worker, http, run = setup(tmp_path, monkeypatch, days=2 if mode == "early" else 1)
+        http.side_effect = [*listings([offer(n) for n in (100, 150, 170, 200)]), reply(status=code)]
+        done = run()
+    assert done["status"] == ("partial" if mode == "early" else "succeeded")
+    assert done["requests"] == 3
+    events = map(json.loads, capsys.readouterr().err.splitlines())
+    event, = [e for e in events if e["event"] == "access_denied"]
+    assert event["origin"] == "response" and event["http_status"] == code
+    assert event["source"] is None and event["run_id"] == done["id"]
+
+
+def test_persistent_clamp_keeps_original_status(tmp_path, monkeypatch):
+    _, http, run = setup(tmp_path, monkeypatch, enabled=False)
+    http.return_value = response(status=503, retry="9999999999")
+    first, second = run(), run()
+    assert first["stop_detail"] == second["stop_detail"] == "http_503"
+    assert second["stop_origin"] == "local_guard" and http.call_count == 1
+
+
+def test_local_guard_after_other_requests(tmp_path, monkeypatch):
+    from backend.detail import StopQuery
+
+    _, http, run = setup(tmp_path, monkeypatch, enabled=False)
+    first = listings([offer(n) for n in (100, 150, 170, 200)])[0]
+    original = DetailProvider.fetch
+
+    def fetch(provider, spec, day, source, now, **kw):
+        if source == "EzTravel":
+            raise StopQuery("rate_limited", detail="http_403", origin="local_guard")
+        return original(provider, spec, day, source, now, **kw)
+
+    monkeypatch.setattr(DetailProvider, "fetch", fetch)
+    http.return_value = first
+    done = run()
+    assert done["requests"] == 1 and done["stop_origin"] == "local_guard"
+    assert done["stop_source"] is None
+
+
+@pytest.mark.parametrize("mode", ["manual", "notify"])
+def test_deferred_local_guard_keeps_success(tmp_path, monkeypatch, capsys, mode):
+    from v3_tests.test_deferred_enrichment import collected
+    from v3_tests.test_worker_conditions import DAY as travel_day
+
+    worker, http, done = collected(tmp_path, monkeypatch, mode)
+    (tmp_path / STATE).write_text(json.dumps({"request_blocked": "http_403"}))
+    worker.supplement(done["task_id"], done["id"], travel_day,
+                      **({"version": 1} if mode == "manual" else {"guard": lambda: True}))
+    assert worker.store.get_run(done["id"])["status"] == "succeeded"
+    assert http.call_count == 2
+    events = map(json.loads, capsys.readouterr().err.splitlines())
+    event, = [e for e in events if e["event"] == "access_denied"]
+    assert event["origin"] == "local_guard" and event["http_status"] is None
+    assert event["requests"] == 0
+
+
+def test_cli_supersedes_previous_status(tmp_path, monkeypatch):
+    import scraper
+    from backend.detail import StopQuery, _check_cooldown
+
+    path = tmp_path / STATE
+    path.write_text('{"blocked_http_status":503}')
+    monkeypatch.setattr(scraper, "STATE_FILE", str(path))
+    monkeypatch.setattr(requests, "post", Mock(return_value=response(status=429, retry="9999999999")))
+    with pytest.raises(scraper._RateLimitedError) as exc:
+        scraper.query_detail(DAY, "Ct", origin="TPE", destination="BKI")
+    scraper._persist_http_stop(exc.value, DAY)
+    with pytest.raises(StopQuery) as guard:
+        _check_cooldown(json.loads(path.read_text()))
+    assert guard.value.detail == "http_429" and guard.value.origin == "local_guard"

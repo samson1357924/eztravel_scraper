@@ -1228,8 +1228,8 @@ test("source diagnostics distinguish cached errors, legacy rows and stopped runs
   await page.goto("/runs?task=" + task);
   const runs = page.locator("li.run");
   await expect(runs).toHaveCount(6);
-  await expect(runs.filter({hasText:"EzTravel · HTTP 403"})).toContainText("人工解除");
-  await expect(runs.filter({hasText:"未送出請求 · HTTP 403"})).toContainText("已停查");
+  await expect(runs.filter({hasText:"本次回應 · EzTravel · HTTP 403"})).toContainText("人工解除");
+  await expect(runs.filter({hasText:"本機保護 · 未送出請求 · HTTP 403"})).toContainText("已停查");
   await expect(runs.filter({hasText:originalRun!.slice(0,8)})).toHaveCount(1);
   await expect(runs.filter({hasText:hitRun!.slice(0,8)})).toHaveCount(1);
   await expect(runs.filter({hasText:"查詢受限，未記錄具體原因"})).toContainText("本輪停止");

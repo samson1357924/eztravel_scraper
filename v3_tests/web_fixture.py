@@ -180,6 +180,7 @@ def seed_diagnostics(root):
         now += timedelta(seconds=10)
         store.finish(
             begin(now), "failed", now, error="rate_limited", completed=0, requests=attempts,
+            stop_origin="response" if attempts else "local_guard",
             stop_detail="http_403", stop_source="EzTravel" if attempts else None,
         )
     now += timedelta(minutes=1)

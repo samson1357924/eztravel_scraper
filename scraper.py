@@ -2805,6 +2805,8 @@ def _persist_http_stop(error, stop_date):
         payload['request_blocked'] = 'retry_after_out_of_range'
     elif deadline is None or error.clock_unavailable:
         payload['request_blocked'] = 'clock_unavailable'
+    if 'request_blocked' in payload:
+        payload['blocked_http_status'] = stop_status
     if deadline is not None and math.isfinite(deadline):
         payload['rate_limit_until'] = deadline
         if issued is not None and issued <= deadline <= issued + RATE_LIMIT_MAX_COOLDOWN_SECONDS:
