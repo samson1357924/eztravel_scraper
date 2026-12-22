@@ -216,3 +216,75 @@ def test_unknown_london_airport_requires_exact_query(tmp_path, monkeypatch):
 def test_dual_use_city_needs_complete_itinerary(tmp_path, monkeypatch, city, sibling, direct_only):
     row = fetch(tmp_path, monkeypatch, city, route(city, sibling), direct_only=direct_only)
     assert row["status"] == "error" and not row["complete"]
+
+@pytest.mark.parametrize("city,sibling", [("TPE", "TSA"), ("BKK", "DMK"), ("LAX", "ONT"), ("SYD", "WSI")])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("prices", [(40, 100), (100, 40), (40, 40)])
+def test_mixed_airports_catalog_survives_store_and_cache(tmp_path, monkeypatch, city, sibling, reverse, prices):
+    routes = [full_route(city, city, prices[0]), full_route(city, sibling, prices[1])]
+    if reverse:
+        for item in routes:
+            for part in (item, item["sectors"][0]):
+                for field in ("CityCode", "AirportCode"):
+                    a, b = "departure" + field, "arrival" + field
+                    part[a], part[b] = part[b], part[a]
+    post = Mock(return_value=response(routes))
+    monkeypatch.setattr("requests.post", post)
+    task = TaskSpec(name="test", origin=city if reverse else "SPK",
+                    destination="SPK" if reverse else city, rolling_days=1, direct_only=False)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.collect_catalog = True
+        row = provider.fetch(task, NOW.date(), "Ct", NOW)
+        cached = provider.fetch(task, NOW.date(), "Ct", NOW)
+    post.assert_called_once()
+    assert row["complete"] and row["price_minor"] == min(prices) * 100
+    assert len(row["catalog"]["offers"]) == 2
+    assert cached["catalog"] == row["catalog"]
+    assert cached["offers"] == row["offers"]
+    _persist_catalog(tmp_path, task, row, 2)
+
+
+def _persist_catalog(tmp_path, task, row, count):
+    from backend.database import migrate
+    from backend.store import Store
+    from v3_tests.test_catalog_store import stored
+
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    store = Store(path)
+    key = store.create_task(task, NOW)["id"]
+    store.enqueue(key, NOW)
+    run = store.claim(NOW)["id"]
+    saved = store.record_price(
+        run, NOW.date(), "Ct", NOW, status=row["status"], complete=row["complete"],
+        price_minor=row["price_minor"], flight=row.get("flight"), offers=row["offers"], catalog=row["catalog"],
+    )
+    headers, entries = stored(store)
+    assert saved["price_minor"] == row["price_minor"]
+    assert len(headers) == 1 and len(entries) == count
+
+
+@pytest.mark.parametrize("case", ["legacy", "cutoff", "duplicate"])
+def test_mixed_city_catalog_ranking_edges(tmp_path, monkeypatch, case):
+    from backend.catalog import MAX_CATALOG_OFFERS
+
+    primary = full_route("BKK", "BKK", 40)
+    alternate = full_route("BKK", "DMK", 40)
+    routes = [alternate, primary]
+    if case == "legacy":
+        routes.insert(0, route("BKK", "BKK", 30))
+    elif case == "cutoff":
+        primary["prices"] += [{"price": 41 + i} for i in range(MAX_CATALOG_OFFERS)]
+    else:
+        routes.insert(0, primary)
+    post = Mock(return_value=response(routes))
+    monkeypatch.setattr("requests.post", post)
+    task = TaskSpec(name="test", origin="SPK", destination="BKK", rolling_days=1, direct_only=False)
+    with DetailProvider(tmp_path, allow_live=True) as provider:
+        provider.collect_catalog = True
+        row = provider.fetch(task, NOW.date(), "Ct", NOW)
+    post.assert_called_once()
+    assert row["complete"] and row["price_minor"] == (3000 if case == "legacy" else 4000)
+    assert row["catalog"]["truncated"] == (case == "cutoff")
+    assert len(row["offers"]) == (2 if case == "duplicate" else 3)
+    _persist_catalog(tmp_path, task, row, {"legacy": 3, "cutoff": MAX_CATALOG_OFFERS, "duplicate": 2}[case])

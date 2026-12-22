@@ -2635,8 +2635,9 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             route = classify_itinerary(routing, origin, destination, day)
             if route['kind'] != 'unknown':
                 catalog_itinerary = route
-                if _uses_city_alternate(routing, origin, destination):
-                    # Keep the actual airport with the winner even without a catalog.
+                # Keep verified primary and alternate legs alike so summary
+                # identities match catalog rows before deduplication and ranking.
+                if origin in _SCOPED_CITY_ALTERNATES or destination in _SCOPED_CITY_ALTERNATES:
                     itinerary = route
             elif not _legacy_route_matches(routing, origin, destination, day, deadline=deadline, scoped=True):
                 if (matching is not None and not matching.disabled and to_minor is not None

@@ -199,3 +199,31 @@ def test_taipei_calendar_alert_does_not_claim_detail_airport_coverage():
     ))
     assert text.startswith("TPE → BKI") and "日曆參考價" in text
     assert "城市搜尋" not in text and "松山" not in text
+
+
+@pytest.mark.parametrize("primary_price,airport", [(40, "BKK"), (120, "DMK")])
+def test_unrestricted_city_winner_without_catalog(tmp_path, monkeypatch, primary_price, airport):
+    from backend.alerts import _actual_airports, fare_view
+    from backend.contracts import TaskSpec
+    from v3_tests.test_city_validation import NOW as now, fetch, full_route
+
+    row = fetch(tmp_path, monkeypatch, "BKK", full_route("BKK", "BKK", primary_price),
+                full_route("BKK", "DMK", 100), direct_only=False)
+    assert not row.get("catalog")
+    path = tmp_path / "monitor.sqlite3"
+    migrate(path)
+    store = Store(path)
+    spec = TaskSpec(name="test", origin="SPK", destination="BKK", sources=("Ct",),
+                    start_date=now.date(), end_date=now.date(), direct_only=False, notify_first=True, target_price_minor=50000)
+    key = store.create_task(spec, now)["id"]
+    rid = store.enqueue(key, now)["id"]
+    store.claim(now)
+    store.record_price(rid, now.date(), "Ct", now, status=row["status"], complete=row["complete"],
+                       price_minor=row["price_minor"], offers=row["offers"], flight=row["flight"])
+    store.finish(rid, "succeeded", now, completed=1, requests=1)
+    event, = evaluate_run(store, rid, now, ("telegram",))
+    airports = _actual_airports(store, event, spec)
+    assert airports == ("CTS", airport)
+    view = fare_view(event["payload"], airports=airports)
+    assert view.route_date.startswith(f"CTS → {airport}")
+    assert "tickets-oneway-spk-bkk/" in view.url
