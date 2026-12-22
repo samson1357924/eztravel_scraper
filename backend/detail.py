@@ -647,7 +647,8 @@ class DetailProvider:
             yield
         except scraper._RateLimitedError as exc:
             # Use the same request source for the persisted event and StopQuery.
-            exc.list_source = source
+            safe_source = source if source in ("Ct", "EzTravel") else None
+            exc.list_source = safe_source
             # A failed restriction write must leave the in-flight guard intact.
             try:
                 _save_cooldown(self._state, exc)
@@ -658,7 +659,7 @@ class DetailProvider:
             else:
                 reason = "rate_limited"
             raise StopQuery(
-                reason, self._attempted, detail=f"http_{exc.status_code}", source=source,
+                reason, self._attempted, detail=f"http_{exc.status_code}", source=safe_source,
                 origin="response", response_facts=getattr(exc, "stop_facts", None)
             ) from None
         except (Exception, SystemExit):
