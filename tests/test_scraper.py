@@ -9670,11 +9670,11 @@ def test_retry_after_cooldown_info_and_exception_verified_fields():
         datetime.fromtimestamp(_date_epoch, tz=_timezone.utc), usegmt=True)
     _info = scraper._retry_after_cooldown_info(_http_date, _frac)
     assert _info == {'seconds': 180, 'deadline': _date_epoch,
-                     'issued_at': _frac, 'clamped': False}, _info
+                     'issued_at': _frac, 'clamped': False, "evidence": "parsed"}, _info
     _int_now = 1_700_000_000.0
     assert scraper._retry_after_cooldown_info('0' * 60 + '120', _int_now) == {
         'seconds': 120, 'deadline': _int_now + 120,
-        'issued_at': _int_now, 'clamped': False}
+        'issued_at': _int_now, 'clamped': False, "evidence": "parsed"}
     assert scraper._retry_after_cooldown_info('120', float('inf')) is None
     assert scraper._retry_after_cooldown_info('120', True) is None
     assert scraper._retry_after_cooldown_info('120', '1700000000') is None

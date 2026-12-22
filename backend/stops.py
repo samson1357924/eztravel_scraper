@@ -45,6 +45,8 @@ class Status(BaseModel):
     now: datetime = Field(default_factory=lambda: datetime.now(UTC))
     revision: str | None = None
     incident_id: str | None = Field(default=None, exclude=True)
+    incident_unknown: bool = Field(default=False, exclude=True)
+    wait_source: Literal["provider", "local"] | None = None
     wait_verified: bool = False
     releasable: bool = False
     history_available: bool = True
@@ -110,12 +112,20 @@ def _describe(state, revision):
     )
     verified = (
         matches and event_id is not None and paired
+        and (event.get("retry_after_evidence") == "parsed" or (
+            event.get("retry_after_evidence") == "absent"
+            and until >= issued + cli_policy.RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS
+        ))
         and event.get("clamped") is False and event.get("clock_unavailable") is False
     )
-    incident = event_id if matches else None
     legacy_match = issued is not None and event.get("issued") == issued and "until" not in event
+    clock_failure = (
+        event.get("clock_unavailable") is True and "issued" in event and "until" in event
+        and event["issued"] is None and event["until"] is None
+    )
+    incident = event_id if matches and (paired or legacy_match or clock_failure) else None
     source = None
-    if matches and (paired or legacy_match or incident and event.get("clock_unavailable") is True):
+    if incident:
         source = event.get("source")
     if kind == "blocked" and not verified and "detail_stop" in state and not (matches and legacy_match):
         # An expired pair may belong to an earlier stop. A clamped deadline
@@ -126,6 +136,8 @@ def _describe(state, revision):
     return Status(
         kind=kind, revision=revision, reason=reason, incident_id=incident,
         source=source if source in ("Ct", "EzTravel") else None,
+        incident_unknown="detail_stop" in state and incident is None,
+        wait_source=("local" if event.get("retry_after_evidence") == "absent" else "provider") if verified else None,
         wait_verified=verified, releasable=verified and kind == "blocked" and reason in DENIALS and until <= now,
         now=datetime.fromtimestamp(now, UTC),
         issued=datetime.fromtimestamp(issued, UTC) if issued is not None else None,

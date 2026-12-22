@@ -27,7 +27,7 @@ def block(root, marker="http_403", wait=-5):
     state = dict(request_blocked=marker, rate_limit_until=now+wait, rate_limit_issued_at=now-300,
                  notified={"private-marker": 1}, rate_limit_extended=False)
     state["detail_stop"] = dict(id=uuid4().hex, reason=marker, issued=now-300, until=now+wait,
-                                source="Ct", clamped=False, clock_unavailable=False)
+                                source="Ct", retry_after_evidence="parsed", clamped=False, clock_unavailable=False)
     state_util.atomic_write_json(root / stops.STATE, state)
     return state
 
@@ -228,12 +228,19 @@ def test_legacy_and_mismatched_events_cannot_release(tmp_path, change):
     assert_unreleasable(tmp_path)
 
 
+unreadable = object()
+
+
 def write_stop(root, monkeypatch, route, code, retry, *, no_clock=False):
     path = root / stops.STATE
     previous = block(root)
     del previous["request_blocked"]
     state_util.atomic_write_json(path, previous)
-    response = Mock(status_code=code, headers={"Retry-After": retry})
+    headers = {} if retry is None else {"Retry-After": retry}
+    if retry is unreadable:
+        headers = Mock()
+        headers.get.side_effect = ValueError("private-token")
+    response = Mock(status_code=code, headers=headers)
     monkeypatch.setattr("requests.post", Mock(return_value=response))
     if no_clock:
         monkeypatch.setattr(scraper, "_retry_after_cooldown_info", lambda *_: None)
@@ -338,3 +345,45 @@ def test_history_retries_concurrent_replace(tmp_path, monkeypatch):
     monkeypatch.setattr(state_util, "_read_dict_strict", replacing)
     status = stops.report(tmp_path)
     assert status.history_available and status.actions == [action]
+
+
+@pytest.mark.parametrize("route", ["list", "cli", "prices", "penalties"])
+@pytest.mark.parametrize("retry", [unreadable, "3600, 86400", "garbage", "", "Sun, 06 Nov 1994 08:49:37 GMT, 86400", None])
+def test_retry_after_evidence(tmp_path, monkeypatch, route, retry):
+    status = write_stop(tmp_path, monkeypatch, route, 403, retry)
+    assert status.wait_verified is (retry is None)
+    assert status.wait_source == ("local" if retry is None else None)
+    future = time.time() + 600
+    monkeypatch.setattr(time, "time", lambda: future)
+    if retry is None:
+        assert stops.current(tmp_path).releasable
+        stops.release(tmp_path, request(tmp_path))
+    else:
+        assert_unreleasable(tmp_path)
+
+
+def test_legacy_wait_without_parse_evidence(tmp_path):
+    state = block(tmp_path)
+    del state["detail_stop"]["retry_after_evidence"]
+    state_util.atomic_write_json(tmp_path / stops.STATE, state)
+    assert not stops.current(tmp_path).wait_verified
+    with pytest.raises(stops.Refused, match="unavailable"):
+        stops.release(tmp_path, request(tmp_path))
+
+
+@pytest.mark.parametrize("change", [{"issued": 1}, {"until": 1}, {"id": "bad"}, {"reason": "http_401"}])
+def test_malformed_incident_identity(tmp_path, change):
+    state = block(tmp_path)
+    state["detail_stop"].update(change)
+    state_util.atomic_write_json(tmp_path / stops.STATE, state)
+    status = stops.current(tmp_path)
+    assert status.incident_unknown and status.incident_id is None
+    assert not status.releasable
+
+
+@pytest.mark.parametrize("route", ["list", "cli", "prices", "penalties"])
+def test_retry_after_date(tmp_path, monkeypatch, route):
+    from email.utils import formatdate
+
+    status = write_stop(tmp_path, monkeypatch, route, 403, formatdate(time.time() + 600, usegmt=True))
+    assert status.wait_source == "provider" and status.wait_verified and not status.releasable

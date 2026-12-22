@@ -117,7 +117,11 @@ def _save_cooldown(path, error):
 def _stop_response(response):
     try:
         now = time.time()
-        info = scraper._retry_after_cooldown_info(response.headers.get("Retry-After"), now)
+        headers = response.headers
+        raw = headers.get("Retry-After")
+        info = scraper._retry_after_cooldown_info(raw, now)
+        if info and raw is None and "Retry-After" in headers:
+            info["evidence"] = "invalid"
     except Exception:
         info = None
     values = info or {}
@@ -126,6 +130,7 @@ def _stop_response(response):
         retry_after_seconds=values.get("seconds"),
         retry_after_deadline=values.get("deadline"),
         retry_after_issued_at=values.get("issued_at"),
+        retry_after_evidence=values.get("evidence", "unreadable"),
         retry_after_clamped=values.get("clamped"),
         clock_unavailable=info is None,
         redact=scraper._redact_without_config,

@@ -33,6 +33,8 @@ export function Restriction({status, now}: {status: StopStatus, now: number}) {
     <strong className="flex items-center gap-2"><ShieldAlert size={18}/>{titles[kind]}</strong>
     {reason && <p>{reasons[reason]}{source && " · 查詢來源 " + source}</p>}
     {issued && <p>發生於 {stamp(issued,true)}</p>}
+    {status.wait_verified && status.wait_source === "local" && <p>服務方未提供 Retry-After，採用本機預設等待 300 秒。</p>}
+    {status.wait_verified && status.wait_source === "provider" && <p>已依服務方的 Retry-After 計算等待期限。</p>}
     {until && (kind !== "blocked" || status.wait_verified) && <p>等待至 {stamp(until,true)} · <b className="tabular-nums">
       {Date.parse(until) > now ? "剩餘 " + remaining(until,now) : "等待期已滿"}</b></p>}
     {kind === "cooldown" && <p>冷卻期間略過到期的明細排程。已排隊的工作可在期滿後立即執行。</p>}

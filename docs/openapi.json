@@ -4739,6 +4739,21 @@
             ],
             "title": "Until"
           },
+          "wait_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "provider",
+                  "local"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Wait Source"
+          },
           "wait_verified": {
             "default": false,
             "title": "Wait Verified",

@@ -318,7 +318,7 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 `POST /api/v1/stop/release` 需要管理員登入、同源 CSRF 驗證、剛讀取的 `revision` 和布林值 `permission_confirmed: true`。僅支援已完成等待且可驗證的 HTTP 401、403。若有工作程序、版本已變或未符合條件，回傳 409。儲存錯誤時回傳 503，請重新讀取狀態與操作紀錄，不要自動重送。詳見[人工恢復流程](detail.md#停查管理與人工恢復)。
 
-`wait_verified` 表示等待證據與本次事件相符。`history_available=false` 表示操作紀錄無法驗證，此時保留目前狀態的唯讀顯示。只有 `releasable=true` 才提供解除入口，送出後仍須通過伺服器鎖內檢查。舊版無事件證據的限制不可線上解除。
+`wait_verified` 表示等待證據與本次事件相符。`wait_source` 為 `provider` 表示已解析服務方指定的期限，`local` 表示確認未提供 Retry-After，採本機預設 300 秒。證據不足時回傳空值。`history_available=false` 表示操作紀錄無法驗證，此時保留目前狀態的唯讀顯示。只有 `releasable=true` 才提供解除入口，送出後仍須通過伺服器鎖內檢查。舊版無事件證據的限制不可線上解除。
 
 ## 按航班展開報價
 

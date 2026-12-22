@@ -13,7 +13,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
-from email.utils import parsedate_to_datetime
+from email.utils import format_datetime, parsedate_to_datetime
 from io import BufferedIOBase
 from uuid import uuid4
 
@@ -251,7 +251,7 @@ LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS = cli_policy.LEGACY_RATE_LIMIT_MAX_COOLDO
 # 可自動恢復的最長等待時間；超過時落盤 request_blocked，禁止到上限就重試。
 RATE_LIMIT_MAX_COOLDOWN_SECONDS = cli_policy.RATE_LIMIT_MAX_COOLDOWN_SECONDS
 # 429/503 缺少或無法解析 Retry-After 時的預設冷卻。
-RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS = 300
+RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS = cli_policy.RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS
 
 
 _RETRY_AFTER_UNSET = object()
@@ -299,8 +299,10 @@ class _RateLimitedError(Exception):
                  retry_after_deadline=_RETRY_AFTER_UNSET,
                  retry_after_issued_at=_RETRY_AFTER_UNSET,
                  retry_after_clamped=_RETRY_AFTER_UNSET, clock_unavailable=False,
+                 retry_after_evidence=None,
                  redact=sanitize_truncated, list_source=None):
         self.list_source = list_source if type(list_source) is str and list_source in ("Ct", "EzTravel") else None
+        self.retry_after_evidence = retry_after_evidence
         self.clock_unavailable = clock_unavailable is True
         try:
             _status = int(status_code)
@@ -385,7 +387,7 @@ def _retry_after_cooldown_info(raw, now):
     """Retry-After 解析核心：以呼叫端單次取樣的 now（epoch 秒）換算已驗證資訊。
 
     回傳 dict {'seconds': int[0, MAX], 'deadline': float epoch,
-    'issued_at': now(float), 'clamped': bool}；now 非有限數值（或型別錯誤）時
+    'issued_at': now(float), 'clamped': bool, 'evidence': str}；now 非有限數值（或型別錯誤）時
     回傳 None，由呼叫端走保守預設（不得以顯示字串重解析原始值）。語意：
     - 缺失（None）/bool/無法轉型/空字串/不可解析 → 預設 300 秒（deadline=now+300）；
       過長的非數字字串視為無效，純數字先去前導零再做位數檢查。
@@ -408,19 +410,26 @@ def _retry_after_cooldown_info(raw, now):
     if not math.isfinite(_now):
         return None
 
+    # Keep legacy cooldown parsing, but require a complete HTTP field for release.
+    evidence = 'invalid'
+
     def _result(seconds, deadline, clamped=False):
         return {
             'seconds': int(seconds),
             'deadline': float(deadline),
             'issued_at': _now,
             'clamped': bool(clamped),
+            'evidence': evidence,
         }
 
     def _default_result():
         return _result(RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS,
                        _now + RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS, False)
 
-    if raw is None or isinstance(raw, bool):
+    if raw is None:
+        evidence = 'absent'
+        return _default_result()
+    if isinstance(raw, bool):
         return _default_result()
     if isinstance(raw, int):
         # 超大整數（如 10**400）先以整數大小比較夾限，避免 float 溢位誤套預設值
@@ -456,6 +465,8 @@ def _retry_after_cooldown_info(raw, now):
             return _default_result()  # 負非零 delta 無效（見 docstring）
         return _result(0, _now, False)
     if re.fullmatch(r'\+?[0-9]+', _text):
+        if type(raw) is str and re.fullmatch(r'[0-9]+', raw.strip(' \t')):
+            evidence = 'parsed'
         _digits = _text.lstrip('+').lstrip('0')
         if not _digits:
             return _result(0, _now, False)
@@ -483,6 +494,9 @@ def _retry_after_cooldown_info(raw, now):
         return _default_result()
     if not math.isfinite(_deadline):
         return _default_result()
+    # email.utils accepts trailing junk, including a second combined field.
+    if type(raw) is str and _dt.tzinfo is timezone.utc and raw.strip(' \t') == format_datetime(_dt, usegmt=True):
+        evidence = 'parsed'
     if _deadline <= _now:
         return _result(0, _now, False)
     if _deadline > _now + RATE_LIMIT_MAX_COOLDOWN_SECONDS:
@@ -2316,7 +2330,8 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         _headers_failed = False
         try:
             _headers = getattr(response, 'headers', None)
-            _raw_retry_after = _headers.get('Retry-After') if _headers is not None else None
+            _raw_retry_after = _headers.get('Retry-After')
+            _headers_failed = _raw_retry_after is None and 'Retry-After' in _headers
         except Exception:
             _raw_retry_after = None
             _headers_failed = True
@@ -2355,6 +2370,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         _stop_message = f'HTTP {_status} 限流/拒絕停止（Retry-After: {_retry_after}，片段: ***）'
         _close_quietly(response)
         # raise 前刪除原始標頭與 response 等區域參考，避免原始值進 traceback frame locals
+        _evidence = 'unreadable' if _headers_failed else (_cooldown_info or {}).get('evidence')
         del has_header, secs, _raw_retry_after, _headers, headers, response, _cooldown_info, _issued_now, payload
         raise _RateLimitedError(
             _stop_message,
@@ -2365,6 +2381,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             retry_after_deadline=_verified_deadline,
             retry_after_issued_at=_verified_issued_at,
             retry_after_clamped=_verified_clamped,
+            retry_after_evidence=_evidence,
             clock_unavailable=_clock_unavailable,
             redact=redact,
         )
@@ -2803,6 +2820,7 @@ def _stop_event(error, fields):
         id=uuid4().hex, reason=f"http_{error.status_code}", source=error.list_source,
         issued=error.retry_after_issued_at,
         until=fields.get("rate_limit_until") if error.retry_after_deadline is not None else None,
+        retry_after_evidence=error.retry_after_evidence,
         clamped=error.retry_after_clamped, clock_unavailable=error.clock_unavailable,
     )
 

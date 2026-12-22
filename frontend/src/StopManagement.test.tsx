@@ -26,3 +26,12 @@ it("does not imply an expired historical wait authorizes release", () => {
   expect(html).toContain("無法線上解除")
   expect(html).not.toContain("等待期已滿")
 })
+
+it("distinguishes a local default from a provider deadline", () => {
+  const render = (wait_source: "local" | "provider") =>
+    renderToStaticMarkup(<Restriction now={0} status={{...flags,kind:"blocked",
+      reason:"http_403", wait_verified:true, wait_source}}/>)
+  expect(render("local")).toContain("本機預設等待 300 秒")
+  expect(render("provider")).toContain("依服務方")
+  expect(render("provider")).not.toContain("本機預設")
+})

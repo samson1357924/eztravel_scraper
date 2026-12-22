@@ -41,6 +41,7 @@ def request_delay_seconds(config) -> tuple[float, str | None]:
     return max(floor, delay), None
 
 LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS = 3600
+RATE_LIMIT_DEFAULT_COOLDOWN_SECONDS = 300
 RATE_LIMIT_MAX_COOLDOWN_SECONDS = 365 * 86400
 
 

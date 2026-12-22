@@ -1922,6 +1922,8 @@ export interface components {
             source?: ("Ct" | "EzTravel") | null;
             /** Until */
             until?: string | null;
+            /** Wait Source */
+            wait_source?: ("provider" | "local") | null;
             /**
              * Wait Verified
              * @default false
