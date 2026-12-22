@@ -391,55 +391,117 @@ class Channels:
             except (OSError, ValueError, KeyError, AttributeError, RecursionError):
                 continue
 
-    def warn_stop(self, status):
-        """Reserve each incident before Telegram I/O, including across restarts."""
-        from .stops import current
-
-        if status.kind not in ("blocked", "cooldown") or not status.revision:
-            return
-        path = self.root / ".stop-telegram.json"
-        incident = "|".join((
-            status.reason or "unknown",
-            status.issued.isoformat() if status.issued else status.revision,
-            status.until.isoformat() if status.until else "",
-        ))
+    def _warn_unknown(self, now):
+        # Missing or damaged evidence can prevent any scheduled run from
+        # existing. Keep a separate throttle so it cannot mask a known denial.
+        path = self.root / ".stop-telegram.json.unknown"
         with state_lock(path):
             try:
                 previous = _read_dict_strict(path, max_bytes=4096)
+                if now - datetime.fromisoformat(previous["sent"]) < timedelta(hours=6):
+                    return True
             except FileNotFoundError:
-                previous = {}
-            if previous.get("incident") == incident:
-                return
+                pass
             recipient = self.enabled_revisions(warnings=True).get("telegram")
-            if not recipient or current(self.root).revision != status.revision:
-                return
-            atomic_write_json(path, {"incident": incident}, require_dir_sync=True)
+            if not recipient:
+                return False
+            atomic_write_json(path, {"sent": now.isoformat()}, require_dir_sync=True)
+        self._send_once("telegram", "無法驗證共用停查狀態，已暫停明細排程。請檢查狀態檔及時鐘。", recipient)
+        return True
+
+    @staticmethod
+    def _stop_identity(status):
+        # Old writers have no incident ID. Never use file metadata, which
+        # changes when notification bookkeeping is saved.
+        return status.incident_id or "|".join((
+            status.reason or "unknown",
+            status.issued.isoformat() if status.issued else "",
+            status.until.isoformat() if status.until else "",
+        ))
+
+    def _reserved(self, incident):
+        # A general failure/partial alert can take over if both dedicated
+        # reservation files fail. Honour its claim even after storage recovers.
+        for name in (".stop-telegram.json", ".stop-telegram.json.fallback",
+                     ".worker-alert.json", ".worker-partial-alert.json"):
+            try:
+                previous = _read_dict_strict(self.root / name, max_bytes=4096)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError):
+                if name.startswith(".stop-"):
+                    raise
+                continue
+            if name.startswith(".stop-") and not isinstance(previous.get("incident"), str):
+                raise ValueError("invalid stop reservation")
+            if previous.get("incident") == incident:
+                return True
+        return False
+
+    def warn_stop(self, status):
+        """Return true only for an incident covered by a notification reservation."""
+        from .stops import current
+
+        if status.kind == "unknown":
+            return self._warn_unknown(status.now)
+        if status.kind not in ("blocked", "cooldown") or not status.revision:
+            return False
+        path = self.root / ".stop-telegram.json"
+        fallback = self.root / ".stop-telegram.json.fallback"
+        incident = self._stop_identity(status)
+        with state_lock(path):
+            if self._reserved(incident):
+                return True
+            recipient = self.enabled_revisions(warnings=True).get("telegram")
+            latest = current(self.root)
+            if not recipient or latest.kind != status.kind or self._stop_identity(latest) != incident:
+                return False
+            for reservation in (path, fallback):
+                try:
+                    atomic_write_json(reservation, {"incident": incident}, require_dir_sync=True)
+                    break
+                except OSError:
+                    # An fsync error may follow publication. Respect even an
+                    # uncertain reservation before trying the alternate file.
+                    try:
+                        persisted = _read_dict_strict(reservation, max_bytes=4096)
+                    except FileNotFoundError:
+                        continue
+                    except (OSError, ValueError, TypeError):
+                        return True
+                    if persisted.get("incident") == incident:
+                        return True
+            else:
+                return False
         reason = (status.reason or "原因未記錄").replace("http_", "HTTP ")
         text = f"機票監控暫停明細查價（{reason}）。"
         if status.source:
             text += f"查詢來源 {status.source}。"
-        if status.until:
+        if status.until and (status.kind == "cooldown" or status.wait_verified):
             text += f"等待期限 {status.until.isoformat()}。"
         text += "請確認存取許可與停查狀態，等待期滿仍需人工處理。" if status.kind == "blocked" else "冷卻期間略過排程。"
         if not self._send_once("telegram", text, recipient):
             print(json.dumps({"event": "stop_telegram_failed"}), file=sys.stderr)
+        return True
 
-    def warn_failure(self, run, now):
+    def warn_failure(self, run, now, *, stop_covered=False):
         """The single worker sends operational warnings at most once per six hours."""
         if run["status"] not in ("failed", "config_error") or run["error"] == "budget":
             return
-        self._warn(run, now, ".worker-alert.json", "執行失敗")
+        self._warn(run, now, ".worker-alert.json", "執行失敗", stop_covered=stop_covered)
 
-    def warn_partial(self, run, now, threshold):
+    def warn_partial(self, run, now, threshold, *, stop_covered=False):
         if run["status"] != "partial" or run["error"] in ("budget", "config"):
             return
         self._warn(
-            run, now, ".worker-partial-alert.json", f"連續至少 {threshold} 輪部分完成"
+            run, now, ".worker-partial-alert.json", f"連續至少 {threshold} 輪部分完成",
+            stop_covered=stop_covered,
         )
 
-    def _warn(self, run, now, filename, reason):
+    def _warn(self, run, now, filename, reason, *, stop_covered=False):
         path = self.root / filename
         cooling = False
+        state = {}
         try:
             state = _read_dict_strict(path, max_bytes=4096)
             previous = datetime.fromisoformat(state["sent"])
@@ -473,18 +535,27 @@ class Channels:
             f"已完成 {run['completed']} / {run['planned']}，請檢查執行紀錄及服務存取權限。"
         )
         channels = self.enabled_revisions(warnings=True)
-        if run.get("error") == "rate_limited":
-            # Telegram receives the dedicated incident notice instead.
-            channels.pop("telegram", None)
+        claim = {"sent": now.isoformat()}
+        if isinstance(state.get("incident"), str):
+            claim["incident"] = state["incident"]
+        if run.get("error") == "rate_limited" and "telegram" in channels:
+            from .stops import current
+
+            status = current(self.root)
+            incident = self._stop_identity(status) if status.kind in ("blocked", "cooldown") else None
+            if stop_covered or (incident and self._reserved(incident)):
+                channels.pop("telegram", None)
+            elif incident:
+                claim["incident"] = incident
         if channels:
             # Reserve before sending so a failed write or crash cannot flood recipients.
-            atomic_write_json(path, {"sent": now.isoformat()})
+            atomic_write_json(path, claim)
             delivered = [
                 self._send_once(channel, text, revision)
                 for channel, revision in channels.items()
             ]
             if not any(delivered):
-                failure = {"sent": now.isoformat(), "failed": True}
+                failure = dict(claim, failed=True)
                 try:
                     atomic_write_json(path, failure)
                 except OSError:
