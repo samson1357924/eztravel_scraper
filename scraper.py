@@ -298,7 +298,8 @@ class _RateLimitedError(Exception):
                  retry_after_deadline=_RETRY_AFTER_UNSET,
                  retry_after_issued_at=_RETRY_AFTER_UNSET,
                  retry_after_clamped=_RETRY_AFTER_UNSET, clock_unavailable=False,
-                 redact=sanitize_truncated):
+                 redact=sanitize_truncated, list_source=None):
+        self.list_source = list_source if type(list_source) is str and list_source in ("Ct", "EzTravel") else None
         self.clock_unavailable = clock_unavailable is True
         try:
             _status = int(status_code)
@@ -2318,6 +2319,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             _stop_message,
             _status,
             _retry_after,
+            list_source=resource_type if to_minor is not None else None,
             retry_after_seconds=_verified_seconds,
             retry_after_deadline=_verified_deadline,
             retry_after_issued_at=_verified_issued_at,

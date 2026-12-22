@@ -151,9 +151,9 @@ def test_cooldown_and_source(tmp_path):
     path = tmp_path / stops.STATE
     block(tmp_path, "detail_in_flight")
     now = time.time()
-    err = _RateLimitedError("stop", 429, retry_after_seconds=60, retry_after_issued_at=now,
+    err = _RateLimitedError("stop", 429, list_source="Ct", retry_after_seconds=60, retry_after_issued_at=now,
                             retry_after_deadline=now+60)
-    _save_cooldown(path, err, "Ct")
+    _save_cooldown(path, err)
     status = stops.current(tmp_path)
     assert (status.kind, status.reason, status.source) == ("cooldown", "http_429", "Ct")
     assert status.until > status.now
