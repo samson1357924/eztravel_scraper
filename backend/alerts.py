@@ -4,6 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from inspect import signature
 import re
 import sqlite3
 from zoneinfo import ZoneInfo
@@ -784,9 +785,30 @@ def _adult_bag_inclusion(item):
     return values.pop() if len(values) == 1 else None
 
 
+def _effective_notify_baggage(store, task_id, spec):
+    """Respect an operator turning notify_baggage off after an event was queued."""
+    if not spec.notify_baggage:
+        return False
+    try:
+        with store.engine.connect() as conn:
+            raw = conn.scalar(select(tasks.c.spec.cast(LargeBinary)).where(tasks.c.id == task_id))
+        if raw is None:
+            return True
+        current_spec = TaskSpec.model_validate_json(raw)
+    except (
+        OSError, sqlite3.OperationalError, OperationalError,
+        ValueError, TypeError, OverflowError, RecursionError,
+    ):
+        return True
+    if not current_spec.notify_baggage and current_spec.enrichment_policy == "never":
+        return False
+    return True
+
+
 def _bag_summary(item, detailed):
     evidence = item.get("baggage_evidence")
     included = item.get("checked_baggage")
+    code = item.get("baggage_code")
     if evidence == "conflict":
         included = None
     elif included is None:
@@ -794,11 +816,18 @@ def _bag_summary(item, detailed):
             included = True
         elif evidence == "detail":
             included = _adult_bag_inclusion(item)
-        else:
-            included = {1: False, 3: True}.get(item.get("baggage_code"))
     if not detailed:
+        if (
+            included is None
+            and evidence not in ("conflict", "detail")
+            and type(code) is int
+            and code in (1, 3)
+        ):
+            return f"託運未確認（清單代碼 {code}，僅供參考，請向供應商核對）"
         return _BAG_LABEL[included]
     if item.get("condition_status") in ("matched", "partial", "conflict"):
+        if evidence == "conflict":
+            return "託運行李額度未確認（衝突／未知）"
         if evidence == "unavailable" and any(row.get("check_in") for row in item.get("baggage", ())):
             return "成人託運行李額度未確認"
         if evidence not in ("detail", "tag"):
@@ -818,17 +847,21 @@ _PASSENGERS = {"adult": "成人", "child": "兒童", "infant": "嬰兒"}
 
 def _bag_lines(item, *, compact=False):
     if item.get("condition_status") in ("matched", "partial", "conflict"):
+        evidence = item.get("baggage_evidence")
         for bag in item.get("baggage", ()):
             parts = [f"航段 {bag['segment']}", _PASSENGERS[bag["passenger"]]]
             if "sequence" in bag:
                 parts.append(f"序號 {bag['sequence']}")
             value = bag.get("check_in")
             # Evidence grades the adult summary. Other travelers can have
-            # scoped allowances even with no adult detail or only an adult tag.
-            evidence = item.get("baggage_evidence")
-            dependent = bag["passenger"] != "adult" and evidence in ("tag", "unavailable")
+            # uncontested scoped allowances even with no adult detail, an adult
+            # tag, or an adult/tag conflict (conditions drops internally
+            # conflicted allowances before storing baggage[]).
+            dependent = bag["passenger"] != "adult" and evidence in ("tag", "unavailable", "conflict")
             if not value or (evidence != "detail" and not dependent):
-                parts.append("託運行李額度未確認")
+                parts.append(
+                    "託運行李額度衝突／未知" if evidence == "conflict" else "託運行李額度未確認"
+                )
             elif value == "無":
                 parts.append(_BAG_LABEL[False])
             else:
@@ -1044,6 +1077,10 @@ class DeliveryDeferError(Exception):
     """Only the delivery queue failed to persist a postponement."""
 
 
+class DeliveryMailboxError(Exception):
+    """Only the delivery queue failed to update an invalid delivery row."""
+
+
 class DeliveryReadError(Exception):
     """No send has started. The worker can safely retry on its next tick."""
 
@@ -1084,7 +1121,7 @@ def deliver_due(
     except (OSError, sqlite3.OperationalError, OperationalError) as exc:
         raise DeliveryReadError from exc
     results = []
-    for raw in due:
+    for index, raw in enumerate(due):
         reason = None
         try:
             # Decode inside the per-delivery guard, even for invalid SQLite TEXT.
@@ -1108,7 +1145,10 @@ def deliver_due(
             RecursionError,
             OverflowError,
         ):
-            result = store.fail_invalid_delivery(raw, now)
+            try:
+                result = store.fail_invalid_delivery(raw, now)
+            except (OSError, sqlite3.OperationalError, OperationalError, Conflict, NotFound) as exc:
+                raise DeliveryMailboxError from exc
             if result is not None:
                 results.append(result)
                 if on_invalid:
@@ -1160,7 +1200,18 @@ def deliver_due(
                 raise AlertExpired
             channel = row["channel"]
             bound = isinstance(sender, Channels)
-            if supplement is not None and spec.mode == "detail" and spec.notify_conditions:
+            detailed_baggage = (
+                _effective_notify_baggage(store, payload["task_id"], spec)
+                if spec.mode == "detail"
+                else False
+            )
+            should_supplement = (
+                supplement is not None
+                and spec.mode == "detail"
+                and spec.notify_conditions
+                and (spec.enrichment_policy != "never" or detailed_baggage)
+            )
+            if should_supplement:
                 def eligible():
                     if bound:
                         sender.check_recipient(channel, row["channel_revision"])
@@ -1171,26 +1222,77 @@ def deliver_due(
                 # Only an eligible delivery may trigger optional network I/O.
                 # The worker consumes each run/day match once across channels.
                 try:
-                    supplement(
-                        payload["task_id"], event["run_id"],
-                        date.fromisoformat(payload["departure_date"]), guard=eligible,
-                    )
+                    if "targets" in signature(supplement).parameters:
+                        targets = [(payload["source"], payload["price_minor"])]
+                        seen_targets = set(targets)
+                        scope_key = (payload["task_id"], event["run_id"], payload["departure_date"])
+                        for other_index, other_raw in enumerate(due):
+                            if other_index == index or len(targets) >= len(spec.sources):
+                                continue
+                            try:
+                                other_row = decode_delivery(other_raw)
+                                other_event, other_spec = decode_event(other_raw)
+                                other_payload = other_event["payload"]
+                                other_created = other_event["created_at"]
+                                if (
+                                    other_spec is None or other_created is None
+                                    or (other_payload["task_id"], other_event["run_id"],
+                                        other_payload["departure_date"]) != scope_key
+                                    or not other_spec.notify_conditions
+                                    or (
+                                        other_spec.enrichment_policy == "never"
+                                        and not _effective_notify_baggage(
+                                            store, other_payload["task_id"], other_spec
+                                        )
+                                    )
+                                ):
+                                    continue
+                                if not other_spec.alert_fresh(
+                                    other_payload, current, created_at=other_created
+                                ):
+                                    continue
+                                if other_spec.best_fare and not best_fare.coverage_fresh(
+                                    store, other_payload["task_id"], other_event["run_id"],
+                                    other_spec, current,
+                                ):
+                                    continue
+                                if bound:
+                                    sender.check_recipient(
+                                        other_row["channel"], other_row["channel_revision"]
+                                    )
+                            except Exception:
+                                continue
+                            pair = (other_payload["source"], other_payload["price_minor"])
+                            if pair not in seen_targets:
+                                seen_targets.add(pair)
+                                targets.append(pair)
+                        supplement(
+                            payload["task_id"], event["run_id"],
+                            date.fromisoformat(payload["departure_date"]),
+                            guard=eligible, targets=tuple(targets),
+                        )
+                    else:
+                        supplement(
+                            payload["task_id"], event["run_id"],
+                            date.fromisoformat(payload["departure_date"]), guard=eligible,
+                        )
                 except Exception:
                     # A failed lookup must not cause a retry of the fare alert.
                     # Never log exceptions containing upstream data.
                     pass
                 if not eligible():
                     raise AlertExpired
+                detailed_baggage = _effective_notify_baggage(store, payload["task_id"], spec)
             variants, coverage = (), ()
             base_text = text
             if spec.mode == "detail":
                 view = _winner_view(store, event, current, view, legacy=spec.enrichment is None,
-                                    detailed=spec.notify_baggage)
+                                    detailed=detailed_baggage)
                 text = view.plain_text()
             if channel == "telegram" and spec.mode == "detail":
                 try:
                     variants, coverage = _telegram_variants(
-                        store, event, current, base_text, spec.notify_baggage, winner_text=text,
+                        store, event, current, base_text, detailed_baggage, winner_text=text,
                     )
                 except (OSError, sqlite3.OperationalError, OperationalError):
                     pass

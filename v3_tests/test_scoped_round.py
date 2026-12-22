@@ -204,3 +204,38 @@ def test_enrich_only_selected_complete_connection(tmp_path, monkeypatch, post):
     row, = worker.store.list_prices(key)
     assert row["offers"][0]["baggage_kg"] == 20
     assert "baggage_kg" not in row["offers"][1]
+
+
+@pytest.mark.parametrize("collect", ["0", "1"])
+def test_catalog_limit_cannot_displace_selected_notification(tmp_path, monkeypatch, post, collect):
+    """The direct winner can be absent from a capped cross-scope catalog."""
+    from v3_tests.test_catalog_store import stored
+
+    migrate(tmp_path / "monitor.sqlite3")
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    monkeypatch.setenv("EZTRAVEL_FARE_CATALOG", collect)
+    monkeypatch.setattr(Channels, "enabled", lambda self: ["telegram"])
+    worker = Worker(tmp_path, channels=Channels(), now=lambda: NOW)
+    store = worker.store
+    key = store.create_task(task_spec(
+        retain_connecting=True, direct_only=True, sources=("Ct",),
+        target_price_minor=500000, notify_first=True,
+    ), NOW)["id"]
+    post.return_value = response([
+        dict(sectors=via(), prices=[{"price": price} for price in range(3000, 3500)]),
+        dict(sectors=[nonstop()], prices=[{"price": 4082}]),
+    ])
+    store.enqueue(key, NOW)
+    done = worker.run_one(store.claim(NOW))
+    assert done["status"] == "succeeded"
+    assert done["requests"] == post.call_count == 1
+    for scope, expected in [("all", 300000), ("connecting", 300000), ("direct", 408200)]:
+        row, = store.list_prices(key, scope=scope, audit=True)
+        assert row["comparison_eligible"] and row["price_minor"] == expected
+    assert len(store.list_events(key)) == 1
+    headers, entries = stored(store)
+    if collect == "1":
+        assert len(headers) == 1 and headers[0]["truncated"]
+        assert len(entries) == 500 and entries[-1]["price_minor"] == 349900
+    else:
+        assert not headers and not entries

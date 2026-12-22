@@ -4,8 +4,8 @@ import { api } from "./api"
 
 const MAX_AGE = 45_000
 
-export function useHealth() {
-  const query = useQuery({ queryKey: ["health"], queryFn: api.health })
+export function useHealth(taskId?: string) {
+  const query = useQuery({ queryKey: ["health", taskId], queryFn: () => api.health(taskId) })
   const [now, setNow] = useState(Date.now())
   useEffect(() => {
     setNow(Date.now())

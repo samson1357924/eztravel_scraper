@@ -15,23 +15,80 @@ active = test_scope_record.active
 
 def setup(active, **kwargs):
     store, key, run = active
-    record(active, catalog=catalog(*others(383400)['all']['offers']), **kwargs)
+    from v3_tests.test_itinerary import classify, nonstop
+
+    offers = others(383400)['all']['offers']
+    offers.append(dict(
+        source='Ct', price_minor=450000,
+        itinerary=classify([dict(nonstop(), stopList=[{}])]),
+    ))
+    record(active, catalog=catalog(*offers), **kwargs)
     store.finish(run, 'succeeded', NOW, completed=1)
     return store, key, run
 
 
-def lookup(args, **kwargs):
-    return lookup_offer(*args, DAY, version=1, source='Ct', ordinal=0, **kwargs)
+def lookup(args, ordinal=0, **kwargs):
+    return lookup_offer(*args, DAY, version=1, source='Ct', ordinal=ordinal, **kwargs)
 
 
 def test_lookup_valid_and_exact_ordinal(active):
     args = setup(active)
-    spec, offer, stamp = lookup(args)
+    spec, offer, stamp = lookup(args, ordinal=1)
     assert spec.origin == 'BKI'
-    assert offer == others(383400)['all']['offers'][0]
+    assert offer == others(383400)['all']['offers'][1]
     assert stamp == NOW
     with pytest.raises(NotFound):
         lookup_offer(*args, DAY, version=1, source='Ct', ordinal=999)
+
+
+def test_direct_scope_rejects_connecting_offer(active):
+    args = setup(active)
+    with pytest.raises(Conflict):
+        lookup(args, ordinal=0)
+
+
+def test_direct_scope_rejects_stopover_offer(active):
+    args = setup(active)
+    with pytest.raises(Conflict):
+        lookup(args, ordinal=2)
+
+
+def test_all_scope_allows_stopover_offer(tmp_path):
+    from backend.contracts import TaskSpec
+    from backend.database import migrate
+    from backend.store import Store
+    from v3_tests.test_itinerary import classify, nonstop
+
+    path = tmp_path / 'monitor.sqlite3'
+    migrate(path)
+    store = Store(path)
+    spec = TaskSpec(
+        name='Synthetic', origin='BKI', destination='TPE', start_date=DAY, end_date=DAY,
+        enrich_conditions=True, sources=('Ct',),
+    )
+    key = store.create_task(spec, NOW)['id']
+    store.enqueue(key, NOW)
+    run = store.claim(NOW)['id']
+    offer = dict(
+        source='Ct', price_minor=420000,
+        itinerary=classify([dict(nonstop(), stopList=[{}])]),
+    )
+    store.record_price(
+        run, DAY, 'Ct', NOW, 'price', 420000, complete=True, offers=[offer],
+        diagnostic={'cached': False}, catalog=catalog(offer),
+    )
+    store.finish(run, 'succeeded', NOW, completed=1)
+    _, expanded, _ = lookup((store, key, run), ordinal=0)
+    assert expanded['itinerary']['kind'] == 'stopover'
+
+
+@pytest.mark.parametrize("itinerary", [None, {"kind": "unknown", "legs": []}])
+def test_lookup_rejects_missing_or_unknown_itinerary(active, monkeypatch, itinerary):
+    args = setup(active)
+    offer = {} if itinerary is None else {"itinerary": itinerary}
+    monkeypatch.setattr("backend.expansion_lookup._offer", lambda *args, **kwargs: offer)
+    with pytest.raises(Conflict):
+        lookup(args, ordinal=1)
 
 
 def test_cached_rejected(active):

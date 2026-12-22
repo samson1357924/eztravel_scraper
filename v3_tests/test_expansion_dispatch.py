@@ -90,3 +90,25 @@ def test_collision_after_always(worker, http, tmp_path):
     assert jobs.lookup(*args)["requests"] == 1
     assert worker.store.list_prices(key)[0]["offers"][0].get("checked_baggage") is None
     assert http.call_count == used(tmp_path) == worker.store.get_run(rid)["requests"] == 4
+
+
+@pytest.mark.parametrize("ledger_corrupt", [False, True])
+def test_mailbox_failure_dispatches_expansion_only_when_shared_state_verifiable(
+    worker, http, tmp_path, monkeypatch, ledger_corrupt
+):
+    from unittest.mock import Mock
+    from backend.alerts import DeliveryMailboxError
+
+    args = queue(worker, http, reply(None))
+    if ledger_corrupt:
+        (tmp_path / ".request_ledger.json").write_text("{corrupt")
+    monkeypatch.setattr("backend.alerts.deliver_due", Mock(side_effect=DeliveryMailboxError))
+    worker.tick()
+    saved = jobs.lookup(*args)
+    if ledger_corrupt:
+        assert saved["status"] == "queued"
+        assert http.call_count == 1
+    else:
+        assert saved["status"] == "complete"
+        assert saved["requests"] == 2
+        assert http.call_count == 3

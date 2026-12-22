@@ -1,11 +1,12 @@
 import type { Health, TaskSpec } from "./api"
-import { taskToday } from "./format"
+import { stamp, taskToday } from "./format"
 import { validInterval } from "./schedule"
 
 type DemandSpec = Pick<TaskSpec, "interval_minutes" | "timezone" | "start_date" | "end_date" |
   "rolling_days" | "sources" | "enabled" | "retry_timeouts" | "enrichment" | "enrich_conditions" | "notify_baggage">
 type Budget = Pick<Health, "daily_used" | "daily_limit" | "blocked"> & Partial<Pick<Health,
-  "pause_reasons" | "general_limit" | "general_remaining" | "daily_demand" | "live_enabled" | "worker_status">>
+  "pause_reasons" | "general_limit" | "general_remaining" | "daily_demand" | "daily_demand_at" |
+  "task_daily_demand" | "demand_task_version" | "live_enabled" | "worker_status">>
 
 // Match the health report's daily estimate, including only unexpired departure days.
 function demand(spec: DemandSpec, now: Date) {
@@ -28,20 +29,26 @@ function demand(spec: DemandSpec, now: Date) {
   return {runs, base, retry, policy, extra, baggageExtra:days * 3, always, pairs, daily:pairs * runs}
 }
 
-type Props = {spec: DemandSpec, previous?: TaskSpec}
+type Props = {spec: DemandSpec, previous?: TaskSpec, previousVersion?: number}
 
-export function DetailEstimate({spec, previous, health, now = new Date()}: Props & {health?: Budget, now?: Date}) {
+export function DetailEstimate({spec, previous, previousVersion, health, now = new Date()}: Props & {health?: Budget, now?: Date}) {
   const cost = demand(spec, now)
   if (!cost) return null
   const {runs, base, retry, policy, extra, baggageExtra, always, pairs, daily} = cost
-  const original = previous?.enabled && previous.mode === "detail" ? demand(previous, now)?.daily ?? 0 : 0
+  const original = previous
+    ? previousVersion != null && health?.demand_task_version === previousVersion
+      ? health.task_daily_demand ?? null : null
+    : 0
   const scheduled = spec.enabled ? daily : 0
-  const projected = health?.daily_demand == null || health.daily_demand < original
+  const snapshotAt = health?.daily_demand_at ? new Date(health.daily_demand_at) : null
+  const sameDay = snapshotAt && Number.isFinite(snapshotAt.getTime()) &&
+    taskToday(spec.timezone, snapshotAt) === taskToday(spec.timezone, now)
+  const projected = health?.daily_demand == null || original == null || !sameDay || health.daily_demand < original
     ? null : health.daily_demand - original + scheduled
   const remaining = health?.daily_used == null || health.daily_limit == null ? null : Math.max(0, health.daily_limit - health.daily_used)
   const generalRemaining = health?.general_limit == null ? remaining : health.general_remaining
   const limit = health?.general_limit ?? health?.daily_limit
-  const total = projected ?? scheduled
+  const total = projected ?? 0
   const responseSeconds = 2
   const spacingSeconds = 1
   const capacity = Math.floor((300 + spacingSeconds) / (responseSeconds + spacingSeconds))
@@ -57,13 +64,15 @@ export function DetailEstimate({spec, previous, health, now = new Date()}: Props
         </span>
         {health.general_limit != null && <span>一般查價每日上限 {health.general_limit} 筆，今日剩餘 {health.general_remaining ?? "—"} 筆。</span>}
       </p>
-      <p>{health.daily_demand != null && <span>目前已儲存的啟用任務合計每日約 {health.daily_demand} 筆。</span>}
+      <p>{health.daily_demand != null && <span>目前已儲存的啟用任務合計每日約 {health.daily_demand} 筆（伺服器快照 {health.daily_demand_at && Number.isFinite(Date.parse(health.daily_demand_at)) ? stamp(health.daily_demand_at, true) : "時間未知"}）。</span>}
         {projected != null ? <span>儲存後啟用任務合計每日約 {projected} 筆。</span> : "無法估算儲存後的總需求。"}
       </p>
-      {limit != null && total > limit
+      {projected != null && limit != null && total > limit
         ? <p className="warning" role="status">一般查價額度不足，全天需求超出每日上限 {total - limit} 筆。可延長間隔或縮小查詢範圍。</p>
-        : generalRemaining != null && total > generalRemaining &&
+        : projected != null && generalRemaining != null && total > generalRemaining &&
           <p className="warning" role="status">今日剩餘的一般查價額度不足以涵蓋全天需求。實際用量取決於剩餘輪次與快取。</p>}
+      {projected == null && limit != null && scheduled > limit &&
+        <p className="warning" role="status">本任務的全天需求超出每日一般查價上限 {scheduled - limit} 筆。可延長間隔或縮小查詢範圍。</p>}
       {spec.enabled && generalRemaining != null && pairs > generalRemaining &&
         <p className="warning">今日剩餘額度可能無法完成本任務的一輪查價。</p>}
       {health.worker_status === "offline" ? <span className="warning">背景服務離線。</span>

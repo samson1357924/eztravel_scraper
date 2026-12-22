@@ -1758,6 +1758,16 @@ test("detail interval boundaries, budget preview and disabled copy", async ({pag
   const taskPath = "/api/v1" + new URL(page.url()).pathname;
   const spec = (await (await page.request.get(taskPath)).json()).spec;
   expect(spec).toMatchObject({enabled:false, interval_minutes:5, enrichment:"never", notify_baggage:true});
+  const taskId = taskPath.split("/").at(-1);
+  const snapshot = page.waitForResponse(response => {
+    const url = new URL(response.url());
+    return url.pathname === "/api/v1/health" && url.searchParams.get("task_id") === taskId;
+  });
+  await click("啟用");
+  const health = await (await snapshot).json();
+  expect(health.task_daily_demand).toBe(0);
+  await expect(page.getByText(`儲存後啟用任務合計每日約 ${health.daily_demand + 576} 筆。`)).toBeVisible();
+  await click("返回");
   await click("複製為新任務");
   await expect(interval).toHaveValue("5");
   await expect(field("啟用排程")).not.toBeChecked();
@@ -1775,7 +1785,7 @@ test("catalog retention requires a preview and explicit confirmation", async ({p
     pruned_catalogs:1, summary_only_observations:2, wal_bytes:0};
   const preview = {batch_bytes:1024, batch_catalogs:2, batch_offers:10, batch_token:"a".repeat(64),
     cutoff:"2026-01-01T00:00:00+00:00", days:30, eligible_bytes:1024, eligible_catalogs:2,
-    eligible_offers:10, protected_catalogs:1, version:2};
+    eligible_offers:10, not_eligible_catalogs:1, version:2};
   await page.route("**/api/v1/catalog-retention**", async route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -1820,7 +1830,7 @@ test("catalog retention conflicts and unknown outcomes require a fresh read", as
     pruned_catalogs:1, summary_only_observations:2, wal_bytes:0};
   const preview = {batch_bytes:1024, batch_catalogs:2, batch_offers:10, batch_token:'a'.repeat(64),
     cutoff:'2026-01-01T00:00:00+00:00', days:30, eligible_bytes:1024, eligible_catalogs:2,
-    eligible_offers:10, protected_catalogs:1, version:2};
+    eligible_offers:10, not_eligible_catalogs:1, version:2};
   let posts = 0;
   await page.route('**/api/v1/catalog-retention**', route => {
     const request = route.request();
@@ -1906,7 +1916,7 @@ test("catalog browsing is passive and each expanded page requires a click", asyn
       arrival_city:"OSA", arrival_airport:"KIX", stop_count:0}]};
     const items = [first, missing];
     return route.fulfill({json:{task_id:task, run_id:query.get("run_id"), departure_date,
-      limit:Number(query.get("limit")), offset:0, total:items.length,
+      limit:Number(query.get("limit")), offset:0, total:items.length, snapshot:"catalog-test",
       sources:items.map(({source}) => ({source, status:"full", offer_count:1, truncated:false, observed_at})),
       offers:items.map(offer => ({...offer, ordinal:0, kind:"direct", observed_at, flight, itinerary}))}});
   });
@@ -1971,4 +1981,79 @@ test("catalog browsing is passive and each expanded page requires a click", asyn
   await expect(section).toContainText("5,999");
   expect(reads.slice(beforePaging)).toEqual([0,1]);
   expect(posts).toEqual([0,1]);
+});
+
+test("catalog paging pins its snapshot and reloads page zero when stale", async ({page,baseURL}) => {
+  const task = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "manual"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  const catalogReads: Array<{offset:number; snapshot:string | null}> = [];
+  let pageZeroReads = 0;
+  const observed_at = new Date().toISOString();
+  await page.route("**/api/v1/tasks/*/prices?*", async route => {
+    const response = await route.fetch();
+    const rows = await response.json();
+    for (const row of rows) row.catalog_status = "available";
+    await route.fulfill({response, json:rows});
+  });
+  await page.route("**/api/v1/tasks/*/fare-catalog?*", route => {
+    const query = new URL(route.request().url()).searchParams;
+    const offset = Number(query.get("offset"));
+    const snapshot = query.get("snapshot");
+    catalogReads.push({offset, snapshot});
+    if (offset === 40 && snapshot === "catalog-first")
+      return route.fulfill({status:409, json:{error:{code:"catalog_snapshot_changed", message:"catalog changed"}}});
+    if (offset === 40 && snapshot === "catalog-fresh")
+      return route.fulfill({status:409, json:{error:{code:"task_version_changed", message:"task version changed"}}});
+
+    const departure_date = query.get("departure_date")!;
+    const pageZero = offset === 0;
+    const token = pageZero ? ++pageZeroReads === 1 ? "catalog-first" : "catalog-fresh" : snapshot!;
+    const price_minor = pageZero
+      ? pageZeroReads === 1 ? 420000 : 430000
+      : snapshot === "catalog-first" ? 440000 : 450000;
+    const flight = {airline:"XA", flight_number:"XA121",
+      departure:departure_date+"T09:00:00", arrival:departure_date+"T12:30:00"};
+    const itinerary = {kind:"direct", legs:[{...flight, departure_city:"TPE", departure_airport:"TPE",
+      arrival_city:"OSA", arrival_airport:"KIX", stop_count:0}]};
+    return route.fulfill({json:{task_id:task, run_id:query.get("run_id"), departure_date,
+      limit:Number(query.get("limit")), offset, total:41, snapshot:token,
+      sources:[{source:"Ct", status:"full", offer_count:41, truncated:false, observed_at}],
+      offers:[{source:"Ct", price_minor, ordinal:offset, kind:"direct", observed_at, flight, itinerary}]}});
+  });
+  await page.route("**/*", route => new URL(route.request().url()).origin === baseURL ? route.fallback() : route.abort());
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  await expect(page.getByRole("button", {name:"新增任務"})).toBeVisible();
+  await page.goto("/tasks/"+task);
+  await page.getByRole("button", {name:"查看清單候選"}).click();
+  const candidates = page.getByRole("list", {name:"清單候選"});
+  await expect(candidates).toContainText("4,200");
+  await expect(page.getByRole("button", {name:"下一頁候選"})).toBeVisible();
+  await page.getByRole("button", {name:"下一頁候選"}).click();
+  await expect(candidates).toContainText("4,400");
+  expect(catalogReads[1]).toEqual({offset:20, snapshot:"catalog-first"});
+  await page.getByRole("button", {name:"下一頁候選"}).click();
+  await expect(page.getByText("全部航程 · 共 41 筆 · 第 1 頁")).toBeVisible();
+  await expect(page.locator(".fare-catalog").getByText("清單已變更，已重新載入第 1 頁。")).toBeVisible();
+  await expect(candidates).toContainText("4,300");
+  expect(catalogReads).toEqual([
+    {offset:0, snapshot:null},
+    {offset:20, snapshot:"catalog-first"},
+    {offset:40, snapshot:"catalog-first"},
+    {offset:0, snapshot:null},
+  ]);
+  await page.getByRole("button", {name:"下一頁候選"}).click();
+  await expect(candidates).toContainText("4,500");
+  expect(catalogReads[4]).toEqual({offset:20, snapshot:"catalog-fresh"});
+  await page.getByRole("button", {name:"下一頁候選"}).click();
+  const alert = page.locator(".fare-catalog").getByRole("alert");
+  await expect(alert).toHaveText("任務已更新或仍在執行，請重新整理");
+  expect(catalogReads[5]).toEqual({offset:40, snapshot:"catalog-fresh"});
+  await page.evaluate(() => new Promise<void>(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
+  await expect(alert).toHaveText("任務已更新或仍在執行，請重新整理");
+  expect(pageZeroReads).toBe(2);
+  expect(catalogReads.filter(read => read.offset === 0)).toHaveLength(2);
 });

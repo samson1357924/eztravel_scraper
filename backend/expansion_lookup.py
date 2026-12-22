@@ -25,7 +25,7 @@ def lookup_offer(store, task_id, run_id, day, *, version, source, ordinal):
         with store.engine.connect() as conn:
             conn.exec_driver_sql('BEGIN')
             rows = _observations(conn, run, spec, day)
-            states = [_source(conn, rows, spec, name) for name in spec.sources]
+            states = [_source(conn, rows, spec, name, day.isoformat()) for name in spec.sources]
             if any(state['status'] != 'full' for state in states):
                 raise Conflict('incomplete catalog')
             for name in spec.sources:
@@ -42,8 +42,12 @@ def lookup_offer(store, task_id, run_id, day, *, version, source, ordinal):
             if row is None:
                 raise NotFound('unknown offer')
             offer = _offer(dict(row, source=source), spec, day, owner.observed_at)
-            if not offer.get('itinerary'):
-                raise Conflict('missing itinerary')
+            itinerary = offer.get('itinerary')
+            if not isinstance(itinerary, dict) or itinerary.get('kind') not in (
+                    'direct', 'connecting', 'stopover'):
+                raise Conflict('missing or unknown itinerary')
+            if spec.fare_scope != 'all' and itinerary['kind'] != spec.fare_scope:
+                raise Conflict('offer outside fare scope')
             oldest = min(state['observed_at'] for state in states)
             for key in ('ordinal', 'kind', 'observed_at'):
                 offer.pop(key, None)

@@ -1,11 +1,13 @@
 from datetime import timedelta
 import json
 
-from sqlalchemy import event
+from sqlalchemy import event, select
 
-from backend.schema import fare_catalogs, price_observations, runs
+from backend.schema import fare_catalogs, monitor_tasks, price_observations, runs
 from backend.services import MonitorService
 from backend.store import migrate
+from v3_tests.test_catalog_migration import history
+from v3_tests.test_retention_integrity import DAY as HISTORY_DAY
 from v3_tests.test_scope_record import DAY, NOW
 from v3_tests.test_scoped_round import task_spec
 
@@ -114,3 +116,67 @@ def test_history_catalog_follows_selected_owner_across_scopes_and_dates(tmp_path
         ]
     finally:
         event.remove(store.engine, "before_cursor_execute", count)
+
+
+def test_history_catalog_owner_time_is_bytes_safe_and_utc_normalized(tmp_path, monkeypatch):
+    source = history(tmp_path / "monitor.sqlite3", count=2)
+    with source.engine.connect() as conn:
+        key = conn.exec_driver_sql(
+            "SELECT task_id FROM price_observations ORDER BY departure_date LIMIT 1"
+        ).scalar_one()
+        owners = conn.exec_driver_sql(
+            "SELECT id, run_id FROM price_observations ORDER BY rowid"
+        ).all()
+        ids = [owner.id for owner in owners]
+        run_ids = [owner.run_id for owner in owners]
+    with source.engine.begin() as conn:
+        task_spec = conn.execute(
+            select(monitor_tasks.c.spec).where(monitor_tasks.c.id == key)
+        ).scalar_one()
+        conn.execute(
+            monitor_tasks.update().where(monitor_tasks.c.id == key).values(
+                spec=dict(task_spec, end_date=(HISTORY_DAY + timedelta(days=1)).isoformat())
+            )
+        )
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at=CAST(x'ff' AS TEXT) WHERE id=?",
+            (ids[0],),
+        )
+        conn.exec_driver_sql(
+            "UPDATE price_observations SET observed_at='2020-01-01T03:00:00+02:00', "
+            "departure_date=? WHERE id=?",
+            ((HISTORY_DAY + timedelta(days=1)).isoformat(), ids[1]),
+        )
+
+    service = MonitorService(tmp_path)
+    history_rows = [
+        dict(run_id=run_ids[0], source="Ct", departure_date=HISTORY_DAY.isoformat(),
+             observed_at="2020-01-01T00:00:00+00:00", status="price"),
+        dict(run_id=run_ids[1], source="Ct", departure_date=(HISTORY_DAY + timedelta(days=1)).isoformat(),
+             observed_at="2020-01-01T01:00:00+00:00", status="price"),
+        dict(run_id=run_ids[1], source="Ct", departure_date=(HISTORY_DAY + timedelta(days=2)).isoformat(),
+             observed_at="2020-01-01T01:00:00+00:00", status="missing"),
+    ]
+    with source.engine.begin() as conn:
+        conn.exec_driver_sql(
+            "INSERT INTO price_observations "
+            "(id, run_id, task_id, origin, destination, source, mode, departure_date, "
+            " observed_at, status, complete, verified, price_minor, currency, scope, selected) "
+            "SELECT 'usd-owner', run_id, task_id, origin, destination, source, mode, ?, "
+            " '2020-01-01T01:00:00+00:00', 'price', 1, 0, 100, 'USD', scope, 1 "
+            "FROM price_observations WHERE id=?",
+            ((HISTORY_DAY + timedelta(days=2)).isoformat(), ids[1]),
+        )
+    # The selected-owner lookup is tested with a valid sibling history row even
+    # though an invalid UTF-8 owner cannot itself be displayed by history_query.
+    monkeypatch.setattr(service, "list_prices", lambda *args, **kwargs: history_rows)
+    rows = service.prices(key, None, None, None, 50, 0)
+    by_day = {row["departure_date"]: row for row in rows}
+    days = sorted(by_day)
+    assert by_day[days[0]]["catalog_status"] is None
+    assert by_day[days[1]]["catalog_status"] == "available"
+    assert by_day[days[2]]["catalog_status"] is None
+    # Non-TWD owner rows are ignored even when status is not 'missing'.
+    history_rows[2]["status"] = "price"
+    rows = service.prices(key, None, None, None, 50, 0)
+    assert {r["departure_date"]: r["catalog_status"] for r in rows}[days[2]] is None

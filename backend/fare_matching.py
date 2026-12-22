@@ -6,7 +6,7 @@ import json
 from operator import itemgetter
 
 import scraper
-from .conditions import merge_conditions
+from .conditions import bounded_terms, merge_conditions
 from .maintenance import legacy_price_minor
 
 
@@ -14,6 +14,33 @@ from .maintenance import legacy_price_minor
 MAX_DAILY_QUOTES = 2048
 REQUEST_FAILED = object()
 NO_REQUEST = object()
+BUDGET_DEFERRED = object()
+
+
+def select_offers(offers, targets=()):
+    """Pick up to 3 offers, prioritizing triggered eligible (source, price_minor) winners."""
+    ranked = sorted(offers, key=itemgetter("price_minor", "source"))
+    if not targets:
+        return ranked[:3]
+    wanted = set(targets)
+    selected = []
+    seen_ids = set()
+    matched = set()
+    for offer in ranked:
+        key = (offer.get("source"), offer.get("price_minor"))
+        if key in wanted and key not in matched:
+            matched.add(key)
+            selected.append(offer)
+            seen_ids.add(id(offer))
+            if len(selected) >= 3:
+                return selected
+    for offer in ranked:
+        if len(selected) >= 3:
+            break
+        if id(offer) not in seen_ids:
+            selected.append(offer)
+            seen_ids.add(id(offer))
+    return selected
 
 
 def _handle(value):
@@ -160,7 +187,17 @@ class FareMatching:
         self._source_remarks = Counter()
         self._quote_count = 0
         self.disabled = False
+        self._legacy_only = False
+        self._legacy_keys = set()
+        self._itineraries = {}
         self._matches = {}
+
+    @property
+    def legacy_only(self):
+        return self._legacy_only
+
+    def is_legacy_offer(self, offer):
+        return _key(offer) in self._legacy_keys
 
     def route(self, query, routing, *, eligible=True, itinerary=None):
         prices = routing["prices"]
@@ -198,24 +235,37 @@ class FareMatching:
         self._remarks[segment].update((source, remark) for remark in remarks)
         return segment
 
-    def capture(self, segment, offer, price):
+    def capture(self, segment, offer, price, *, itinerary=None):
         if self.disabled:
             return
         key = _key(offer)
         # Distinct hidden identities may collapse to one publicly displayed offer.
-        self._matches[key] = (
-            (segment, _handle(price.get("remarkId")))
-            if key not in self._matches and segment else None
-        )
+        if key not in self._matches and segment:
+            self._matches[key] = (segment, _handle(price.get("remarkId")))
+            if itinerary is None and not isinstance(segment[0], tuple):
+                self._legacy_keys.add(key)
+            elif itinerary is not None:
+                self._itineraries[key] = itinerary
+        else:
+            self._matches[key] = None
+            self._legacy_keys.discard(key)
+            self._itineraries.pop(key, None)
 
     def _conflicted(self, segment, source, remark):
         return (segment in self._conflicts.segments or remark in self._conflicts.remarks
                 or self._tokens[segment].get(source) in self._conflicts.tokens)
 
-    def compact(self, rows):
+    def compact(self, rows, *, legacy_only=False):
         """Drop unrelated handles, keeping original collision counts even for hidden offers."""
-        keys = {_key(o): o["source"] for row in rows.values() for o in row.get("offers") or []}
+        keys = {
+            _key(o): o["source"]
+            for row in rows.values()
+            for o in row.get("offers") or []
+            if not legacy_only or _key(o) in self._legacy_keys
+        }
+        self._legacy_only = legacy_only
         self._matches = {k: v for k, v in self._matches.items() if k in keys}
+        self._legacy_keys &= self._matches.keys()
         tokens = defaultdict(dict)
         remarks = defaultdict(Counter)
         counts = Counter()
@@ -224,16 +274,18 @@ class FareMatching:
                 segment, remark = match
                 if self._conflicted(segment, keys[key], remark):
                     self._matches[key] = None
+                    self._legacy_keys.discard(key)
                     continue
                 tokens[segment] = self._tokens[segment]
                 pair = (keys[key], remark)
                 remarks[segment][pair] = self._remarks[segment][pair]
                 counts[pair] = self._source_remarks[pair]
         self._tokens, self._remarks, self._source_remarks = tokens, remarks, counts
+        self._itineraries = {k: v for k, v in self._itineraries.items() if self._matches.get(k)}
         self._token_segments.clear()
         self._conflicts = _SourceConflicts()
 
-    def enrich(self, rows, post, *, penalties=True):
+    def enrich(self, rows, post, *, penalties=True, targets=(), only=None):
         """Enrich selected offers in place. A stop retains all earlier evidence."""
         try:
             offers = [
@@ -241,8 +293,16 @@ class FareMatching:
                 if row["status"] == "price" and row["complete"]
                 for item in row.get("offers", ())
             ]
+            if only is not None:
+                allowed_ids = {id(item) for item in offers}
+                chosen = [item for item in only if id(item) in allowed_ids]
+            else:
+                chosen = select_offers(offers, targets)
+            if self._legacy_only:
+                chosen = [item for item in chosen if _key(item) in self._legacy_keys]
             groups = defaultdict(dict)
-            for offer in sorted(offers, key=itemgetter("price_minor", "source"))[:3]:
+            itineraries = {}
+            for offer in chosen:
                 if "condition_status" in offer:
                     continue
                 key = _key(offer)
@@ -257,12 +317,14 @@ class FareMatching:
                         and self._tokens[segment].get(offer["source"])):
                     offer["condition_status"] = "skipped"
                     groups[segment, offer["source"]][remark] = offer
+                    if key in self._itineraries:
+                        itineraries[id(offer)] = self._itineraries[key]
             for (segment, source), selected in groups.items():
-                self._enrich_segment(segment, source, selected, post, penalties)
+                self._enrich_segment(segment, source, selected, post, penalties, itineraries)
         finally:
             self.clear()
 
-    def _enrich_segment(self, segment, source, selected, post, fetch_penalties):
+    def _enrich_segment(self, segment, source, selected, post, fetch_penalties, itineraries=None):
         # A mixed response may include extra quotes from the other source
         # with the same ID and price. Send exactly one source token per
         # group, bounded by the three selected offers.
@@ -272,9 +334,9 @@ class FareMatching:
         for offer in selected.values():
             offer["condition_status"] = "failed"
         result = post("prices", data)
-        if result is NO_REQUEST or result is None:
+        if result in (NO_REQUEST, BUDGET_DEFERRED) or result is None:
             for offer in selected.values():
-                offer["condition_status"] = "skipped" if result is NO_REQUEST else "unavailable"
+                offer["condition_status"] = "skipped" if result in (NO_REQUEST, BUDGET_DEFERRED) else "unavailable"
             return
         if not isinstance(result, list):
             return
@@ -288,39 +350,57 @@ class FareMatching:
         # Direct-only collection verified each accepted legacy route. In an
         # unrestricted search a flat flight label alone proves no leg count.
         legacy_leg_count = 1 if self._search.get("isDirectFlight") is True else 0
+        itineraries = itineraries or {}
 
-        def reconcile(original, terms, penalties, status):
+        def reconcile(original, terms, penalties, status, leg_count):
             return merge_conditions(original, terms, penalties, penalties_status=status,
-                                    legacy_leg_count=legacy_leg_count)
+                                    legacy_leg_count=leg_count)
 
         pending = []
         for remark, offer in selected.items():
             item = matches.get(remark)
+            itinerary = itineraries.get(id(offer))
+            probe = offer if itinerary is None or "itinerary" in offer else dict(offer, itinerary=itinerary)
             if (not item or item.get("resourceType", source) != source or not _same_quote(item, offer)
-                    or not _matches_segment(item, segment, self._search, offer)):
+                    or not _matches_segment(item, segment, self._search, probe)):
                 offer["condition_status"] = "unmatched"
                 continue
-            terms = item.get("farePenalties")
+            raw_terms = item.get("farePenalties")
+            if isinstance(raw_terms, dict):
+                try:
+                    terms = bounded_terms(raw_terms)
+                except ValueError:
+                    offer["condition_status"] = "unmatched"
+                    continue
+            else:
+                terms = {}
+            leg_count = len(itinerary["legs"]) if itinerary is not None else legacy_leg_count
             original = {k: v for k, v in offer.items() if k != "condition_status"}
-            offer.update(reconcile(original, terms, None, "skipped"))
+            offer.update(reconcile(original, terms, None, "skipped", leg_count))
             engine = _handle(item.get("engineType"))
             if fetch_penalties and engine and self._source_remarks[offer["source"], remark] == 1:
-                pending.append((offer, original, remark, engine, terms))
-        for offer, original, remark, engine, terms in pending:
-            offer.update(reconcile(original, terms, None, "failed"))
+                pending.append((offer, original, remark, engine, terms, leg_count))
+        for offer, original, remark, engine, terms, leg_count in pending:
+            offer.update(reconcile(original, terms, None, "failed", leg_count))
             penalties = post("penalties", dict(
                 remarkid=remark, engineType=engine, resourceType=offer["source"], scroll=True,
             ))
             # Reconcile both responses against the list, not the provisional
             # prices projection retained above in case of an early stop.
-            if penalties is NO_REQUEST:
+            if penalties in (NO_REQUEST, BUDGET_DEFERRED):
                 status = "skipped"
             elif penalties is None or isinstance(penalties, dict) and not penalties:
                 status = "unavailable"
             elif isinstance(penalties, dict):
-                status = "provided"  # Validated against retained rules during reconciliation.
+                try:
+                    penalties = bounded_terms(penalties)
+                except ValueError:
+                    penalties = None
+                    status = "failed"
+                else:
+                    status = "provided"  # Validated against retained rules during reconciliation.
             else:
                 status = "failed"
-            merged = reconcile(original, terms, penalties, status)
+            merged = reconcile(original, terms, penalties, status, leg_count)
             offer.clear()
             offer.update(merged)
