@@ -495,4 +495,64 @@ def test_changed_cadence_does_not_turn_old_anchor_into_normal_run(store):
     assert same["id"] == early["id"]
     assert store.claim(at(70)) is None
     assert store.get_run(early["id"])["status"] == "cancelled"
-    assert store.health(at(70))["next_run_at"] == utc(at(150))
+    assert store.health(at(70))["next_run_at"] == utc(at(99))
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+@pytest.mark.parametrize("new_end", [65, 70, 90])
+@pytest.mark.parametrize("pause_last", [False, True])
+def test_unclaimed_old_promotion_does_not_consume_edited_normal_slot(store, fixed, new_end, pause_last):
+    # 22:20 Taipei. The edited cadence leaves exactly one normal slot at 23:59.
+    def minute(n):
+        return at(n - 90)
+
+    window = WINDOW.model_copy(update={"start_at": minute(8), "end_at": minute(70)})
+    spec = (fixed_trip(BASE) if fixed else BASE).model_copy(update={"promotion": window})
+    key = store.create_task(spec, minute(0))["id"]
+    (first,) = store.enqueue_due(minute(0))
+    store.cancel(first["id"], minute(0))
+    (early,) = store.enqueue_due(minute(8))
+    changed = spec.model_copy(update={
+        "interval_minutes": 90, "promotion": window.model_copy(update={"end_at": minute(new_end)}),
+    })
+    store.update_task(key, changed, 1, minute(9))
+    for n in range(60, new_end, 5):
+        if n >= 70:
+            break
+        if pause_last and n == min(new_end, 70) - 5:
+            assert store.enqueue_due(minute(n), pause_detail=True) == []
+        else:
+            (same,) = store.enqueue_due(minute(n))
+            assert same["id"] == early["id"]
+    assert store.claim(minute(70)) is None
+    assert store.get_run(early["id"])["status"] == "cancelled"
+    store = Store(store.path)
+    assert store.health(minute(new_end))["next_run_at"] == utc(minute(99))
+    assert store.enqueue_due(minute(new_end)) == []
+    (normal,) = store.enqueue_due(minute(99))
+    assert normal["task_version"] == 2 and normal["id"] != early["id"]
+    assert store.claim(minute(99))["id"] == normal["id"]
+
+
+@pytest.mark.parametrize("manual", [True, False])
+def test_edited_reservation_respects_manual_coalescing_and_pause(store, manual):
+    spec = FAST.model_copy(update={"promotion": WINDOW.model_copy(update={"end_at": at(70)})})
+    key = store.create_task(spec, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    store.cancel(first["id"], at(0))
+    (early,) = store.enqueue_due(at(8))
+    store.update_task(key, spec.model_copy(update={"interval_minutes": 90}), 1, at(9))
+    assert store.enqueue_due(at(60)) == [early]
+    if manual:
+        assert store.enqueue(key, at(61)) == early
+    assert store.enqueue_due(at(65)) == [early]
+    claimed = store.claim(at(70))
+    if manual:
+        assert claimed["id"] == early["id"]
+        store.finish(early["id"], "failed", at(71))
+    else:
+        assert claimed is None
+        assert store.get_task(key)["next_run_at"] == utc(at(99))
+    assert store.enqueue_due(at(99), pause_detail=True) == []
+    assert store.claim(at(100)) is None
+    assert store.enqueue_due(at(100)) == []

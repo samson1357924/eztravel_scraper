@@ -224,6 +224,7 @@ def _active_config(conn, row, now):
 
 
 def _enqueue(conn, task, now, trigger, spec, *, promotion_due=None):
+    """Return the active run and any unconsumed normal slot of a newer schedule."""
     _require_promotion_schema(conn, spec)
     old = conn.execute(
         _active_runs(conn).where(runs.c.task_id == task["id"], runs.c.status.in_(ACTIVE))
@@ -243,7 +244,12 @@ def _enqueue(conn, task, now, trigger, spec, *, promotion_due=None):
                 conn.execute(runs.update().where(_RUN_ROWID == old[0]).values(
                     promotion_normal_due_at=None, promotion_schedule_version=None,
                 ))
-            return _get(conn, runs, active[0])
+            # An older, unclaimed acceleration can still expire without
+            # running. It owns only its own fallback, never the edited one.
+            reserved = promotion_due if (
+                old.promotion_due is not None and old.schedule_version != task["version"]
+            ) else None
+            return _get(conn, runs, active[0]), reserved
     if spec.expired(now):
         raise Conflict("all departures have expired")
     start, end = spec.dates(now)
@@ -262,7 +268,7 @@ def _enqueue(conn, task, now, trigger, spec, *, promotion_due=None):
             planned=((end - start).days + 1) * len(spec.sources),
         )
     )
-    return _get(conn, runs, key)
+    return _get(conn, runs, key), None
 
 
 def _validate_result(conn, run, values):
@@ -503,22 +509,24 @@ def _window_due(spec, anchor, normal_due, now):
     return normal_due
 
 
-def _schedule_slots(spec, normal, now):
+def _schedule_slots(spec, normal, now, *, anchor=None):
     """Persist the normal slot only when a window actually advances it."""
-    anchor = normal - timedelta(minutes=spec.interval_minutes)
+    if anchor is None:
+        anchor = normal - timedelta(minutes=spec.interval_minutes)
     due = _window_due(spec, anchor, normal, now.astimezone(UTC))
     if spec.expired(due):
         return None, None
     return utc(due), utc(normal) if due < normal else None
 
 
-def _next_slots(spec, now):
+def _next_slots(spec, now, *, reserved=None):
     # Intervals measure elapsed time even across daylight-saving transitions.
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     try:
-        normal = now.astimezone(UTC) + timedelta(minutes=spec.interval_minutes)
-        return _schedule_slots(spec, normal, now)
+        anchor = now.astimezone(UTC)
+        normal = datetime.fromisoformat(reserved) if reserved else anchor + timedelta(minutes=spec.interval_minutes)
+        return _schedule_slots(spec, normal, now, anchor=anchor)
     except OverflowError as exc:
         raise ValueError("schedule time outside supported range") from exc
 
@@ -834,7 +842,7 @@ class Store(Observations):
             raise ValueError("invalid trigger")
         with self.write() as conn:
             task = _get(conn, tasks, task_id, _UNSET if version is None else version)
-            run = _enqueue(
+            run, _ = _enqueue(
                 conn, task, now, trigger, TaskSpec.model_validate(task["spec"])
             )
 
@@ -928,22 +936,24 @@ class Store(Observations):
                                 continue
                             next_run_at = utc(parsed_due)
                         elif pause_detail and spec.mode == "detail":
-                            # Skip this slot without a run or a catch-up burst.
-                            next_run_at, normal_due_at = _next_slots(spec, now)
+                            # Skipping an advance does not consume a future normal slot.
+                            next_run_at, normal_due_at = _next_slots(
+                                spec, now, reserved=fallback if fallback and fallback > stamp else None,
+                            )
                         elif len(result) < 100:
+                            reserved = None
                             try:
-                                result.append(
-                                    _enqueue(
-                                        conn, task, now, "scheduled", spec,
-                                        promotion_due=fallback if fallback and fallback > stamp else None,
-                                    )
+                                run, reserved = _enqueue(
+                                    conn, task, now, "scheduled", spec,
+                                    promotion_due=fallback if fallback and fallback > stamp else None,
                                 )
+                                result.append(run)
                             except _DamagedActiveRun:
                                 # claim() isolates the old run. The task itself is valid.
                                 logging.getLogger(__name__).warning(
                                     "Invalid active run for task %s", key
                                 )
-                            next_run_at, normal_due_at = _next_slots(spec, now)
+                            next_run_at, normal_due_at = _next_slots(spec, now, reserved=reserved)
                         else:
                             next_run_at = utc(parsed_due)
                     retired = spec.enabled and raw_due is not None and next_run_at is None
