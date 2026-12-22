@@ -117,7 +117,7 @@ class Worker:
         self._interrupted = None
         self._fares = PendingFares()
         self._expansions = PendingExpansions()
-        self._mem_revocations = {}
+        self._mem_revocations = self.store.local_revocations = {}
         self._exports = ExportCache()
         self._next_report = 0
         self._manual_error = False
@@ -656,11 +656,15 @@ class Worker:
         """Consume one volatile join after a manual claim or a delivery preflight."""
         from .fare_matching import FareMatching
         from .offers import comparison
+        from .revocations import pending_db
 
         self._flush_revocations()
         requests = 0
         preflight = True
         try:
+            pending = pending_db(self.store, task_id)
+            if pending is None or (run_id, day.isoformat()) in pending:
+                return "unavailable", 0
             mode = "manual" if version is not None else "notify"
             if mode == "notify" and guard is None:
                 return "unavailable", 0

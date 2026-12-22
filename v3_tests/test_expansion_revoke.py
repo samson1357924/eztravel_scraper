@@ -36,3 +36,58 @@ def test_revocation_accepts_summary_and_preserves_original_fields(tmp_path, monk
     store.enrich_offers(run, DAY, "Ct", [enriched])
     store.revoke_enrichment(run, DAY, [(dict(original, itinerary={}), dict(enriched, itinerary={}))])
     assert store.list_prices(task)[0]["offers"] == [original]
+
+
+def test_ambiguous_rollback_keeps_retry_record_and_hides_terms(tmp_path, monkeypatch):
+    from backend import expansion_jobs as jobs
+
+    worker, _, _ = setup(tmp_path, monkeypatch)
+    store = worker.store
+    task = store.list_tasks()[0]["id"]
+    store.enqueue(task, NOW)
+    run = store.claim(NOW)["id"]
+    original = dict(source="Ct", price_minor=10000)
+    other = dict(original, refundable=False)
+    enriched = dict(other, baggage_kg=15)
+    store.record_price(run, DAY, "Ct", NOW, "price", 10000, offers=[original, other])
+    store.enrich_offers(run, DAY, "Ct", [enriched, other])
+    # Restoring the second offer into first place would duplicate the quote.
+    # Adding another plausible original still doesn't prove which one is right.
+    for candidate in (other, original):
+        jobs.record_revocation(tmp_path, task, run, DAY.isoformat(), 1, [(candidate, enriched)])
+        worker._flush_revocations()
+        entry, = jobs.list_revocations(tmp_path)
+        assert entry["db_pending"] and not entry["mailbox_pending"]
+        assert store.list_prices(task)[0]["offers"] == [original]
+
+
+def test_unreadable_or_unwritten_revocation_masks_delivery_reads(tmp_path, monkeypatch):
+    import sqlite3
+    from unittest.mock import Mock
+
+    from backend import expansion_jobs as jobs
+
+    worker, _, _ = setup(tmp_path, monkeypatch)
+    store = worker.store
+    task = store.list_tasks()[0]["id"]
+    store.enqueue(task, NOW)
+    run = store.claim(NOW)["id"]
+    original = dict(source="Ct", price_minor=10000)
+    enriched = dict(original, refundable=False, baggage_kg=15)
+    store.record_price(run, DAY, "Ct", NOW, "price", 10000, offers=[original])
+    store.enrich_offers(run, DAY, "Ct", [enriched])
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "revoke_enrichment", Mock(side_effect=sqlite3.OperationalError("locked")))
+        patch.setattr(jobs, "record_revocation", Mock(side_effect=OSError("full")))
+        worker._finish_expansion(Mock(revoked=True, revoked_offers=[(original, enriched)]),
+                                 task, run, DAY, 1, 0)
+        assert store.list_prices(task)[0]["offers"] == [original]
+    # No in-memory state on a second reader. A damaged journal must still fail closed.
+    path = tmp_path / ".pending-revocations.json"
+    path.write_text("{")
+    path.chmod(0o600)
+    assert type(store)(store.path).list_prices(task)[0]["offers"] == [original]
+    path.unlink()
+    worker._flush_revocations()
+    assert not worker._mem_revocations
+    assert type(store)(store.path).list_prices(task)[0]["offers"] == [original]

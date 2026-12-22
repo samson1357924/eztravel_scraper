@@ -386,6 +386,12 @@ class Revocation(_Strict):
             raise ValueError("expected offer pairs")
         return value
 
+    @model_validator(mode="after")
+    def pending_evidence(self):
+        if self.db_pending != bool(self.offers) or (self.db_pending and not self.db_gen):
+            raise ValueError("inconsistent database revocation")
+        return self
+
 
 def _revocation_scope(row):
     return (row["task_id"], row["run_id"], row["departure_date"], row["version"])

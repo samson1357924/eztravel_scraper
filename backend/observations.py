@@ -15,6 +15,7 @@ from .catalog import catalog_rows, validate_observation_catalog
 from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .database import Conflict, Database, NotFound, _get, _page, normalized_due, utc
 from .history import history_query
+from .revocations import ENRICHMENT_FIELDS, mask_pending, pending_db, restore_offers
 from .schema import (
     deliveries,
     detail_progress,
@@ -47,11 +48,6 @@ RULES = {
     "summary",
 }
 CHANNELS = {"line", "telegram", "email"}
-ENRICHMENT_FIELDS = frozenset({
-    "checked_baggage", "baggage_kg", "refundable", "change_fee_minor",
-    "condition_status", "baggage_evidence", "penalties_status",
-    "change_currency", "baggage", "penalties", "refund_tag", "change_tag",
-})
 
 
 def _positive(value):
@@ -455,11 +451,6 @@ class Observations(Database):
 
     def revoke_enrichment(self, run_id, day, pairs):
         """Restore original selected offers only when their enriched projection matches."""
-        allowed = {
-            "checked_baggage", "baggage_kg", "refundable", "change_fee_minor",
-            "condition_status", "baggage_evidence", "penalties_status",
-            "change_currency", "baggage", "penalties", "refund_tag", "change_tag",
-        }
         if not isinstance(pairs, list):
             return
         with self.write() as conn:
@@ -471,27 +462,8 @@ class Observations(Database):
             for row in rows:
                 if not isinstance(row.offers, list):
                     continue
-                updated = []
-                for offer in row.offers:
-                    matches = []
-                    for pair in pairs:
-                        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
-                            continue
-                        original, enriched = pair
-                        if not isinstance(original, dict) or not isinstance(enriched, dict):
-                            continue
-                        if original.get("source") != row.source:
-                            continue
-                        original = {k: v for k, v in original.items()
-                                    if k != "itinerary" or k in offer}
-                        enriched = {k: v for k, v in enriched.items()
-                                    if k != "itinerary" or k in offer}
-                        if (enriched == offer and not (enriched.keys() - original.keys() - allowed)
-                                and all(k in enriched and enriched[k] == v
-                                        for k, v in original.items())):
-                            matches.append(original)
-                    updated.append(matches[0] if len(matches) == 1 else offer)
-                if updated != row.offers and len({json.dumps(o, sort_keys=True) for o in updated}) == len(updated):
+                updated = restore_offers(row.source, row.offers, pairs)
+                if updated != row.offers:
                     conn.execute(prices.update().where(prices.c.id == row.id).values(offers=updated))
 
     def enrich_offers(self, run_id, day, source, offers, *, deferred=None):
@@ -631,8 +603,9 @@ class Observations(Database):
             ):
                 raise ValueError("history requires complete series")
             query = history_query(query, observed_since=observed_since, trend=trend)
+        pending = pending_db(self, task_id)
         with self.engine.connect() as conn:
-            return _page(conn, query, limit, offset)
+            return mask_pending(_page(conn, query, limit, offset), pending)
 
     def queue_event(
         self,
