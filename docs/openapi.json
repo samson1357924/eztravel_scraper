@@ -1590,6 +1590,10 @@
             "title": "Interval Minutes",
             "type": "integer"
           },
+          "live_calendar": {
+            "title": "Live Calendar",
+            "type": "boolean"
+          },
           "min_drop_minor": {
             "anyOf": [
               {
@@ -5676,6 +5680,10 @@
             "title": "Interval Minutes",
             "type": "integer"
           },
+          "live_calendar": {
+            "title": "Live Calendar",
+            "type": "boolean"
+          },
           "min_drop_minor": {
             "anyOf": [
               {
@@ -6006,6 +6014,10 @@
             "minimum": 5.0,
             "title": "Interval Minutes",
             "type": "integer"
+          },
+          "live_calendar": {
+            "title": "Live Calendar",
+            "type": "boolean"
           },
           "min_drop_minor": {
             "anyOf": [

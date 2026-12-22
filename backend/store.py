@@ -415,6 +415,8 @@ def pending_scope_change(conn, task_id):
 
 
 def _check_filter_change(store, conn, task_id, previous, spec, now):
+    if previous.live_calendar and "live_calendar" not in spec.model_fields_set and spec.mode == "calendar":
+        raise FlightFilterConflict("omitted")
     if previous.rules is not None and spec.rules is None and "rules" not in spec.model_fields_set:
         raise FlightFilterConflict("omitted")
     # Selecting a single supplier changes the series even if best_fare is
@@ -860,7 +862,8 @@ class Store(Observations):
                 conn.execute(runs.update().where(
                     runs.c.status == "queued", runs.c.trigger == "scheduled",
                     runs.c.promotion_normal_due_at <= stamp,
-                    func.coalesce(func.json_extract(snapshot, "$.mode"), "detail") == "detail",
+                    (func.coalesce(func.json_extract(snapshot, "$.mode"), "detail") == "detail")
+                    | (func.json_extract(snapshot, "$.live_calendar") == 1),
                 ).values(status="cancelled", finished_at=stamp))
             # Preserve the indexed UTC due query. Normalize a bounded batch
             # of legacy offsets first so they cannot be ordered as local time.
@@ -935,7 +938,7 @@ class Store(Observations):
                             if utc(parsed_due).encode() == task["raw_due"]:
                                 continue
                             next_run_at = utc(parsed_due)
-                        elif pause_detail and spec.mode == "detail":
+                        elif pause_detail and (spec.mode == "detail" or spec.live_calendar):
                             # Skipping an advance does not consume a future normal slot.
                             next_run_at, normal_due_at = _next_slots(
                                 spec, now, reserved=fallback if fallback and fallback > stamp else None,
@@ -1159,7 +1162,8 @@ class Store(Observations):
                 snapshot = case((func.json_valid(runs.c.snapshot), runs.c.snapshot), else_="{}")
                 queued = queued.where(
                     (runs.c.trigger != "scheduled")
-                    | (func.coalesce(func.json_extract(snapshot, "$.mode"), "detail") != "detail")
+                    | ((func.coalesce(func.json_extract(snapshot, "$.mode"), "detail") != "detail")
+                       & (func.coalesce(func.json_extract(snapshot, "$.live_calendar"), 0) == 0))
                 )
             while True:
                 row = conn.execute(

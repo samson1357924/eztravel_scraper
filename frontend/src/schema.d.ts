@@ -1082,6 +1082,8 @@ export interface components {
              * @default 60
              */
             interval_minutes: number;
+            /** Live Calendar */
+            live_calendar?: boolean;
             /** Min Drop Minor */
             min_drop_minor?: number | null;
             /**
@@ -2296,6 +2298,8 @@ export interface components {
              * @default 60
              */
             interval_minutes: number;
+            /** Live Calendar */
+            live_calendar?: boolean;
             /** Min Drop Minor */
             min_drop_minor: number | null;
             /**
@@ -2435,6 +2439,8 @@ export interface components {
              * @default 60
              */
             interval_minutes: number;
+            /** Live Calendar */
+            live_calendar?: boolean;
             /** Min Drop Minor */
             min_drop_minor?: number | null;
             /**
