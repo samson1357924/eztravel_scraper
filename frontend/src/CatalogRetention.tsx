@@ -56,6 +56,15 @@ export function retentionErrorMessage(error: unknown, action: "save" | "preview"
   ) {
     return RETENTION_BLOCKED_MESSAGE
   }
+  if (error instanceof ApiError && error.status === 503 && error.code === "catalog_retention_busy") {
+    return "資料庫忙碌。若正在清理，本批可能已部分完成。請稍後重新讀取設定、核對已清理的清單並重新預覽。"
+  }
+  if (error instanceof ApiError && error.status === 503 && error.code === "catalog_retention_storage") {
+    return "儲存裝置異常，操作可能只完成一部分。請暫停清理，檢查磁碟空間、讀寫權限及備份，再核對已清理的清單。"
+  }
+  if (error instanceof ApiError && error.status === 503) {
+    return "無法確認服務異常原因或操作結果。請暫停清理，檢查伺服器狀態與備份。"
+  }
   if (error instanceof ApiError && error.status === 409) {
     return "設定或清單已變更，請重新讀取後再操作。"
   }
@@ -132,7 +141,7 @@ export default function CatalogRetention() {
       }}>重新讀取</button>
     </div>
     <p role="status">{pending ? "處理中…" : message}</p>
-    {(error || query.error) && <p role="alert" className="warning">{error || "無法取得容量與設定，請重新讀取。"}</p>}
+    {(error || query.error) && <p role="alert" className="warning">{error || retentionErrorMessage(query.error, "preview")}</p>}
     {data && !query.error && <>
       <Capacity data={data.capacity}/>
       <fieldset className="calendar space-y-4 min-w-0" disabled={pending || !!error}>

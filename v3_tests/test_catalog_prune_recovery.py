@@ -7,7 +7,7 @@ import pytest
 from sqlalchemy import event
 
 from backend.catalog_policy import read_policy, update_policy
-from backend.catalog_retention import preview, prune
+from backend.catalog_retention import RetentionBusy, RetentionStorageError, preview, prune
 from backend.maintenance import backup_database, restore_database
 from v3_tests.test_catalog_store import catalog, stored
 from v3_tests.test_scope_record import NOW, others, record
@@ -53,7 +53,11 @@ def run_batch(store, now, plan, **kwargs):
     )
 
 
-def test_failure_rolls_back_and_retry_preserves_backup(active, tmp_path):
+@pytest.mark.parametrize("code,expected", [
+    (sqlite3.SQLITE_FULL, RetentionStorageError),
+    (sqlite3.SQLITE_BUSY, RetentionBusy),
+])
+def test_failure_rolls_back_and_retry_preserves_backup(active, tmp_path, code, expected):
     store, _, _ = active
     seed(active, 2)
     now = NOW + timedelta(days=30)
@@ -63,19 +67,21 @@ def test_failure_rolls_back_and_retry_preserves_backup(active, tmp_path):
 
     updates = 0
 
-    def disk_full(conn, cursor, statement, parameters, context, executemany):
+    def fail_second(conn, cursor, statement, parameters, context, executemany):
         nonlocal updates
         if statement.lstrip().upper().startswith("UPDATE FARE_CATALOGS SET PRUNED"):
             updates += 1
             if updates == 2:
-                raise sqlite3.OperationalError("database or disk is full")
+                error = sqlite3.OperationalError("interrupted second write")
+                error.sqlite_errorcode = code
+                raise error
 
-    event.listen(store.engine, "before_cursor_execute", disk_full)
+    event.listen(store.engine, "before_cursor_execute", fail_second)
     try:
-        with pytest.raises(Exception, match="disk is full"):
+        with pytest.raises(expected):
             run_batch(store, now, plan)
     finally:
-        event.remove(store.engine, "before_cursor_execute", disk_full)
+        event.remove(store.engine, "before_cursor_execute", fail_second)
     headers, entries = stored(store)
     assert sum(row["pruned"] for row in headers) == 1
     assert len(entries) == 500
@@ -141,3 +147,30 @@ def test_bounded_batches_resume_with_wal_reader(active):
         assert reader.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
     finally:
         reader.close()
+
+
+@pytest.mark.parametrize("days, expected", [(None, 1), (1, 2)])
+def test_policy_write_between_catalogs_stops_only_on_change(active, days, expected):
+    store, _, _ = active
+    policy = seed(active, 2)
+    now = NOW + timedelta(days=30)
+    plan = preview(store, now)
+    starts = 0
+
+    def concurrent_save(conn, cursor, statement, *args):
+        nonlocal starts
+        if statement == "BEGIN IMMEDIATE":
+            starts += 1
+            if starts == 2:
+                update_policy(store, version=policy["version"], days=days)
+
+    event.listen(store.engine, "before_cursor_execute", concurrent_save)
+    try:
+        result = run_batch(store, now, plan)
+    finally:
+        event.remove(store.engine, "before_cursor_execute", concurrent_save)
+    assert result["pruned_catalogs"] == expected
+    headers, entries = stored(store)
+    assert sum(row["pruned"] for row in headers) == expected
+    assert len(entries) == (2 - expected) * 500
+    assert preview(store, now)["days"] == days

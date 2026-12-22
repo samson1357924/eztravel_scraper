@@ -43,12 +43,35 @@ function query(path: string, params: Params) {
   return search.size ? path + "?" + search : path;
 }
 async function structuredErrorCode(response: Response): Promise<string | undefined> {
+  const reader = response.body?.getReader();
+  if (!reader) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const payload: unknown = await response.json();
-    const raw = (payload as { error?: { code?: unknown } } | null)?.error?.code;
-    if (typeof raw === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(raw)) return raw;
+    const read = async () => {
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > 4096) return undefined;
+        chunks.push(value);
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      const payload: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      const raw = (payload as { error?: { code?: unknown } } | null)?.error?.code;
+      return typeof raw === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(raw) ? raw : undefined;
+    };
+    return await Promise.race([read(), new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), 500);
+    })]);
   } catch {
-    // Non-JSON or unreadable error bodies still map to local fallback messages.
+    // Non-JSON or unreadable error bodies use local fallback messages.
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    void reader.cancel().catch(() => {});
   }
   return undefined;
 }
@@ -87,7 +110,7 @@ async function request<T>(
   if (generation !== sessionGeneration) throw new StaleSessionError();
   if (!response.ok) {
     let code: string | undefined;
-    if (response.status !== 401 && response.status !== 403) {
+    if (response.status === 503 && (path === "/catalog-retention" || path === "/catalog-retention/preview" || path === "/catalog-retention/prune")) {
       code = await structuredErrorCode(response);
       if (generation !== sessionGeneration) throw new StaleSessionError();
     }

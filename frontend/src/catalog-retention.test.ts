@@ -40,3 +40,26 @@ it("instructs operators to stop retrying when retention is blocked", () => {
   ).toBe("無法預覽清理，請重新讀取。")
   expect(retentionErrorMessage(new Error("boom"), "preview")).toBe("無法預覽清理，請重新讀取。")
 })
+
+it("distinguishes temporary database failures from damaged data", () => {
+  const message = retentionErrorMessage(new ApiError(503, "fallback", "catalog_retention_busy"), "prune")
+  expect(message).toContain("稍後")
+  expect(message).toContain("部分完成")
+  expect(message).toContain("重新預覽")
+  expect(message).not.toContain("請勿重試")
+})
+
+it("does not recommend retrying an unidentified retention failure", () => {
+  for (const action of ["save", "preview", "prune"] as const) {
+    const message = retentionErrorMessage(new ApiError(503, "fallback"), action)
+    expect(message).toContain("暫停清理")
+    expect(message).not.toContain("重新讀取")
+  }
+})
+
+it("warns of partial completion on storage errors", () => {
+  const message = retentionErrorMessage(new ApiError(503, "fallback", "catalog_retention_storage"), "prune")
+  expect(message).toContain("磁碟空間")
+  expect(message).toContain("一部分")
+  expect(message).not.toContain("稍後重新")
+})
