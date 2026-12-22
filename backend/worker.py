@@ -67,22 +67,16 @@ def _enrich_combined(
     ]
     if expansion is not None and matching is not None and matching.legacy_only:
         chosen = [o for o in select_offers(offers, targets) if "condition_status" not in o]
-        flat = [o for o in chosen if matching.is_legacy_offer(o) and not expansion.resolve(o)]
-        flat_ids = {id(o) for o in flat}
-        sector = [o for o in chosen if id(o) not in flat_ids]
-        if sector:
-            expansion.enrich(
-                rows, post, penalties=penalties, only=sector,
-                allow_budget_retry=allow_budget_retry,
-            )
-        if flat:
-            matching.enrich(rows, post, penalties=penalties, only=flat)
+        expansion.enrich(
+            rows, post, penalties=penalties, only=chosen, matching=matching,
+            allow_budget_retry=allow_budget_retry,
+        )
     elif expansion is not None:
         expansion.enrich(
             rows, post, penalties=penalties, targets=targets,
             allow_budget_retry=allow_budget_retry,
         )
-    elif matching is not None:
+    elif matching is not None and not matching.legacy_only:
         matching.enrich(rows, post, penalties=penalties, targets=targets)
 
 

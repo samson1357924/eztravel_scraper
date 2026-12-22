@@ -257,6 +257,8 @@ class FareMatching:
 
     def compact(self, rows, *, legacy_only=False):
         """Drop unrelated handles, keeping original collision counts even for hidden offers."""
+        # PendingFares may compact a mixed day again before deferring it.
+        legacy_only = legacy_only or self._legacy_only
         keys = {
             _key(o): o["source"]
             for row in rows.values()
@@ -285,7 +287,7 @@ class FareMatching:
         self._token_segments.clear()
         self._conflicts = _SourceConflicts()
 
-    def enrich(self, rows, post, *, penalties=True, targets=(), only=None):
+    def enrich(self, rows, post, *, penalties=True, targets=(), only=None, expansion=None):
         """Enrich selected offers in place. A stop retains all earlier evidence."""
         try:
             offers = [
@@ -320,11 +322,11 @@ class FareMatching:
                     if key in self._itineraries:
                         itineraries[id(offer)] = self._itineraries[key]
             for (segment, source), selected in groups.items():
-                self._enrich_segment(segment, source, selected, post, penalties, itineraries)
+                self._enrich_segment(segment, source, selected, post, penalties, itineraries, expansion)
         finally:
             self.clear()
 
-    def _enrich_segment(self, segment, source, selected, post, fetch_penalties, itineraries=None):
+    def _enrich_segment(self, segment, source, selected, post, fetch_penalties, itineraries, expansion):
         # A mixed response may include extra quotes from the other source
         # with the same ID and price. Send exactly one source token per
         # group, bounded by the three selected offers.
@@ -333,24 +335,28 @@ class FareMatching:
         data[field] = self._tokens[segment][source]
         for offer in selected.values():
             offer["condition_status"] = "failed"
+        if expansion is not None and expansion.prices_blocked:
+            return
         result = post("prices", data)
         if result in (NO_REQUEST, BUDGET_DEFERRED) or result is None:
             for offer in selected.values():
                 offer["condition_status"] = "skipped" if result in (NO_REQUEST, BUDGET_DEFERRED) else "unavailable"
             return
-        if not isinstance(result, list):
+        if result is REQUEST_FAILED:
+            return
+        unique = expansion.observe_prices(result) if expansion is not None else None
+        if not isinstance(result, list) or (expansion is not None and unique is None):
             return
         matches = {}
         for item in result:
             if not isinstance(item, dict):
                 continue
             remark = _handle(item.get("remarkId"))
-            if remark in selected:
+            if remark in selected and (unique is None or remark in unique):
                 matches[remark] = item if remark not in matches else None
         # Direct-only collection verified each accepted legacy route. In an
         # unrestricted search a flat flight label alone proves no leg count.
         legacy_leg_count = 1 if self._search.get("isDirectFlight") is True else 0
-        itineraries = itineraries or {}
 
         def reconcile(original, terms, penalties, status, leg_count):
             return merge_conditions(original, terms, penalties, penalties_status=status,
@@ -377,6 +383,8 @@ class FareMatching:
             leg_count = len(itinerary["legs"]) if itinerary is not None else legacy_leg_count
             original = {k: v for k, v in offer.items() if k != "condition_status"}
             offer.update(reconcile(original, terms, None, "skipped", leg_count))
+            if expansion is not None:
+                expansion.track_legacy(remark, original, offer)
             engine = _handle(item.get("engineType"))
             if fetch_penalties and engine and self._source_remarks[offer["source"], remark] == 1:
                 pending.append((offer, original, remark, engine, terms, leg_count))

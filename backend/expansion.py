@@ -113,7 +113,10 @@ class Expansion:
         self._groups = defaultdict(_Group)
         self._owners = {}
         self._remarks = Counter()
+        self._seen_prices = set()
+        self.prices_blocked = False
         self._expanded = {}
+        self._legacy = {}
         self._index = {}
         self._count = 0
         self.disabled = False
@@ -187,7 +190,16 @@ class Expansion:
         return entry[0] if entry else None
 
     def _revoke_remark(self, remark):
-        owner, previous = self._expanded[remark]
+        legacy = self._legacy.pop(remark, None)
+        if legacy:
+            original, enriched = legacy
+            self.revoked = True
+            self.revoked_offers.append((original, enriched.copy()))
+            enriched.clear()
+            enriched.update(original, condition_status="unmatched")
+        if remark not in self._expanded:
+            return
+        owner, previous = self._expanded.pop(remark)
         if previous and previous.status in ("verified", "new"):
             self.revoked = True
             owner.status = "partial"
@@ -204,24 +216,57 @@ class Expansion:
                                  if k in ("source", "price_minor")}
             previous.reconcile(None, "skipped")
 
-    def _revoke_all_expanded(self):
-        for remark in list(self._expanded):
+    def _block_prices(self):
+        # The evidence cannot be indexed safely. Do not start another join
+        # after revoking earlier ones, even if no match has been made yet.
+        self.prices_blocked = True
+        for remark in self._expanded.keys() | self._legacy.keys():
             self._revoke_remark(remark)
+        self._seen_prices.clear()
 
-    def _revoke_collisions(self, items):
-        if not self._expanded:
-            return
+    def observe_prices(self, items):
+        """Return IDs unique across this day's replies, or None for a rejected reply."""
+        if self.prices_blocked:
+            return None
         if not isinstance(items, list) or len(items) > _MAX_SCAN_ITEMS:
-            self._revoke_all_expanded()
-            return
+            return self._block_prices()
+
+        # Reserve projection space only for accepted replies. Rejected replies
+        # still contribute bounded identity evidence, never their details.
+        size = MAX_BYTES + 1
+        if len(items) <= MAX_QUOTES:
+            try:
+                size = len(json.dumps(items, default=str)) + 12288 * len(items)
+            except (ValueError, TypeError, RecursionError, OverflowError):
+                pass
+        accepted = size + self.retained_bytes <= MAX_BYTES
+        unique = set()
         try:
             for item in items:
-                if isinstance(item, dict):
-                    remark = _handle(item.get("remarkId"))
-                    if remark and remark in self._expanded:
-                        self._revoke_remark(remark)
+                remark = _handle(item.get("remarkId")) if isinstance(item, dict) else None
+                if not remark:
+                    continue
+                if remark in self._seen_prices:
+                    unique.discard(remark)
+                    self._revoke_remark(remark)
+                    continue
+                if accepted:
+                    unique.add(remark)
+                else:
+                    cost = 128 + len(remark)
+                    if self.retained_bytes + cost > MAX_BYTES:
+                        return self._block_prices()
+                    self.retained_bytes += cost
+                self._seen_prices.add(remark)
         except (TypeError, ValueError, RecursionError, OverflowError):
-            self._revoke_all_expanded()
+            return self._block_prices()
+        if accepted:
+            self.retained_bytes += size
+            return unique
+
+    def track_legacy(self, remark, original, offer):
+        # The live projection may still be updated by a penalties reply.
+        self._legacy[remark] = (original, offer)
 
     def _load(self, segment, post, *, allow_budget_retry=False):
         group = self._groups[segment]
@@ -230,7 +275,7 @@ class Expansion:
                 return group
             group.budget_blocked = False
         group.status = "failed"
-        if segment in self._conflicts.segments:
+        if self.prices_blocked or segment in self._conflicts.segments:
             return group
         sources = {s for s, token in group.tokens.items() if token and token not in self._conflicts.tokens}
         if not sources or len(group.candidates) > MAX_QUOTES:
@@ -253,21 +298,9 @@ class Expansion:
             return group
         if items is REQUEST_FAILED:
             return group
-        if not isinstance(items, list) or len(items) > MAX_QUOTES:
-            self._revoke_collisions(items)
+        unique = self.observe_prices(items)
+        if unique is None:
             return group
-        # Reserve space for each final sanitized projection before following
-        # any penalties links. Do not truncate a response before counting IDs.
-        try:
-            size = len(json.dumps(items, default=str)) + 12288 * len(items)
-        except (ValueError, TypeError, RecursionError, OverflowError):
-            self._revoke_collisions(items)
-            return group
-        if size + self.retained_bytes > MAX_BYTES:
-            self._revoke_collisions(items)
-            return group
-        self.retained_bytes += size
-        counts = Counter(_handle(i.get("remarkId")) for i in items if isinstance(i, dict))
         index = defaultdict(list)
         for candidate in group.candidates:
             index[candidate.remark].append(candidate)
@@ -281,16 +314,10 @@ class Expansion:
                 continue
             remark = _handle(item.get("remarkId"))
             candidates = index.get(remark, []) if remark else []
-            # New prices IDs have no list owners. A later segment may
-            # reveal a collision before either penalties request is made.
-            count = counts[remark]
-            if remark and remark in self._expanded:
-                count += 1
-                self._revoke_remark(remark)
-            quote = self._match(item, remark, candidates, sources, count,
+            quote = self._match(item, remark, candidates, sources, remark in unique,
                                 group.candidates[0].offer["itinerary"])
-            if remark:
-                self._expanded.setdefault(remark, (group, quote))
+            if quote and quote.status in ("verified", "new"):
+                self._expanded[remark] = (group, quote)
             if quote:
                 group.quotes.append(quote)
             if not quote or quote.status not in ("verified", "new"):
@@ -302,7 +329,7 @@ class Expansion:
         return (self._remarks[candidate.offer["source"], candidate.remark] == 1
                 and self._index.get(_key(candidate.offer)) is not None)
 
-    def _match(self, item, remark, candidates, sources, count, itinerary):
+    def _match(self, item, remark, candidates, sources, unique, itinerary):
         amount = scraper.parse_price(item.get("price"),
                                      to_minor=lambda p: legacy_price_minor(p, 2**63 - 1))
         valid = amount and _same_quote(item, {"price_minor": amount}) and _consistent_route(item, itinerary)
@@ -315,7 +342,7 @@ class Expansion:
         if not isinstance(source, str) or source not in sources:
             source = None
         candidate = candidates[0] if len(candidates) == 1 else None
-        if not remark or remark in self._conflicts.remarks or count != 1 or len(candidates) > 1:
+        if not remark or remark in self._conflicts.remarks or not unique or len(candidates) > 1:
             status = "ambiguous"
         elif candidate:
             if not self._unique(candidate):
