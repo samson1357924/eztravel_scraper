@@ -189,3 +189,62 @@ def test_flat_stop_after_prices_does_not_restore_colliding_sector_terms(worker, 
     assert flat["checked_baggage"] is False
     assert sector["condition_status"] == "unmatched" and "baggage_kg" not in sector
     assert http.call_count == 5
+
+
+@pytest.mark.parametrize("catalog", [False, True])
+@pytest.mark.parametrize("collision", [None, "sector", "flat"])
+@pytest.mark.parametrize("policy", ["always", "never"])
+def test_summary_only_distinct_routes_reject_cross_identity(worker, http, catalog, collision, policy):
+    worker.collect_catalog = catalog
+    key = task(worker, enrichment=policy, direct_only=True, notify_baggage=policy == "never")
+    a, b = offer(100), offer(150)
+    extras = [offer(n + 200) for n in range(499)] if catalog else []
+    listing = [flat_route(a), dict(sectors=[nonstop()], prices=[b, *extras])]
+    flat = [expanded(a)]
+    sector = [expanded(b, "成人20KG")]
+    if collision == "sector":
+        flat.append(expanded(b))
+    elif collision == "flat":
+        sector.append(expanded(a))
+    answers = [response(listing), reply(flat)]
+    if policy == "always":
+        answers.append(reply(None))
+    answers.append(reply(sector))
+    if policy == "always" and collision != "sector":
+        answers.append(reply(None))
+    http.side_effect = answers
+    rid = run(worker, key)["id"]
+    if policy == "never":
+        worker.supplement(key, rid, DAY, guard=lambda: True)
+    flat_saved, sector_saved, *_ = worker.store.list_prices(key)[0]["offers"]
+    for label, saved in (("flat", flat_saved), ("sector", sector_saved)):
+        if collision == label:
+            assert saved["condition_status"] == "unmatched"
+            assert not {"checked_baggage", "baggage_kg", "refundable"} & saved.keys()
+        elif label == "flat":
+            assert saved["checked_baggage"] is False
+        else:
+            assert saved["baggage_kg"] == 20
+    assert http.call_count == len(answers)
+
+
+@pytest.mark.parametrize("case", ["unreadable", "over_limit", "transport_failure"])
+def test_summary_only_rejected_prices_preserve_only_safe_evidence(monkeypatch, case):
+    from backend.fare_matching import FareMatching, REQUEST_FAILED
+    from v3_tests.test_fare_matching import collect
+
+    matching = FareMatching()
+    a, b, c = offer(100), offer(110), offer(120)
+    rows = {"Ct": collect(monkeypatch, matching, "Ct", route("AB1", a), route("AB2", b), route("AB3", c))}
+    rejected = {
+        "unreadable": object(),
+        "over_limit": [expanded(b)] + [{}] * 499 + [expanded(a)],
+        "transport_failure": REQUEST_FAILED,
+    }[case]
+    post = Mock(side_effect=[[expanded(a)], rejected, [expanded(c)]])
+    matching.enrich(rows, post, penalties=False)
+    first, second, third = rows["Ct"]["offers"]
+    assert ("checked_baggage" in first) == (case == "transport_failure")
+    assert "checked_baggage" not in second
+    assert ("checked_baggage" in third) == (case != "unreadable")
+    assert post.call_count == (2 if case == "unreadable" else 3)

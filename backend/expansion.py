@@ -11,8 +11,10 @@ from .contracts import FareOffer
 from .fare_matching import (
     BUDGET_DEFERRED,
     MAX_DAILY_QUOTES,
+    MAX_QUOTES,
     NO_REQUEST,
     REQUEST_FAILED,
+    _MAX_SCAN_ITEMS,
     _SourceConflicts,
     _consistent_route,
     _handle,
@@ -23,8 +25,6 @@ from .fare_matching import (
 from .maintenance import legacy_price_minor
 
 MAX_BYTES = 8 * 1024 * 1024
-MAX_QUOTES = 500
-_MAX_SCAN_ITEMS = 100_000
 TOKENS = {"Ct": "ctripToken", "EzTravel": "eztravelToken"}
 
 
@@ -216,7 +216,7 @@ class Expansion:
                                  if k in ("source", "price_minor")}
             previous.reconcile(None, "skipped")
 
-    def _block_prices(self):
+    def block_prices(self):
         # The evidence cannot be indexed safely. Do not start another join
         # after revoking earlier ones, even if no match has been made yet.
         self.prices_blocked = True
@@ -229,7 +229,7 @@ class Expansion:
         if self.prices_blocked:
             return None
         if not isinstance(items, list) or len(items) > _MAX_SCAN_ITEMS:
-            return self._block_prices()
+            return self.block_prices()
 
         # Reserve projection space only for accepted replies. Rejected replies
         # still contribute bounded identity evidence, never their details.
@@ -255,14 +255,18 @@ class Expansion:
                 else:
                     cost = 128 + len(remark)
                     if self.retained_bytes + cost > MAX_BYTES:
-                        return self._block_prices()
+                        return self.block_prices()
                     self.retained_bytes += cost
                 self._seen_prices.add(remark)
         except (TypeError, ValueError, RecursionError, OverflowError):
-            return self._block_prices()
+            return self.block_prices()
         if accepted:
             self.retained_bytes += size
             return unique
+
+    def observe_legacy(self, items, segment):
+        # Mixed days share the expansion identity index across both formats.
+        return self.observe_prices(items)
 
     def track_legacy(self, remark, original, offer):
         # The live projection may still be updated by a penalties reply.
@@ -285,7 +289,9 @@ class Expansion:
         try:
             items = post("prices", payload)
         except Exception as exc:
-            if _unsent_budget_stop(exc):
+            if getattr(exc, "unscannable_prices", False):
+                self.block_prices()
+            elif _unsent_budget_stop(exc):
                 group.status = "skipped"
                 group.budget_blocked = True
             raise
