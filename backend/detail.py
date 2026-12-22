@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, DecimalException
+from hashlib import sha256
 import json
 import os
 import math
@@ -17,6 +18,7 @@ import request_ledger
 import scraper
 import state_util
 
+from .catalog import validate_observation_catalog
 from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .maintenance import legacy_price_minor
 
@@ -27,6 +29,7 @@ TIMEOUT_CACHE_TTL = timedelta(seconds=60)
 MIN_DELAY_SECONDS = 1.0
 RETRY_DELAY_SECONDS = 2.0
 MAX_CONDITION_BYTES = 2_000_000
+MAX_CATALOG_CACHE_BYTES = 4 * 1024 * 1024
 _IN_FLIGHT = "detail_in_flight"
 
 
@@ -290,6 +293,66 @@ def _scoped_cache_hit(row, spec, day, source, fresh_ttl):
     return hit
 
 
+def _catalog_digest(key, entry, catalog):
+    # Bind the payload to this particular request and summary, including its
+    # timestamp. A stale file after an interrupted write is a summary-only hit.
+    summary = {k: v for k, v in entry.items() if k != "catalog_digest"}
+    return sha256(json.dumps([key, summary, catalog], sort_keys=True).encode()).hexdigest()
+
+
+def _read_catalogs(path):
+    try:
+        return state_util._read_dict_strict(path, max_bytes=MAX_CATALOG_CACHE_BYTES)
+    except (OSError, ValueError):
+        return {}
+
+
+def _restore_catalog(path, key, entry, hit, spec, day, source):
+    digest = entry.get("catalog_digest")
+    if not isinstance(digest, str) or len(digest) != 64:
+        return
+    catalog = _read_catalogs(path).get(digest)
+    if catalog is None or _catalog_digest(key, entry, catalog) != digest:
+        return
+    try:
+        hit["catalog"] = validate_observation_catalog(
+            catalog, source, spec, day.isoformat(),
+            {spec.fare_scope: hit, **hit.get("other_scopes", {})},
+            coverage=hit["diagnostic"].get("coverage"),
+        )
+    except (TypeError, ValueError, LookupError, OverflowError):
+        # A missing or inconsistent optional payload never prompts a refresh.
+        pass
+
+
+def _save_catalog(path, entries, key, catalog):
+    # Independently replace the optional file *after* committing pacing and
+    # summaries. Keep newer catalogs first, evicting only whole payloads.
+    try:
+        if path.is_symlink():
+            return
+        previous = _read_catalogs(path)
+        current = entries[key]["catalog_digest"]
+        previous.pop(current, None)
+        previous[current] = catalog
+        active = {row["catalog_digest"] for row in entries.values()
+                  if isinstance(row.get("catalog_digest"), str)}
+        remaining = MAX_CATALOG_CACHE_BYTES
+        retained = {}
+        for digest, payload in reversed(previous.items()):
+            if digest not in active:
+                continue
+            # One pair's braces cost the same two bytes as the ", " between
+            # pairs in state_util.atomic_write_json's unindented JSON.
+            size = len(json.dumps({digest: payload}, ensure_ascii=False).encode())
+            if size <= remaining:
+                retained[digest] = payload
+                remaining -= size
+        state_util.atomic_write_json(path, dict(reversed(retained.items())))
+    except (OSError, ValueError):
+        pass  # Summary reuse and fresh catalog storage remain available.
+
+
 def _observation(result, now):
     ok, amount, _ = result
     row = dict(
@@ -320,6 +383,8 @@ class DetailProvider:
             raise StopQuery("config")
         self._ledger = request_ledger.ledger_path_for_state_file(self._state)
         self._cache = self._state.with_name(".scraper_state.json.detail")
+        self._catalog_cache = self._cache.with_suffix(".detail.catalog")
+        self.collect_catalog = False
         self._live = allow_live is True
         self._notification = False
         self.deadline: float | None = None
@@ -636,6 +701,10 @@ class DetailProvider:
                 hit = _cache_hit(entry, source, fresh_ttl=fresh_ttl)
                 checked_itineraries(hit.get("offers", []), source, spec, day.isoformat())
             if now - observed_at < fresh_ttl:
+                if self.collect_catalog:
+                    _restore_catalog(self._catalog_cache, key, entry, hit, spec, day, source)
+                    if not self._remaining():
+                        raise StopQuery("timeout")
                 return hit
         # Previous dedicated searches could miss truncation. Never reuse their
         # prices or sold-out results, but respect original error backoff.
@@ -677,6 +746,7 @@ class DetailProvider:
                     direct_only=spec.direct_only and not spec.retain_connecting,
                     **({"fare_scope": spec.fare_scope} if spec.retain_connecting else {}),
                     **({"matching": matching} if matching is not None else {}),
+                    **({"collect_catalog": True} if self.collect_catalog else {}),
                     to_minor=lambda price: legacy_price_minor(price, 2**63 - 1),
                     get_timeout=self._retry_timeout if retry else self._request_timeout,
                     deadline=self.deadline,
@@ -704,11 +774,18 @@ class DetailProvider:
                 )
                 if not pending:
                     save_result(row, observed_at)
+                    if self.collect_catalog and getattr(result, "catalog", None) is not None:
+                        row["catalog"] = result.catalog
+                        entries[key]["catalog_digest"] = _catalog_digest(key, entries[key], result.catalog)
                     row.pop("short_incomplete", None)
                 row.pop("scheduled_at", None)
                 row.pop("completed_at", None)
             if not self._remaining():
                 raise StopQuery("timeout")
+            if "catalog" in row:
+                _save_catalog(self._catalog_cache, entries, key, row["catalog"])
+                if not self._remaining():
+                    raise StopQuery("timeout")
             return row, pending
 
         row, pending = attempt(now)

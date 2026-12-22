@@ -19,6 +19,7 @@ from pydantic import AwareDatetime, BaseModel, BeforeValidator
 from starlette.exceptions import HTTPException
 
 from . import dto, enrichment_jobs
+from .catalog_read import StaleCatalog
 import request_ledger
 from .auth import Auth, AuthError, validate_bind
 from .contracts import FareScope, TaskSpec, iso_date
@@ -368,6 +369,47 @@ def create_app(
         scope: FareScope | None = None,
     ):
         return service.offers(id, run_id, departure_date, version=version, scope=scope)
+
+    @routes.get("/tasks/{id}/fare-catalog", response_model=dto.FareCatalogPage)
+    def fare_catalog(
+        id: str,
+        service: Service,
+        run_id: Annotated[str, Query(min_length=1, max_length=64)],
+        departure_date: Day,
+        version: Version = None,
+        source: dto.Source | None = None,
+        kind: dto.CatalogKind | None = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        offset: Annotated[
+            int,
+            Query(
+                ge=0,
+                le=2**63 - 1,
+                description="Page offset. Any offset > 0 requires the snapshot returned from offset=0.",
+            ),
+        ] = 0,
+        snapshot: Annotated[
+            str | None,
+            Query(
+                pattern="^[0-9a-f]{64}$",
+                description=(
+                    "Snapshot token returned by offset=0. Required whenever offset > 0; "
+                    "any supplied snapshot (including at offset=0) is validated and returns "
+                    "409 catalog_snapshot_changed when stale or missing."
+                ),
+            ),
+        ] = None,
+    ):
+        """Browse stored list candidates by price, source and ordinal. No comparison or enrichment."""
+        try:
+            return service.fare_catalog(
+                id, run_id, departure_date, version=version, source=source,
+                kind=kind, limit=limit, offset=offset, snapshot=snapshot,
+            )
+        except StaleCatalog:
+            return _error(409, "catalog_snapshot_changed", "報價清單已變更，請重新讀取。")
+        except OSError:
+            return _error(503, "catalog_unavailable", "無法驗證已保存的報價清單。")
 
     @routes.get("/tasks/{id}/enrichment", response_model=dto.EnrichmentJob | None)
     def enrichment_status(

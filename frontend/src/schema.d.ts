@@ -315,6 +315,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tasks/{id}/fare-catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fare Catalog
+         * @description Browse stored list candidates by price, source and ordinal. No comparison or enrichment.
+         */
+        get: operations["fare_catalog_api_v1_tasks__id__fare_catalog_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tasks/{id}/fare-scopes": {
         parameters: {
             query?: never;
@@ -605,6 +625,84 @@ export interface components {
              */
             valid_until: string;
         };
+        /** CatalogOffer */
+        CatalogOffer: {
+            /** Baggage */
+            baggage?: components["schemas"]["Baggage"][] | null;
+            /** Baggage Code */
+            baggage_code?: number | null;
+            /** Baggage Evidence */
+            baggage_evidence?: ("detail" | "tag" | "conflict" | "unavailable") | null;
+            /** Baggage Kg */
+            baggage_kg?: number | null;
+            /** Change Currency */
+            change_currency?: "TWD" | null;
+            /** Change Fee Minor */
+            change_fee_minor?: number | string | null;
+            /** Change Tag */
+            change_tag?: string | "不可改票" | null;
+            /** Checked Baggage */
+            checked_baggage?: boolean | null;
+            /** Condition Status */
+            condition_status?: ("matched" | "unavailable" | "skipped" | "unmatched" | "failed" | "partial" | "conflict") | null;
+            flight?: components["schemas"]["FlightInfo"] | null;
+            itinerary?: components["schemas"]["Itinerary"] | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "direct" | "connecting" | "stopover" | "unknown";
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Ordinal */
+            ordinal: number;
+            /** Overseas */
+            overseas?: boolean | null;
+            /** Penalties */
+            penalties?: components["schemas"]["Penalty"][] | null;
+            /** Penalties Status */
+            penalties_status?: ("provided" | "unavailable" | "skipped" | "failed") | null;
+            /** Price Minor */
+            price_minor: number | string;
+            /** Refund Tag */
+            refund_tag?: string | null;
+            /** Refundable */
+            refundable?: boolean | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "Ct" | "EzTravel";
+            /** Tax Included */
+            tax_included?: boolean | null;
+            /** Ticketing Minutes */
+            ticketing_minutes?: number | null;
+        };
+        /**
+         * CatalogSource
+         * @description Coverage of the stored list before filtering, independent of alert eligibility.
+         */
+        CatalogSource: {
+            /** Observed At */
+            observed_at: string | null;
+            /** Offer Count */
+            offer_count: number | null;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "Ct" | "EzTravel";
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "full" | "partial" | "truncated" | "summary_only" | "pruned" | "missing";
+            /** Truncated */
+            truncated: boolean;
+        };
         /** Channel */
         Channel: {
             /**
@@ -793,6 +891,30 @@ export interface components {
             verified: boolean;
             /** Version */
             version: number;
+        };
+        /** FareCatalogPage */
+        FareCatalogPage: {
+            /**
+             * Departure Date
+             * Format: date
+             */
+            departure_date: string;
+            /** Limit */
+            limit: number;
+            /** Offers */
+            offers: components["schemas"]["CatalogOffer"][];
+            /** Offset */
+            offset: number;
+            /** Run Id */
+            run_id: string;
+            /** Snapshot */
+            snapshot: string;
+            /** Sources */
+            sources: components["schemas"]["CatalogSource"][];
+            /** Task Id */
+            task_id: string;
+            /** Total */
+            total: number;
         };
         /** FareScopes */
         FareScopes: {
@@ -4812,6 +4934,156 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["EnrichmentJob"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Method Not Allowed */
+            405: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Length Required */
+            411: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Request Entity Too Large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unsupported Media Type */
+            415: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Too Many Requests */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Internal Server Error */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    fare_catalog_api_v1_tasks__id__fare_catalog_get: {
+        parameters: {
+            query: {
+                run_id: string;
+                departure_date: string;
+                version?: number | null;
+                source?: ("Ct" | "EzTravel") | null;
+                kind?: ("direct" | "connecting" | "stopover" | "unknown") | null;
+                limit?: number;
+                /** @description Page offset. Any offset > 0 requires the snapshot returned from offset=0. */
+                offset?: number;
+                /** @description Snapshot token returned by offset=0. Required whenever offset > 0; any supplied snapshot (including at offset=0) is validated and returns 409 catalog_snapshot_changed when stale or missing. */
+                snapshot?: string | null;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FareCatalogPage"];
                 };
             };
             /** @description Bad Request */

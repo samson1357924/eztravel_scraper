@@ -7,6 +7,7 @@ from threading import Lock
 import time
 
 from sqlalchemy import LargeBinary, func, select
+from sqlalchemy.exc import OperationalError
 
 import cli_policy
 import request_ledger
@@ -14,6 +15,7 @@ import state_util
 
 from . import enrichment_jobs
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
+from .catalog_read import catalog_page
 from .channels import Channels, ChannelTestCooldown, ConfigUnavailable
 from .contracts import TaskSpec
 from .database import _get
@@ -379,7 +381,7 @@ class MonitorService(Store):
         self.get_task(task_id, version=task["version"])
         return rows
 
-    def offers(self, task_id, run_id, departure_date, *, version=None, scope=None):
+    def _offer_search(self, task_id, run_id, version, scope):
         task = self.get_task(task_id, version=version)
         current = TaskSpec.model_validate(task["spec"])
         run = self.get_run(run_id)
@@ -389,6 +391,23 @@ class MonitorService(Store):
         scope = _history_scope(current, scope)
         if not _same_offer_search(current, original, scope):
             raise NotFound("different search")
+        return task, run, original, scope
+
+    def fare_catalog(
+        self, task_id, run_id, departure_date, *, version=None, source=None, kind=None, limit=50, offset=0, snapshot=None
+    ):
+        try:
+            task, run, original, _ = self._offer_search(task_id, run_id, version, None)
+            result = catalog_page(
+                self, run, original, departure_date, source=source, kind=kind, limit=limit, offset=offset, snapshot=snapshot,
+            )
+            self.get_task(task_id, version=task["version"])
+            return result
+        except OperationalError as exc:
+            raise OSError("invalid stored run") from exc
+
+    def offers(self, task_id, run_id, departure_date, *, version=None, scope=None):
+        task, _, _, scope = self._offer_search(task_id, run_id, version, scope)
         result = comparison(self, task_id, run_id, departure_date, scope=scope)
         self.get_task(task_id, version=task["version"])
         return result

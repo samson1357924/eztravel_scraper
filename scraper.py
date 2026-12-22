@@ -8,11 +8,13 @@ import math
 import random
 import string
 import time
+from bisect import bisect_left
 from contextvars import ContextVar
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from io import BufferedIOBase
 
 import requests
 
@@ -32,6 +34,7 @@ from state_util import (
     try_acquire_lock,
     update_state,
     _object_pairs_no_duplicates,
+    _reject_json_constant,
     _open_regular_state_file,
 )
 
@@ -1742,9 +1745,14 @@ def _request_failure(exc):
     timeout = _timeout_reason(exc)
     if timeout is not None:
         return timeout
-    if isinstance(exc, requests.exceptions.ContentDecodingError):
+    if isinstance(exc, requests.exceptions.ContentDecodingError) or (
+        _urllib3_exceptions is not None and isinstance(exc, _urllib3_exceptions.DecodeError)
+    ):
         return "invalid_response"
-    if isinstance(exc, requests.RequestException):
+    if isinstance(exc, requests.RequestException) or (
+        _urllib3_exceptions is not None
+        and isinstance(exc, (_urllib3_exceptions.ProtocolError, _urllib3_exceptions.SSLError))
+    ):
         return "network_error"
     return "unknown"
 
@@ -1851,7 +1859,196 @@ def _recoverable_missing_price(item):
     return value is None or (isinstance(value, str) and not value.strip())
 
 
-def _scoped_projections(body, query, day, selected, to_minor, matching):
+MAX_CATALOG_OFFERS = 500
+_MAX_LIST_BYTES = 8 * 1024 * 1024
+_MAX_LIST_ROUTES = 5000
+_MAX_LIST_PRICES = 25000
+
+
+class _ListingTooLarge(ValueError):
+    pass
+
+
+class _ListingDeadline(TimeoutError):
+    pass
+
+
+def _listing_decimal(token):
+    # Limit significant digits before converting unusual JSON floats to
+    # exact integer ratios. Quoted prices already have the same length cap.
+    if len(token) > 128:
+        raise _ListingTooLarge
+    return Decimal(token)
+
+
+def _bounded_listing(response, deadline):
+    """Count decoded bytes, even for compressed or chunked HTTP responses."""
+    content = bytearray()
+    # urllib3 read1 returns after one read, so a trickle of bytes cannot
+    # postpone the deadline check until an entire chunk has filled.
+    raw = response.raw
+    if hasattr(raw, 'read1') and not isinstance(raw, BufferedIOBase):
+        chunks = iter(lambda: raw.read1(16384, decode_content=True), b'')
+    else:
+        chunks = response.iter_content(chunk_size=16384)
+    for chunk in chunks:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _ListingDeadline
+        if len(content) + len(chunk) > _MAX_LIST_BYTES:
+            raise _ListingTooLarge
+        content.extend(chunk)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _ListingDeadline
+    return json.loads(content, parse_float=_listing_decimal, parse_constant=_reject_json_constant,
+                      object_pairs_hook=_object_pairs_no_duplicates)
+
+
+def _optional_present(value):
+    return value is not None and not (isinstance(value, str) and not value.strip())
+
+
+def _legacy_times_match(obj, prefix, local, *, header=False):
+    """Ignore absent or blank optional claims while rejecting contradictions."""
+    keys = (prefix + 'Date', prefix + 'Time', 'goTime' if prefix == 'departure' else 'toTime')
+    filtered = {key: obj[key] for key in keys if key in obj and _optional_present(obj[key])}
+    return _itinerary_times_match(filtered, prefix, local, header=header)
+
+
+def _legacy_timestamps(obj):
+    """Read full timestamps from either label, leaving clock-only claims for validation."""
+    times = _flight_info({'sectors': [obj]}) or {}
+    if 'departureTime' in obj or 'arrivalTime' in obj:
+        times.update(_flight_info({key: obj.get(key) for key in ('departureTime', 'arrivalTime')}) or {})
+    return {key: datetime.fromisoformat(times[key]) for key in ('departure', 'arrival') if key in times}
+
+
+def _legacy_time_order_valid(times):
+    # Local clocks at different airports cannot establish elapsed time.
+    start, end = times.get('departure'), times.get('arrival')
+    return not (start and end and start.tzinfo and end.tzinfo and end <= start)
+
+
+def _legacy_sector_claims_match(route, sectors, deadline, header):
+    """Check explicit claims even when other labels needed for classification are absent."""
+    # A zero on an endpoint indicates which adjacent leg owns each wait.
+    # Independent claim and chronology checks still apply without this signal.
+    first = sectors[0].get('transferStayMinutes')
+    last = sectors[-1].get('transferStayMinutes')
+    previous = previous_wait = None
+    for index, sector in enumerate(sectors):
+        if not isinstance(sector, dict) or (index % 64 == 0 and _deadline_reached(deadline)):
+            return False
+        minutes = sector.get('transferStayMinutes')
+        if not _optional_present(minutes):
+            minutes = None
+        elif type(minutes) is not int or minutes < 0:
+            return False
+        stops = sector.get('stopList')
+        stop_count = sector.get('stopCount')
+        if isinstance(stops, list) and _optional_present(stop_count) and (
+            type(stop_count) is not int or stop_count != len(stops)
+        ):
+            return False
+        times = _legacy_timestamps(sector)
+        for key, endpoint in (('departure', 0), ('arrival', len(sectors) - 1)):
+            if index == endpoint and key in header:
+                times.setdefault(key, header[key])
+            if key not in times:
+                continue
+            if not _legacy_times_match(sector, key, times[key]):
+                return False
+            if index == endpoint and not _legacy_times_match(route, key, times[key], header=True):
+                return False
+        if not _legacy_time_order_valid(times):
+            return False
+        if previous and 'departure' in times:
+            start = times['departure']
+            # Offsets establish absolute order. Local clocks are comparable
+            # only at the same airport, even if no wait was supplied.
+            airport = sector.get('departureAirportCode')
+            same_airport = airport and airport == sectors[index - 1].get('arrivalAirportCode')
+            if ((start.tzinfo is not None and previous.tzinfo is not None)
+                    or (start.tzinfo is previous.tzinfo is None and same_airport)):
+                wait = minutes if first == 0 else previous_wait if last == 0 else None
+                if start < previous or (wait and (start - previous).total_seconds() != wait * 60):
+                    return False
+        previous = times.get('arrival')
+        previous_wait = minutes
+    return True
+
+
+def _legacy_route_matches(route, origin, destination, day, *, deadline, scoped=False):
+    """Check explicit times and endpoints without requiring a complete itinerary."""
+    header = _legacy_timestamps(route)
+    if not _legacy_time_order_valid(header) or any(
+        not _legacy_times_match(route, key, local, header=True) for key, local in header.items()
+    ):
+        return False
+    departures, arrivals = [route], [route]
+    for key in ('sectors', 'segments'):
+        legs = route.get(key)
+        if not legs:
+            continue
+        if not isinstance(legs, list) or not isinstance(legs[0], dict) or not isinstance(legs[-1], dict):
+            return False
+        departures.append(legs[0])
+        arrivals.append(legs[-1])
+        if not _legacy_sector_claims_match(route, legs, deadline, header):
+            return False
+    for fields, prefix, expected in ((departures, 'departure', origin), (arrivals, 'arrival', destination)):
+        if _matches_direct_endpoint(fields, prefix, expected, scoped=scoped) is not True:
+            return False
+    for obj in departures:
+        dep_date = obj.get('departureDate')
+        if _optional_present(dep_date) and dep_date != day:
+            month, date = day.split('-')[1:]
+            if not (obj is route and 'sectors' in route
+                    and dep_date == f'{int(month)}月{int(date)}日'):
+                return False
+        for key in ('departureTime', 'goTime'):
+            value = obj.get(key)
+            if not isinstance(value, str) or not re.match(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+                continue  # A clock without a date makes no local day claim.
+            # Reject 24:00 consistently, including on runtimes accepting rollover.
+            if value[:10] != day or value[11:13] == '24':
+                return False
+    return True
+
+
+def catalog_sort_key(offer):
+    return offer['price_minor'], json.dumps(offer, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+
+
+def _deadline_reached(deadline):
+    return deadline is not None and time.monotonic() >= deadline
+
+
+class _OfferCatalog:
+    """Keep only the 500 cheapest distinct public rows, even with late ties."""
+
+    def __init__(self):
+        self.keys = []
+        self.truncated = False
+
+    def add(self, offer):
+        key = catalog_sort_key(offer)
+        index = bisect_left(self.keys, key)
+        if index < len(self.keys) and self.keys[index] == key:
+            return
+        if len(self.keys) == MAX_CATALOG_OFFERS:
+            self.truncated = True
+            if index == MAX_CATALOG_OFFERS:
+                return
+            self.keys.pop()
+        self.keys.insert(index, key)
+
+    def snapshot(self, pagination):
+        # Decode once at the end, detached from later summary enrichment.
+        return dict(offers=[json.loads(row) for _, row in self.keys],
+                    truncated=self.truncated or pagination != 'complete')
+
+
+def _scoped_projections(body, query, day, selected, to_minor, matching, pagination, catalog, deadline):
     """Rank within each scope before truncating. A missing scope is never sold out."""
     data = body['data']
     routes = data['routings']
@@ -1868,12 +2065,11 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
             counts = coverage[scope]['issues']
             counts[key] = counts.get(key, 0) + 1
 
-    pagination = _scope_coverage(body, len(routes))
-    if pagination != 'complete':
-        issue(ranked, 'truncated')
     if not routes:
         issue(ranked, 'empty')
     for route in routes:
+        if _deadline_reached(deadline):
+            raise _ListingDeadline
         problems = []
         itinerary = classify_itinerary(
             route, query['fromCityCode'], query['toCityCode'], day, issues=problems,
@@ -1902,6 +2098,8 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
         buckets = [ranked[scope] for scope in scopes]
         damaged = 0
         for item in prices:
+            if _deadline_reached(deadline):
+                raise _ListingDeadline
             amount = None
             invalid = 'price'
             if isinstance(item, dict):
@@ -1918,10 +2116,15 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
                 issue(scopes, invalid)
                 damaged += 1
                 continue
-            if not any(len(bucket) < 3 or amount <= bucket[-1]['price_minor'] for bucket in buckets):
+            rank = any(len(bucket) < 3 or amount <= bucket[-1]['price_minor'] for bucket in buckets)
+            if not rank and catalog is None:
                 continue
             offer = _fare_offer(item, route, source, amount, to_minor)
             offer['itinerary'] = itinerary
+            if catalog is not None:
+                catalog.add(offer)
+            if not rank:
+                continue
             if eligible and matching is not None and not matching.disabled:
                 matching.capture(segment, offer, item)
             for bucket in buckets:
@@ -1945,17 +2148,22 @@ def _scoped_projections(body, query, day, selected, to_minor, matching):
         return dict(status='price', price_minor=top['price_minor'], complete=complete, offers=offers,
                     **({'flight': top['flight']} if 'flight' in top else {}))
 
+    # The catalog cap only limits saved rows. Every price entered the ranking.
+    if pagination != 'complete':
+        issue(ranked, 'truncated')
     recoverable = not malformed_selected and pagination != 'invalid'
     return {scope: projection(scope, offers) for scope, offers in ranked.items()}, coverage, recoverable
 
 
 def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact_without_config,
-                 to_minor=None, get_timeout=None, deadline=None, direct_only=False, matching=None, fare_scope=None):
+                 to_minor=None, get_timeout=None, deadline=None, direct_only=False, matching=None, fare_scope=None,
+                 collect_catalog=False):
     """查詢單一 resourceType 實作；回傳 _QueryResult 三元組並附 causes 屬性。
 
     get_timeout 在送出前取得本次連線與讀取逾時秒數，若拋出例外則不送出請求。
     deadline 使用單調時鐘，仍會先處理拒絕與限流，再略過逾時回應的內容。
     傳入 to_minor 時，每筆價格先精確換算成整數最小貨幣單位再比價，換算失敗計入 causes。
+    collect_catalog=True 只在傳入 to_minor 時另保留有界方案，原摘要和補查仍各自限量。
     每次呼叫都重新產生 clientID/transactionID，避免同一日期兩種
     resourceType 或連續查詢共用同一交易識別。
 
@@ -2002,6 +2210,10 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         'User-Agent': USER_AGENT,
     }
     diagnostic = {}
+    catalog = _OfferCatalog() if collect_catalog and to_minor is not None else None
+    if catalog is not None:
+        headers['Accept-Encoding'] = 'identity'
+    pagination = 'complete'
 
     def measured():
         if to_minor is not None:
@@ -2012,8 +2224,12 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             diagnostic["reason"] = reason
             if not ok:
                 error = reason
+        if _deadline_reached(deadline):
+            return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         outcome = _QueryResult(ok, price, error, causes, **kwargs)
         outcome.diagnostic = diagnostic
+        if catalog is not None and (ok or catalog.truncated or catalog.keys or pagination != 'complete'):
+            outcome.catalog = catalog.snapshot(pagination)
         return outcome
 
     # Keep worker deadline failures outside the HTTP error conversion below.
@@ -2121,12 +2337,22 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         return result(False, None, None, {_CAUSE_OTHER}, reason=reason)
 
     try:
-        if to_minor is not None:
+        if catalog is not None and isinstance(response, requests.Response):
+            body = _bounded_listing(response, deadline)
+        elif to_minor is not None:
             body = response.json(parse_float=Decimal)
         elif isinstance(response, requests.Response):
             body = response.json(parse_float=_cli_json_float)
         else:
             body = response.json()
+    except _ListingDeadline:
+        _close_quietly(response)
+        return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
+    except _ListingTooLarge:
+        measured()
+        _close_quietly(response)
+        catalog.truncated = True
+        return result(False, None, None, {_CAUSE_STRUCT})
     except ValueError as e:
         measured()
         if clamped and _is_timeout_error(e):
@@ -2213,10 +2439,22 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     if not isinstance(routings, list):
         return result(False, None, f"回應結構異常：routings 型別 {type(routings).__name__}", {_CAUSE_STRUCT})
 
+    if catalog is not None and (len(routings) > _MAX_LIST_ROUTES or sum(
+        len(route['prices']) for route in routings
+        if isinstance(route, dict) and isinstance(route.get('prices'), list)
+    ) > _MAX_LIST_PRICES):
+        catalog.truncated = True
+        return result(False, None, None, {_CAUSE_STRUCT})
+
+    pagination = _scope_coverage(body, len(routings)) if to_minor is not None else 'complete'
     if fare_scope is not None:
-        projections, coverage, recoverable = _scoped_projections(
-            body, payload['data'], date_obj.isoformat(), fare_scope, to_minor, matching
-        )
+        try:
+            projections, coverage, recoverable = _scoped_projections(
+                body, payload['data'], date_obj.isoformat(), fare_scope, to_minor, matching,
+                pagination, catalog, deadline,
+            )
+        except _ListingDeadline:
+            return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         diagnostic['coverage'] = coverage
         chosen = projections.pop(fare_scope)
         outcome = result(
@@ -2228,7 +2466,6 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         outcome.other_scopes = projections
         return outcome
 
-    pagination = _scope_coverage(body, len(routings)) if to_minor is not None else 'complete'
     truncated = pagination != 'complete'
     min_price = None
     offers = []
@@ -2239,7 +2476,10 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
     unknown_currency = 0
     parse_failed = 0
     malformed_prices = False
+    unverified_direct = False
     for routing in routings:
+        if _deadline_reached(deadline):
+            return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
         if not isinstance(routing, dict):
             malformed_routings += 1
             continue
@@ -2260,10 +2500,17 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 route = classify_itinerary(routing, origin, destination, day)
                 if route['kind'] == 'direct':
                     itinerary = route
-                elif taipei_city:
+                elif taipei_city or not _legacy_route_matches(routing, origin, destination, day, deadline=deadline):
                     direct = _unverified_direct("itinerary")
             if direct is None:
-                return result(False, None, "無法驗證直飛條件", {_CAUSE_STRUCT})
+                if catalog is None:
+                    return result(False, None, "無法驗證直飛條件", {_CAUSE_STRUCT})
+                # The summary must fail, but keep checking later candidates.
+                # No new matching work is allowed beyond the original stop.
+                unverified_direct = True
+                catalog.truncated = True
+                matching = None
+                continue
         try:
             price_list = routing.get('prices')
         except Exception:
@@ -2277,10 +2524,21 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         if not isinstance(price_list, list):
             malformed_routings += 1
             continue
+        catalog_itinerary = itinerary
+        if to_minor is not None and not direct_only:
+            day = date_obj.strftime('%Y-%m-%d')
+            route = classify_itinerary(routing, origin, destination, day)
+            if route['kind'] != 'unknown':
+                catalog_itinerary = route
+            elif not _legacy_route_matches(routing, origin, destination, day, deadline=deadline, scoped=True):
+                malformed_routings += 1
+                continue
         saw_prices_list = True
         if price_list:
             had_routings = True
         for price_info in price_list:
+            if _deadline_reached(deadline):
+                return _QueryResult(False, None, "工作已逾時", {_CAUSE_OTHER}, deadline_timed_out=True)
             if not isinstance(price_info, dict):
                 malformed_prices = True
                 parse_failed += 1
@@ -2305,9 +2563,14 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
                 # public projections, never tokens or full upstream objects.
                 # Equal-price projections can still disqualify a retained match.
                 capture = matching is not None and not matching.disabled
-                if to_minor is not None and (len(offers) < 3 or price < offers[-1]['price_minor']
-                                             or (capture and price == offers[-1]['price_minor'])):
+                rank = to_minor is not None and (len(offers) < 3 or price < offers[-1]['price_minor']
+                                                 or (capture and price == offers[-1]['price_minor']))
+                if rank or catalog is not None:
                     offer = _fare_offer(price_info, routing, resource_type, price, to_minor)
+                    if catalog is not None:
+                        catalog.add(dict(offer, itinerary=catalog_itinerary) if catalog_itinerary else offer)
+                    if not rank:
+                        continue
                     if itinerary is not None:
                         offer['itinerary'] = itinerary
                     if capture:
@@ -2334,6 +2597,9 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             if not _recoverable_missing_price(price_info):
                 malformed_prices = True
             parse_failed += 1
+
+    if unverified_direct:
+        return result(False, None, "無法驗證直飛條件", {_CAUSE_STRUCT})
 
     if min_price is not None:
         if malformed_routings:

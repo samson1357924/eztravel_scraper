@@ -59,6 +59,7 @@ services:
     networks: [outbound]
     environment:
       EZTRAVEL_PARTIAL_WARNING_THRESHOLD: "${EZTRAVEL_PARTIAL_WARNING_THRESHOLD:-0}"
+      EZTRAVEL_FARE_CATALOG: "${EZTRAVEL_FARE_CATALOG:-0}"
       EZTRAVEL_ALLOW_LIVE: "${EZTRAVEL_ALLOW_LIVE:-0}"
     stop_grace_period: 5m
     healthcheck:

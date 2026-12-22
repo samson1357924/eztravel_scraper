@@ -235,6 +235,36 @@ class RankedOffer(FareOffer):
     observed_at: AwareDatetime
 
 
+CatalogKind = Literal["direct", "connecting", "stopover", "unknown"]
+
+
+class CatalogOffer(RankedOffer):
+    ordinal: int = Field(ge=0, lt=500)
+    kind: CatalogKind
+
+
+class CatalogSource(BaseModel):
+    """Coverage of the stored list before filtering, independent of alert eligibility."""
+
+    source: Source
+    status: Literal["full", "partial", "truncated", "summary_only", "pruned", "missing"]
+    observed_at: AwareDatetime | None
+    offer_count: int | None = Field(ge=0, le=500)
+    truncated: bool
+
+
+class FareCatalogPage(BaseModel):
+    task_id: str
+    run_id: str
+    departure_date: date
+    sources: list[CatalogSource]
+    total: int = Field(ge=0)
+    limit: int = Field(ge=1, le=100)
+    offset: int = Field(ge=0)
+    offers: list[CatalogOffer] = Field(max_length=100)
+    snapshot: str
+
+
 class ScopeSummary(BaseModel):
     scope: FareScope
     first_at: AwareDatetime | None

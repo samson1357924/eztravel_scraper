@@ -287,3 +287,13 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 ### 請求額度設定
 
 `GET /api/v1/budget` 讀取版本、每日總額度（1 至 100,000）、警告百分比（1 至 100）和通知補查保留百分比（0 至 99）。四個欄位均須為整數，寫入需要登入與 CSRF 驗證。`PUT /api/v1/budget` 需帶目前 `version` 和三個設定值，成功後版本加一。版本過期回傳 409 `budget_conflict`。設定檔無法驗證或寫入結果不明時回傳 503 `budget_unavailable`。寫入失敗可能發生在替換檔案之前或之後，請重新讀取設定及用量，勿假定查價已停止或新設定已生效。健康資訊會同時顯示總額度、一般查價可用量、通知補查可用量、警告門檻和保留比例。
+
+## 票價目錄
+
+登入後以 `GET /api/v1/tasks/{id}/fare-catalog` 查詢已保存目錄，必填 `run_id` 與 `departure_date`；可帶任務 `version`、`source`、`kind`、`limit`（1–100，預設 50）及 `offset`。結果按價格、來源及序號排序；序號從零開始，於標準排序與去重後產生，並非供應商順序。`kind` 可為 `direct`、`connecting`、`stopover` 或 `unknown`。`sources` 不受篩選條件影響，`total` 則是篩選後的筆數；完整也僅指供應商實際回傳清單的涵蓋。此唯讀分頁不執行比較或補查。目錄是否完整須參考覆蓋與截斷資訊，舊紀錄可能只有摘要。啟用方式和限制見[票價目錄](detail.md#選用票價目錄)。
+
+每個請求在獨立的讀取交易內取得一致資料。`offset=0` 可省略 `snapshot`；若提供 `snapshot`（包含 `offset=0`），伺服器會驗證其一致性。任何 `offset > 0` 都必須傳入 `offset=0` 回傳的 `snapshot`，缺少時回傳 409 `catalog_snapshot_changed`。翻頁時保持相同的任務、輪次、日期與篩選條件，僅調整 `offset` 或 `limit`。無論因何原因收到 409 `catalog_snapshot_changed`（包含清理、內容替換、狀態或完整性變更、參與來源 `observed_at` 變更或缺少 `snapshot`），都必須捨棄舊頁並從 `offset=0` 重新查詢。有指定 `source` 篩選時，其他未參與來源的 `sources` 中繼資料仍可能在兩頁間更新而不觸發 409。
+
+`missing` 表示沒有可供查閱的觀測，例如輪次未完成或出發日不在查詢範圍內。篩選任務沒有使用的來源也可能得到空頁。請核對 `sources`，勿將空頁當成售罄。`summary_only` 表示只有摘要，`pruned` 表示已清理明細，`truncated` 表示目錄被截斷。若有無法確認航程分類的報價，來源會標示為 `partial` 或 `truncated`。時間比較依 UTC 時刻判斷，來源與報價的 `observed_at` 統一以 UTC 回傳。
+
+篩選與分頁前會核對各來源的報價筆數、來源、價格、航程分類及去重後的排序。完成輪次或相關觀測的時間若無法解析或缺少時區、索引與已保存的內容不符，或任一頁的報價驗證失敗，API 回傳 503 `catalog_unavailable`，不以空清單代替。時間有效但晚於該輪結束的觀測則排除在結果之外。
