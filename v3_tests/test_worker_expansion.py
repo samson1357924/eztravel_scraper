@@ -270,7 +270,11 @@ def test_dual_source_per_source_winner_outside_top3_gets_baggage(worker, http, t
     sent = {}
     deliver_due(
         worker.store, NOW, lambda ch, text: sent.setdefault(ch + ":" + str(len(sent)), text) or True,
-        supplement=worker.supplement,
+        supplement=worker.supplement, limit=1,
+    )
+    deliver_due(
+        worker.store, NOW, lambda ch, text: sent.setdefault(ch + ":" + str(len(sent)), text) or True,
+        supplement=worker.supplement, limit=1,
     )
     ez_msgs = [body for body in sent.values() if "EzTravel" in body]
     assert ez_msgs and "20 kg" in ez_msgs[0]

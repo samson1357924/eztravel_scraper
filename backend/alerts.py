@@ -793,16 +793,14 @@ def _effective_notify_baggage(store, task_id, spec):
         with store.engine.connect() as conn:
             raw = conn.scalar(select(tasks.c.spec.cast(LargeBinary)).where(tasks.c.id == task_id))
         if raw is None:
-            return True
+            return False
         current_spec = TaskSpec.model_validate_json(raw)
     except (
         OSError, sqlite3.OperationalError, OperationalError,
         ValueError, TypeError, OverflowError, RecursionError,
     ):
-        return True
-    if not current_spec.notify_baggage and current_spec.enrichment_policy == "never":
         return False
-    return True
+    return current_spec.notify_baggage
 
 
 def _bag_summary(item, detailed):
@@ -1226,9 +1224,21 @@ def deliver_due(
                         targets = [(payload["source"], payload["price_minor"])]
                         seen_targets = set(targets)
                         scope_key = (payload["task_id"], event["run_id"], payload["departure_date"])
-                        for other_index, other_raw in enumerate(due):
-                            if other_index == index or len(targets) >= len(spec.sources):
-                                continue
+                        # Look beyond this dispatch batch before consuming the
+                        # one-shot expansion for the run. Bound the read and fail
+                        # closed if its scope cannot be fully enumerated.
+                        scoped_query = delivery_query().where(
+                            d.status.in_(("pending", "retry")), due_time <= utc(now),
+                            events.c.task_id == payload["task_id"],
+                            events.c.run_id == event["run_id"],
+                        ).order_by(due_time, d.id).limit(501)
+                        with store.engine.connect() as conn:
+                            scoped_due = conn.execute(scoped_query).mappings().all()
+                        if len(scoped_due) > 500:
+                            raise ValueError("too many scoped deliveries")
+                        for other_raw in scoped_due:
+                            if len(targets) >= len(spec.sources):
+                                break
                             try:
                                 other_row = decode_delivery(other_raw)
                                 other_event, other_spec = decode_event(other_raw)
