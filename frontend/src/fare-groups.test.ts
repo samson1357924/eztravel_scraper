@@ -140,6 +140,9 @@ it("normalizes matching airline prefixes conservatively without merging differen
   expect(fareGroups([withFlight(1, "XA", "XA1"), withFlight(2, "XB", "XB1")], [])).toHaveLength(2)
   expect(fareGroups([withFlight(1, "XA", "XA1"), withFlight(2, "XA", "XB1")], [])).toHaveLength(2)
   expect(fareGroups([withFlight(1, "XA", "XA1"), withFlight(2, "XA", "XA 1")], [])).toHaveLength(2)
+  expect(fareGroups([withFlight(1, "12", "123"), withFlight(2, "12", "3")], [])).toHaveLength(2)
+  expect(fareGroups([withFlight(1, "XA", "XA12345"), withFlight(2, "XA", "12345")], [])).toHaveLength(2)
+  expect(fareGroups([withFlight(1, "X1", "X1123A"), withFlight(2, "X1", "123A")], [])).toHaveLength(1)
 })
 it("ignores city labels and first-leg transfer_minutes, and exposes unknown filter options", () => {
   const a = offer(1, {

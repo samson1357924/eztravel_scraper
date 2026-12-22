@@ -6,7 +6,7 @@ type CatalogSource = Page["sources"][number];
 
 const CATALOG_TIMEOUT_MS = 30_000;
 const SNAPSHOT_PATTERN = /^[0-9a-f]{64}$/;
-const PRICE_STRING_PATTERN = /^(?:0|[1-9][0-9]*)$/;
+const PRICE_STRING_PATTERN = /^[1-9][0-9]{0,18}$/;
 const MAX_INT64 = 9223372036854775807n;
 const SOURCE_NAMES = new Set<CatalogSource["source"]>(["Ct", "EzTravel"]);
 const SOURCE_STATUSES = new Set<CatalogSource["status"]>([
@@ -35,7 +35,7 @@ function parsePositiveMinor(value: unknown): bigint | null {
   if (typeof value === "string") {
     if (!PRICE_STRING_PATTERN.test(value)) return null;
     const parsed = BigInt(value);
-    if (parsed <= 0n || parsed > MAX_INT64) return null;
+    if (parsed > MAX_INT64) return null;
     return parsed;
   }
   return null;
@@ -71,13 +71,8 @@ function validateSources(sources: Page["sources"], fail: () => never): void {
     }
     names.add(source.source);
     if (source.status === "missing") {
-      if (
-        source.offer_count !== null ||
-        source.truncated !== false ||
-        source.observed_at !== null
-      ) {
-        fail();
-      }
+      // A failed search has an observation time even when no list was saved.
+      if (source.offer_count !== null || source.truncated) fail();
     } else if (source.status === "summary_only") {
       if (
         source.offer_count !== null ||
@@ -143,6 +138,7 @@ export async function loadCatalog(
     if (controller.signal.aborted) throw abortError(controller.signal);
   };
   try {
+    const scopeFiltered = scope === "direct" || scope === "connecting";
     let first: Page | undefined;
     let firstSnapshot: string | undefined;
     const offers: Page["offers"] = [];
@@ -192,6 +188,8 @@ export async function loadCatalog(
         if (
           !source ||
           !OFFER_STATUSES.has(source.status) ||
+          // Dedicated legacy searches may lack itinerary evidence.
+          (scopeFiltered && offer.kind !== scope && offer.kind !== "unknown") ||
           offer.observed_at !== source.observed_at ||
           !Number.isSafeInteger(offer.ordinal) ||
           offer.ordinal < 0
@@ -231,7 +229,6 @@ export async function loadCatalog(
       if (offers.length === page.total) break;
     }
     if (!first || offers.length !== first.total) return fail();
-    const scopeFiltered = scope === "direct" || scope === "connecting";
     let expectedTotal = 0;
     for (const source of first.sources) {
       if (OFFER_STATUSES.has(source.status)) {

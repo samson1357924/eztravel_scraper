@@ -123,6 +123,8 @@ describe("loadCatalog", () => {
     expect((await loadCatalog(...args())).offers).toHaveLength(150);
   });
   it.each([
+    ["oversize catalog", (p: Page) => { p.total = 1001; }],
+    ["excess source count", (p: Page) => { p.sources[0].offer_count = 501; }],
     ["unknown status", (p: Page) => { (p.sources[0] as { status: string }).status = "bogus"; }],
     ["summary_only with count", (p: Page) => {
       p.sources[0] = { source: "Ct", status: "summary_only", observed_at: stamp, offer_count: 1, truncated: false };
@@ -137,6 +139,8 @@ describe("loadCatalog", () => {
     ["truncated unmarked", (p: Page) => { p.sources[0].status = "truncated"; p.sources[0].truncated = false; }],
     ["leading-zero price", (p: Page) => { (p.offers[0] as { price_minor: unknown }).price_minor = "0100"; }],
     ["array price", (p: Page) => { (p.offers[0] as { price_minor: unknown }).price_minor = [100]; }],
+    ["int64 overflow", (p: Page) => { p.offers[0].price_minor = "9223372036854775808"; }],
+    ["oversize price", (p: Page) => { p.offers[0].price_minor = "1".repeat(1000); }],
     ["zero string price", (p: Page) => { (p.offers[0] as { price_minor: unknown }).price_minor = "0"; }],
     ["invalid snapshot", (p: Page) => { p.snapshot = "not-a-hash"; }],
   ])("rejects %s", async (_label, mutate) => {
@@ -144,6 +148,12 @@ describe("loadCatalog", () => {
     mutate(page);
     serve(page);
     await expect(loadCatalog(...args())).rejects.toThrow();
+  });
+  it("preserves the int64 price limit without rounding", async () => {
+    const page = fixture(1);
+    page.offers[0].price_minor = "9223372036854775807";
+    serve(page);
+    expect(await loadCatalog(...args())).toEqual(page);
   });
   it("propagates catalog_snapshot_changed without returning partial results", async () => {
     serve(fixture(201), (_page, offset) => {
@@ -189,6 +199,26 @@ describe("loadCatalog", () => {
     ];
     serve(page);
     expect((await loadCatalog(...args())).offers).toEqual([]);
+  });
+  it.each([null, stamp])("keeps the other source when a missing source was observed at %s", async (observed_at) => {
+    const page = fixture(101);
+    page.sources.push({ source: "EzTravel", status: "missing", observed_at, offer_count: null, truncated: false });
+    serve(page);
+    expect(await loadCatalog(...args())).toEqual(page);
+  });
+  it("keeps previously truncated pruned counts out of the offered total", async () => {
+    const page = fixture(101);
+    page.sources.push({ source: "EzTravel", status: "pruned", observed_at: stamp, offer_count: 500, truncated: true });
+    serve(page);
+    expect(await loadCatalog(...args())).toEqual(page);
+  });
+  it("rejects known kinds outside the requested scope but preserves legacy unknowns", async () => {
+    const page = fixture(2);
+    page.sources[0].status = "partial";
+    page.offers[1].kind = "unknown";
+    serve(page);
+    expect(await loadCatalog(...args(undefined, "direct"))).toEqual(page);
+    await expect(loadCatalog(...args(undefined, "connecting"))).rejects.toThrow();
   });
   it("allows scope-filtered counts below unfiltered source offer_count", async () => {
     const page = fixture(1);

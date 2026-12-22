@@ -20,9 +20,14 @@ export interface FareGroup {
   coverage: "full" | "mixed" | "mixed_truncated" | "partial_truncated" | "truncated" | "candidate"
 }
 
-export function checkedBaggage(o: Pick<Offer, "baggage_evidence" | "condition_status" | "baggage_kg" | "checked_baggage">): Baggage {
+// A carry-on disagreement need not invalidate independently checked baggage.
+export function baggageConflict(o: Pick<Offer, "baggage_evidence" | "condition_status">) {
   const confirmed = o.baggage_evidence === "detail" || o.baggage_evidence === "tag"
-  if (o.baggage_evidence === "conflict" || (o.condition_status === "conflict" && !confirmed)) return "unknown"
+  return o.baggage_evidence === "conflict" || (o.condition_status === "conflict" && !confirmed)
+}
+
+export function checkedBaggage(o: Pick<Offer, "baggage_evidence" | "condition_status" | "baggage_kg" | "checked_baggage">): Baggage {
+  if (baggageConflict(o)) return "unknown"
   if ((o.baggage_kg ?? 0) > 0) return o.checked_baggage === false ? "unknown" : "yes"
   if (o.checked_baggage == null) return "unknown"
   return o.checked_baggage ? "yes" : "no"
@@ -53,10 +58,10 @@ export function fareOptions(offers: readonly Offer[]) {
 }
 
 function canonicalFlightNumber(airline: string, flightNumber: string): string {
-  if (flightNumber.startsWith(airline) && flightNumber.length > airline.length) {
-    return flightNumber.slice(airline.length)
-  }
-  return flightNumber
+  // Numeric carrier codes can also be the leading digits of an unprefixed flight.
+  if (!/[A-Z]/.test(airline) || !flightNumber.startsWith(airline)) return flightNumber
+  const number = flightNumber.slice(airline.length)
+  return /^\d{1,4}[A-Z]?$/.test(number) ? number : flightNumber
 }
 
 function identity(o: Offer) {
