@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 import hashlib
 import os
+import re
 import stat
 import time
 from typing import Literal
@@ -43,10 +44,18 @@ class Status(BaseModel):
     until: datetime | None = None
     now: datetime = Field(default_factory=lambda: datetime.now(UTC))
     revision: str | None = None
+    incident_id: str | None = Field(default=None, exclude=True)
+    wait_verified: bool = False
+    releasable: bool = False
+    history_available: bool = True
     actions: list[Action] = Field(default_factory=list)
 
 
 class Refused(Exception):
+    pass
+
+
+class _SnapshotChanged(ValueError):
     pass
 
 
@@ -60,26 +69,18 @@ def _read(path):
     state = state_util._read_dict_strict(path)
     after = path.lstat()
     if (info.st_ino, info.st_ctime_ns) != (after.st_ino, after.st_ctime_ns):
-        raise ValueError("state changed")
+        raise _SnapshotChanged("state changed")
     revision = hashlib.sha256(f"{info.st_dev}-{info.st_ino}-{info.st_ctime_ns}".encode()).hexdigest()
     return state, revision
 
 
 def _describe(state, revision):
-    now = time.time()
-    if cli_policy._active_cooldown_state_unverifiable(state, now):
+    now = cli_policy._finite_epoch_number(time.time())
+    if now is None or cli_policy._active_cooldown_state_unverifiable(state, now):
         return Status(kind="unknown")
     marker = state.get("request_blocked")
-    issued = state.get("rate_limit_issued_at")
-    until = state.get("rate_limit_until")
-    event = state.get("detail_stop")
-    source = None
-    reason = marker if marker in MARKERS else None
-    if isinstance(event, dict) and issued is not None and event.get("issued") == issued:
-        if marker is None and event.get("reason") in ("http_429", "http_503"):
-            reason = event["reason"]
-        if event.get("reason") == reason and event.get("source") in ("Ct", "EzTravel"):
-            source = event["source"]
+    issued = cli_policy._finite_epoch_number(state.get("rate_limit_issued_at"))
+    until = cli_policy._finite_epoch_number(state.get("rate_limit_until"))
     if marker == "detail_in_flight":
         return Status(kind="in_flight", reason=marker)
     if "request_blocked" in state:
@@ -88,8 +89,45 @@ def _describe(state, revision):
         kind = "cooldown"
     else:
         return Status(kind="clear")
+
+    event = state.get("detail_stop")
+    if not isinstance(event, dict):
+        event = {}
+    reason = marker if marker in MARKERS else None
+    if kind == "cooldown" and event.get("reason") in ("http_429", "http_503"):
+        if issued is not None and event.get("issued") == issued:
+            reason = event["reason"]
+    event_id = event.get("id")
+    if not isinstance(event_id, str) or not re.fullmatch("[0-9a-f]{32}", event_id):
+        event_id = None
+    matches = reason is not None and event.get("reason") == reason
+    if reason in ("clock_unavailable", "retry_after_out_of_range"):
+        matches = event.get("reason") in ("http_429", "http_503")
+    paired = (
+        issued is not None and until is not None
+        and cli_policy._finite_epoch_number(event.get("issued")) == issued
+        and cli_policy._finite_epoch_number(event.get("until")) == until
+    )
+    verified = (
+        matches and event_id is not None and paired
+        and event.get("clamped") is False and event.get("clock_unavailable") is False
+    )
+    incident = event_id if matches else None
+    legacy_match = issued is not None and event.get("issued") == issued and "until" not in event
+    source = None
+    if matches and (paired or legacy_match or incident and event.get("clock_unavailable") is True):
+        source = event.get("source")
+    if kind == "blocked" and not verified and "detail_stop" in state and not (matches and legacy_match):
+        # An expired pair may belong to an earlier stop. A clamped deadline
+        # is also never the provider's full waiting period.
+        if not (matches and paired and event.get("clock_unavailable") is False):
+            issued = None
+        until = None
     return Status(
-        kind=kind, revision=revision, source=source, reason=reason,
+        kind=kind, revision=revision, reason=reason, incident_id=incident,
+        source=source if source in ("Ct", "EzTravel") else None,
+        wait_verified=verified, releasable=verified and kind == "blocked" and reason in DENIALS and until <= now,
+        now=datetime.fromtimestamp(now, UTC),
         issued=datetime.fromtimestamp(issued, UTC) if issued is not None else None,
         until=datetime.fromtimestamp(until, UTC) if until is not None else None,
     )
@@ -103,13 +141,26 @@ def current(root):
 
 
 def _actions(root):
-    data, _ = _read(root / HISTORY)
-    return [Action.model_validate(row) for row in data.get("actions", [])[:50]]
+    try:
+        data, revision = _read(root / HISTORY)
+    except _SnapshotChanged:
+        # A concurrent release atomically replaced the history during GET.
+        data, revision = _read(root / HISTORY)
+    if revision is None:
+        return []
+    rows = data.get("actions")
+    if not isinstance(rows, list) or len(rows) > 50:
+        raise ValueError("invalid stop history")
+    return [Action.model_validate(row) for row in rows]
 
 
 def report(root):
     status = current(root)
-    status.actions = _actions(root)
+    try:
+        status.actions = _actions(root)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        status.history_available = False
+        status.releasable = False
     return status
 
 
@@ -160,20 +211,22 @@ def release(root, body):
                 if revision != body.revision:
                     raise Refused("changed")
                 status = _describe(state, revision)
-                if status.kind != "blocked" or status.reason not in DENIALS or not status.issued or not status.until:
+                if not status.releasable:
                     raise Refused("unavailable")
                 action.reason = status.reason
-                if status.until > status.now:
-                    raise Refused("unavailable")
                 failure = "backup_failed"
                 backup = root / f".stop-backup-{action.id}.json"
                 state_util.atomic_write_json(backup, state, require_dir_sync=True)
                 if _read(backup)[0] != state:
                     raise Refused("backup_failed")
-                if _read(path)[1] != revision or time.time() < state["rate_limit_until"]:
+                latest, latest_revision = _read(path)
+                if latest_revision != revision or not _describe(latest, latest_revision).releasable:
                     raise Refused("changed")
                 failure = "uncertain"
                 del state["request_blocked"]
+                # Consume this proof. A legacy collector setting the same
+                # marker later must not be able to inherit a verified wait.
+                del state["detail_stop"]
                 state_util.atomic_write_json(path, state, require_dir_sync=True)
         except Refused as err:
             record(err.args[0])

@@ -3822,6 +3822,11 @@
             "title": "Actions",
             "type": "array"
           },
+          "history_available": {
+            "default": true,
+            "title": "History Available",
+            "type": "boolean"
+          },
           "issued": {
             "anyOf": [
               {
@@ -3870,6 +3875,11 @@
             ],
             "title": "Reason"
           },
+          "releasable": {
+            "default": false,
+            "title": "Releasable",
+            "type": "boolean"
+          },
           "revision": {
             "anyOf": [
               {
@@ -3907,6 +3917,11 @@
               }
             ],
             "title": "Until"
+          },
+          "wait_verified": {
+            "default": false,
+            "title": "Wait Verified",
+            "type": "boolean"
           }
         },
         "required": [

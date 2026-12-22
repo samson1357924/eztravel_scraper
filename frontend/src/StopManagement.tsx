@@ -33,12 +33,12 @@ export function Restriction({status, now}: {status: StopStatus, now: number}) {
     <strong className="flex items-center gap-2"><ShieldAlert size={18}/>{titles[kind]}</strong>
     {reason && <p>{reasons[reason]}{source && " · 查詢來源 " + source}</p>}
     {issued && <p>發生於 {stamp(issued,true)}</p>}
-    {until && <p>等待至 {stamp(until,true)} · <b className="tabular-nums">
+    {until && (kind !== "blocked" || status.wait_verified) && <p>等待至 {stamp(until,true)} · <b className="tabular-nums">
       {Date.parse(until) > now ? "剩餘 " + remaining(until,now) : "等待期已滿"}</b></p>}
-    {kind === "cooldown" && <p>冷卻期間略過明細排程，期滿後依下次排程執行。</p>}
+    {kind === "cooldown" && <p>冷卻期間略過到期的明細排程。已排隊的工作可在期滿後立即執行。</p>}
     {kind === "blocked" && <p>等待期滿仍會停查。請先停止 Worker 和所有查價程序，並確認服務方允許存取。</p>}
     {kind === "in_flight" && <p>請等待請求結束。若長時間未更新，請檢查工作程序與狀態檔。</p>}
-    {(kind === "unknown" || (kind === "blocked" && (!issued || !until || !["http_401","http_403"].includes(reason ?? "")))) &&
+    {(kind === "unknown" || (kind === "blocked" && (!status.wait_verified || !issued || !until || !["http_401","http_403"].includes(reason ?? "")))) &&
       <p>無法線上解除。請離線核對狀態檔和等待期限。</p>}
   </>
 }
@@ -65,11 +65,12 @@ export default function StopManagement() {
   if (query.error) return <p role="alert">無法讀取停查狀態，請重新整理。</p>
   if (!status) return null
   const now = Date.parse(status.now ?? "") + Math.max(0, tick - query.dataUpdatedAt)
-  const ready = status.kind === "blocked" && status.issued && status.until && Date.parse(status.until) <= now &&
+  const ready = status.kind === "blocked" && status.history_available && status.wait_verified && status.releasable &&
     (status.reason === "http_401" || status.reason === "http_403") && status.revision
-  if (status.kind === "clear" && !status.actions?.length && !release.error) return null
+  if (status.history_available && status.kind === "clear" && !status.actions?.length && !release.error) return null
   return <section aria-label="停查管理" className="stop-management">
     {status.kind !== "clear" && <Restriction status={status} now={now}/>}
+    {!status.history_available && <p role="alert">操作紀錄無法讀取，已停用解除功能。請離線檢查紀錄檔。</p>}
     {ready && <button onClick={() => {setAllowed(false);setConfirm(ready)}} disabled={release.isPending}>人工解除停查</button>}
     {confirm && <Modal compact title="確認解除停查" close={() => setConfirm(undefined)}>
       <p>解除前會自動備份狀態並留下操作紀錄。此操作不會發送查價請求或啟動 Worker。</p>

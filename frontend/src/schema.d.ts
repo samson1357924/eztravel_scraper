@@ -1693,6 +1693,11 @@ export interface components {
         Status: {
             /** Actions */
             actions?: components["schemas"]["Action"][];
+            /**
+             * History Available
+             * @default true
+             */
+            history_available: boolean;
             /** Issued */
             issued?: string | null;
             /**
@@ -1707,12 +1712,22 @@ export interface components {
             now?: string;
             /** Reason */
             reason?: ("http_401" | "http_403" | "http_429" | "http_503" | "clock_unavailable" | "retry_after_out_of_range" | "detail_in_flight") | null;
+            /**
+             * Releasable
+             * @default false
+             */
+            releasable: boolean;
             /** Revision */
             revision?: string | null;
             /** Source */
             source?: ("Ct" | "EzTravel") | null;
             /** Until */
             until?: string | null;
+            /**
+             * Wait Verified
+             * @default false
+             */
+            wait_verified: boolean;
         };
         /** Task */
         Task: {

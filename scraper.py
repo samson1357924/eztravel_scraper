@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from io import BufferedIOBase
+from uuid import uuid4
 
 import requests
 
@@ -2276,11 +2277,13 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
         # stdout 或通知，顯示字串絕不回餵 parser。
         _headers = None
         _raw_retry_after = None
+        _headers_failed = False
         try:
             _headers = getattr(response, 'headers', None)
             _raw_retry_after = _headers.get('Retry-After') if _headers is not None else None
         except Exception:
             _raw_retry_after = None
+            _headers_failed = True
         # 已驗證資訊以原始值 + 單次取樣 now 計算（time.time() 失敗/非有限時
         # 核心回 None，四欄位全 None，停用自動查詢並預設冷卻 300 秒）。
         try:
@@ -2298,7 +2301,9 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             _verified_seconds = _cooldown_info['seconds']
             _verified_deadline = _cooldown_info['deadline']
             _verified_issued_at = _cooldown_info['issued_at']
-            _verified_clamped = _cooldown_info['clamped']
+            # Keep the default cooldown but never treat unreadable headers
+            # as proof of the complete wait for a manual release.
+            _verified_clamped = None if _headers_failed else _cooldown_info['clamped']
         has_header = (_raw_retry_after is not None)
         if _cooldown_info is not None:
             secs = _verified_seconds
@@ -2319,7 +2324,7 @@ def query_detail(date_obj, resource_type, *, origin, destination, redact=_redact
             _stop_message,
             _status,
             _retry_after,
-            list_source=resource_type if to_minor is not None else None,
+            list_source=resource_type,
             retry_after_seconds=_verified_seconds,
             retry_after_deadline=_verified_deadline,
             retry_after_issued_at=_verified_issued_at,
@@ -2742,6 +2747,16 @@ def _run_scraper_core(start_date_str, end_date_str, *, lock_held=False):
         _round_settings.reset(token)
 
 
+def _stop_event(error, fields):
+    """Bind the restriction to the actual response, never a fallback clock sample."""
+    return dict(
+        id=uuid4().hex, reason=f"http_{error.status_code}", source=error.list_source,
+        issued=error.retry_after_issued_at,
+        until=fields.get("rate_limit_until") if error.retry_after_deadline is not None else None,
+        clamped=error.retry_after_clamped, clock_unavailable=error.clock_unavailable,
+    )
+
+
 def _persist_http_stop(error, stop_date):
     """先保存拒絕或冷卻，再輸出當日結果。僅重試本機寫入，不重送查詢。"""
     stop_status = error.status_code
@@ -2782,6 +2797,7 @@ def _persist_http_stop(error, stop_date):
             payload['rate_limit_issued_at'] = issued
             if deadline > issued + LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS:
                 payload['rate_limit_extended'] = True
+    payload['detail_stop'] = _stop_event(error, payload)
     saved = save_state(payload) or save_state(payload)
     if not saved:
         _emit_stop_reason(STOP_REASON_COOLDOWN_STATE_PERSIST_FAILED)

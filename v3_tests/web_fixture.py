@@ -219,7 +219,8 @@ def main():
         atomic_write_json(root / ".scraper_state.json", {
             "request_blocked": "http_403", "rate_limit_issued_at": now - 350,
             "rate_limit_until": now - 50, "rate_limit_extended": False,
-            "detail_stop": {"issued": now - 350, "reason": "http_403", "source": "Ct"},
+            "detail_stop": {"issued": now - 350, "reason": "http_403", "source": "Ct",
+                            "id": "a"*32, "until": now - 50, "clamped": False, "clock_unavailable": False},
         })
         return
     if sys.argv[2:] == ["report-due"]:
