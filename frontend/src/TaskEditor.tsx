@@ -208,6 +208,21 @@ function Rules({ spec, task, best, custom, observe, calendar, scope }: {
 
 const scopeNames = { all:"全部", direct:"直飛", connecting:"轉機" }
 
+// Detail-only settings dropped by the calendar payload, listed in the switch warning.
+export function inactiveDetailScopes(state: {
+  best: boolean, sources: TaskSpec["sources"], retry: boolean,
+  enrichment: Enrichment, notifyBaggage: boolean, connecting: boolean,
+}): string[] {
+  return [
+    state.best && "跨來源最低價提醒、觀察期及配對",
+    state.sources.includes("Ct") && "Ct 來源",
+    state.retry && "明細逾時重試",
+    state.enrichment !== "never" && "補查購票條件",
+    state.notifyBaggage && "查詢託運行李額度",
+    state.connecting && "僅限轉機範圍",
+  ].filter((value): value is string => !!value)
+}
+
 const filterReasons = {
   active: "正在排隊或執行，暫時無法調整直飛與跨來源最低價設定。",
   history: "已有執行紀錄或比價基準，請複製為新任務再調整直飛或跨來源最低價設定。",
@@ -275,13 +290,9 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
   const end = best ? start : endDraft
   const frozenSeries = !!task?.spec.best_fare
   const lockSources = !!task && (task.custom_source_lock || (!!lock && (custom || !!task.spec.rules)))
-  const inactiveDetails = [
-    bestDraft && "跨來源最低價提醒、觀察期及配對",
-    sources.includes("Ct") && "Ct 來源",
-    retry && "明細逾時重試",
-    enrichment !== "never" && "補查購票條件",
-    notifyBaggage && "查詢託運行李額度",
-  ].filter(Boolean)
+  const inactiveDetails = inactiveDetailScopes({
+    best: bestDraft, sources, retry, enrichment, notifyBaggage, connecting,
+  })
   const modeLock = lock && frozenSeries ? filterReasons[lock] + " 如需改用日曆，請複製為新任務。"
     : lockSources && task.spec.sources.includes("Ct") ? "目前來源已鎖定，請複製為新任務再切換日曆。"
     : lock === "history" && task?.spec.retain_connecting

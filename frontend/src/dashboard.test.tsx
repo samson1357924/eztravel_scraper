@@ -6,7 +6,7 @@ import { MemoryRouter } from "react-router-dom"
 import { CalendarCheck, copyTaskSpec, ImportSummary, liveEditorTask, PreviousRun } from "./Dashboard"
 import History, { Diagnostic, OfferCards, Trend } from "./History"
 import { Conditions, FareSummary } from "./FareExpansion"
-import TaskEditor, { TaskAction } from "./TaskEditor"
+import TaskEditor, { inactiveDetailScopes, TaskAction } from "./TaskEditor"
 import { ApiError, type CalendarRow, type Health, type Price, type Run, type Task } from "./api"
 import { stamp, rules } from "./format"
 
@@ -485,6 +485,18 @@ it("copies a paired task into an editable draft without starting its schedule or
     expect(input).toContain("checked")
     expect(input).not.toContain("disabled")
   }
+})
+
+it("lists the connecting-only scope in the calendar switch warning only while it is set", () => {
+  const base = {
+    best: false, sources: ["EzTravel"] as Task["spec"]["sources"],
+    retry: false, enrichment: "never" as const, notifyBaggage: false, connecting: false,
+  }
+  expect(inactiveDetailScopes(base)).toEqual([])
+  expect(inactiveDetailScopes({ ...base, connecting: true })).toEqual(["僅限轉機範圍"])
+  expect(inactiveDetailScopes({ ...base, retry: true })).toEqual(["明細逾時重試"])
+  expect(inactiveDetailScopes({ ...base, connecting: true, retry: true }))
+    .toEqual(["明細逾時重試", "僅限轉機範圍"])
 })
 
 it("reports typed failures and never infers a timeout from duration or echoes unknown codes", () => {

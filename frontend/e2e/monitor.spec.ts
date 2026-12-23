@@ -1565,6 +1565,13 @@ test("retained direct history requires saving before switching to calendar", asy
   await expect(mode).toBeEnabled();
   await retain.check();
   await expect(mode).toBeDisabled();
+  const scope = page.getByRole("combobox", {name:"通知範圍", exact:true});
+  await scope.selectOption("connecting");
+  // The UI blocks this switch while retain is on, but the calendar warning must still list the scope.
+  await mode.selectOption("calendar", {force:true});
+  await expect(page.getByText(/儲存日曆任務會停用/)).toContainText("僅限轉機範圍");
+  await mode.selectOption("detail", {force:true});
+  await scope.selectOption("direct");
   await retain.uncheck();
   await mode.selectOption("calendar");
   await expect(page.getByLabel("僅限直飛")).toBeChecked();
