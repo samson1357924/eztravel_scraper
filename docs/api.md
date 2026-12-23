@@ -79,7 +79,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 管道 values 各欄均為字串。line 需要 LINE_CHANNEL_ACCESS_TOKEN、LINE_USER_ID，telegram 需要 TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID，email 需要 GMAIL_USER、GMAIL_PASSWORD、TO_EMAIL。請勿將憑證放入網址。
 
-`mode=calendar` 可另傳嚴格布林值 `live_calendar=true`，明確選用即時查詢。舊任務或未指定時為本機匯入，回應省略 false。更新即時日曆時請保留該欄或明確改為 false。即時日曆不可查詢離線匯入狀態，該端點會回 422。來源固定為 EzTravel，資料仍屬未驗證日曆參考價。
+`mode=calendar` 可另傳嚴格布林值 `live_calendar=true`，明確選用即時查詢。舊任務或未指定時為本機匯入，回應省略 false。更新即時日曆時請保留該欄或明確改為 false（省略會回傳 409 `flight_filter_omitted`）。即時日曆不可查詢離線匯入狀態，該端點會回 422。來源固定為 EzTravel，資料仍屬未驗證日曆參考價。
 
 即時日曆每個雙月視窗一筆固定 POST 請求（停用環境變數代理、不跟隨轉址、`Accept-Encoding: identity`、有界串流讀取），與明細共用鎖、額度、冷卻、`detail_in_flight` 與停查保護（含 `access_page`）。Worker 使用城市代碼、單程和 `direct_only` 指定的直飛條件，不指定機場，並拒絕回應中若夾帶與查詢條件矛盾的可選欄位；但因回應未必回傳所有條件欄位，仍維持 `verified=false`。回傳的新台幣整數金額轉成 `price_minor`（百分之一元）。有效視窗內沒有報價的日期記為 `blank`，不以本機匯入或明細補價。
 

@@ -92,6 +92,19 @@ def test_denial_survives_worker_restart_and_blocks_other_live_requests(tmp_path,
     assert detail_result["stop_detail"] == "access_page" and detail_result["requests"] == 0
     assert not prices(restarted, detail_result)
 
+    local_events = [
+        item for item in (json.loads(line) for line in capsys.readouterr().err.splitlines())
+        if item.get("event") == "access_denied"
+    ]
+    assert len(local_events) == 3
+    for item in local_events:
+        assert item["origin"] == "local_guard"
+        assert item["stop_detail"] == "access_page"
+        assert item["http_status"] is None
+        assert item["source"] is None
+        assert item["requests"] == 0
+        assert item["persistence_failed"] is False
+
     for criteria in (DIRECT, Criteria(origin="TPE", destination="SPK")):
         with pytest.raises(StopQuery, match="rate_limited") as denied:
             live_calendar.capture(tmp_path, criteria, MARCH)
@@ -550,3 +563,42 @@ def test_save_cooldown_rejects_non_200_access_page(tmp_path):
     with pytest.raises(ValueError, match="HTTP 200"):
         detail._save_cooldown(tmp_path / stops.STATE, refusal, access_page=True)
     assert not (tmp_path / stops.STATE).exists()
+
+
+@pytest.mark.parametrize("status_code", [401, 403])
+@pytest.mark.parametrize("failure,expected_kind,expected_reason", [
+    ("disk_full", "in_flight", "detail_in_flight"),
+    ("replaced", "blocked", "http_403"),
+    ("cooldown", "cooldown", None),
+])
+def test_complete_denial_persistence_failure_preserves_guard_without_denial_log(
+    tmp_path, monkeypatch, capsys, status_code, failure, expected_kind, expected_reason,
+):
+    worker, run = setup_run(tmp_path, monkeypatch)
+    reply = response(status_code, "")
+    expected_bytes = None
+
+    def send(*args, **kwargs):
+        nonlocal expected_bytes
+        if failure == "disk_full":
+            expected_bytes = (tmp_path / stops.STATE).read_bytes()
+            monkeypatch.setattr(detail.state_util, "atomic_write_json", Mock(side_effect=OSError("disk full")))
+        elif failure == "replaced":
+            expected_bytes = b'{"request_blocked":"http_403"}'
+            (tmp_path / stops.STATE).write_bytes(expected_bytes)
+        elif failure == "cooldown":
+            now = time.time()
+            expected_bytes = json.dumps({"rate_limit_issued_at": now, "rate_limit_until": now + 120}).encode()
+            (tmp_path / stops.STATE).write_bytes(expected_bytes)
+        return reply
+
+    monkeypatch.setattr("requests.Session.request", send)
+    result = worker.run_one(run)
+    assert result["status"] == "failed" and result["error"] == "provider"
+    assert result["stop_detail"] is None and result["stop_origin"] is None and result["stop_source"] is None
+    assert result["requests"] == 1 and not prices(worker, run)
+    events = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert [item for item in events if item.get("event") == "access_denied"] == []
+    status = stops.current(tmp_path)
+    assert (status.kind, status.reason) == (expected_kind, expected_reason)
+    assert (tmp_path / stops.STATE).read_bytes() == expected_bytes

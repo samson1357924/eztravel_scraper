@@ -961,7 +961,9 @@ it("keeps imported calendars offline and labels live read costs on edit, copy, a
     expect(html).not.toContain("日曆匯入資料可顯示七日")
   }
   const client = new QueryClient()
+  vi.useFakeTimers()
   try {
+    vi.setSystemTime(new Date("2030-04-02T12:00:00Z"))
     const html = renderToStaticMarkup(<MemoryRouter><QueryClientProvider client={client}>
       <TaskAction task={{...editorTask,spec:live}} close={vi.fn()}/>
     </QueryClientProvider></MemoryRouter>)
@@ -995,32 +997,39 @@ it("keeps imported calendars offline and labels live read costs on edit, copy, a
     expect(beyondEnable).toContain("現在執行會在送出請求前停止")
     expect(beyondEnable.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
   } finally {
+    vi.useRealTimers()
     client.clear()
   }
 })
 
 it("keeps live_enabled warning visible across invalid, out-of-range, and offline editor states without duplication", () => {
-  const live = {...editorTask.spec, mode:"calendar" as const, live_calendar:true, interval_minutes:60, enabled:false}
-  const disabledHealth: Partial<Health> = {
-    daily_limit:800, general_limit:720, daily_used:0, general_remaining:720,
-    daily_demand:10, daily_demand_at:new Date().toISOString(),
-    task_daily_demand:0, demand_task_version:editorTask.version,
-    blocked:false, live_enabled:false, worker_status:"idle",
+  vi.useFakeTimers()
+  try {
+    vi.setSystemTime(new Date("2030-04-02T12:00:00Z"))
+    const live = {...editorTask.spec, mode:"calendar" as const, live_calendar:true, interval_minutes:60, enabled:false}
+    const disabledHealth: Partial<Health> = {
+      daily_limit:800, general_limit:720, daily_used:0, general_remaining:720,
+      daily_demand:10, daily_demand_at:new Date().toISOString(),
+      task_daily_demand:0, demand_task_version:editorTask.version,
+      blocked:false, live_enabled:false, worker_status:"idle",
+    }
+    const validHtml = renderEditor({task:{...editorTask, spec:live}}, disabledHealth)
+    expect(validHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+    const offlineHtml = renderEditor({task:{...editorTask, spec:live}}, {...disabledHealth, worker_status:"offline"})
+    expect(offlineHtml.match(/背景服務離線/g)).toHaveLength(1)
+    expect(offlineHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+    const invalidIntervalHtml = renderEditor({task:{...editorTask, spec:{...live, interval_minutes:59}}}, disabledHealth)
+    expect(invalidIntervalHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+    const outOfRangeRollingHtml = renderEditor({task:{...editorTask, spec:{...live, rolling_days:367}}}, disabledHealth)
+    expect(outOfRangeRollingHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+    const invertedDatesHtml = renderEditor({task:{...editorTask, spec:{...live, rolling_days:null, start_date:"2099-02-01", end_date:"2099-01-01"}}}, disabledHealth)
+    expect(invertedDatesHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+    const beyondHorizonHtml = renderEditor({task:{...editorTask, spec:{...live, rolling_days:null, start_date:"2099-04-01", end_date:"2099-05-01"}}}, disabledHealth)
+    expect(beyondHorizonHtml).toContain("現在執行會在送出請求前停止")
+    expect(beyondHorizonHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+    const badTzHtml = renderEditor({task:{...editorTask, spec:{...live, timezone:"Mars/Olympus"}}}, disabledHealth)
+    expect(badTzHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+  } finally {
+    vi.useRealTimers()
   }
-  const validHtml = renderEditor({task:{...editorTask, spec:live}}, disabledHealth)
-  expect(validHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
-  const offlineHtml = renderEditor({task:{...editorTask, spec:live}}, {...disabledHealth, worker_status:"offline"})
-  expect(offlineHtml.match(/背景服務離線/g)).toHaveLength(1)
-  expect(offlineHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
-  const invalidIntervalHtml = renderEditor({task:{...editorTask, spec:{...live, interval_minutes:59}}}, disabledHealth)
-  expect(invalidIntervalHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
-  const outOfRangeRollingHtml = renderEditor({task:{...editorTask, spec:{...live, rolling_days:367}}}, disabledHealth)
-  expect(outOfRangeRollingHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
-  const invertedDatesHtml = renderEditor({task:{...editorTask, spec:{...live, rolling_days:null, start_date:"2099-02-01", end_date:"2099-01-01"}}}, disabledHealth)
-  expect(invertedDatesHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
-  const beyondHorizonHtml = renderEditor({task:{...editorTask, spec:{...live, rolling_days:null, start_date:"2099-04-01", end_date:"2099-05-01"}}}, disabledHealth)
-  expect(beyondHorizonHtml).toContain("現在執行會在送出請求前停止")
-  expect(beyondHorizonHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
-  const badTzHtml = renderEditor({task:{...editorTask, spec:{...live, timezone:"Mars/Olympus"}}}, disabledHealth)
-  expect(badTzHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
 })

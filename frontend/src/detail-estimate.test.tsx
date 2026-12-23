@@ -1,17 +1,19 @@
 import { expect, it } from "vitest"
 import { renderToStaticMarkup } from "react-dom/server"
 import { DetailEstimate, LiveCalendarEstimate } from "./DetailEstimate"
+import { PromotionResult } from "./PromotionEditor"
 import { Diagnostic } from "./History"
 import { ScopeHistoryTime } from "./TaskEditor"
 import { RunStatus } from "./Runs"
-import type { Health, Price, Run, TaskSpec } from "./api"
+import type { Health, Price, PromotionPreview, Run, TaskSpec } from "./api"
 
+const NOW = new Date("2030-04-02T12:00:00Z")
 const spec = {
   mode:"detail", enabled:true, rolling_days:1, start_date:null, end_date:null, timezone:"Asia/Taipei",
   sources:["Ct","EzTravel"], interval_minutes:5, retry_timeouts:false, enrich_conditions:false,
 } as TaskSpec
 const budget = {daily_limit:800, general_limit:720, daily_used:0, general_remaining:720, daily_demand:0,
-  daily_demand_at:new Date().toISOString(), task_daily_demand:null, demand_task_version:null, blocked:false}
+  daily_demand_at:NOW.toISOString(), task_daily_demand:null, demand_task_version:null, blocked:false}
 
 
 it("distinguishes an empty scope from records with unknown observation times", () => {
@@ -56,7 +58,7 @@ it.each([NaN, 0, 4, 5.5, 525601])("omits the estimate for invalid interval %s", 
 })
 
 it.each([[5,576], [15,192], [60,48], [61,48], [525600,2]])("estimates two sources every %i minutes", (interval_minutes, base) => {
-  const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, interval_minutes}} health={budget}/>)
+  const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, interval_minutes}} health={budget} now={NOW}/>)
   expect(html).toContain(`每日基礎 ${base} 筆`)
   expect(html).toContain(`儲存後啟用任務合計每日約 ${base} 筆`)
   expect(html).not.toContain("一般查價額度不足")
@@ -64,7 +66,7 @@ it.each([[5,576], [15,192], [60,48], [61,48], [525600,2]])("estimates two source
 
 it("separates one retry per round and a shared six-request enrichment allowance", () => {
   for (const enrichment of ["notify","manual","always"] as const) {
-    const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, retry_timeouts:true, enrichment}} health={budget}/>)
+    const html = renderToStaticMarkup(<DetailEstimate spec={{...spec, retry_timeouts:true, enrichment}} health={budget} now={NOW}/>)
     expect(html).toContain("每日基礎 576 筆，重試最多 288 筆")
     expect(html).toContain(enrichment === "always" ? "「每輪補查」最多 1728 筆" : "每日另計最多 1728 筆")
     expect(html).toContain(`儲存後啟用任務合計每日約 ${enrichment === "always" ? 2592 : 864} 筆`)
@@ -99,11 +101,11 @@ it("replaces only the saved, unexpired detail cost, including legacy enrichment 
 
 it("compares the aggregate against remaining general budget without using reserved requests", () => {
   const health = {...budget, daily_used:200, general_remaining:520, daily_demand:10}
-  const html = renderToStaticMarkup(<DetailEstimate spec={spec} health={health}/>)
+  const html = renderToStaticMarkup(<DetailEstimate spec={spec} health={health} now={NOW}/>)
   expect(html).toContain("今日共享額度剩餘 600 筆")
   expect(html).toContain("一般查價每日上限 720 筆，今日剩餘 520 筆")
   expect(html).toContain("一般查價額度不足以涵蓋全天需求")
-  const copy = renderToStaticMarkup(<DetailEstimate spec={{...spec,enabled:false}} health={health}/>)
+  const copy = renderToStaticMarkup(<DetailEstimate spec={{...spec,enabled:false}} health={health} now={NOW}/>)
   expect(copy).toContain("停用期間每日排程需求為 0 筆")
   expect(copy).toContain("儲存後啟用任務合計每日約 10 筆")
   expect(copy).not.toContain("一般查價額度不足")
@@ -281,20 +283,20 @@ it("estimates only unexpired double-month windows, checks version matching, and 
 
 it("uses the rolling upper bound, distinguishes disabled manual demand, and handles missing health", () => {
   const live = {...spec, rolling_days:30, interval_minutes:61, enabled:false}
-  const html = renderToStaticMarkup(<LiveCalendarEstimate spec={live} health={{...budget,daily_demand:12}}/>)
+  const html = renderToStaticMarkup(<LiveCalendarEstimate spec={live} health={{...budget,daily_demand:12}} now={NOW}/>)
   expect(html).toContain("每輪最多 2 筆請求")
   expect(html).toContain("停用期間排程需求為 0 筆，若啟用，24 小時約 48 筆")
   expect(html).toContain("儲存後啟用任務合計每日約 12 筆")
   expect(html).toContain("滾動日期")
-  const tightDisabled = renderToStaticMarkup(<LiveCalendarEstimate spec={live} health={{...budget, daily_used:719, general_remaining:1, daily_demand:12}}/>)
+  const tightDisabled = renderToStaticMarkup(<LiveCalendarEstimate spec={live} health={{...budget, daily_used:719, general_remaining:1, daily_demand:12}} now={NOW}/>)
   expect(tightDisabled).toContain("停用期間不會自動排程；若手動執行或啟用，今日剩餘額度可能無法完成一輪查價。")
   expect(tightDisabled).not.toContain("今日剩餘額度可能無法完成本任務的一輪查價。")
-  const tightEnabled = renderToStaticMarkup(<LiveCalendarEstimate spec={{...live, enabled:true}} health={{...budget, daily_used:719, general_remaining:1, daily_demand:12}}/>)
+  const tightEnabled = renderToStaticMarkup(<LiveCalendarEstimate spec={{...live, enabled:true}} health={{...budget, daily_used:719, general_remaining:1, daily_demand:12}} now={NOW}/>)
   expect(tightEnabled).toContain("今日剩餘額度可能無法完成本任務的一輪查價。")
   expect(tightEnabled).not.toContain("停用期間不會自動排程")
-  expect(renderToStaticMarkup(<LiveCalendarEstimate spec={{...live, rolling_days:366, interval_minutes:60}}/>))
+  expect(renderToStaticMarkup(<LiveCalendarEstimate spec={{...live, rolling_days:366, interval_minutes:60}} now={NOW}/>))
     .toContain("每輪最多 8 筆請求")
-  const unknown = renderToStaticMarkup(<LiveCalendarEstimate spec={{...live, rolling_days:29}}/>)
+  const unknown = renderToStaticMarkup(<LiveCalendarEstimate spec={{...live, rolling_days:29}} now={NOW}/>)
   expect(unknown).toContain("每輪最多 1 筆請求")
   expect(unknown).toContain("尚無共用額度資料")
 })
@@ -339,7 +341,7 @@ it("rejects invalid live calendar schedules while preserving live_enabled warnin
 it("surfaces worker offline, live_disabled, and blocked reasons distinctly for live calendars", () => {
   const live = {...spec, rolling_days:7, interval_minutes:60}
   const render = (overrides: Record<string, unknown>) => renderToStaticMarkup(
-    <LiveCalendarEstimate spec={live} health={{...budget, ...overrides}}/>)
+    <LiveCalendarEstimate spec={live} health={{...budget, ...overrides}} now={NOW}/>)
   const offlineOnly = render({worker_status:"offline", live_enabled:true})
   expect(offlineOnly).toContain("背景服務離線。")
   expect(offlineOnly).not.toContain("背景服務未啟用連線查價")
@@ -356,4 +358,19 @@ it("surfaces worker offline, live_disabled, and blocked reasons distinctly for l
   expect(combinedPause).toContain("目前暫停對外查詢。")
   expect(combinedPause).toContain("背景服務未啟用連線查價。")
   expect(combinedPause).not.toContain("一般查價額度耗盡")
+})
+
+it("uses live-pricing wording when promotion budget is not applicable today", () => {
+  const data: PromotionPreview = {
+    status:"scheduled", at:"2030-04-02T12:00:00Z", window:null,
+    normal_interval_minutes:60, effective_interval_minutes:60, next_run_at:null,
+    daily_remaining:800, general_remaining:720,
+    additional_demand:0, additional_notify_demand:0, additional_manual_demand:0,
+    overlap_count:0, budget_applicable:false,
+    today_demand:null, today_manual_demand:null, today_notify_demand:null,
+  }
+  const html = renderToStaticMarkup(<PromotionResult data={data}/>)
+  expect(html).toContain("今日沒有適用的連線查價加速時段，不以今日餘額判斷其他日期的需求。")
+  expect(html).toContain("連線查價")
+  expect(html).not.toContain("明細")
 })
