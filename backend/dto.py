@@ -249,6 +249,25 @@ class NotificationSimulationRequest(BaseModel):
         return self
 
 
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _wire_amount(
+    value: int,
+) -> (
+    Annotated[int, Field(gt=0, le=MAX_SAFE_INTEGER)]
+    | Annotated[str, Field(pattern=r"^[1-9][0-9]{15,18}$")]
+):
+    """Keep SQLite integers exact when a browser decodes JSON."""
+    return str(value) if value > MAX_SAFE_INTEGER else value
+
+
+MoneyMinor = Annotated[
+    int,
+    Field(strict=True, gt=0, lt=2**63),
+    PlainSerializer(_wire_amount, when_used="json"),
+]
+
 class NotificationSimulationRow(BaseModel):
     run_id: str
     finished_at: AwareDatetime
@@ -371,24 +390,6 @@ class Run(BaseModel):
     )
 
 
-MAX_SAFE_INTEGER = 2**53 - 1
-
-
-def _wire_amount(
-    value: int,
-) -> (
-    Annotated[int, Field(gt=0, le=MAX_SAFE_INTEGER)]
-    | Annotated[str, Field(pattern=r"^[1-9][0-9]{15,18}$")]
-):
-    """Keep SQLite integers exact when a browser decodes JSON."""
-    return str(value) if value > MAX_SAFE_INTEGER else value
-
-
-MoneyMinor = Annotated[
-    int,
-    Field(strict=True, gt=0, lt=2**63),
-    PlainSerializer(_wire_amount, when_used="json"),
-]
 
 
 class Observation(BaseModel):
