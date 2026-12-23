@@ -11,8 +11,10 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
+from requests.structures import CaseInsensitiveDict
 from urllib3 import HTTPResponse
 from urllib3._collections import HTTPHeaderDict
+from urllib3.exceptions import ProtocolError
 from urllib3.response import BaseHTTPResponse
 
 import request_ledger
@@ -778,6 +780,9 @@ class _BytePerReadBody:
     def isclosed(self):
         return self._closed
 
+    def flush(self):
+        pass
+
     def close(self):
         self._closed = True
 
@@ -870,13 +875,9 @@ class _RaisingItemsMapping(Mapping):
         raise RuntimeError("broken headers")
 
 
-def _encode_chunked(parts):
-    return b"".join(f"{len(p):x}\r\n".encode() + p + b"\r\n" for p in parts) + b"0\r\n\r\n"
-
-
 class _FakeSocket:
-    def __init__(self, data: bytes):
-        self._buf = BytesIO(data)
+    def __init__(self, buf):
+        self._buf = buf
         self.closed = False
 
     def makefile(self, *args, **kwargs):
@@ -886,15 +887,13 @@ class _FakeSocket:
         self.closed = True
 
 
-def _chunked_gzip_raw(chunks, *, encoding="gzip"):
-    wire = (
-        b"HTTP/1.1 200 OK\r\n"
-        b"Transfer-Encoding: chunked\r\n"
-        + f"Content-Encoding: {encoding}\r\n".encode("ascii")
-        + b"\r\n"
-        + _encode_chunked(chunks)
-    )
-    fp = http.client.HTTPResponse(_FakeSocket(wire))
+def _chunked_raw_from_wire_body(wire_body: bytes, *, encoding=None, body_cls=BytesIO):
+    header_lines = [b"HTTP/1.1 200 OK\r\n", b"Transfer-Encoding: chunked\r\n"]
+    if encoding is not None:
+        header_lines.append(f"Content-Encoding: {encoding}\r\n".encode("ascii"))
+    wire = b"".join(header_lines) + b"\r\n" + wire_body
+    sock = _FakeSocket(body_cls(wire))
+    fp = http.client.HTTPResponse(sock)
     fp.begin()
     return HTTPResponse(
         body=fp,
@@ -907,12 +906,19 @@ def _chunked_gzip_raw(chunks, *, encoding="gzip"):
     )
 
 
+def _chunked_gzip_raw(chunks, *, encoding="gzip", trailers=b""):
+    body = b"".join(f"{len(p):x}\r\n".encode() + p + b"\r\n" for p in chunks) + b"0\r\n" + trailers + b"\r\n"
+    return _chunked_raw_from_wire_body(body, encoding=encoding)
+
+
 def test_chunked_gzip_http_response_succeeds(tmp_path, monkeypatch):
     monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
     payload = _valid_calendar_json()
     gz = gzip.compress(payload)
     raw = _chunked_gzip_raw([gz[:5], gz[5:17], gz[17:]])
     assert raw.chunked is True
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
     reply = requests.Response()
     reply.status_code = 200
     reply.headers["Transfer-Encoding"] = "chunked"
@@ -921,8 +927,9 @@ def test_chunked_gzip_http_response_succeeds(tmp_path, monkeypatch):
     monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
     with live.CalendarSession() as session, CalendarGuard(tmp_path) as guard:
         assert live.request_prices(guard, session, DIRECT) == payload
-    assert reply._content_consumed is True
+    assert reply._content_consumed is False
     assert raw.isclosed() is True
+    close_spy.assert_called_once()
     assert stops.current(tmp_path).kind == "clear"
 
 
@@ -932,28 +939,24 @@ def test_chunked_gzip_slow_fname_header_stops_at_limit(tmp_path, monkeypatch, tr
     monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
     gz = _gzip_with_fname(_valid_calendar_json(), b"a" * 150)
     assert gzip.decompress(gz) == _valid_calendar_json()
-    raw = _chunked_gzip_raw([bytes([b]) for b in gz])
+    wire_body = f"{len(gz):x}\r\n".encode() + gz + b"\r\n0\r\n\r\n"
+    raw = _chunked_raw_from_wire_body(b"", encoding="gzip")
     assert raw.chunked is True
     now = 0.0
     clock = MagicMock()
     clock.monotonic.side_effect = lambda: now
     monkeypatch.setattr(live, "time", clock)
     cancelled = False
-    reads = 0
-    real_read1 = raw.read1
 
-    def observed_read1(amt=None, decode_content=None):
-        nonlocal now, cancelled, reads
-        chunk = real_read1(amt, decode_content=decode_content)
-        assert len(chunk) == 1
-        reads += 1
+    def on_read(count):
+        nonlocal now, cancelled
         now += 1.0
-        if trigger == "checkpoint" and reads == 10:
+        if trigger == "checkpoint" and count == 10:
             cancelled = True
-        return chunk
 
+    body = _BytePerReadBody(wire_body, on_read)
+    raw._fp.fp = body
     close_spy = MagicMock(wraps=raw.close)
-    monkeypatch.setattr(raw, "read1", observed_read1)
     monkeypatch.setattr(raw, "close", close_spy)
     reply = requests.Response()
     reply.status_code = 200
@@ -967,11 +970,11 @@ def test_chunked_gzip_slow_fname_header_stops_at_limit(tmp_path, monkeypatch, tr
         live.capture(tmp_path, DIRECT, date(2027, 3, 1), checkpoint=lambda: cancelled)
     send.assert_called_once()
     if trigger == "deadline":
-        assert reads == 120
+        assert body.reads == 120
         assert now == 120.0
     else:
         assert (caught.value.reason, caught.value.requests) == ("cancelled", 1)
-        assert reads == 10
+        assert body.reads == 10
         assert now == 10.0
     assert reply._content_consumed is False
     assert raw.isclosed() is True
@@ -1481,6 +1484,83 @@ def test_duplicate_exact_case_retry_after_fails_closed(
     assert status.releasable is False
 
 
+@pytest.mark.parametrize(
+    ("status_code", "body_bytes", "expected_detail", "expected_blocked"),
+    [
+        (429, b"rate limited", "http_429", "clock_unavailable"),
+        (503, b"unavailable", "http_503", "clock_unavailable"),
+        (200, b"<html>Incapsula challenge</html>", "access_page", "access_page"),
+    ],
+)
+def test_duplicate_raw_retry_after_in_http_header_dict_fails_closed(
+    tmp_path, monkeypatch, status_code, body_bytes, expected_detail, expected_blocked,
+):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    raw_hdrs = HTTPHeaderDict([("Retry-After", "600"), ("Retry-After", "10")])
+    spy = _SpyBody(body_bytes)
+    reply = requests.Response()
+    reply.status_code = status_code
+    reply.headers = CaseInsensitiveDict(raw_hdrs)
+    reply.raw = HTTPResponse(body=spy, status=status_code, headers=raw_hdrs, preload_content=False)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with pytest.raises(StopQuery, match="rate_limited") as caught, live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert (caught.value.reason, caught.value.detail, caught.value.origin, caught.value.source) == (
+        "rate_limited", expected_detail, "response", "EzTravel",
+    )
+    if status_code != 200:
+        assert spy.bytes_read == 0
+        assert reply._content_consumed is False
+    else:
+        assert reply._content_consumed is True
+    assert reply.raw.isclosed() is True
+    saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+    assert saved["request_blocked"] == expected_blocked
+    assert saved["blocked_http_status"] == status_code
+    assert saved["detail_stop"]["retry_after_evidence"] == "unreadable"
+    status = stops.current(tmp_path)
+    assert status.kind == "blocked"
+    assert status.reason == expected_blocked
+    assert status.wait_verified is False
+    assert status.releasable is False
+
+
+@pytest.mark.parametrize("raw_headers", [_RaisingItemsMapping(), {b"Retry-After": "10"}])
+@pytest.mark.parametrize(
+    ("status_code", "body_bytes", "expected_detail", "expected_blocked"),
+    [
+        (429, b"rate limited", "http_429", "clock_unavailable"),
+        (200, b"<html>Incapsula challenge</html>", "access_page", "access_page"),
+    ],
+)
+def test_unreadable_raw_headers_on_stop_status_or_access_page_fails_closed(
+    tmp_path, monkeypatch, raw_headers, status_code, body_bytes, expected_detail, expected_blocked,
+):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    reply = requests.Response()
+    reply.status_code = status_code
+    reply.headers = CaseInsensitiveDict({"Retry-After": "60"})
+    reply.raw = HTTPResponse(body=_SpyBody(body_bytes), status=status_code, preload_content=False)
+    reply.raw.headers = raw_headers
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with pytest.raises(StopQuery, match="rate_limited") as caught, live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert (caught.value.reason, caught.value.detail, caught.value.origin, caught.value.source) == (
+        "rate_limited", expected_detail, "response", "EzTravel",
+    )
+    saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+    assert saved["request_blocked"] == expected_blocked
+    assert saved["blocked_http_status"] == status_code
+    assert saved["detail_stop"]["retry_after_evidence"] == "unreadable"
+    status = stops.current(tmp_path)
+    assert status.kind == "blocked"
+    assert status.reason == expected_blocked
+    assert status.wait_verified is False
+    assert status.releasable is False
+
+
 def test_iter_chunks_rejects_raw_with_stream_and_no_read1(tmp_path, monkeypatch):
     monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
     reply = requests.Response()
@@ -1497,3 +1577,887 @@ def test_iter_chunks_rejects_raw_with_stream_and_no_read1(tmp_path, monkeypatch)
     raw.stream.assert_not_called()
     raw.close.assert_called_once()
     assert stops.current(tmp_path).kind == "in_flight"
+
+
+class _StepBody:
+    def __init__(self, pieces, on_read=None):
+        self.pieces = list(pieces)
+        self.on_read = on_read
+        self.reads = 0
+        self._closed = False
+
+    def read(self, size=-1):
+        return self.read1(size)
+
+    def read1(self, size=-1):
+        if self._closed:
+            return b""
+        self.reads += 1
+        if not self.pieces:
+            return b""
+        piece = self.pieces.pop(0)
+        if self.on_read is not None:
+            self.on_read(self.reads, piece)
+        return piece
+
+    def isclosed(self):
+        return self._closed
+
+    def flush(self):
+        pass
+
+    def close(self):
+        self._closed = True
+
+
+@pytest.mark.parametrize("trigger", ["deadline", "checkpoint"])
+def test_chunked_slow_trailers_stop_at_limit(tmp_path, monkeypatch, trigger):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    trailer_count = 80 if trigger == "deadline" else 30
+    pieces = [
+        f"{len(payload):x}\r\n".encode(),
+        payload,
+        b"\r\n",
+        b"0\r\n",
+        *(f"X-Test-{i}: val\r\n".encode("ascii") for i in range(trailer_count)),
+        b"\r\n",
+    ]
+    raw = _chunked_raw_from_wire_body(b"", encoding="identity")
+    now = 0.0
+    clock = MagicMock()
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr(live, "time", clock)
+    cancelled = False
+    trailer_lines = 0
+
+    def on_read(_count, piece):
+        nonlocal now, cancelled, trailer_lines
+        if piece.startswith(b"X-Test-"):
+            trailer_lines += 1
+            now += 2.0
+            if trigger == "checkpoint" and trailer_lines == 10:
+                cancelled = True
+
+    raw._fp.fp = _StepBody(pieces, on_read)
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.raw = raw
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    expected = live.CaptureError if trigger == "deadline" else StopQuery
+    with pytest.raises(expected) as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1), checkpoint=lambda: cancelled)
+    send.assert_called_once()
+    if trigger == "deadline":
+        assert trailer_lines == 60
+        assert now == 120.0
+    else:
+        assert (caught.value.reason, caught.value.requests) == ("cancelled", 1)
+        assert trailer_lines == 10
+        assert now == 20.0
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert not (tmp_path / "calendar").exists()
+
+
+@pytest.mark.parametrize("trigger", ["deadline", "checkpoint"])
+def test_chunked_slow_chunk_size_lines_stop_at_limit(tmp_path, monkeypatch, trigger):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    pieces = []
+    for b in payload:
+        pieces.extend((b"1\r\n", bytes([b]), b"\r\n"))
+    pieces.append(b"0\r\n\r\n")
+    raw = _chunked_raw_from_wire_body(b"", encoding="identity")
+    now = 0.0
+    clock = MagicMock()
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr(live, "time", clock)
+    cancelled = False
+    size_lines = 0
+
+    def on_read(_count, piece):
+        nonlocal now, cancelled, size_lines
+        if piece == b"1\r\n":
+            size_lines += 1
+            now += 2.0
+            if trigger == "checkpoint" and size_lines == 10:
+                cancelled = True
+
+    raw._fp.fp = _StepBody(pieces, on_read)
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    expected = live.CaptureError if trigger == "deadline" else StopQuery
+    with pytest.raises(expected) as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1), checkpoint=lambda: cancelled)
+    if trigger == "deadline":
+        assert size_lines == 60
+        assert now == 120.0
+    else:
+        assert (caught.value.reason, caught.value.requests) == ("cancelled", 1)
+        assert size_lines == 10
+        assert now == 20.0
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert not (tmp_path / "calendar").exists()
+
+
+@pytest.mark.parametrize("line_kind", ["chunk_size", "trailer"])
+@pytest.mark.parametrize("trigger", ["deadline", "checkpoint"])
+def test_chunked_single_slow_line_stops_at_limit(tmp_path, monkeypatch, line_kind, trigger):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    raw = _chunked_raw_from_wire_body(b"", encoding="identity")
+    now = 0.0
+    clock = MagicMock()
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr(live, "time", clock)
+    cancelled = False
+    drip_reads = 0
+
+    def on_drip(count):
+        nonlocal now, cancelled, drip_reads
+        drip_reads = count
+        now += 2.0
+        if trigger == "checkpoint" and count == 10:
+            cancelled = True
+
+    if line_kind == "chunk_size":
+        body = _BytePerReadBody(b"0" * 80 + b"\r\n\r\n", on_drip)
+        raw._fp.fp = body
+    else:
+        trailer_drip = _BytePerReadBody(b"X-Slow: " + b"a" * 80 + b"\r\n\r\n", on_drip)
+
+        class _ZeroChunkThenDrip:
+            def __init__(self):
+                self._sent_zero = False
+
+            def read1(self, size=-1):
+                if not self._sent_zero:
+                    self._sent_zero = True
+                    return b"0\r\n"
+                return trailer_drip.read1(size)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                trailer_drip.close()
+
+        raw._fp.fp = _ZeroChunkThenDrip()
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    expected = live.CaptureError if trigger == "deadline" else StopQuery
+    with pytest.raises(expected) as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1), checkpoint=lambda: cancelled)
+    if trigger == "deadline":
+        assert drip_reads == 60
+        assert now == 120.0
+    else:
+        assert (caught.value.reason, caught.value.requests) == ("cancelled", 1)
+        assert drip_reads == 10
+        assert now == 20.0
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert not (tmp_path / "calendar").exists()
+
+
+@pytest.mark.parametrize("trigger", ["deadline", "checkpoint"])
+def test_chunked_slow_split_crlf_stops_at_limit(tmp_path, monkeypatch, trigger):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    raw = _chunked_raw_from_wire_body(b"", encoding="identity")
+    now = 0.0
+    clock = MagicMock()
+    clock.monotonic.side_effect = lambda: now
+    monkeypatch.setattr(live, "time", clock)
+    cancelled = False
+    crlf_reads = 0
+
+    def on_read(_count, piece):
+        nonlocal now, cancelled, crlf_reads
+        if piece == b"\r":
+            crlf_reads += 1
+            if trigger == "deadline":
+                now = 120.0
+            else:
+                cancelled = True
+
+    body = _StepBody([f"{len(payload):x}\r\n".encode() + payload, b"\r", b"\n", b"0\r\n\r\n"], on_read)
+    raw._fp.fp = body
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.headers["Content-Encoding"] = "identity"
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    expected = live.CaptureError if trigger == "deadline" else StopQuery
+    with pytest.raises(expected) as caught, live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT, checkpoint=lambda: cancelled)
+    if trigger == "checkpoint":
+        assert (caught.value.reason, caught.value.requests) == ("cancelled", 1)
+    assert crlf_reads == 1
+    assert body.pieces == [b"\n", b"0\r\n\r\n"]
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert stops.current(tmp_path).kind == "in_flight"
+
+
+@pytest.mark.parametrize("tail,ok", [
+    ([b"\r", b"\n"], True),
+    ([b"\r", b"x"], False),
+    ([b"\n", b"\r"], False),
+    ([b"\r", b""], False),
+])
+def test_chunked_split_crlf_outcomes(tmp_path, monkeypatch, tail, ok):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    raw = _chunked_raw_from_wire_body(b"", encoding="identity")
+    raw._fp.fp = _StepBody([f"{len(payload):x}\r\n".encode() + payload, *tail, b"0\r\n\r\n"])
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.headers["Content-Encoding"] = "identity"
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    if ok:
+        with live.CalendarSession() as session, CalendarGuard(tmp_path) as guard:
+            assert live.request_prices(guard, session, DIRECT) == payload
+    else:
+        with pytest.raises(live.CaptureError), live.CalendarSession() as session:
+            with CalendarGuard(tmp_path) as guard:
+                live.request_prices(guard, session, DIRECT)
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert stops.current(tmp_path).kind == ("clear" if ok else "in_flight")
+
+
+@pytest.mark.parametrize("close_step", ["http_resp_close", "raw_close"])
+@pytest.mark.parametrize("trigger", ["deadline", "checkpoint"])
+def test_chunked_access_page_persists_if_limits_flip_during_close(
+    tmp_path, monkeypatch, close_step, trigger,
+):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    clock = MagicMock()
+    clock.monotonic.return_value = 0
+    monkeypatch.setattr(live, "time", clock)
+    cancelled = False
+
+    def flip():
+        nonlocal cancelled
+        if trigger == "deadline":
+            clock.monotonic.return_value = 121
+        else:
+            cancelled = True
+
+    raw = _chunked_gzip_raw([b"<html>Incapsula challenge</html>"], encoding="identity")
+    if close_step == "http_resp_close":
+        real_http_close = raw._fp.close
+
+        def spy_http_close():
+            flip()
+            return real_http_close()
+
+        monkeypatch.setattr(raw._fp, "close", spy_http_close)
+    else:
+        real_raw_close = raw.close
+
+        def spy_raw_close():
+            flip()
+            return real_raw_close()
+
+        monkeypatch.setattr(raw, "close", spy_raw_close)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.headers["Content-Encoding"] = "identity"
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with pytest.raises(StopQuery, match="rate_limited") as caught, live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT, checkpoint=lambda: cancelled)
+    assert (caught.value.detail, caught.value.origin, caught.value.source) == (
+        "access_page", "response", "EzTravel",
+    )
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    status = stops.current(tmp_path)
+    assert (status.kind, status.reason, status.source) == ("blocked", "access_page", "EzTravel")
+
+
+@pytest.mark.parametrize("sizes", [(8_000_001,), (4_000_000, 4_000_001), (8_000_000, 1)])
+def test_chunked_body_cap_rejected_at_header_without_reading_body(tmp_path, monkeypatch, sizes):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    pieces = []
+    for size in sizes[:-1]:
+        pieces.append(f"{size:x}\r\n".encode())
+        full, rem = divmod(size, 16384)
+        pieces.extend([b"a" * 16384] * full)
+        if rem:
+            pieces.append(b"a" * rem)
+        pieces.append(b"\r\n")
+    last_header = f"{sizes[-1]:x}\r\n".encode()
+    pieces.extend([last_header, b"never-read"])
+    body = _StepBody(pieces)
+    raw = _chunked_raw_from_wire_body(b"", encoding="identity")
+    raw._fp.fp = body
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.headers["Content-Encoding"] = "identity"
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with pytest.raises(live.CaptureError), live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert body.pieces == [b"never-read"]
+    if len(sizes) == 1:
+        assert body.reads == 1
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert stops.current(tmp_path).kind == "in_flight"
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+@pytest.mark.parametrize("case", [
+    "missing_final_blank_line",
+    "corrupt_chunk_crlf",
+    "unterminated_trailer",
+])
+def test_exact_malformed_chunked_framing_fails_closed_and_blocks_followup(
+    tmp_path, monkeypatch, encoding, case,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    wire_payload = gzip.compress(payload) if encoding == "gzip" else payload
+    prefix = f"{len(wire_payload):x}\r\n".encode() + wire_payload
+    if case == "missing_final_blank_line":
+        wire_body = prefix + b"\r\n0\r\n"
+    elif case == "corrupt_chunk_crlf":
+        wire_body = prefix + b"xx0\r\n\r\n"
+    else:
+        wire_body = prefix + b"\r\n0\r\nX-Test: abc"
+    raw = _chunked_raw_from_wire_body(wire_body, encoding=encoding)
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.headers["Content-Encoding"] = encoding
+    reply.raw = raw
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    with pytest.raises(live.CaptureError):
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert not (tmp_path / "calendar").exists()
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+@pytest.mark.parametrize("case", [
+    "bare_lf_size",
+    "double_cr_size",
+    "lf_data_then_cr",
+    "bare_lf_data_end",
+    "bare_lf_final",
+    "bare_lf_trailer",
+    "chunk_ext_data",
+    "chunk_ext_zero",
+    "plus_size",
+    "minus_size",
+    "hex_prefix_size",
+    "empty_size",
+    "bad_hex_size",
+    "leading_space_size",
+    "trailing_space_size",
+    "underscore_size",
+    "seventeen_hex_digits",
+    "oversized_chunk_size",
+    "truncated_mid_chunk",
+    "missing_zero_chunk",
+    "truncated_crlf",
+    "too_many_trailers",
+    "meta_over_limit",
+    "forbidden_content_encoding_trailer",
+    "forbidden_transfer_encoding_trailer",
+    "forbidden_content_length_trailer",
+    "trailer_no_colon",
+    "trailer_empty_name",
+    "trailer_bad_name",
+    "trailer_space_before_colon",
+    "trailer_nul_value",
+    "trailer_cr_value",
+    "trailer_vt_value",
+    "trailer_ff_value",
+    "trailer_del_value",
+    "trailer_obs_fold",
+    "trailer_obs_fold_tab",
+])
+def test_malformed_chunked_framing_variants_fail_closed(tmp_path, monkeypatch, encoding, case):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    wire_payload = gzip.compress(payload) if encoding == "gzip" else payload
+    size_hex = f"{len(wire_payload):x}".encode()
+    cases = {
+        "bare_lf_size": size_hex + b"\n" + wire_payload + b"\r\n0\r\n\r\n",
+        "double_cr_size": size_hex + b"\r\r\n" + wire_payload + b"\r\n0\r\n\r\n",
+        "lf_data_then_cr": b"5\n\r\nhello\r\n0\r\n\r\n",
+        "bare_lf_data_end": size_hex + b"\r\n" + wire_payload + b"\n0\r\n\r\n",
+        "bare_lf_final": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\n\n",
+        "bare_lf_trailer": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nX-Test: abc\n\r\n",
+        "chunk_ext_data": size_hex + b";ext=val\r\n" + wire_payload + b"\r\n0\r\n\r\n",
+        "chunk_ext_zero": size_hex + b"\r\n" + wire_payload + b"\r\n0;ext=val\r\n\r\n",
+        "plus_size": b"+" + size_hex + b"\r\n" + wire_payload + b"\r\n0\r\n\r\n",
+        "minus_size": b"-1\r\n0\r\n\r\n",
+        "hex_prefix_size": b"0x" + size_hex + b"\r\n" + wire_payload + b"\r\n0\r\n\r\n",
+        "empty_size": b"\r\n0\r\n\r\n",
+        "bad_hex_size": b"G\r\n0\r\n\r\n",
+        "leading_space_size": b" " + size_hex + b"\r\n" + wire_payload + b"\r\n0\r\n\r\n",
+        "trailing_space_size": size_hex + b" \r\n" + wire_payload + b"\r\n0\r\n\r\n",
+        "underscore_size": b"1_0\r\n" + b"a" * 16 + b"\r\n0\r\n\r\n",
+        "seventeen_hex_digits": b"00000000000000000\r\n\r\n",
+        "oversized_chunk_size": f"{8_000_001:x}\r\n".encode() + b"a",
+        "truncated_mid_chunk": f"{len(wire_payload) + 5:x}\r\n".encode() + wire_payload,
+        "missing_zero_chunk": size_hex + b"\r\n" + wire_payload + b"\r\n",
+        "truncated_crlf": size_hex + b"\r\n" + wire_payload + b"\r",
+        "too_many_trailers": (
+            size_hex + b"\r\n" + wire_payload + b"\r\n0\r\n"
+            + b"".join(f"X-T-{i}: 1\r\n".encode() for i in range(101))
+            + b"\r\n"
+        ),
+        "meta_over_limit": (
+            size_hex + b"\r\n" + wire_payload + b"\r\n0\r\n"
+            + b"X-Big: " + b"a" * live._MAX_META_BYTES + b"\r\n\r\n"
+        ),
+        "forbidden_content_encoding_trailer": (
+            size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nContent-Encoding: gzip\r\n\r\n"
+        ),
+        "forbidden_transfer_encoding_trailer": (
+            size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ),
+        "forbidden_content_length_trailer": (
+            size_hex + b"\r\n" + wire_payload + b"\r\n0\r\ncontent-length: 10\r\n\r\n"
+        ),
+        "trailer_no_colon": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nno-colon\r\n\r\n",
+        "trailer_empty_name": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\n: val\r\n\r\n",
+        "trailer_bad_name": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nBad Name: val\r\n\r\n",
+        "trailer_space_before_colon": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nX-Test : val\r\n\r\n",
+        "trailer_nul_value": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nX-Test: a\x00b\r\n\r\n",
+        "trailer_cr_value": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nX-Test: a\rb\r\n\r\n",
+        "trailer_vt_value": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nX-Test: a\x0bb\r\n\r\n",
+        "trailer_ff_value": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nX-Test: a\x0cb\r\n\r\n",
+        "trailer_del_value": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\nX-Test: a\x7fb\r\n\r\n",
+        "trailer_obs_fold": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\n X-Test: val\r\n\r\n",
+        "trailer_obs_fold_tab": size_hex + b"\r\n" + wire_payload + b"\r\n0\r\n\tX-Test: val\r\n\r\n",
+    }
+    raw = _chunked_raw_from_wire_body(cases[case], encoding=encoding)
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.headers["Content-Encoding"] = encoding
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with pytest.raises(live.CaptureError):
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert not (tmp_path / "calendar").exists()
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+@pytest.mark.parametrize("multi", [False, True])
+def test_valid_chunked_with_trailers_and_stops_at_final_crlf(tmp_path, monkeypatch, encoding, multi):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    wire_payload = gzip.compress(payload) if encoding == "gzip" else payload
+    chunks = [wire_payload[:7], wire_payload[7:19], wire_payload[19:]] if multi else [wire_payload]
+    trailers = b"X-Trace: ok\r\nX-Other: 1\t2\r\n"
+    pipelined = b"PIPELINED-UNREAD" * 2000
+    body = (
+        b"".join(f"{len(p):x}\r\n".encode() + p + b"\r\n" for p in chunks)
+        + b"0000000000000000\r\n"
+        + trailers
+        + b"\r\n"
+        + pipelined
+    )
+    raw = _chunked_raw_from_wire_body(body, encoding=encoding)
+    buf = raw._fp.fp
+    total_len = len(buf.getvalue())
+    positions_at_close = []
+    real_http_close = raw._fp.close
+
+    def spy_http_close():
+        if raw._fp.fp is not None:
+            positions_at_close.append(raw._fp.fp.tell())
+        return real_http_close()
+
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw._fp, "close", spy_http_close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.headers["Content-Encoding"] = encoding
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with live.CalendarSession() as session, CalendarGuard(tmp_path) as guard:
+        assert live.request_prices(guard, session, DIRECT) == payload
+    assert len(positions_at_close) == 1
+    assert positions_at_close[0] < total_len
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert stops.current(tmp_path).kind == "clear"
+
+
+def test_chunked_trailer_count_and_meta_exact_boundaries(tmp_path, monkeypatch):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    size_line = f"{len(payload):x}\r\n".encode()
+    trailers_100 = b"".join(f"X-T-{i}: 1\r\n".encode() for i in range(100))
+    body_100 = size_line + payload + b"\r\n0\r\n" + trailers_100 + b"\r\n"
+    raw = _chunked_raw_from_wire_body(body_100, encoding="identity")
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    reply.headers["Content-Encoding"] = "identity"
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with live.CalendarSession() as session, CalendarGuard(tmp_path) as guard:
+        assert live.request_prices(guard, session, DIRECT) == payload
+    assert stops.current(tmp_path).kind == "clear"
+
+    # Fixed overhead: size_line + data CRLF (2) + "0\r\n" (3) + final "\r\n" (2) + "X-M: \r\n" (7).
+    exact_val_len = live._MAX_META_BYTES - (len(size_line) + 2 + 3 + 2 + 7)
+    body_exact = size_line + payload + b"\r\n0\r\nX-M: " + b"a" * exact_val_len + b"\r\n\r\n"
+    raw_ok = _chunked_raw_from_wire_body(body_exact, encoding="identity")
+    reply_ok = requests.Response()
+    reply_ok.status_code = 200
+    reply_ok.headers["Transfer-Encoding"] = "chunked"
+    reply_ok.headers["Content-Encoding"] = "identity"
+    reply_ok.raw = raw_ok
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply_ok))
+    with live.CalendarSession() as session, CalendarGuard(tmp_path) as guard:
+        assert live.request_prices(guard, session, DIRECT) == payload
+    assert stops.current(tmp_path).kind == "clear"
+
+    body_over = size_line + payload + b"\r\n0\r\nX-M: " + b"a" * (exact_val_len + 1) + b"\r\n\r\n"
+    raw_bad = _chunked_raw_from_wire_body(body_over, encoding="identity")
+    reply_bad = requests.Response()
+    reply_bad.status_code = 200
+    reply_bad.headers["Transfer-Encoding"] = "chunked"
+    reply_bad.headers["Content-Encoding"] = "identity"
+    reply_bad.raw = raw_bad
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply_bad))
+    with pytest.raises(live.CaptureError), live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert reply_bad._content_consumed is False
+    assert raw_bad.isclosed() is True
+    assert stops.current(tmp_path).kind == "in_flight"
+
+
+@pytest.mark.parametrize("headers", [
+    {"Transfer-Encoding": "chunked", "Content-Length": "10"},
+    {"Transfer-Encoding": "identity", "Content-Length": "10"},
+    {"Transfer-Encoding": "gzip, chunked"},
+    {"Transfer-Encoding": "chunked, chunked"},
+    {"Transfer-Encoding": "identity"},
+    {"Transfer-Encoding": ""},
+    {"Transfer-Encoding": "   "},
+    {"Transfer-Encoding": "chunked\n"},
+    {"Transfer-Encoding": "\vchunked"},
+    {"Transfer-Encoding": _StrSub("chunked")},
+    {"Transfer-Encoding": "chunked", "transfer-encoding": "chunked"},
+    HTTPHeaderDict([("Transfer-Encoding", "chunked"), ("Transfer-Encoding", "chunked")]),
+    {"Content-Length": "+10"},
+    {"Content-Length": "-1"},
+    {"Content-Length": "1_0"},
+    {"Content-Length": "10, 10"},
+    {"Content-Length": "10 10"},
+    {"Content-Length": "abc"},
+    {"Content-Length": ""},
+    {"Content-Length": "   "},
+    {"Content-Length": "10\n"},
+    {"Content-Length": "１０"},
+    {"Content-Length": _StrSub("10")},
+    {"Content-Length": "10", "content-length": "10"},
+    HTTPHeaderDict([("Content-Length", "10"), ("Content-Length", "10")]),
+    {"Content-Length": "8000001"},
+    {"Content-Length": "9" * 5000},
+])
+def test_bad_framing_headers_fail_closed_without_reading_body(tmp_path, monkeypatch, headers):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers = headers
+    reply.raw = MagicMock()
+    reply.raw.read1.side_effect = AssertionError("body must stay unread")
+    reply.raw.read.side_effect = AssertionError("body must stay unread")
+    reply.raw.stream.side_effect = AssertionError("body must stay unread")
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with pytest.raises(live.CaptureError), live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert reply._content_consumed is False
+    reply.raw.read1.assert_not_called()
+    reply.raw.read.assert_not_called()
+    reply.raw.stream.assert_not_called()
+    reply.raw.close.assert_called_once()
+    assert stops.current(tmp_path).kind == "in_flight"
+
+
+@pytest.mark.parametrize("raw_kind", [
+    "mock",
+    "bytesio",
+    "none",
+    "raw_not_chunked",
+    "http_resp_not_chunked",
+    "http_resp_partial_chunk_left",
+    "http_resp_length_set",
+    "http_resp_closed",
+    "http_resp_closed_fp",
+    "http_resp_none_fp",
+])
+def test_chunked_header_rejects_invalid_underlying_stream(tmp_path, monkeypatch, raw_kind):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    reply = response(200, b"0\r\n\r\n") if raw_kind == "none" else requests.Response()
+    reply.status_code = 200
+    reply.headers["Transfer-Encoding"] = "chunked"
+    closed_fp = None
+    if raw_kind == "mock":
+        reply.raw = MagicMock()
+        reply.raw.read1.side_effect = AssertionError("must not delegate chunked to mock")
+    elif raw_kind == "bytesio":
+        reply.raw = BytesIO(b"0\r\n\r\n")
+    elif raw_kind == "none":
+        assert reply.raw is None
+    else:
+        raw = _chunked_gzip_raw([_valid_calendar_json()], encoding="identity")
+        if raw_kind == "raw_not_chunked":
+            raw.chunked = False
+        elif raw_kind == "http_resp_not_chunked":
+            raw._fp.chunked = False
+        elif raw_kind == "http_resp_partial_chunk_left":
+            raw._fp.chunk_left = 0
+        elif raw_kind == "http_resp_length_set":
+            raw._fp.length = 5
+        elif raw_kind == "http_resp_closed":
+            raw._fp.close()
+        elif raw_kind == "http_resp_closed_fp":
+            closed_fp = SimpleNamespace(
+                closed=True,
+                close=MagicMock(),
+                flush=MagicMock(),
+                read1=MagicMock(side_effect=AssertionError("must not read closed fp")),
+            )
+            raw._fp.fp = closed_fp
+        else:
+            raw._fp.fp = None
+        reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with pytest.raises(live.CaptureError), live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert reply._content_consumed is (raw_kind == "none")
+    if raw_kind == "mock":
+        reply.raw.read1.assert_not_called()
+        reply.raw.close.assert_called_once()
+    elif raw_kind == "bytesio":
+        assert reply.raw.closed is True
+    elif raw_kind != "none":
+        assert reply.raw.isclosed() is True
+    if closed_fp is not None:
+        closed_fp.read1.assert_not_called()
+    assert stops.current(tmp_path).kind == "in_flight"
+
+
+@pytest.mark.parametrize("mismatch_on", ["http_resp", "raw"])
+def test_missing_chunked_header_with_chunked_stream_fails_closed(tmp_path, monkeypatch, mismatch_on):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    raw = _chunked_gzip_raw([_valid_calendar_json()], encoding="identity")
+    if mismatch_on == "http_resp":
+        raw.chunked = False
+    else:
+        raw._fp.chunked = False
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with pytest.raises(live.CaptureError), live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert stops.current(tmp_path).kind == "in_flight"
+
+
+@pytest.mark.parametrize("mode", ["short", "short_urllib3", "long", "long_extra"])
+def test_content_length_mismatch_fails_closed(tmp_path, monkeypatch, mode):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = b'{"status":200}'
+    if mode in ("short", "short_urllib3"):
+        declared = len(payload) + 5
+        body = _SplitBody([payload])
+    elif mode == "long":
+        declared = len(payload) - 5
+        body = _SplitBody([payload, b"never-read"])
+    else:
+        declared = len(payload)
+        body = _SplitBody([payload, b"extra", b"never-read"])
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers["Content-Length"] = str(declared)
+    # Omit Content-Length on raw except for short_urllib3 so live.py's own
+    # raw_size checks are exercised instead of urllib3 truncating or raising first.
+    raw_headers = {"Content-Length": str(declared)} if mode == "short_urllib3" else {}
+    raw = HTTPResponse(
+        body=body,
+        status=200,
+        headers=raw_headers,
+        preload_content=False,
+    )
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    expected = ProtocolError if mode == "short_urllib3" else live.CaptureError
+    with pytest.raises(expected), live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    if mode in ("short", "short_urllib3"):
+        assert body.chunks == []
+    else:
+        assert body.chunks == [b"never-read"]
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert stops.current(tmp_path).kind == "in_flight"
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+def test_content_length_exact_match_succeeds(tmp_path, monkeypatch, encoding):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    wire = gzip.compress(payload) if encoding == "gzip" else payload
+    reply = requests.Response()
+    reply.status_code = 200
+    headers = {"Content-Encoding": encoding, "Content-Length": str(len(wire))}
+    reply.headers.update(headers)
+    reply.raw = HTTPResponse(body=BytesIO(wire), status=200, headers=headers, preload_content=False)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with live.CalendarSession() as session, CalendarGuard(tmp_path) as guard:
+        assert live.request_prices(guard, session, DIRECT) == payload
+    assert reply._content_consumed is True
+    assert reply.raw.isclosed() is True
+    assert stops.current(tmp_path).kind == "clear"
+
+
+@pytest.mark.parametrize("status_code,expected_reason", [
+    (401, "http_401"),
+    (403, "http_403"),
+    (429, "clock_unavailable"),
+    (503, "clock_unavailable"),
+])
+@pytest.mark.parametrize("broken_kind", ["non_str_key", "raising_headers"])
+def test_stop_status_with_unreadable_headers_persists_stop_marker(
+    tmp_path, monkeypatch, status_code, expected_reason, broken_kind,
+):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+
+    class _BrokenHeadersResponse(requests.Response):
+        @property
+        def headers(self):
+            if broken_kind == "raising_headers":
+                raise RuntimeError("broken headers")
+            return self._bad
+
+        @headers.setter
+        def headers(self, value):
+            self._bad = value
+
+    reply = _BrokenHeadersResponse()
+    reply.status_code = status_code
+    reply.headers = {b"Retry-After": "10"}
+    reply.raw = MagicMock()
+    reply.raw.read1.side_effect = AssertionError("body must stay unread")
+    reply.raw.read.side_effect = AssertionError("body must stay unread")
+    reply.raw.stream.side_effect = AssertionError("body must stay unread")
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+    with pytest.raises(StopQuery, match="rate_limited") as caught, live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert (caught.value.reason, caught.value.detail, caught.value.origin, caught.value.source) == (
+        "rate_limited", f"http_{status_code}", "response", "EzTravel",
+    )
+    assert reply._content_consumed is False
+    reply.raw.read1.assert_not_called()
+    reply.raw.read.assert_not_called()
+    reply.raw.stream.assert_not_called()
+    reply.raw.close.assert_called_once()
+    saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+    assert saved["request_blocked"] == expected_reason
+    assert saved["blocked_http_status"] == status_code
+    assert saved["detail_stop"]["retry_after_evidence"] == "unreadable"
+    status = stops.current(tmp_path)
+    assert status.kind == "blocked"
+    assert status.reason == expected_reason
+    assert status.wait_verified is False
+    assert status.releasable is False

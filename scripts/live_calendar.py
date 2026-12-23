@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from io import BufferedIOBase, BytesIO
+import http.client
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from backend.calendar import Criteria, Export, advance_month
 from backend.calendar_guard import CalendarGuard
 from backend.calendar_import import PublishedDurabilityUnknown, import_calendar
 from backend.detail import StopQuery
+import scraper
 from state_util import _object_pairs_no_duplicates
 
 
@@ -34,6 +36,13 @@ URL = "https://flight.eztravel.com.tw/www/api/flightLowPrice"
 _HTML_START = re.compile(rb"(?:\xef\xbb\xbf)?\s*<", re.ASCII)
 _INCAPSULA = re.compile(rb"incapsula", re.IGNORECASE)
 _MAX_BODY_BYTES = 8_000_000
+_MAX_META_BYTES = 65_536
+_MAX_TRAILERS = 100
+_CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]{1,16}", re.ASCII)
+_FIELD_NAME_RE = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", re.ASCII)
+_FIELD_VALUE_RE = re.compile(rb"[\t\x20-\x7e\x80-\xff]*", re.ASCII)
+_FORBIDDEN_TRAILERS = frozenset((b"content-encoding", b"transfer-encoding", b"content-length"))
+_CONTENT_LENGTH_RE = re.compile(r"[0-9]+", re.ASCII)
 
 
 class _HeaderSnapshot(Mapping):
@@ -87,6 +96,163 @@ def _content_encoding(headers):
     return _parse_content_encoding(_snapshot_headers(headers))
 
 
+def _parse_transfer_encoding(items):
+    values = [value for key, value in items if key.lower() == "transfer-encoding"]
+    if not values:
+        return None
+    if len(values) != 1 or type(values[0]) is not str:
+        raise CaptureError()
+    token = values[0].strip(" \t").lower()
+    if token != "chunked":
+        raise CaptureError()
+    return "chunked"
+
+
+def _parse_content_length(items):
+    values = [value for key, value in items if key.lower() == "content-length"]
+    if not values:
+        return None
+    if len(values) != 1 or type(values[0]) is not str:
+        raise CaptureError()
+    token = values[0].strip(" \t")
+    if not _CONTENT_LENGTH_RE.fullmatch(token):
+        raise CaptureError()
+    stripped = token.lstrip("0") or "0"
+    if len(stripped) > len(str(_MAX_BODY_BYTES)):
+        raise CaptureError()
+    length = int(stripped, 10)
+    if length > _MAX_BODY_BYTES:
+        raise CaptureError()
+    return length
+
+
+class _ChunkedReader:
+    def __init__(self, fp, *, check):
+        self._read_one = fp.read1 if hasattr(fp, "read1") else fp.read
+        self._check = check
+        self._buf = bytearray()
+
+    def read_crlf_line(self, remaining_meta):
+        if remaining_meta < 2:
+            raise CaptureError()
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl != -1:
+                end = nl + 1
+                if not 2 <= end <= remaining_meta:
+                    raise CaptureError()
+                line = bytes(self._buf[:end])
+                del self._buf[:end]
+                if not line.endswith(b"\r\n"):
+                    raise CaptureError()
+                return line
+            if len(self._buf) >= remaining_meta:
+                raise CaptureError()
+            amt = min(16384, remaining_meta - len(self._buf))
+            self._check()
+            part = self._read_one(amt)
+            self._check()
+            if not isinstance(part, (bytes, bytearray)) or not part or len(part) > amt:
+                raise CaptureError()
+            self._buf.extend(part)
+
+    def read_chunk_bytes(self, count):
+        remaining = count
+        if self._buf:
+            take = min(remaining, len(self._buf))
+            piece = bytes(self._buf[:take])
+            del self._buf[:take]
+            remaining -= take
+            yield piece
+        while remaining > 0:
+            amt = min(remaining, 16384)
+            self._check()
+            part = self._read_one(amt)
+            self._check()
+            if not isinstance(part, (bytes, bytearray)) or not part or len(part) > amt:
+                raise CaptureError()
+            remaining -= len(part)
+            yield part
+
+    def read_chunk_crlf(self):
+        end = bytearray()
+        if self._buf:
+            take = min(2, len(self._buf))
+            end.extend(self._buf[:take])
+            del self._buf[:take]
+        while len(end) < 2:
+            amt = 2 - len(end)
+            self._check()
+            part = self._read_one(amt)
+            self._check()
+            if not isinstance(part, (bytes, bytearray)) or not part or len(end) + len(part) > 2:
+                raise CaptureError()
+            end.extend(part)
+        if end != b"\r\n":
+            raise CaptureError()
+
+
+def _validate_trailer_line(content):
+    sep = content.find(b":")
+    if sep <= 0:
+        raise CaptureError()
+    name = content[:sep]
+    value = content[sep + 1:]
+    if not _FIELD_NAME_RE.fullmatch(name) or name.lower() in _FORBIDDEN_TRAILERS:
+        raise CaptureError()
+    if not _FIELD_VALUE_RE.fullmatch(value):
+        raise CaptureError()
+
+
+def _iter_chunked_fp(http_resp, *, check):
+    reader = _ChunkedReader(http_resp.fp, check=check)
+    meta_used = 0
+    body_used = 0
+    while True:
+        size_line = reader.read_crlf_line(_MAX_META_BYTES - meta_used)
+        meta_used += len(size_line)
+        size_token = size_line[:-2]
+        if not _CHUNK_SIZE_RE.fullmatch(size_token):
+            raise CaptureError()
+        chunk_size = int(size_token, 16)
+        if chunk_size > _MAX_BODY_BYTES - body_used:
+            raise CaptureError()
+        if chunk_size == 0:
+            trailers = 0
+            while True:
+                line = reader.read_crlf_line(_MAX_META_BYTES - meta_used)
+                meta_used += len(line)
+                if line == b"\r\n":
+                    break
+                trailers += 1
+                if trailers > _MAX_TRAILERS:
+                    raise CaptureError()
+                _validate_trailer_line(line[:-2])
+            http_resp.close()
+            return
+        body_used += chunk_size
+        yield from reader.read_chunk_bytes(chunk_size)
+        if _MAX_META_BYTES - meta_used < 2:
+            raise CaptureError()
+        reader.read_chunk_crlf()
+        meta_used += 2
+
+
+def _headers_for_guard(response, headers):
+    try:
+        raw_headers = getattr(getattr(response, "raw", None), "headers", None)
+        if raw_headers is None or not isinstance(raw_headers, Mapping):
+            return headers
+        raw_items = list(raw_headers.items())
+        if any(type(key) is not str for key, _ in raw_items):
+            return ()
+        if sum(key.lower() == "retry-after" for key, _ in raw_items) > 1:
+            return ()
+    except Exception:
+        return ()
+    return headers
+
+
 class CalendarSession(requests.Session):
     def __init__(self):
         super().__init__()
@@ -116,8 +282,25 @@ def _raw_stream_finished(raw):
     return True
 
 
-def _iter_chunks(response):
+def _iter_chunks(response, *, transfer_encoding=None, check=None):
     raw = response.raw
+    http_resp = getattr(raw, "_fp", None)
+    if transfer_encoding == "chunked":
+        if (
+            getattr(raw, "chunked", False) is not True
+            or not isinstance(http_resp, http.client.HTTPResponse)
+            or http_resp.chunked is not True
+            or getattr(http_resp, "chunk_left", None) is not None
+            or getattr(http_resp, "length", None) is not None
+            or http_resp.fp is None
+            or getattr(http_resp, "closed", False)
+            or getattr(http_resp.fp, "closed", False)
+        ):
+            raise CaptureError()
+        yield from _iter_chunked_fp(http_resp, check=check)
+        return
+    if getattr(raw, "chunked", False) is True or getattr(http_resp, "chunked", False) is True:
+        raise CaptureError()
     # urllib3 read1 returns after one read, so a trickle of bytes cannot
     # postpone deadline or cancel checks until a full chunk has filled.
     if hasattr(raw, "read1") and not isinstance(raw, BufferedIOBase):
@@ -147,6 +330,13 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
         raise StopQuery("cancelled")
     guard.reserve(on_attempt=on_attempt, checkpoint=checkpoint)
     deadline = time.monotonic() + 120
+
+    def check():
+        if time.monotonic() >= deadline:
+            raise CaptureError()
+        if checkpoint is not None and checkpoint():
+            raise StopQuery("cancelled", guard.requests)
+
     with session.request(
         "POST", URL, json=payload, headers={"Accept-Encoding": "identity"},
         timeout=(5, 10), allow_redirects=False, stream=True,
@@ -155,23 +345,37 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
         try:
             items = _snapshot_headers(response.headers)
         except CaptureError:
+            if type(status) is int and status in scraper.STOP_STATUSES:
+                guard.complete(status, ())
             raise
         except Exception:
+            if type(status) is int and status in scraper.STOP_STATUSES:
+                guard.complete(status, ())
             raise CaptureError() from None
         headers = _HeaderSnapshot(items)
         if type(status) is not int or status != 200:
-            guard.complete(status, headers)
+            guard_headers = (
+                _headers_for_guard(response, headers)
+                if type(status) is int and status in scraper.STOP_STATUSES
+                else headers
+            )
+            guard.complete(status, guard_headers)
             raise CaptureError()
         encoding = _parse_content_encoding(items)
+        transfer_encoding = _parse_transfer_encoding(items)
+        content_length = _parse_content_length(items)
+        if transfer_encoding is not None and content_length is not None:
+            raise CaptureError()
         decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
         raw_size = 0
         data = bytearray()
-        for chunk in _iter_chunks(response):
+        for chunk in _iter_chunks(response, transfer_encoding=transfer_encoding, check=check):
             raw_size += len(chunk)
-            if raw_size > _MAX_BODY_BYTES or time.monotonic() >= deadline:
+            if raw_size > _MAX_BODY_BYTES:
                 raise CaptureError()
-            if checkpoint is not None and checkpoint():
-                raise StopQuery("cancelled", guard.requests)
+            if content_length is not None and raw_size > content_length:
+                raise CaptureError()
+            check()
             if decoder is None:
                 data.extend(chunk)
                 continue
@@ -183,10 +387,9 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
                 while chunk:
                     limit = _MAX_BODY_BYTES - len(data) + 1
                     piece = decoder.decompress(chunk, max_length=limit)
-                    if len(data) + len(piece) > _MAX_BODY_BYTES or time.monotonic() >= deadline:
+                    if len(data) + len(piece) > _MAX_BODY_BYTES:
                         raise CaptureError()
-                    if checkpoint is not None and checkpoint():
-                        raise StopQuery("cancelled", guard.requests)
+                    check()
                     data.extend(piece)
                     if decoder.eof:
                         if decoder.unused_data:
@@ -198,6 +401,8 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
                             raise CaptureError()
             except zlib.error:
                 raise CaptureError() from None
+        if content_length is not None and raw_size != content_length:
+            raise CaptureError()
         if decoder is not None:
             try:
                 tail = decoder.flush()
@@ -206,14 +411,14 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
             if len(data) + len(tail) > _MAX_BODY_BYTES or not decoder.eof or decoder.unused_data:
                 raise CaptureError()
             data.extend(tail)
-        response._content_consumed = True
-    if _HTML_START.match(data) and _INCAPSULA.search(data):
-        guard.access_page(headers)
+        if transfer_encoding != "chunked":
+            response._content_consumed = True
+        is_access_page = bool(_HTML_START.match(data) and _INCAPSULA.search(data))
+        guard_headers = _headers_for_guard(response, headers) if is_access_page else headers
+    if is_access_page:
+        guard.access_page(guard_headers)
         raise CaptureError()
-    if time.monotonic() >= deadline:
-        raise CaptureError()
-    if checkpoint is not None and checkpoint():
-        raise StopQuery("cancelled", guard.requests)
+    check()
     guard.complete(status, headers)
     return bytes(data)
 
