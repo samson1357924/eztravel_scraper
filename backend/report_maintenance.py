@@ -73,9 +73,21 @@ def _describe(saved, size):
     )
 
 
+def _marker_needs_repair(path, raw):
+    try:
+        marker_raw = _bytes(report_files.marker_path(path))
+    except FileNotFoundError:
+        return True
+    try:
+        current = json.loads(marker_raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return False
+    return current == {"version": 2}
+
+
 def _run(path, apply):
     raw = _bytes(path)
-    saved = report_files.read(path, required=True)
+    saved = report_files.read(path, required=True, verified_marker=False)
     if saved["version"] == 2:
         _check_file(report_files.mirror_path(path).lstat())
     if _bytes(path) != raw:
@@ -83,11 +95,11 @@ def _run(path, apply):
     candidate = compact(saved)
     changed = candidate != saved
     expected = json.dumps(candidate, ensure_ascii=False).encode() if changed else raw
-    missing_marker = saved["version"] == 2 and not report_files.marker_path(path).exists()
+    repair_marker = saved["version"] == 2 and _marker_needs_repair(path, raw)
     result = dict(
         dry_run=not apply,
         changed=changed,
-        repair_marker=missing_marker,
+        repair_marker=repair_marker,
         backup=None,
         before=_describe(saved, len(raw)),
         after=_describe(candidate, len(expected)),
@@ -100,8 +112,8 @@ def _run(path, apply):
             or _bytes(path) != expected
         ):
             raise ValueError("report publication verification failed")
-    elif apply and missing_marker:
-        # Restored v2 files may be valid but lack the migration marker.
+    elif apply and repair_marker:
+        # Restored/legacy v2 files may be valid but lack a digest-bound marker.
         wanted = report_files._marker(raw)
         report_files.atomic_write_json(
             report_files.marker_path(path), wanted, require_dir_sync=True

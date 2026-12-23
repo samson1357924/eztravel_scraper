@@ -137,7 +137,7 @@ python -m backend.maintenance compact-reports /private/data
 python -m backend.maintenance compact-reports /private/data --apply
 ```
 
-4. 套用依序取得 Worker、發送與報表狀態鎖。遇忙先查明占用者，勿刪鎖。`changed=true` 時先在原目錄建立並驗證主檔原始副本 `reports.json.bak.<隨機識別碼>`，再先寫 `reports.current.json`、寫入遷移標記 `reports.json.migrated`、後寫 `reports.json`，逐檔同步並讀回驗證。記錄輸出的 `backup` 檔名，私下保管。無變更時不另備份；若 v2 已壓縮但缺少遷移標記，套用會補寫標記。再次預覽應為 `changed=false`，核對計數、雙檔與標記後才重啟。任何失敗都先保持停機，依復原文件處理。
+4. 套用依序取得 Worker、發送與報表狀態鎖。遇忙先查明占用者，勿刪鎖。`changed=true` 時先在原目錄建立並驗證主檔原始副本 `reports.json.bak.<隨機識別碼>`，再先寫 `reports.current.json`、寫入遷移標記 `reports.json.migrated`、後寫 `reports.json`，逐檔同步並讀回驗證。記錄輸出的 `backup` 檔名，私下保管。無變更時不另備份；若 v2 主檔與 mirror 一致且內容本身已是 compact、只有遷移標記缺失或仍是舊版無 digest 標記（`changed=false`、`repair_marker=true`），套用只會補寫 digest 標記，不重寫主檔/mirror，也不建立備份。若內容同時需要 compact，則會走完整備份＋原子發布流程（主檔/mirror 一併更新，marker 也會被修正）。再次預覽應為 `changed=false`、`repair_marker=false`，核對計數、雙檔與標記後才重啟。任何失敗都先保持停機，依復原文件處理。
 
 ## 升級至 0010
 

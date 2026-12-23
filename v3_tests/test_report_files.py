@@ -282,6 +282,16 @@ def test_v1_primary_with_migration_marker_fails_closed(ledger):
 
 
 
+def test_float_numbers_fail_closed(tmp_path):
+    path = tmp_path / "reports.json"
+    path.write_text(
+        json.dumps({"version": 1, "slots": {"daily:x:2025-01-01:direct": 1.5}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="non-integer number"):
+        report_files.read(path)
+
+
 def test_v1_primary_with_backup_residue_fails_closed(ledger):
     store, telegram, path = ledger
     create(store, create(store))
@@ -350,6 +360,74 @@ def test_old_v2_pair_with_latest_marker_fails_closed(ledger):
         send_reports(Store(store.path), telegram, NOW + 2 * DAY)
     assert snapshot() == before
     assert len(telegram.messages) == 2
+
+def test_old_v2_pair_with_missing_marker_and_bak_fails_closed(ledger):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    compress(path)
+    old_primary = path.read_bytes()
+    old_mirror = report_files.mirror_path(path).read_bytes()
+    create(store)
+    assert send_reports(store, telegram, NOW + DAY) == 1
+    # Roll back to an older consistent pair, but leave no digest marker.
+    path.write_bytes(old_primary)
+    report_files.mirror_path(path).write_bytes(old_mirror)
+    report_files.marker_path(path).unlink()
+    bak = path.with_name("reports.json.bak.deadbeef")
+    bak.write_bytes(old_primary)
+
+    def snapshot():
+        return {
+            p.name: p.read_bytes()
+            for p in path.parent.iterdir()
+            if p.name.startswith("reports.json")
+        }
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="missing report migration marker"):
+        report_files.read(path)
+    with pytest.raises(ValueError, match="missing report migration marker"):
+        report_files.read(path, required=True)
+    with pytest.raises(ValueError, match="missing report migration marker"):
+        send_reports(Store(store.path), telegram, NOW + 2 * DAY)
+    assert snapshot() == before
+    assert len(telegram.messages) == 2
+
+
+def test_old_v2_pair_with_legacy_marker_and_bak_fails_closed(ledger):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    compress(path)
+    old_primary = path.read_bytes()
+    old_mirror = report_files.mirror_path(path).read_bytes()
+    create(store)
+    assert send_reports(store, telegram, NOW + DAY) == 1
+    # Roll back to an older consistent pair, but leave only a legacy marker.
+    path.write_bytes(old_primary)
+    report_files.mirror_path(path).write_bytes(old_mirror)
+    report_files.marker_path(path).write_text('{"version":2}\n')
+    bak = path.with_name("reports.json.bak.deadbeef")
+    bak.write_bytes(old_primary)
+
+    def snapshot():
+        return {
+            p.name: p.read_bytes()
+            for p in path.parent.iterdir()
+            if p.name.startswith("reports.json")
+        }
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="report migration marker missing digest"):
+        report_files.read(path)
+    with pytest.raises(ValueError, match="report migration marker missing digest"):
+        report_files.read(path, required=True)
+    with pytest.raises(ValueError, match="report migration marker missing digest"):
+        send_reports(Store(store.path), telegram, NOW + 2 * DAY)
+    assert snapshot() == before
+    assert len(telegram.messages) == 2
+
 
 
 def test_null_migration_marker_fails_closed(ledger):

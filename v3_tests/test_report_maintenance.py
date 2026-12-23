@@ -192,11 +192,15 @@ def test_recompact_new_closure_keeps_distinct_backups(path, capsys):
 
 def test_missing_marker_repair_writes_marker_only(path, capsys):
     command(path, capsys, "--apply")
-    primary = path.read_bytes()
-    mirror = report_files.mirror_path(path).read_bytes()
+    saved = json.loads(path.read_bytes())
+    # Non-canonical but semantically identical v2 bytes must not be rewritten.
+    primary = (json.dumps(saved, ensure_ascii=False, indent=2) + "\n").encode()
+    path.write_bytes(primary)
+    report_files.mirror_path(path).write_bytes(primary)
     marker = report_files.marker_path(path)
     marker.unlink()
     before = {p.name: p.read_bytes() for p in path.parent.iterdir()}
+    backups = sorted(path.parent.glob("reports.json.bak.*"))
 
     preview = command(path, capsys)
     assert preview["dry_run"] and not preview["changed"]
@@ -209,9 +213,49 @@ def test_missing_marker_repair_writes_marker_only(path, capsys):
     assert result["repair_marker"] is True
     assert result["backup"] is None
     assert path.read_bytes() == primary
-    assert report_files.mirror_path(path).read_bytes() == mirror
+    assert report_files.mirror_path(path).read_bytes() == primary
     saved_marker = json.loads(report_files.marker_path(path).read_bytes())
     assert saved_marker == {"version": 2, "digest": report_files._digest(primary)}
+    assert sorted(path.parent.glob("reports.json.bak.*")) == backups
+
+    repeat = command(path, capsys, "--apply")
+    assert not repeat["changed"] and not repeat["repair_marker"]
+    assert path.read_bytes() == primary
+    assert report_files.mirror_path(path).read_bytes() == primary
+
+
+def test_legacy_marker_repair_writes_digest_marker_only(path, capsys):
+    command(path, capsys, "--apply")
+    saved = json.loads(path.read_bytes())
+    primary = (json.dumps(saved, ensure_ascii=False, indent=2) + "\n").encode()
+    path.write_bytes(primary)
+    report_files.mirror_path(path).write_bytes(primary)
+    marker = report_files.marker_path(path)
+    marker.write_text('{"version":2}\n')
+    before = {p.name: p.read_bytes() for p in path.parent.iterdir()}
+    backups = sorted(path.parent.glob("reports.json.bak.*"))
+
+    preview = command(path, capsys)
+    assert preview["dry_run"] and not preview["changed"]
+    assert preview["repair_marker"] is True
+    assert preview["backup"] is None
+    assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == before
+
+    result = command(path, capsys, "--apply")
+    assert not result["dry_run"] and not result["changed"]
+    assert result["repair_marker"] is True
+    assert result["backup"] is None
+    assert path.read_bytes() == primary
+    assert report_files.mirror_path(path).read_bytes() == primary
+    saved_marker = json.loads(marker.read_bytes())
+    assert saved_marker == {"version": 2, "digest": report_files._digest(primary)}
+    assert sorted(path.parent.glob("reports.json.bak.*")) == backups
+
+    repeat = command(path, capsys, "--apply")
+    assert not repeat["changed"] and not repeat["repair_marker"]
+    assert path.read_bytes() == primary
+    assert report_files.mirror_path(path).read_bytes() == primary
+
 
 
 def test_invalid_marker_shapes_fail_closed(path, capsys):

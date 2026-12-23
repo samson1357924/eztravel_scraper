@@ -78,8 +78,13 @@ def _require_no_mirror(path):
     raise ValueError("unexpected report mirror")
 
 
-def read(path, *, required=False):
-    """Parse the same bytes we compare, even for unlocked scope probes."""
+def read(path, *, required=False, verified_marker=True):
+    """Parse the same bytes we compare, even for unlocked scope probes.
+
+    Normal sender/scope reads require a digest-bound v2 marker. The offline
+    maintenance path may read a consistent v2 pair with a missing or legacy
+    (digest-less) marker only to verify and stamp a digest marker.
+    """
     try:
         stream = _open_regular_state_file(path)
     except FileNotFoundError:
@@ -122,6 +127,8 @@ def read(path, *, required=False):
                     parse_float=_parse_finite_float,
                 )
         except FileNotFoundError:
+            if verified_marker:
+                raise ValueError("missing report migration marker") from None
             saved_marker = None
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise ValueError("invalid report migration marker") from None
@@ -139,6 +146,10 @@ def read(path, *, required=False):
                     raise ValueError("report migration marker mismatch")
             elif saved_marker != {"version": 2}:
                 raise ValueError("invalid report migration marker")
+            elif verified_marker:
+                raise ValueError("report migration marker missing digest")
+        if verified_marker and saved_marker is None:
+            raise ValueError("missing report migration marker")
     return state
 
 

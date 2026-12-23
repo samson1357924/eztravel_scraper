@@ -62,6 +62,27 @@ class _Slots(dict):
         return super().__contains__(key) or self.archived(key)
 
 
+def _reject_unknown_numbers(value):
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            for key, item in current.items():
+                if not isinstance(key, str):
+                    raise ValueError("invalid report state")
+                stack.append(item)
+        elif isinstance(current, list):
+            stack.extend(current)
+        elif isinstance(current, bool) or current is None or isinstance(current, str):
+            continue
+        elif isinstance(current, int):
+            continue
+        elif isinstance(current, float):
+            raise ValueError("report state contains non-integer number")
+        else:
+            raise ValueError("invalid report state")
+
+
 def prepare(saved):
     """Validate the envelope and archive. Preserve opaque physical evidence."""
     if not isinstance(saved, dict) or not isinstance(saved.get("slots"), dict):
@@ -89,6 +110,7 @@ def prepare(saved):
     for key in slots:
         if not isinstance(key, str) or slots.archived(key):
             raise ValueError("invalid or conflicting report slot")
+    _reject_unknown_numbers(saved)
     return {**saved, "slots": slots}
 
 
