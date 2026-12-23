@@ -52,7 +52,7 @@ def _has_migration_evidence(path):
     name = Path(path).name
     prefix = name + ".bak."
     try:
-        children = Path(path).parent.iterdir()
+        children = list(Path(path).parent.iterdir())
     except FileNotFoundError:
         return False
     for child in children:
@@ -95,6 +95,8 @@ def read(path, *, required=False):
     state = prepare(saved)
     if state["version"] == 1:
         _require_no_mirror(path)
+        if _has_migration_evidence(path):
+            raise ValueError("report state rolled back after migration")
     else:
         try:
             with _open_regular_state_file(mirror_path(path)) as mirror:
@@ -114,7 +116,13 @@ def publish(path, saved, *, writer=None):
         write(mirror_path(path), state, require_dir_sync=True)
         # Marker after mirror preserves a fail-closed mismatch window; before
         # main it ensures "missing both but migrated" is still detectable.
-        write(marker_path(path), {"version": 2}, require_dir_sync=True)
+        marker = marker_path(path)
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            write(marker, {"version": 2}, require_dir_sync=True)
     else:
         _require_no_mirror(path)
+        if _has_migration_evidence(path):
+            raise ValueError("report state rolled back after migration")
     write(path, state, require_dir_sync=True)

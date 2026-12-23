@@ -137,7 +137,7 @@ python -m backend.maintenance compact-reports /private/data
 python -m backend.maintenance compact-reports /private/data --apply
 ```
 
-4. 套用依序取得 Worker、發送與報表狀態鎖。遇忙先查明占用者，勿刪鎖。`changed=true` 時先在原目錄建立並驗證主檔原始副本 `reports.json.bak.<隨機識別碼>`，再先寫 `reports.current.json`、後寫 `reports.json`，逐檔同步並讀回驗證。記錄輸出的 `backup` 檔名，私下保管。無變更時不另備份。再次預覽應為 `changed=false`，核對計數及雙檔後才重啟。任何失敗都先保持停機，依復原文件處理。
+4. 套用依序取得 Worker、發送與報表狀態鎖。遇忙先查明占用者，勿刪鎖。`changed=true` 時先在原目錄建立並驗證主檔原始副本 `reports.json.bak.<隨機識別碼>`，再先寫 `reports.current.json`、寫入遷移標記 `reports.json.migrated`、後寫 `reports.json`，逐檔同步並讀回驗證。記錄輸出的 `backup` 檔名，私下保管。無變更時不另備份；若 v2 已壓縮但缺少遷移標記，套用會補寫標記。再次預覽應為 `changed=false`，核對計數、雙檔與標記後才重啟。任何失敗都先保持停機，依復原文件處理。
 
 ## 升級至 0010
 

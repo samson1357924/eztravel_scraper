@@ -246,3 +246,71 @@ def test_fresh_install_without_evidence_returns_empty_v1(tmp_path):
     assert state == {"version": 1, "slots": {}}
     with pytest.raises(FileNotFoundError):
         report_files.read(path, required=True)
+
+
+def test_v1_primary_with_migration_marker_fails_closed(ledger):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    original_v1 = json.loads(path.read_bytes())
+    compress(path)
+    marker = report_files.marker_path(path)
+    mirror = report_files.mirror_path(path)
+    assert marker.exists()
+    # Simulate a mixed restore: old v1 primary restored, mirror removed, marker left.
+    path.write_bytes(json.dumps(original_v1, ensure_ascii=False).encode())
+    mirror.unlink()
+
+    def snapshot():
+        return {
+            p.name: p.read_bytes()
+            for p in path.parent.iterdir()
+            if p.name.startswith("reports.json")
+        }
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="rolled back after migration"):
+        report_files.read(path)
+    with pytest.raises(ValueError, match="rolled back after migration"):
+        report_files.read(path, required=True)
+    with pytest.raises(ValueError, match="rolled back after migration"):
+        report_files.publish(path, original_v1)
+    with pytest.raises(ValueError, match="rolled back after migration"):
+        send_reports(Store(store.path), telegram, NOW + DAY)
+    assert snapshot() == before
+    assert len(telegram.messages) == 1
+
+
+
+def test_v1_primary_with_backup_residue_fails_closed(ledger):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    original_v1 = json.loads(path.read_bytes())
+    compress(path)
+    marker = report_files.marker_path(path)
+    mirror = report_files.mirror_path(path)
+    bak = path.with_name("reports.json.bak.deadbeef")
+    bak.write_bytes(mirror.read_bytes())
+    marker.unlink()
+    # Simulate mixed restore: old v1 primary restored, mirror removed, bak left.
+    path.write_bytes(json.dumps(original_v1, ensure_ascii=False).encode())
+    mirror.unlink()
+
+    def snapshot():
+        return {
+            p.name: p.read_bytes()
+            for p in path.parent.iterdir()
+            if p.name.startswith("reports.json")
+        }
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="rolled back after migration"):
+        report_files.read(path)
+    with pytest.raises(ValueError, match="rolled back after migration"):
+        report_files.publish(path, original_v1)
+    with pytest.raises(ValueError, match="rolled back after migration"):
+        send_reports(Store(store.path), telegram, NOW + DAY)
+    assert snapshot() == before
+    assert len(telegram.messages) == 1
+
