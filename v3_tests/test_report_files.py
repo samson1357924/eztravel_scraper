@@ -323,11 +323,13 @@ def test_old_v2_pair_with_latest_marker_fails_closed(ledger):
     compress(path)
     old_primary = path.read_bytes()
     old_mirror = report_files.mirror_path(path).read_bytes()
+    old_marker = report_files.marker_path(path).read_bytes()
     # Advance state to a newer consistent v2 pair + marker.
     create(store)
-    assert send_reports(store, telegram, NOW + DAY) == 2
+    assert send_reports(store, telegram, NOW + DAY) == 1
     marker = report_files.marker_path(path)
     assert marker.exists()
+    assert marker.read_bytes() != old_marker
     # Restore older consistent pair but keep latest marker.
     path.write_bytes(old_primary)
     report_files.mirror_path(path).write_bytes(old_mirror)

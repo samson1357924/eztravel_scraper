@@ -189,6 +189,56 @@ def test_recompact_new_closure_keeps_distinct_backups(path, capsys):
     assert mirror.read_bytes() == current and path.read_bytes() == intermediate
 
 
+
+def test_missing_marker_repair_writes_marker_only(path, capsys):
+    command(path, capsys, "--apply")
+    primary = path.read_bytes()
+    mirror = report_files.mirror_path(path).read_bytes()
+    marker = report_files.marker_path(path)
+    marker.unlink()
+    before = {p.name: p.read_bytes() for p in path.parent.iterdir()}
+
+    preview = command(path, capsys)
+    assert preview["dry_run"] and not preview["changed"]
+    assert preview["repair_marker"] is True
+    assert preview["backup"] is None
+    assert {p.name: p.read_bytes() for p in path.parent.iterdir()} == before
+
+    result = command(path, capsys, "--apply")
+    assert not result["dry_run"] and not result["changed"]
+    assert result["repair_marker"] is True
+    assert result["backup"] is None
+    assert path.read_bytes() == primary
+    assert report_files.mirror_path(path).read_bytes() == mirror
+    saved_marker = json.loads(report_files.marker_path(path).read_bytes())
+    assert saved_marker == {"version": 2, "digest": report_files._digest(primary)}
+
+
+def test_invalid_marker_shapes_fail_closed(path, capsys):
+    command(path, capsys, "--apply")
+    marker = report_files.marker_path(path)
+    original = marker.read_bytes()
+    bad_markers = [
+        b"{}",
+        b'{"version":1}',
+        b'{"version":999}',
+        b'{"version":2.0}',
+        b'{"version":true}',
+        b'{"version":2,"version":2}',
+        b'{"version":2,"digest":"x","extra":1}',
+        b'{"version":2.0,"digest":"%s"}' % report_files._digest(path.read_bytes()).encode(),
+        b'{"version":2,"digest":1}',
+        b'{"digest":"%s"}' % report_files._digest(path.read_bytes()).encode(),
+        b'null',
+        b'[]',
+    ]
+    for bad in bad_markers:
+        marker.write_bytes(bad)
+        command(path, capsys, error=True)
+        assert marker.read_bytes() == bad
+    marker.write_bytes(original)
+    command(path, capsys)
+
 def test_backup_temp_uses_resolved_directory_with_symlink_parent(
     path, capsys, monkeypatch
 ):

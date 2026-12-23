@@ -87,6 +87,7 @@ def _run(path, apply):
     result = dict(
         dry_run=not apply,
         changed=changed,
+        repair_marker=missing_marker,
         backup=None,
         before=_describe(saved, len(raw)),
         after=_describe(candidate, len(expected)),
@@ -101,11 +102,14 @@ def _run(path, apply):
             raise ValueError("report publication verification failed")
     elif apply and missing_marker:
         # Restored v2 files may be valid but lack the migration marker.
-        report_files.publish(path, candidate)
-        canonical = json.dumps(candidate, ensure_ascii=False).encode()
+        wanted = report_files._marker(raw)
+        report_files.atomic_write_json(
+            report_files.marker_path(path), wanted, require_dir_sync=True
+        )
         if (
-            report_files.read(path, required=True) != candidate
-            or _bytes(path) != canonical
+            _bytes(report_files.mirror_path(path)) != raw
+            or _bytes(path) != raw
+            or report_files.read(path, required=True) != candidate
         ):
             raise ValueError("report publication verification failed")
     return result

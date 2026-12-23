@@ -115,7 +115,12 @@ def read(path, *, required=False):
             raise ValueError("missing report mirror") from None
         try:
             with _open_regular_state_file(marker_path(path)) as marker:
-                saved_marker = json.loads(marker.buffer.read().decode("utf-8"))
+                saved_marker = json.loads(
+                    marker.buffer.read().decode("utf-8"),
+                    object_pairs_hook=_object_pairs_no_duplicates,
+                    parse_constant=_reject_json_constant,
+                    parse_float=_parse_finite_float,
+                )
         except FileNotFoundError:
             saved_marker = None
         except (ValueError, UnicodeDecodeError, RecursionError):
@@ -123,9 +128,17 @@ def read(path, *, required=False):
         else:
             if not isinstance(saved_marker, dict):
                 raise ValueError("invalid report migration marker")
-        if isinstance(saved_marker, dict) and "digest" in saved_marker:
-            if saved_marker.get("digest") != _digest(raw):
-                raise ValueError("report migration marker mismatch")
+            if set(saved_marker) - {"version", "digest"}:
+                raise ValueError("invalid report migration marker")
+            version = saved_marker.get("version")
+            if type(version) is not int or version != 2:
+                raise ValueError("invalid report migration marker")
+            if "digest" in saved_marker:
+                digest = saved_marker["digest"]
+                if not isinstance(digest, str) or digest != _digest(raw):
+                    raise ValueError("report migration marker mismatch")
+            elif saved_marker != {"version": 2}:
+                raise ValueError("invalid report migration marker")
     return state
 
 
