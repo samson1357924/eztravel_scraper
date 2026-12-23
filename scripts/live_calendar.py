@@ -41,7 +41,13 @@ _MAX_TRAILERS = 100
 _CHUNK_SIZE_RE = re.compile(rb"[0-9A-Fa-f]{1,16}", re.ASCII)
 _FIELD_NAME_RE = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+", re.ASCII)
 _FIELD_VALUE_RE = re.compile(rb"[\t\x20-\x7e\x80-\xff]*", re.ASCII)
-_FORBIDDEN_TRAILERS = frozenset((b"content-encoding", b"transfer-encoding", b"content-length"))
+_FORBIDDEN_TRAILERS = frozenset((
+    b"content-encoding",
+    b"transfer-encoding",
+    b"content-length",
+    b"retry-after",
+))
+_GUARD_FORBIDDEN_TRAILERS = frozenset((b"retry-after",))
 _CONTENT_LENGTH_RE = re.compile(r"[0-9]+", re.ASCII)
 
 
@@ -238,8 +244,50 @@ def _iter_chunked_fp(http_resp, *, check):
         meta_used += 2
 
 
+def _trailer_header_issue(items, *, forbidden):
+    for key, value in items:
+        if key.lower() != "trailer":
+            continue
+        if type(value) is not str:
+            return True
+        try:
+            raw_value = value.encode("ascii")
+        except UnicodeEncodeError:
+            return True
+        for token in raw_value.split(b","):
+            name = token.strip(b" \t")
+            if not name:
+                continue
+            if not _FIELD_NAME_RE.fullmatch(name) or name.lower() in forbidden:
+                return True
+    return False
+
+
+def _validate_declared_trailers(items, response, *, chunked):
+    if _trailer_header_issue(items, forbidden=_FORBIDDEN_TRAILERS):
+        raise CaptureError()
+    try:
+        raw_headers = getattr(getattr(response, "raw", None), "headers", None)
+        if not isinstance(raw_headers, Mapping):
+            return
+        raw_items = list(raw_headers.items())
+        has_non_str_key = any(type(key) is not str for key, _ in raw_items)
+    except Exception:
+        if chunked:
+            raise CaptureError() from None
+        return
+    if has_non_str_key:
+        if chunked:
+            raise CaptureError()
+        return
+    if _trailer_header_issue(raw_items, forbidden=_FORBIDDEN_TRAILERS):
+        raise CaptureError()
+
+
 def _headers_for_guard(response, headers):
     try:
+        if _trailer_header_issue(headers.items(), forbidden=_GUARD_FORBIDDEN_TRAILERS):
+            return ()
         raw_headers = getattr(getattr(response, "raw", None), "headers", None)
         if raw_headers is None or not isinstance(raw_headers, Mapping):
             return headers
@@ -247,6 +295,8 @@ def _headers_for_guard(response, headers):
         if any(type(key) is not str for key, _ in raw_items):
             return ()
         if sum(key.lower() == "retry-after" for key, _ in raw_items) > 1:
+            return ()
+        if _trailer_header_issue(raw_items, forbidden=_GUARD_FORBIDDEN_TRAILERS):
             return ()
     except Exception:
         return ()
@@ -366,6 +416,7 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
         content_length = _parse_content_length(items)
         if transfer_encoding is not None and content_length is not None:
             raise CaptureError()
+        _validate_declared_trailers(items, response, chunked=transfer_encoding == "chunked")
         decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
         raw_size = 0
         data = bytearray()

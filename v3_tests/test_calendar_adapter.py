@@ -6,6 +6,7 @@ import gzip
 import http.client
 from io import BytesIO
 import json
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -2461,3 +2462,683 @@ def test_stop_status_with_unreadable_headers_persists_stop_marker(
     assert status.reason == expected_reason
     assert status.wait_verified is False
     assert status.releasable is False
+
+
+class _TrackingBytesIO(BytesIO):
+    def __init__(self, data):
+        super().__init__(data)
+        self.last_pos = 0
+
+    def read(self, size=-1):
+        out = super().read(size)
+        self.last_pos = self.tell()
+        return out
+
+    def read1(self, size=-1):
+        out = super().read1(size)
+        self.last_pos = self.tell()
+        return out
+
+    def readline(self, size=-1):
+        out = super().readline(size)
+        self.last_pos = self.tell()
+        return out
+
+    def close(self):
+        self.last_pos = self.tell()
+        super().close()
+
+
+def _chunked_raw_with_headers(wire_body: bytes, *, encoding=None, extra_headers=(), body_cls=BytesIO):
+    header_lines = [b"HTTP/1.1 200 OK\r\n", b"Transfer-Encoding: chunked\r\n"]
+    if encoding is not None:
+        header_lines.append(f"Content-Encoding: {encoding}\r\n".encode("ascii"))
+    for name, value in extra_headers:
+        header_lines.append(f"{name}: {value}\r\n".encode("ascii"))
+    wire = b"".join(header_lines) + b"\r\n" + wire_body
+    sock = _FakeSocket(body_cls(wire))
+    fp = http.client.HTTPResponse(sock)
+    fp.begin()
+    return HTTPResponse(
+        body=fp,
+        headers=HTTPHeaderDict(fp.msg.items()),
+        status=fp.status,
+        version=fp.version,
+        reason=fp.reason,
+        preload_content=False,
+        decode_content=False,
+    )
+
+
+def _wire_chunk(data: bytes, trailers: bytes = b"") -> bytes:
+    return f"{len(data):x}\r\n".encode("ascii") + data + b"\r\n0\r\n" + trailers + b"\r\n"
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+@pytest.mark.parametrize("case", [
+    "absent_declared_trailer_3600",
+    "initial_60_declared_trailer_3600",
+    "undeclared_trailer_3600",
+    "duplicate_mixed_case_trailers",
+    "empty_trailer_value",
+    "declared_retry_after_no_trailer_line",
+    "declared_content_length",
+    "declared_content_encoding",
+    "declared_transfer_encoding",
+    "malformed_trailer_header",
+    "non_str_trailer_header",
+    "non_ascii_trailer_header",
+    "shadowed_raw_trailer_header",
+    "comma_joined_trailer_header",
+    "wire_duplicate_trailer_headers",
+])
+def test_chunked_access_page_retry_after_or_bad_trailer_fails_closed(
+    tmp_path, monkeypatch, encoding, case,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    body_plain = b"<html>Incapsula access page</html>"
+    wire_payload = gzip.compress(body_plain) if encoding == "gzip" else body_plain
+    extra_headers = []
+    trailers = b""
+    override_headers = None
+    override_raw_headers = None
+    if case == "absent_declared_trailer_3600":
+        extra_headers = [("Trailer", "Retry-After")]
+        trailers = b"Retry-After: 3600\r\n"
+    elif case == "initial_60_declared_trailer_3600":
+        extra_headers = [("Retry-After", "60"), ("Trailer", "Retry-After")]
+        trailers = b"Retry-After: 3600\r\n"
+    elif case == "undeclared_trailer_3600":
+        trailers = b"Retry-After: 3600\r\n"
+    elif case == "duplicate_mixed_case_trailers":
+        trailers = b"retry-after: 60\r\nRETRY-AFTER: 3600\r\n"
+    elif case == "empty_trailer_value":
+        extra_headers = []
+        trailers = b"Retry-After: \r\n"
+    elif case == "declared_retry_after_no_trailer_line":
+        extra_headers = [("Trailer", "Retry-After")]
+    elif case == "declared_content_length":
+        extra_headers = [("Trailer", "Content-Length")]
+    elif case == "declared_content_encoding":
+        extra_headers = [("Trailer", "Content-Encoding")]
+    elif case == "declared_transfer_encoding":
+        extra_headers = [("Trailer", "Transfer-Encoding")]
+    elif case == "malformed_trailer_header":
+        extra_headers = [("Trailer", "bad name")]
+    elif case == "non_str_trailer_header":
+        override_headers = CaseInsensitiveDict({
+            "Transfer-Encoding": "chunked",
+            "Content-Encoding": encoding,
+            "Trailer": _StrSub("X-Trace"),
+        })
+    elif case == "non_ascii_trailer_header":
+        override_headers = CaseInsensitiveDict({
+            "Transfer-Encoding": "chunked",
+            "Content-Encoding": encoding,
+            "Trailer": "X-\xa0",
+        })
+    elif case == "shadowed_raw_trailer_header":
+        extra_headers = [("Trailer", "X-Trace")]
+        override_headers = CaseInsensitiveDict({
+            "Transfer-Encoding": "chunked",
+            "Content-Encoding": encoding,
+            "Trailer": "X-Trace",
+        })
+        override_raw_headers = HTTPHeaderDict([
+            ("Transfer-Encoding", "chunked"),
+            ("Content-Encoding", encoding),
+            ("Trailer", "X-Trace"),
+            ("Trailer", "Retry-After"),
+        ])
+    elif case == "comma_joined_trailer_header":
+        extra_headers = [("Trailer", "X-Trace, retry-after")]
+    elif case == "wire_duplicate_trailer_headers":
+        extra_headers = [("Trailer", "X-Trace"), ("Trailer", "Retry-After")]
+
+    raw = _chunked_raw_with_headers(
+        _wire_chunk(wire_payload, trailers),
+        encoding=encoding,
+        extra_headers=extra_headers,
+        body_cls=_TrackingBytesIO,
+    )
+    buf = raw._fp.fp
+    before_pos = buf.tell()
+    if override_raw_headers is not None:
+        raw.headers = override_raw_headers
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers = override_headers if override_headers is not None else CaseInsensitiveDict(raw.headers)
+    reply.raw = raw
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(live.CaptureError):
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    if case in ("undeclared_trailer_3600", "duplicate_mixed_case_trailers", "empty_trailer_value"):
+        assert buf.last_pos > before_pos
+    else:
+        assert buf.last_pos == before_pos
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert not (tmp_path / "calendar").exists()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+
+    now += 301
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+@pytest.mark.parametrize("case", ["declared_trailer_3600", "undeclared_trailer_3600", "declared_only"])
+def test_chunked_valid_json_retry_after_trailer_fails_closed(tmp_path, monkeypatch, encoding, case):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    payload = _valid_calendar_json()
+    wire_payload = gzip.compress(payload) if encoding == "gzip" else payload
+    extra_headers = [("Trailer", "Retry-After")] if case in ("declared_trailer_3600", "declared_only") else []
+    trailers = b"Retry-After: 3600\r\n" if case != "declared_only" else b""
+    raw = _chunked_raw_with_headers(
+        _wire_chunk(wire_payload, trailers),
+        encoding=encoding,
+        extra_headers=extra_headers,
+        body_cls=_TrackingBytesIO,
+    )
+    buf = raw._fp.fp
+    before_pos = buf.tell()
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers = CaseInsensitiveDict(raw.headers)
+    reply.raw = raw
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(live.CaptureError):
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    if case == "undeclared_trailer_3600":
+        assert buf.last_pos > before_pos
+    else:
+        assert buf.last_pos == before_pos
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert not (tmp_path / "calendar").exists()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    now += 301
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    send.assert_not_called()
+
+
+def test_non_chunked_access_page_declared_retry_after_trailer_fails_closed(tmp_path, monkeypatch):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    spy = _SpyBody(b"<html>Incapsula access page</html>")
+    raw_hdrs = HTTPHeaderDict([("Trailer", "Retry-After")])
+    raw = HTTPResponse(body=spy, status=200, headers=raw_hdrs, preload_content=False)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers = CaseInsensitiveDict(raw_hdrs)
+    reply.raw = raw
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(live.CaptureError):
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    assert spy.bytes_read == 0
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    assert not (tmp_path / "calendar").exists()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+@pytest.mark.parametrize("raw_headers", [_RaisingItemsMapping(), {b"Trailer": "Retry-After"}])
+def test_chunked_200_unreadable_raw_headers_fails_closed(tmp_path, monkeypatch, encoding, raw_headers):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    wire_payload = gzip.compress(payload) if encoding == "gzip" else payload
+    raw = _chunked_raw_with_headers(
+        _wire_chunk(wire_payload), encoding=encoding, body_cls=_TrackingBytesIO,
+    )
+    buf = raw._fp.fp
+    before_pos = buf.tell()
+    raw.headers = raw_headers
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers = CaseInsensitiveDict({"Transfer-Encoding": "chunked", "Content-Encoding": encoding})
+    reply.raw = raw
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(live.CaptureError):
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    assert buf.last_pos == before_pos
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert not (tmp_path / "calendar").exists()
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    send.assert_not_called()
+
+
+class _RaisingRawHeadersHTTPResponse(HTTPResponse):
+    def __init__(self, *args, **kwargs):
+        self._raise_headers = False
+        super().__init__(*args, **kwargs)
+        self._raise_headers = True
+
+    @property
+    def headers(self):
+        if self._raise_headers:
+            raise RuntimeError("boom")
+        return self._saved_headers
+
+    @headers.setter
+    def headers(self, value):
+        self._saved_headers = value
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+@pytest.mark.parametrize("broken_kind", ["raising_attr", "bad_tuple_items"])
+def test_chunked_200_access_page_broken_raw_headers_fails_closed(
+    tmp_path, monkeypatch, encoding, broken_kind,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    body_plain = b"<html>Incapsula access page</html>"
+    wire_payload = gzip.compress(body_plain) if encoding == "gzip" else body_plain
+    if broken_kind == "raising_attr":
+        wire = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Transfer-Encoding: chunked\r\n"
+            + f"Content-Encoding: {encoding}\r\n\r\n".encode("ascii")
+            + _wire_chunk(wire_payload)
+        )
+        fp = http.client.HTTPResponse(_FakeSocket(_TrackingBytesIO(wire)))
+        fp.begin()
+        raw = _RaisingRawHeadersHTTPResponse(
+            body=fp,
+            headers=HTTPHeaderDict(fp.msg.items()),
+            status=fp.status,
+            version=fp.version,
+            reason=fp.reason,
+            preload_content=False,
+            decode_content=False,
+        )
+    else:
+        raw = _chunked_raw_with_headers(
+            _wire_chunk(wire_payload), encoding=encoding, body_cls=_TrackingBytesIO,
+        )
+        raw.headers = _ItemsMapping([("Trailer",)])
+    buf = raw._fp.fp
+    before_pos = buf.tell()
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers = CaseInsensitiveDict({"Transfer-Encoding": "chunked", "Content-Encoding": encoding})
+    reply.raw = raw
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(live.CaptureError):
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    assert buf.last_pos == before_pos
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert not (tmp_path / "calendar").exists()
+    status = stops.current(tmp_path)
+    assert status.kind == "in_flight"
+    assert status.releasable is False
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+
+@pytest.mark.parametrize("broken_kind", ["raising_attr", "non_str_key"])
+def test_non_chunked_valid_json_200_with_broken_raw_headers_succeeds(
+    tmp_path, monkeypatch, broken_kind,
+):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    if broken_kind == "raising_attr":
+        raw = _RaisingRawHeadersHTTPResponse(body=BytesIO(payload), status=200, preload_content=False)
+    else:
+        raw = HTTPResponse(body=BytesIO(payload), status=200, preload_content=False)
+        raw.headers = {b"Trailer": "Retry-After"}
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers = CaseInsensitiveDict({"Content-Length": str(len(payload))})
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+
+    with live.CalendarSession() as session, CalendarGuard(tmp_path) as guard:
+        assert live.request_prices(guard, session, DIRECT) == payload
+    assert reply._content_consumed is True
+    assert raw.isclosed() is True
+    assert stops.current(tmp_path).kind == "clear"
+
+
+@pytest.mark.parametrize("broken_kind", ["raising_attr", "bad_tuple_items"])
+def test_non_chunked_access_page_200_with_broken_raw_headers_marks_unreadable(
+    tmp_path, monkeypatch, broken_kind,
+):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    body_bytes = b"<html>Incapsula access page</html>"
+    if broken_kind == "raising_attr":
+        raw = _RaisingRawHeadersHTTPResponse(body=_SpyBody(body_bytes), status=200, preload_content=False)
+    else:
+        raw = HTTPResponse(body=_SpyBody(body_bytes), status=200, preload_content=False)
+        raw.headers = _ItemsMapping([("Trailer",)])
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers = CaseInsensitiveDict({"Retry-After": "60"})
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+
+    with pytest.raises(StopQuery, match="rate_limited") as caught, live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert (caught.value.reason, caught.value.detail, caught.value.origin, caught.value.source) == (
+        "rate_limited", "access_page", "response", "EzTravel",
+    )
+    assert reply._content_consumed is True
+    assert raw.isclosed() is True
+    saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+    assert saved["request_blocked"] == "access_page"
+    assert saved["blocked_http_status"] == 200
+    assert saved["detail_stop"]["retry_after_evidence"] == "unreadable"
+    status = stops.current(tmp_path)
+    assert status.kind == "blocked"
+    assert status.reason == "access_page"
+    assert status.wait_verified is False
+    assert status.releasable is False
+
+
+@pytest.mark.parametrize("status_code,expected_reason", [
+    (401, "http_401"),
+    (403, "http_403"),
+    (429, "clock_unavailable"),
+    (503, "clock_unavailable"),
+])
+@pytest.mark.parametrize("case", [
+    "trailer_retry_after_with_initial_60",
+    "trailer_retry_after_absent_initial",
+    "shadowed_raw_trailer_retry_after",
+    "malformed_trailer",
+    "non_str_trailer",
+    "non_ascii_trailer",
+])
+def test_stop_status_with_retry_after_or_bad_trailer_marks_unreadable(
+    tmp_path, monkeypatch, status_code, expected_reason, case,
+):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    spy = _SpyBody(b"stop body")
+    reply = requests.Response()
+    reply.status_code = status_code
+    if case == "trailer_retry_after_with_initial_60":
+        raw_hdrs = HTTPHeaderDict([("Retry-After", "60"), ("Trailer", "Retry-After")])
+        headers = CaseInsensitiveDict(raw_hdrs)
+    elif case == "trailer_retry_after_absent_initial":
+        raw_hdrs = HTTPHeaderDict([("Trailer", "Retry-After")])
+        headers = CaseInsensitiveDict(raw_hdrs)
+    elif case == "shadowed_raw_trailer_retry_after":
+        raw_hdrs = HTTPHeaderDict([("Retry-After", "60"), ("Trailer", "X-Trace"), ("Trailer", "Retry-After")])
+        headers = CaseInsensitiveDict({"Retry-After": "60", "Trailer": "X-Trace"})
+    elif case == "malformed_trailer":
+        raw_hdrs = HTTPHeaderDict([("Retry-After", "60"), ("Trailer", "bad name")])
+        headers = CaseInsensitiveDict(raw_hdrs)
+    elif case == "non_str_trailer":
+        raw_hdrs = HTTPHeaderDict([("Retry-After", "60")])
+        headers = CaseInsensitiveDict({"Retry-After": "60", "Trailer": _StrSub("X-Trace")})
+    else:
+        raw_hdrs = HTTPHeaderDict([("Retry-After", "60")])
+        headers = CaseInsensitiveDict({"Retry-After": "60", "Trailer": "X-\xa0"})
+    reply.headers = headers
+    reply.raw = HTTPResponse(body=spy, status=status_code, headers=raw_hdrs, preload_content=False)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+
+    with pytest.raises(StopQuery, match="rate_limited") as caught, live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert (caught.value.reason, caught.value.detail, caught.value.origin, caught.value.source) == (
+        "rate_limited", f"http_{status_code}", "response", "EzTravel",
+    )
+    assert spy.bytes_read == 0
+    assert reply._content_consumed is False
+    assert reply.raw.isclosed() is True
+    saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+    assert saved["request_blocked"] == expected_reason
+    assert saved["blocked_http_status"] == status_code
+    assert saved["detail_stop"]["retry_after_evidence"] == "unreadable"
+    assert saved["detail_stop"]["clock_unavailable"] is True
+    status = stops.current(tmp_path)
+    assert status.kind == "blocked"
+    assert status.reason == expected_reason
+    assert status.wait_verified is False
+    assert status.releasable is False
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip"])
+@pytest.mark.parametrize("initial_retry_after,expected_wait,expected_evidence,releasable_after_301", [
+    (None, 300, "absent", True),
+    ("3600", 3600, "parsed", False),
+])
+def test_chunked_access_page_with_safe_x_trace_trailer_preserves_wait_semantics(
+    tmp_path, monkeypatch, encoding, initial_retry_after, expected_wait, expected_evidence, releasable_after_301,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    body_plain = b"<html>Incapsula access page</html>"
+    wire_payload = gzip.compress(body_plain) if encoding == "gzip" else body_plain
+    extra_headers = [("Trailer", "X-Trace")]
+    if initial_retry_after is not None:
+        extra_headers.append(("Retry-After", initial_retry_after))
+    raw = _chunked_raw_with_headers(
+        _wire_chunk(wire_payload, b"X-Trace: ok\r\n"),
+        encoding=encoding,
+        extra_headers=extra_headers,
+    )
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers = CaseInsensitiveDict(raw.headers)
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (caught.value.detail, caught.value.origin, caught.value.source) == (
+        "access_page", "response", "EzTravel",
+    )
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    assert not (tmp_path / "calendar").exists()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+    assert saved["request_blocked"] == "access_page"
+    assert saved["detail_stop"]["retry_after_evidence"] == expected_evidence
+    assert saved["rate_limit_until"] - saved["rate_limit_issued_at"] == pytest.approx(expected_wait)
+    status = stops.current(tmp_path)
+    assert status.wait_verified is True
+    assert status.releasable is False
+    now += 301
+    assert stops.current(tmp_path).releasable is releasable_after_301
+
+
+def test_stop_status_429_with_safe_x_trace_trailer_parses_retry_after(tmp_path, monkeypatch):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    raw_hdrs = HTTPHeaderDict([("Trailer", "X-Trace"), ("Retry-After", "60")])
+    spy = _SpyBody(b"rate limited")
+    reply = requests.Response()
+    reply.status_code = 429
+    reply.headers = CaseInsensitiveDict(raw_hdrs)
+    reply.raw = HTTPResponse(body=spy, status=429, headers=raw_hdrs, preload_content=False)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+
+    with pytest.raises(StopQuery, match="rate_limited") as caught, live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert (caught.value.detail, caught.value.origin, caught.value.source) == (
+        "http_429", "response", "EzTravel",
+    )
+    assert spy.bytes_read == 0
+    assert reply._content_consumed is False
+    assert reply.raw.isclosed() is True
+    saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+    assert saved["detail_stop"]["retry_after_evidence"] == "parsed"
+    assert saved["rate_limit_until"] - saved["rate_limit_issued_at"] == pytest.approx(60)
+    status = stops.current(tmp_path)
+    assert status.kind == "cooldown"
+    assert status.reason == "http_429"
+    assert status.wait_verified is True
+
+
+def test_urllib3_content_length_with_extra_trailing_bytes_isolated(tmp_path, monkeypatch):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    extra = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nEVIL"
+
+    # Case 1: urllib3 wrapping a raw BytesIO returns payload + extra on the first read1
+    # (leaving length_remaining == -len(extra)), and live.py fails closed with CaptureError
+    # on raw_size > content_length with the response unconsumed and closed.
+    raw_bytesio = HTTPResponse(
+        body=BytesIO(payload + extra),
+        status=200,
+        headers={"Content-Length": str(len(payload))},
+        preload_content=False,
+    )
+    reply_bytesio = requests.Response()
+    reply_bytesio.status_code = 200
+    reply_bytesio.headers["Content-Length"] = str(len(payload))
+    reply_bytesio.raw = raw_bytesio
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply_bytesio))
+    with pytest.raises(live.CaptureError), live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+    assert raw_bytesio.length_remaining == -len(extra)
+    assert reply_bytesio._content_consumed is False
+    assert raw_bytesio.isclosed() is True
+    assert stops.current(tmp_path).kind == "in_flight"
+
+    # Clear the in_flight state for the real http.client.HTTPResponse case.
+    (tmp_path / ".scraper_state.json").unlink()
+
+    # Case 2: real http.client.HTTPResponse stops at Content-Length, leaving extra unread;
+    # verifies capture()'s fresh-session isolation (not request_prices() session reuse).
+    wire1 = f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload + extra
+    buf1 = _TrackingBytesIO(wire1)
+    fp1 = http.client.HTTPResponse(_FakeSocket(buf1))
+    fp1.begin()
+    raw1 = HTTPResponse(
+        body=fp1,
+        headers=HTTPHeaderDict(fp1.msg.items()),
+        status=fp1.status,
+        version=fp1.version,
+        reason=fp1.reason,
+        preload_content=False,
+        decode_content=False,
+    )
+    reply1 = requests.Response()
+    reply1.status_code = 200
+    reply1.headers = CaseInsensitiveDict(raw1.headers)
+    reply1.raw = raw1
+
+    wire2 = f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n\r\n".encode("ascii") + payload
+    buf2 = _TrackingBytesIO(wire2)
+    fp2 = http.client.HTTPResponse(_FakeSocket(buf2))
+    fp2.begin()
+    raw2 = HTTPResponse(
+        body=fp2,
+        headers=HTTPHeaderDict(fp2.msg.items()),
+        status=fp2.status,
+        version=fp2.version,
+        reason=fp2.reason,
+        preload_content=False,
+        decode_content=False,
+    )
+    reply2 = requests.Response()
+    reply2.status_code = 200
+    reply2.headers = CaseInsensitiveDict(raw2.headers)
+    reply2.raw = raw2
+
+    adapters_seen = []
+    adapters_closed = []
+    real_close = requests.adapters.HTTPAdapter.close
+    replies = iter([reply1, reply2])
+
+    def fake_send(self_adapter, request, **kwargs):
+        adapters_seen.append(self_adapter)
+        return next(replies)
+
+    def spy_close(self_adapter):
+        adapters_closed.append(self_adapter)
+        return real_close(self_adapter)
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "close", spy_close)
+    exported1, attempts1 = live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert attempts1 == 1 and exported1.criteria == DIRECT
+    assert buf1.last_pos == wire1.index(extra)
+    assert wire1[buf1.last_pos:] == extra
+    assert reply1._content_consumed is True
+    assert raw1.isclosed() is True
+    assert fp1.isclosed() is True
+    assert adapters_seen[0] in adapters_closed
+
+    exported2, attempts2 = live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert attempts2 == 1 and exported2.criteria == DIRECT
+    assert len(adapters_seen) == 2 and adapters_seen[0] is not adapters_seen[1]
+    assert adapters_seen[1] in adapters_closed
+    assert raw2.isclosed() is True
+    assert stops.current(tmp_path).kind == "clear"
