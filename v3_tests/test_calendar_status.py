@@ -387,3 +387,10 @@ def test_calendar_direct_status_and_history_are_isolated(dashboard):
     for endpoint, expected in ((url, 600000), (direct_url, 700000)):
         rows = client.get(endpoint.replace("calendar-status", "prices")).json()
         assert [r["price_minor"] for r in rows if r["status"] == "price"] == [expected]
+
+
+@pytest.mark.parametrize("dashboard", [{"live_calendar": True}], indirect=True)
+def test_live_calendar_does_not_report_import_freshness(dashboard):
+    client, url, root = dashboard
+    assert client.get(url).status_code == 422
+    assert not (root / "calendar").exists()

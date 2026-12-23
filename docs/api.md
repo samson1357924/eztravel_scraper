@@ -80,6 +80,10 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 管道 values 各欄均為字串。line 需要 LINE_CHANNEL_ACCESS_TOKEN、LINE_USER_ID，telegram 需要 TELEGRAM_BOT_TOKEN、TELEGRAM_CHAT_ID，email 需要 GMAIL_USER、GMAIL_PASSWORD、TO_EMAIL。請勿將憑證放入網址。
 
+`mode=calendar` 可另傳嚴格布林值 `live_calendar=true`，明確選用即時查詢。舊任務或未指定時為本機匯入，回應省略 false。更新即時日曆時請保留該欄或明確改為 false（省略會回傳 409 `flight_filter_omitted`）。即時日曆不可查詢離線匯入狀態，該端點會回 422。來源固定為 EzTravel，資料仍屬未驗證日曆參考價。
+
+即時日曆每個雙月視窗一筆固定 POST 請求（停用環境變數代理、不跟隨轉址、`Accept-Encoding: identity`、以 `decode_content=False` 進行有界串流讀取；嚴格驗證 `Transfer-Encoding`／`Content-Length` 互斥與唯一性、長度相符，以及 RFC 9112 分塊格式〔以 `read1` 緩衝讀取器逐次讀取並於前後檢查期限與取消，單塊及累計區塊大小上限 8,000,000 bytes，所有區塊大小行、區塊結尾 `\r\n`、零長度結束區塊、最多 100 行 trailer 與最終 `\r\n` 等控制中繼資料合計上限 65,536 bytes，拒收 chunk extension、變更框架的 trailer 與 `Retry-After` trailer，完成後關閉底層串流不重用連線〕；於分塊結束 `\r\n` 驗證後的 `http_resp.close()`、回應結束時的 `response.close()` 與 `request_prices()` 結束時對 `CalendarSession` 呼叫的 `session.close()`／`CalendarSession.__exit__()` 清理期間會透過 `_safe_close` 抑制 `Exception`〔不抑制 `BaseException`、讀取／框架／gzip／解析錯誤、期限、取消或停查持久化失敗〕，以免關閉失敗遮蔽 `StopQuery`、`access_page` 寫入與診斷或已驗證完成的單次 HTTP 200 回應；並透過 `urllib3.util.response.assert_header_parsing` 驗證底層 `response.raw._original_response` 與 `response.raw._fp`〔若為 `http.client.HTTPResponse`〕的 `msg` 標頭解析狀態〔要求 `isinstance(msg, http.client.HTTPMessage)`，並拒收 `msg.is_multipart()`、非空 `msg.get_payload()` 或 `msg.get_unixfrom() is not None`；讀取／檢查時的非預期例外皆 fail-closed〔缺省屬性視為不存在〕，`scripts/live_calendar.py` 本身不記錄原始標頭或解析錯誤文字；`CalendarSession.send()` 為單次使用並由 `request_prices()` 進入請求後結束〔含例外〕即關閉〔`capture()` 亦以 `with CalendarSession() as session:` 確保關閉〕，且僅在 `CalendarSession.send()` 執行期間對 `urllib3.connection` 掛載以執行緒為範圍、含引用計數的 logging 過濾器以遮蔽 `HeaderParsingError`／`TypeError`／`"Failed to parse headers"` 日誌紀錄〔不含原始 URL、標頭、token 或 traceback，該執行緒離開時停用遮蔽，引用計數歸零即自 logger 卸載〕；其他 logger〔如 `urllib3.connectionpool`、`http.client`、`requests`、自訂 adapter〕以及 `CalendarSession.send()` 以外的呼叫仍由部署環境控管〕，HTTP 200 若檢出標頭解析缺陷、未解析資料、非預期 MIME／`From ` 內容或非 `HTTPMessage` 會於讀取內容前 fail-closed 並保留 `detail_in_flight`，並於所有 HTTP 200 讀取內容前核對 `Trailer` 宣告〔核對 `response.headers` 與 `Mapping` 型別 `response.raw.headers`，拒收 `Content-Encoding`／`Transfer-Encoding`／`Content-Length`／`Retry-After` 及非確切 `str`、非 ASCII 或無效 RFC 9110 field-name 值，失敗保留 `detail_in_flight`〕；未辨識的 HTTP 200 HTML（`unexpected_html`）與無效／無法解析／矛盾的 HTTP 200 JSON（`response`）亦不解除 `detail_in_flight`〔`releasable=false`，待人工核對，不偽造 HTTP 403 或 `Retry-After`；`access_page` 專指已確認的 Incapsula 驗證頁〕；僅接受單一 `identity`〔或缺省／空值〕，並嚴格解碼單一成員 `gzip`／`x-gzip` 且驗證 CRC32／ISIZE，拒收其他／串接編碼或截斷尾碼；`response.raw.headers` 讀取錯誤或非確切 `str` 鍵在 chunked HTTP 200 讀取內容前即 fail-closed 並保留 `detail_in_flight`，非 chunked HTTP 200 則於讀取內容前略過〔有效 JSON 可照常處理，若為 `access_page` 則標記 `Retry-After` 為 `unreadable`〕；401／403／429／503 遇上述標頭解析缺陷、未解析資料、非預期 MIME／`From ` 內容、非 `HTTPMessage` 或 `raw.headers` 問題時皆會保留實際 HTTP 狀態與停止來源〔不讀取回應內容〕，並標記 `Retry-After` 為 `unreadable`／`clock_unavailable=True`〔不信任較短預設值或較早出現的單一 `Retry-After`〕〔`access_page` 在 chunked 與非 chunked 皆會因 `raw.headers` 重複 `Retry-After` 標記 `unreadable`；401／403／429／503 亦會對 `raw.headers` 重複 `Retry-After`、初始標頭錯誤／重複 `Retry-After` 及 `Trailer` 宣告 `Retry-After` 或異常／非確切 `str`／非 ASCII 值標記 `unreadable`／`clock_unavailable=True`，單一無效 `Retry-After` 值仍依既定規則解析〕），與明細共用鎖、額度、冷卻、`detail_in_flight` 與停查保護（含 `access_page`）。Worker 使用城市代碼、單程和 `direct_only` 指定的直飛條件，不指定機場，並拒絕回應中若夾帶與查詢條件矛盾的可選欄位；但因回應未必回傳所有條件欄位，仍維持 `verified=false`。回傳的新台幣整數金額轉成 `price_minor`（百分之一元）。有效視窗內沒有報價的日期記為 `blank`，不以本機匯入或明細補價。
+
 查詢日曆匯入狀態時，請按需讀取，避免週期性輪詢。每個 API 程序同時只允許一次掃描。忙碌、掃描超過兩秒的合作式期限、資料夾無法安全讀取或有效匯出內容衝突時回傳 503。沒有資料夾視為尚未匯入。個別無法使用的檔案計入 `skipped_files`。
 
 - `checked_at` 是本次檢查時間。`last_success_at` 是目前任務版本最近一次完整或部分取得有效結果的 Worker 結束時間，含售罄。重讀同一份匯出也能成功，請以 `windows` 的 `observed_at` 判斷各視窗資料時間。`valid_until` 為觀測後七天，超過即失效。時間戳皆為 UTC。
@@ -181,11 +185,11 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 | 欄位 | 判讀方式 |
 | --- | --- |
 | `worker_status`、`activity` | 閒置為 idle，執行操作為 busy。未收到心跳、心跳在未來或距今已達 `heartbeat_timeout_seconds` 時為 offline。閒置上限 90 秒，忙碌上限 300 秒。 |
-| `live_enabled`、`partial_warning_threshold` | Worker 最近回報的明細查詢開關與連續部分失敗告警門檻。尚未回報或個別設定損壞時為 null。未知活動也回傳 null，使用閒置期限。離線時僅代表最後一次回報。0 表示關閉部分失敗告警。 |
+| `live_enabled`、`partial_warning_threshold` | Worker 最近回報的連線查價開關（明細與即時日曆）與連續部分失敗告警門檻。尚未回報或個別設定損壞時為 null。未知活動也回傳 null，使用閒置期限。離線時僅代表最後一次回報。0 表示關閉部分失敗告警。 |
 | `running_id`、`running_completed`、`running_planned` | 資料庫中仍為 running 的工作與完成進度。中斷後可能要等到下次啟動才會清除。 |
-| `pause_reasons` | ledger 表示帳本或設定無法驗證，budget 為總額度用盡，general_budget 表示僅剩通知補查保留額度，in_flight 為明細請求進行中或異常中斷，restriction 為停查，cooldown 為冷卻，state 為狀態或時鐘異常，live_disabled 為 Worker 未開啟明細。最後一項獨立於共用檔案的 `blocked`。 |
-| `daily_demand` | 每個啟用、未過期且有自動排程的明細任務，以尚未過出發日的天數乘以每個出發日的請求上限及向上取整的每日輪數，再加上未來 24 小時內各促銷時段的額外需求。每個出發日的上限為來源數，僅每輪補查時另加 6。啟用逾時重試時，每輪總數再加 1。忽略快取、排程相位和停查，未計通知時補查、手動工作及其他 CLI。日曆匯入計零。設定損壞時回傳 null。 |
-| `daily_demand_at`、`task_daily_demand`、`demand_task_version` | 需求估算的伺服器時刻。用 `GET /api/v1/health?task_id=…` 可同時取得該任務在同一快照中的每日需求與版本。停用、過期、無排程及日曆任務計零。無法確認原需求或版本不符時，請勿自行扣除舊成本。 |
+| `pause_reasons` | ledger 表示帳本或設定無法驗證，budget 為總額度用盡，general_budget 表示僅剩通知補查保留額度，in_flight 為連線查價請求進行中或異常中斷，restriction 為停查，cooldown 為冷卻，state 為狀態或時鐘異常，live_disabled 為 Worker 未開啟連線查價。最後一項獨立於共用檔案的 `blocked`。 |
+| `daily_demand` | 每個啟用、未過期且有自動排程的明細任務，以尚未過出發日的天數乘以每個出發日的請求上限及向上取整的每日輪數，再加上未來 24 小時內各促銷時段的額外需求。每個出發日的上限為來源數，僅每輪補查時另加 6。啟用逾時重試時，每輪總數再加 1。忽略快取、排程相位和停查，未計通知時補查、手動工作及其他 CLI。即時日曆另按每輪所需的雙月視窗估算，本機匯入計零。設定損壞時回傳 null。 |
+| `daily_demand_at`、`task_daily_demand`、`demand_task_version` | 需求估算的伺服器時刻。用 `GET /api/v1/health?task_id=…` 可同時取得該任務在同一快照中的每日需求與版本。停用、過期、無排程及本機匯入任務計零。無法確認原需求或版本不符時，請勿自行扣除舊成本。 |
 | `daily_base_demand`、`daily_retry_demand`、`daily_always_demand` | 基礎查價、逾時重試與每輪補查的每日上限估算，三者合計為 `daily_demand`。 |
 | `daily_notify_demand`、`daily_manual_demand` | 若各輪每個出發日都需要通知或手動補查的額外需求上限，未計入一般估算。 |
 | `general_limit`、`general_remaining` | 扣除保留筆數後的一般額度及剩餘可用量。 |
@@ -267,9 +271,9 @@ PUT 更新時可附上預覽所用的 `expected_next_run_at`（含時區的時�
 
 ### 明細查詢診斷
 
-Worker 在清單與補查的 401、403 拒絕事件各寫一次 `access_denied`，以 `origin` 區分實際回應和本機保護。補查僅在可唯一確認來源時才記錄來源；雙來源或無法確認時不記錄。基礎比較完成後的補查停止保留原始結果，請按執行 ID 查 `conditions_stopped`（自動）或 `supplement_stopped`（手動或通知）。補查日誌中的請求數只包含該次延後補查的請求。
+Worker 在清單與補查的 401、403 拒絕事件、即時日曆的 HTTP 401、403（停查寫入成功時）、即時日曆的 HTTP 200 存取驗證頁（`access_page`），以及本機保護擋下 `http_401`、`http_403` 或 `access_page` 標記時，各寫一次 `access_denied`，以 `origin` 區分實際回應和本機保護。`access_page` 在 `origin="response"` 時記錄 `http_status=200` 與 `source="EzTravel"`（不偽造 HTTP 403 或 `Retry-After`），在 `origin="local_guard"` 時 `http_status` 與 `source` 皆為 `null`。補查僅在可唯一確認來源時才記錄來源；雙來源或無法確認時不記錄。基礎比較完成後的補查停止保留原始結果，請按執行 ID 查 `conditions_stopped`（自動）或 `supplement_stopped`（手動或通知）。補查日誌中的請求數只包含該次延後補查的請求。
 
-執行紀錄沿用 `error=rate_limited`。可用 `stop_detail` 區分拒絕存取（`http_401`、`http_403`）、限制回應（`http_429`、`http_503`）、冷卻（`cooldown`）、前次請求未確認結束（`detail_in_flight`）及其他停查保護（`blocked`）。401、403 會持續停查，即使冷卻已過。`stop_origin` 的 `response` 代表收到限制回應，`local_guard` 代表本機攔截，未記錄時保持空值。請勿依整輪請求數推斷發生位置。本機攔截可能發生在其他請求之後。`blocked` 包含無法驗證的請求間隔時間與時鐘回撥。僅在清單或可唯一確認來源的補查收到限制回應時記錄當時查詢的 `stop_source`，不代表該來源決定拒絕。雙來源、無法確認與本機攔截不記錄。舊輪次缺少診斷時，三欄皆為空。若發生位置不明，不顯示來源。一般 429、503 冷卻期滿後可再查詢。若本機保護仍標示這些 HTTP 代碼，代表持續停查，須核對共用狀態及服務方要求。`blocked_http_status` 僅供診斷，不能用於授權解除。若 401、403 停查寫入失敗，執行仍按來源或帳本錯誤處理，`access_denied` 事件以 `persistence_failed=true` 記錄該次回應。
+執行紀錄沿用 `error=rate_limited`。可用 `stop_detail` 區分拒絕存取（`http_401`、`http_403`、`access_page`）、限制回應（`http_429`、`http_503`）、冷卻（`cooldown`）、前次請求未確認結束（`detail_in_flight`）及其他停查保護（`blocked`）。401、403 與 `access_page` 會持續停查，即使冷卻已過，且一併封鎖明細與即時日曆（本機匯入的日曆任務不受影響）。`stop_origin` 的 `response` 代表收到限制回應，`local_guard` 代表本機攔截，未記錄時保持空值。請勿依整輪請求數推斷發生位置。本機攔截可能發生在其他請求之後。`blocked` 包含無法驗證的請求間隔時間與時鐘回撥。僅在清單、可唯一確認來源的補查或即時日曆收到限制回應時記錄當時查詢的 `stop_source`（即時日曆固定為 `EzTravel`），不代表該來源決定拒絕。雙來源、無法確認與本機攔截不記錄。舊輪次缺少診斷時，三欄皆為空。若發生位置不明，不顯示來源。一般 429、503 冷卻期滿後可再查詢。若本機保護仍標示這些 HTTP 代碼，代表持續停查，須核對共用狀態及服務方要求。`blocked_http_status` 僅供診斷（`access_page` 為 `200`），不能用於授權解除。若明細清單或補查的 401、403，或即時日曆的 `access_page` 停查寫入失敗（或期間已被其他停查取代），仍會保留權威停查狀態或 `detail_in_flight`，以 `provider` 錯誤結束（已完成基礎比較的補查則保留原結果），並於 `access_denied` 事件記錄 `persistence_failed=true`。若是即時日曆的 HTTP 401、403 停查寫入失敗或已被取代，同樣會保留權威停查狀態或 `detail_in_flight`，並以 `error="provider"` 結束，不會輸出 `access_denied` 事件。
 
 `prices`、`price-trend` 和 `calendar` 的觀測可附帶 `diagnostic`。請依 `run_id`、`departure_date` 和 `source` 對應各筆結果。舊資料或未提供診斷時為 `null`。不要從輪次總秒數推定某來源逾時。
 
@@ -304,7 +308,7 @@ Worker 在清單與補查的 401、403 拒絕事件各寫一次 `access_denied`�
 
 ## 明細航程範圍
 
-`retain_connecting` 預設關閉。開啟後每個日期及來源改用不限直飛清單，同輪分別計算全部、直飛、轉機的候選。`direct_only=true` 選直飛提醒，`connecting_only=true` 選轉機提醒，兩者均為 false 選全部。兩者不能同時為 true。轉機提醒要求保留轉機紀錄，日曆模式不接受 `retain_connecting` 和 `connecting_only`，但可用 `direct_only` 選取相符的離線日曆。`best_fare` 只控制是否跨來源比較，既有鎖定仍生效。
+`retain_connecting` 預設關閉。開啟後每個日期及來源改用不限直飛清單，同輪分別計算全部、直飛、轉機的候選。`direct_only=true` 選直飛提醒，`connecting_only=true` 選轉機提醒，兩者均為 false 選全部。兩者不能同時為 true。轉機提醒要求保留轉機紀錄，日曆模式不接受 `retain_connecting` 和 `connecting_only`，但可用 `direct_only` 選取相符的離線或即時日曆。`best_fare` 只控制是否跨來源比較，既有鎖定仍生效。
 
 - `GET /tasks/{id}/fare-scopes?version=…` 取得目前提醒範圍、是否有保留紀錄、是否有待評估或待送通知（`pending` 包含到期未完成的結束報表，後者另以 `report_pending` 標示），以及各範圍最早觀測時間、觀測數、完整數和可比較有價筆數。按目前航線及來源彙整，以 `start_date` 和 `end_date` 回傳統計的出發日期區間（含首尾）。固定日期只計指定區間，滾動日期從任務時區的今日起計指定天數。`retained_history` 仍可包含已移出滾動區間的紀錄，以保留切換權限。觀測數與完整數可重複計入快取。可比較有價筆數沿用歷史頁的判定，同一範圍、出發日及來源的觀測時間必須晚於先前所有有效觀測。請勿把觀測筆數視為請求數。某範圍有可比資料也不代表每一天、每個來源都有基準。
 - `calendar`、`prices`、`price-trend` 和 `offers` 可帶 `scope=all`、`scope=direct` 或 `scope=connecting`，省略時依目前任務。讀取不改變通知。前三筆限同輪同日與指定範圍。未採集或完整性不足的資料無法推算售罄。
@@ -336,7 +340,7 @@ Worker 在清單與補查的 401、403 拒絕事件各寫一次 `access_denied`�
 
 管理員透過 `GET /api/v1/stop` 讀取 `kind`（`clear`、`cooldown`、`blocked`、`in_flight` 或 `unknown`）、可用的 `reason`、`source`、`issued`、`until`、伺服器時間 `now`、版本 `revision` 和最近操作 `actions`。不回傳備份內容或原始狀態檔。
 
-`POST /api/v1/stop/release` 需要管理員登入、同源 CSRF 驗證、剛讀取的 `revision` 和布林值 `permission_confirmed: true`。僅支援已完成等待且可驗證的 HTTP 401、403。若有工作程序、版本已變或未符合條件，回傳 409。儲存錯誤時回傳 503，請重新讀取狀態與操作紀錄，不要自動重送。詳見[人工恢復流程](detail.md#停查管理與人工恢復)。
+`POST /api/v1/stop/release` 需要管理員登入、同源 CSRF 驗證、剛讀取的 `revision` 和布林值 `permission_confirmed: true`。僅支援已完成等待且可驗證的 HTTP 401、HTTP 403 或 `access_page`（即時日曆 HTTP 200 存取驗證頁，不偽造 HTTP 403）。若有工作程序、版本已變或未符合條件，回傳 409。儲存錯誤時回傳 503，請重新讀取狀態與操作紀錄，不要自動重送。詳見[人工恢復流程](detail.md#停查管理與人工恢復)。
 
 `wait_verified` 表示等待證據與本次事件相符。`wait_source` 為 `provider` 表示已解析服務方指定的期限，`local` 表示確認未提供 Retry-After，採本機預設 300 秒。證據不足時回傳空值。`history_available=false` 表示操作紀錄無法驗證，此時保留目前狀態的唯讀顯示。只有 `releasable=true` 才提供解除入口，送出後仍須通過伺服器鎖內檢查。舊版無事件證據的限制不可線上解除。
 
@@ -377,4 +381,4 @@ API 或 CLI 新建任務時，省略 `alert_ttl_minutes` 會使用 60 分鐘。�
 
 增加需求是從同步起點比較剩餘時段最多 24 小時內的估計，使用起點時的出發日數。它不是上限，短時段即使估計為零仍可能提前一次查價。多個促銷時段重疊可能增加共用額度壓力。
 
-`today_demand`、`today_manual_demand` 和 `today_notify_demand` 分別估算從現在到帳本主機當地午夜的自動查價、手動補查及通知補查。估算包含草稿及其他任務，編輯時以草稿替換原設定。前兩項與一般剩餘額度比較，三項合計與共享剩餘額度比較。只有今天有明細查價加速時，`budget_applicable` 才為真。重疊數只計入另有排程且實際加速的明細任務。若其他任務超過 1000 個或設定無法判讀，總需求及重疊數為 `null`。
+`today_demand`、`today_manual_demand` 和 `today_notify_demand` 分別估算從現在到帳本主機當地午夜的自動查價、手動補查及通知補查。估算包含草稿及其他任務，編輯時以草稿替換原設定。前兩項與一般剩餘額度比較，三項合計與共享剩餘額度比較。只有今天有連線查價（明細或即時日曆）加速時，`budget_applicable` 才為真。重疊數只計入另有排程且實際加速的連線查價（明細或即時日曆）任務。若其他任務超過 1000 個或設定無法判讀，總需求及重疊數為 `null`。

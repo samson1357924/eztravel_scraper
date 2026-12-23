@@ -17,7 +17,7 @@ import state_util
 
 STATE = ".scraper_state.json"
 HISTORY = ".stop-actions.json"
-DENIALS = ("http_401", "http_403")
+DENIALS = ("http_401", "http_403", "access_page")
 MARKERS = (*DENIALS, "detail_in_flight", "clock_unavailable", "retry_after_out_of_range")
 
 
@@ -32,12 +32,12 @@ class Action(BaseModel):
     result: Literal["started", "released", "busy", "changed", "unconfirmed", "unavailable", "backup_failed", "uncertain"]
     id: str = Field(pattern=r"^[0-9a-f]{32}$")
     actor: Literal["admin"] = "admin"
-    reason: Literal["http_401", "http_403"] | None = None
+    reason: Literal["http_401", "http_403", "access_page"] | None = None
 
 
 class Status(BaseModel):
     kind: Literal["clear", "blocked", "cooldown", "in_flight", "unknown"]
-    reason: Literal["http_401", "http_403", "http_429", "http_503", "clock_unavailable",
+    reason: Literal["http_401", "http_403", "access_page", "http_429", "http_503", "clock_unavailable",
                     "retry_after_out_of_range", "detail_in_flight"] | None = None
     source: Literal["Ct", "EzTravel"] | None = None
     issued: datetime | None = None

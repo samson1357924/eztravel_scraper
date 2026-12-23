@@ -49,8 +49,8 @@ const activities = {
   testing:"測試管道", delivering:"投遞通知", warning:"發送警告",
 }
 const reasons = {
-  general_budget:"一般查價額度耗盡", ledger:"帳本無法驗證", budget:"額度耗盡", in_flight:"明細請求進行中或上次未完成",
-  restriction:"來源限制", cooldown:"冷卻中", state:"停查狀態異常", live_disabled:"明細查價未啟用",
+  general_budget:"一般查價額度耗盡", ledger:"帳本無法驗證", budget:"額度耗盡", in_flight:"連線請求進行中或上次未完成",
+  restriction:"來源限制", cooldown:"冷卻中", state:"停查狀態異常", live_disabled:"連線查價未啟用",
 }
 
 function waiting(value: string | null, now: number) {
@@ -74,7 +74,7 @@ export function WorkerReport({data,now}: {data: Health, now: number}) {
     <p className="row">上次成功<span>{stamp(data.last_success_at,true)}</span></p>
     <p className="row">上次失敗<span>{stamp(data.last_failure_at,true)}</span></p>
     <p className="row">下次排程<span>{stamp(data.next_run_at,true)}</span></p>
-    <strong>全站明細查價</strong>
+    <strong>全站連線查價（明細與即時日曆）</strong>
     <p className="row">查價開關<span>{data.live_enabled == null ? "未知" : data.live_enabled ? "已啟用" : "未啟用"}</span></p>
     <p className="row">今日已用 / 上限<span>{data.daily_used ?? "—"} / {data.daily_limit ?? "—"}</span></p>
     <p className="row">用量警告門檻<span>{data.daily_warning_percent == null ? "未知" : data.daily_warning_percent + "%"}</span></p>
