@@ -23,7 +23,7 @@
 
 ### 離線合成驗證
 
-以 `requests.post` 的 mock 回應呼叫預設 `query_detail`（未傳 `to_minor`、未使用 `Session`），條件為 SPK→TPE、2027-03-31、直飛，分別指定 Ct 與 EzTravel。檢查送出的 `data` 包含兩端城市、`outboundDate=31/03/2027`、`isDirectFlight=true` 及對應 `resourceType`；合成的 `data.routings[].prices[].price` 最低值分別解析為 4321 與 4567。缺少直飛證據的合成航程被拒絕，加入 `isDirectFlight=true` 後才成功。此為一次性離線 mock 驗證，未隨 PR 保存為自動化測試；如需重跑，應以離線 mock 重現同等斷言，不得對實站重發請求。此測試只驗證本地請求組裝與解析，沒有實站資料，不能證明會員價或登入行為。
+以 `requests.post` 的 mock 回應呼叫預設 `query_detail`（未傳 `to_minor`、未使用 `Session`），條件為 SPK→TPE、2027-03-31、直飛，分別指定 Ct 與 EzTravel。檢查送出的 `data` 包含兩端城市、`outboundDate=31/03/2027`、`isDirectFlight=true` 及對應 `resourceType`；合成的 `data.routings[].prices[].price` 最低值分別解析為 4321 與 4567。缺少直飛證據的合成航程被拒絕，加入 `isDirectFlight=true` 後才成功。此驗證已保存為自動化測試 [`test_member_fare_research_offline_synthetic_verification`](../v3_tests/test_detail.py)：以 `requests.post` 的離線 mock 為唯一傳輸，並阻擋真實 HTTP adapter，未 mock 的請求即失敗。重跑只可執行該離線測試，不得對實站重發請求。此測試只驗證本地請求組裝與解析，沒有實站資料，不能證明會員價或登入行為。
 
 ## 後續實站對照方法（尚未完成）
 

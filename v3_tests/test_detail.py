@@ -149,6 +149,60 @@ def test_legacy_detail_keeps_float_prices(post):
     post.return_value.json.assert_called_once_with()
 
 
+RESEARCH_DAY = datetime(2027, 3, 31).date()
+
+
+def test_member_fare_research_offline_synthetic_verification(monkeypatch):
+    """Reproduce the offline check recorded in docs/member-fare-research.md.
+
+    The queued mock is the only transport: an unexpected request fails, and the
+    real HTTP adapter is blocked in case a future change bypasses requests.post.
+    """
+    replies = []
+    calls = []
+
+    def post(url, **kwargs):
+        calls.append((url, kwargs))
+        assert replies, "unexpected request: the offline test has no transport"
+        return replies.pop(0)
+
+    monkeypatch.setattr(requests, "post", post)
+    monkeypatch.setattr(
+        requests.adapters.HTTPAdapter,
+        "send",
+        Mock(side_effect=AssertionError("real network is not available")),
+    )
+
+    def verified(source, prices, minimum):
+        replies.append(response([
+            {"isDirectFlight": True, "prices": [{"price": price} for price in prices]},
+        ]))
+        result = scraper.query_detail(
+            RESEARCH_DAY, source, origin="SPK", destination="TPE", direct_only=True,
+        )
+        assert result == (True, minimum, None)
+        data = calls[-1][1]["json"]["data"]
+        assert data["fromCityCode"] == "SPK" and data["toCityCode"] == "TPE"
+        assert data["outboundDate"] == "31/03/2027"
+        assert data["isDirectFlight"] is True
+        assert data["resourceType"] == source
+
+    verified("Ct", (5000, 4321), 4321)
+    verified("EzTravel", (4567, 6000), 4567)
+
+    replies.append(response([{"prices": [{"price": 4321}]}]))
+    assert scraper.query_detail(
+        RESEARCH_DAY, "Ct", origin="SPK", destination="TPE", direct_only=True,
+    ) == (False, None, "無法驗證直飛條件")
+
+    replies.append(response([{"isDirectFlight": True, "prices": [{"price": 4321}]}]))
+    assert scraper.query_detail(
+        RESEARCH_DAY, "Ct", origin="SPK", destination="TPE", direct_only=True,
+    ) == (True, 4321, None)
+
+    assert len(calls) == 4 and not replies
+
+
 def test_cache_scope_expiry_and_pacing(tmp_path, post):
     with DetailProvider(tmp_path, allow_live=True) as provider:
         original = provider.fetch(TASK, DAY, "Ct", NOW)
