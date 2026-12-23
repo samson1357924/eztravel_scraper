@@ -278,10 +278,18 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
     # A narrowed draft may exclude the source/slot that made the original run
     # partial or scope_gap; when every required draft slot has usable evidence,
     # replay the same complete outcome a same-scope task would have produced.
-    source_narrowed = spec.fare_scope == original.fare_scope and set(
-        spec.sources
-    ) < set(original.sources)
-    if source_narrowed and status in {"partial", "scope_gap"} and len(records) == len(results):
+    narrowed = (
+        spec.fare_scope == original.fare_scope
+        and set(spec.sources) <= set(original.sources)
+        and first >= old_first
+        and last <= old_last
+        and (
+            set(spec.sources) < set(original.sources)
+            or first > old_first
+            or last < old_last
+        )
+    )
+    if narrowed and status in {"partial", "scope_gap"} and len(records) == len(results):
         status = "succeeded"
     # A missing or out-of-window source must not create a cross-source winner.
     if spec.best_fare and len(records) < len(results) and status == "succeeded":
