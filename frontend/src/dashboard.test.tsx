@@ -7,7 +7,7 @@ import { CalendarCheck, copyTaskSpec, ImportSummary, liveEditorTask, PreviousRun
 import History, { Diagnostic, OfferCards, Trend } from "./History"
 import { Conditions, FareSummary } from "./FareExpansion"
 import TaskEditor, { TaskAction } from "./TaskEditor"
-import { ApiError, type CalendarRow, type Price, type Run, type Task } from "./api"
+import { ApiError, type CalendarRow, type Health, type Price, type Run, type Task } from "./api"
 import { stamp, rules } from "./format"
 
 vi.mock("@radix-ui/react-dialog", () => ({
@@ -393,9 +393,10 @@ it("disables TaskAction confirm button when trying to enable an expired task", (
   }
 })
 
-function renderEditor(props: {task?: Task, initialSpec?: Task["spec"]}) {
+function renderEditor(props: {task?: Task, initialSpec?: Task["spec"]}, health?: Partial<Health>) {
   const client = new QueryClient()
   try {
+    if (health) client.setQueryData(["health", props.task?.id], health)
     return renderToStaticMarkup(
       <MemoryRouter>
         <QueryClientProvider client={client}>
@@ -949,9 +950,13 @@ it("keeps imported calendars offline and labels live read costs on edit, copy, a
   for (const props of [{task:{...editorTask,spec:live}},{initialSpec:copyTaskSpec(live)}]) {
     const html = renderEditor(props)
     expect(html).toContain("每個雙月視窗一筆請求")
+    expect(html).toContain("即時日曆每輪最多 1 筆請求")
+    expect(html).toContain("停用期間排程需求為 0 筆，若啟用，24 小時約 24 筆")
     expect(html).toContain("以城市查詢，不指定機場")
     expect(html).toContain("台北當月往後第 13 個月")
     expect(html).toContain("未驗證的每位成人參考價")
+    expect(html).not.toContain("每日基礎")
+    expect(html).not.toContain("每輪補查")
     expect(html).not.toContain("import-calendar")
     expect(html).not.toContain("日曆匯入資料可顯示七日")
   }
@@ -961,8 +966,61 @@ it("keeps imported calendars offline and labels live read costs on edit, copy, a
       <TaskAction task={{...editorTask,spec:live}} close={vi.fn()}/>
     </QueryClientProvider></MemoryRouter>)
     expect(html).toContain("共用額度及停查限制")
+    expect(html).toContain("即時日曆每輪最多 1 筆請求，24 小時約 24 筆")
     expect(html).not.toContain("每日基礎")
+    expect(html).not.toContain("每輪補查")
+    client.setQueryData(["health", editorTask.id], {
+      daily_limit:800, general_limit:720, daily_used:0, general_remaining:720,
+      daily_demand:10, daily_demand_at:new Date().toISOString(),
+      task_daily_demand:0, demand_task_version:editorTask.version,
+      blocked:false, live_enabled:true, worker_status:"idle",
+    })
+    const withHealth = renderToStaticMarkup(<MemoryRouter><QueryClientProvider client={client}>
+      <TaskAction task={{...editorTask,spec:live}} close={vi.fn()}/>
+    </QueryClientProvider></MemoryRouter>)
+    expect(withHealth).toContain("即時日曆每輪最多 1 筆請求，24 小時約 24 筆")
+    expect(withHealth).toContain("儲存後啟用任務合計每日約 34 筆")
+    expect(withHealth).not.toContain("停用期間")
+    expect(withHealth).not.toContain("每日基礎")
+    expect(withHealth).not.toContain("每輪補查")
+    client.setQueryData(["health", editorTask.id], {
+      daily_limit:800, general_limit:720, daily_used:0, general_remaining:720,
+      daily_demand:10, daily_demand_at:new Date().toISOString(),
+      task_daily_demand:0, demand_task_version:editorTask.version,
+      blocked:false, live_enabled:false, worker_status:"idle",
+    })
+    const beyondEnable = renderToStaticMarkup(<MemoryRouter><QueryClientProvider client={client}>
+      <TaskAction task={{...editorTask,spec:{...live, rolling_days:null, start_date:"2099-04-01", end_date:"2099-05-01"}}} close={vi.fn()}/>
+    </QueryClientProvider></MemoryRouter>)
+    expect(beyondEnable).toContain("現在執行會在送出請求前停止")
+    expect(beyondEnable.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
   } finally {
     client.clear()
   }
+})
+
+it("keeps live_enabled warning visible across invalid, out-of-range, and offline editor states without duplication", () => {
+  const live = {...editorTask.spec, mode:"calendar" as const, live_calendar:true, interval_minutes:60, enabled:false}
+  const disabledHealth: Partial<Health> = {
+    daily_limit:800, general_limit:720, daily_used:0, general_remaining:720,
+    daily_demand:10, daily_demand_at:new Date().toISOString(),
+    task_daily_demand:0, demand_task_version:editorTask.version,
+    blocked:false, live_enabled:false, worker_status:"idle",
+  }
+  const validHtml = renderEditor({task:{...editorTask, spec:live}}, disabledHealth)
+  expect(validHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+  const offlineHtml = renderEditor({task:{...editorTask, spec:live}}, {...disabledHealth, worker_status:"offline"})
+  expect(offlineHtml.match(/背景服務離線/g)).toHaveLength(1)
+  expect(offlineHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+  const invalidIntervalHtml = renderEditor({task:{...editorTask, spec:{...live, interval_minutes:59}}}, disabledHealth)
+  expect(invalidIntervalHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+  const outOfRangeRollingHtml = renderEditor({task:{...editorTask, spec:{...live, rolling_days:367}}}, disabledHealth)
+  expect(outOfRangeRollingHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+  const invertedDatesHtml = renderEditor({task:{...editorTask, spec:{...live, rolling_days:null, start_date:"2099-02-01", end_date:"2099-01-01"}}}, disabledHealth)
+  expect(invertedDatesHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+  const beyondHorizonHtml = renderEditor({task:{...editorTask, spec:{...live, rolling_days:null, start_date:"2099-04-01", end_date:"2099-05-01"}}}, disabledHealth)
+  expect(beyondHorizonHtml).toContain("現在執行會在送出請求前停止")
+  expect(beyondHorizonHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
+  const badTzHtml = renderEditor({task:{...editorTask, spec:{...live, timezone:"Mars/Olympus"}}}, disabledHealth)
+  expect(badTzHtml.match(/背景服務未啟用連線查價/g)).toHaveLength(1)
 })

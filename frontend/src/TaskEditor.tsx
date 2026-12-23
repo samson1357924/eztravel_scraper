@@ -7,7 +7,7 @@ import { parseFareLink } from "./fare-import"
 import { baselineLabels, stamp } from "./format"
 import { localMinute, observationEstimate, expired, schedulePreview, minInterval, maxInterval, validInterval } from "./schedule"
 import { Modal, Feedback } from "./ui"
-import { DetailEstimate } from "./DetailEstimate"
+import { DetailEstimate, LiveCalendarEstimate } from "./DetailEstimate"
 import { useHealth } from "./useHealth"
 
 type Props = { task?: Task, close: () => void }
@@ -31,7 +31,10 @@ function EnableEstimate({task}: {task: Task}) {
     gcTime:0,
   })
   return <>
-    {task.spec.live_calendar ? <LiveCalendarNotice/> :
+    {task.spec.live_calendar ? <>
+      <LiveCalendarNotice/>
+      <LiveCalendarEstimate spec={enabledSpec} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>
+    </> :
       <DetailEstimate spec={enabledSpec} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>}
     {task.spec.promotion && (preview.error ? <p role="alert">無法確認啟用後的促銷需求，請先核對共享額度。</p> :
       preview.data ? <PromotionResult data={preview.data}/> : <p role="status">正在估算促銷需求…</p>)}
@@ -510,7 +513,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           {!liveCalendar && <p className="muted">切換日曆來源會沿用這個任務的歷史比較基準。若要分開比較，請複製任務。</p>}
           {liveCalendar ? <>
             <LiveCalendarNotice/>
-            {health?.live_enabled === false && <p className="warning">背景服務未啟用連線查價，請先核對服務設定。</p>}
+            {health?.live_enabled === false && !(valid && intervalOK) &&
+              <p className="warning">背景服務未啟用連線查價，請先核對服務設定。</p>}
           </> : <p className="muted">只讀本機日曆。即使按「立即執行」也不會連線。</p>}
           <p className="muted">網站日曆不提供來源選擇，無法確認每筆價格都已比對 Ct 和 EzTravel。可在通知條件勾選「歷史新低」。</p>
           {hasDetailDraft && inactiveDetails.length > 0 && <p className="warning" role="status">
@@ -639,7 +643,13 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           {preview && <p aria-live="polite">排程預覽 · {preview}
             {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
           </p>}
-          最多 {limit} 天。{liveCalendar ? "結束月最晚為台北當月往後第 13 個月。實際可查日期依易遊網回應而定。" : calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
+          最多 {limit} 天。{liveCalendar ? <>
+            結束月最晚為台北當月往後第 13 個月。實際可查日期依易遊網回應而定。
+            {valid && intervalOK && <LiveCalendarEstimate health={health} now={new Date(now)} previous={task?.spec} previousVersion={task?.version} spec={{
+              interval_minutes:interval, timezone:timezone.trim(), enabled,
+              rolling_days:rolling ? days : null, start_date:rolling ? null : start, end_date:rolling ? null : end,
+            }}/>}
+          </> : calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
             <DetailEstimate health={health} now={new Date(now)} previous={task?.spec} previousVersion={task?.version} spec={{
               interval_minutes:interval, timezone:timezone.trim(), enabled, sources, retry_timeouts:retry,
               enrichment, enrich_conditions:enrichment === "always", notify_baggage:notifyBaggage,
