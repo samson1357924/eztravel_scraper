@@ -693,8 +693,6 @@ class Store(Observations):
         with self.engine.connect() as conn:
             query = (
                 task_query()
-                .add_columns(_flight_filter_lock(tasks.c.id).label("flight_filter_lock"))
-                .add_columns(_custom_source_lock(tasks.c.id).label("custom_source_lock"))
                 .where(~tasks.c.deleted)
                 .order_by(tasks.c.created_at, tasks.c.id)
             )
@@ -702,6 +700,12 @@ class Store(Observations):
                 query = query.add_columns(
                     _config_bytes(tasks.c.scope_changed_at).label("raw_scope_changed_at"),
                     _config_bytes(tasks.c.initial_scope).label("raw_initial_scope"),
+                )
+            else:
+                # Report polling needs scope metadata only. Edit locks probe history.
+                query = query.add_columns(
+                    _flight_filter_lock(tasks.c.id).label("flight_filter_lock"),
+                    _custom_source_lock(tasks.c.id).label("custom_source_lock"),
                 )
             if include_latest:
                 latest = (

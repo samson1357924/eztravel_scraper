@@ -203,28 +203,66 @@ def pending_end_report(store, conn, task_id, spec, now):
         return True
 
 
-def _task_reports(store, active, key, now, state):
+def _attempt(state, key, now, revision):
+    """Return the spent attempts, or None if this slot cannot be sent."""
+    if key not in state:
+        return 0
+    slot = state[key]
+    if slot == {"status": "unsent", "revision": revision}:
+        return 0
+    if not isinstance(slot, dict) or "status" in slot or revision != slot.get("revision"):
+        return None
+    attempt = slot.get("attempt")
+    if type(attempt) is not int or attempt not in (1, 2):
+        return None
+    try:
+        return attempt if now >= datetime.fromisoformat(slot.get("retry")) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _waiting(spec, now):
+    return spec.observe and spec.observe_until is not None and now < spec.observe_until
+
+
+def _task_reports(store, active, key, now, state, revision):
     task, spec = active[key]
     changed_at = _changed_at(task)
+    if _waiting(spec, now):
+        return
     local = now.astimezone(ZoneInfo(spec.timezone))
     daily_key = _slot(state, f"daily:{key}:{local.date()}", task, spec)
     daily = (
         spec.pair_with in active
         and local.hour >= 20
         and not spec.expired(now)
-        and state.get(daily_key) != "closed"
+        and _attempt(state, daily_key, now, revision) is not None
     )
-    # An automatic period is anchored to an immutable series. Remember its
-    # final slot so we need not scan all observations every minute forever.
+    if daily:
+        other, out = active[spec.pair_with]
+        daily = (
+            out.pair_with is None
+            and out.origin == spec.destination
+            and out.destination == spec.origin
+            and out.timezone == spec.timezone
+            and out.fare_scope == spec.fare_scope
+            and out.start_date <= spec.start_date
+            and not out.expired(now)
+            and not _waiting(out, now)
+        )
+
+    # A blocked daily pair can still have an independent end report.
     if not daily:
         if not spec.observe:
             return
-        slot = (
-            _end_slot(state, task, spec, spec.observe_until, changed_at)
-            if spec.observe_until is not None
-            else state.get(_slot(state, f"auto:{key}", task, spec))
-        )
-        if isinstance(slot, str) and state.get(slot) == "closed":
+        if spec.observe_until is not None:
+            slot = _end_slot(state, task, spec, spec.observe_until, changed_at)
+            if slot is None:
+                return
+        else:
+            # Automatic periods are anchored to an immutable series.
+            slot = state.get(_slot(state, f"auto:{key}", task, spec))
+        if isinstance(slot, str) and _attempt(state, slot, now, revision) is None:
             return
 
     rows = list(samples(store, key, spec))
@@ -233,20 +271,9 @@ def _task_reports(store, active, key, now, state):
         return
     if end:
         summary_key = _end_slot(state, task, spec, end, changed_at)
-        if summary_key is not None and state.get(summary_key) != "closed":
+        if summary_key is not None and _attempt(state, summary_key, now, revision) is not None:
             yield summary_key, _summary(spec, rows, end), [task]
     if not daily:
-        return
-    other, out = active[spec.pair_with]
-    if (
-        out.pair_with is not None
-        or out.origin != spec.destination
-        or out.destination != spec.origin
-        or out.timezone != spec.timezone
-        or out.fare_scope != spec.fare_scope
-        or out.start_date > spec.start_date
-        or out.expired(now)
-    ):
         return
     prior = list(samples(store, other["id"], out))
     until = deadline(other, out, prior)
@@ -256,10 +283,10 @@ def _task_reports(store, active, key, now, state):
     yield daily_key, text, [task, other]
 
 
-def _due(store, active, now, state, on_invalid):
+def _due(store, active, now, state, on_invalid, revision):
     for key in active:
         try:
-            yield from _task_reports(store, active, key, now, state)
+            yield from _task_reports(store, active, key, now, state, revision)
         except (ValueError, TypeError, LookupError, OverflowError, RecursionError, OperationalError):
             # Never generate partial statistics or report unknown history as
             # missing prices. The other tasks can still produce valid reports.
@@ -275,8 +302,11 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
     path = store.path.with_name("reports.json")
     saved = _report_state(path)
     state = saved["slots"]
+    revision = channels.enabled_revisions().get("telegram")
+    if not revision:
+        return 0
     sent = 0
-    for key, text, tasks in _due(store, active, now, state, on_invalid):
+    for key, text, tasks in _due(store, active, now, state, on_invalid, revision):
         # Leave the tail unreserved for the next worker poll. A slow provider
         # must not consume retry attempts for reports it never received.
         if clock and not now <= clock() < now + timedelta(minutes=1):
@@ -288,18 +318,9 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
         # its recipient. Only this exact marker permits an unspent first try.
         unsent = {"status": "unsent", "revision": revision}
         slot = state.get(key, unsent)
-        attempt = 0
-        if slot != unsent:
-            if not isinstance(slot, dict) or "status" in slot or revision != slot.get("revision"):
-                continue
-            attempt = slot.get("attempt")
-            if type(attempt) is not int or attempt not in (1, 2):
-                continue
-            try:
-                if now < datetime.fromisoformat(slot.get("retry")):
-                    continue
-            except (TypeError, ValueError, OverflowError):
-                continue
+        attempt = _attempt(state, key, now, revision)
+        if attempt is None:
+            continue
 
         def fresh():
             current = clock() if clock else now
