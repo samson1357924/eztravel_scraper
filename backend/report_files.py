@@ -1,5 +1,6 @@
 """Report persistence. Writers hold sender_lock from read through publication."""
 
+import hashlib
 import json
 import os
 import stat
@@ -41,6 +42,14 @@ def mirror_path(path):
 
 def marker_path(path):
     return Path(path).with_name(Path(path).name + ".migrated")
+
+
+def _digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _marker(state_bytes):
+    return {"version": 2, "digest": _digest(state_bytes)}
 
 
 def _has_migration_evidence(path):
@@ -104,6 +113,16 @@ def read(path, *, required=False):
                     raise ValueError("report mirror mismatch")
         except FileNotFoundError:
             raise ValueError("missing report mirror") from None
+        try:
+            with _open_regular_state_file(marker_path(path)) as marker:
+                saved_marker = json.loads(marker.buffer.read().decode("utf-8"))
+        except FileNotFoundError:
+            saved_marker = None
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            raise ValueError("invalid report migration marker") from None
+        if isinstance(saved_marker, dict) and "digest" in saved_marker:
+            if saved_marker.get("digest") != _digest(raw):
+                raise ValueError("report migration marker mismatch")
     return state
 
 
@@ -113,14 +132,20 @@ def publish(path, saved, *, writer=None):
     _validate_strict_json_value(saved)
     state = prepare(saved)
     if state["version"] == 2:
+        raw = json.dumps(state, ensure_ascii=False).encode()
+        wanted = _marker(raw)
         write(mirror_path(path), state, require_dir_sync=True)
         # Marker after mirror preserves a fail-closed mismatch window; before
         # main it ensures "missing both but migrated" is still detectable.
         marker = marker_path(path)
+        current = None
         try:
-            marker.lstat()
-        except FileNotFoundError:
-            write(marker, {"version": 2}, require_dir_sync=True)
+            with _open_regular_state_file(marker) as stream:
+                current = json.loads(stream.buffer.read().decode("utf-8"))
+        except (FileNotFoundError, ValueError, UnicodeDecodeError, RecursionError):
+            current = None
+        if current != wanted:
+            write(marker, wanted, require_dir_sync=True)
     else:
         _require_no_mirror(path)
         if _has_migration_evidence(path):

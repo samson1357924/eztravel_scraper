@@ -314,3 +314,39 @@ def test_v1_primary_with_backup_residue_fails_closed(ledger):
     assert snapshot() == before
     assert len(telegram.messages) == 1
 
+
+
+def test_old_v2_pair_with_latest_marker_fails_closed(ledger):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    compress(path)
+    old_primary = path.read_bytes()
+    old_mirror = report_files.mirror_path(path).read_bytes()
+    # Advance state to a newer consistent v2 pair + marker.
+    create(store)
+    assert send_reports(store, telegram, NOW + DAY) == 2
+    marker = report_files.marker_path(path)
+    assert marker.exists()
+    # Restore older consistent pair but keep latest marker.
+    path.write_bytes(old_primary)
+    report_files.mirror_path(path).write_bytes(old_mirror)
+
+    def snapshot():
+        return {
+            p.name: p.read_bytes()
+            for p in path.parent.iterdir()
+            if p.name.startswith("reports.json")
+        }
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="migration marker mismatch"):
+        report_files.read(path)
+    with pytest.raises(ValueError, match="migration marker mismatch"):
+        report_files.read(path, required=True)
+    with pytest.raises(ValueError, match="migration marker mismatch"):
+        send_reports(Store(store.path), telegram, NOW + 2 * DAY)
+    assert snapshot() == before
+    assert len(telegram.messages) == 2
+
+
