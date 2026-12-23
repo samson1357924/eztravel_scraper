@@ -95,11 +95,15 @@ Worker 在完成掃描後離開日曆處理流程時會輸出一筆 `calendar_im
 
 在新增或編輯任務時，選「日曆參考價」及「即時查詢易遊網」，再指定航線、日期與是否僅限直飛。既有任務維持本機匯入，必須明確改選才會上網。手動執行不必啟用排程。排程和促銷間隔至少 60 分鐘。在相同任務、航線、來源及航程範圍內切換日曆資料來源會沿用歷史基準。需要完全分開時請複製任務。
 
-僅在獲准存取的環境設定 `EZTRAVEL_ALLOW_LIVE=1`。Worker 每個雙月視窗向易遊網公開日曆的 `flightLowPrice` 發出一筆 POST，與明細查價共用額度和停查保護。例如 3 月整月只需一筆請求，執行進度仍按 31 個出發日計算。若結束月超過台北當月往後第 13 個月，Worker 會在查詢前以設定錯誤停止，整輪不耗用請求額度。實際可查日期仍由易遊網決定。
+僅在獲准存取的環境設定 `EZTRAVEL_ALLOW_LIVE=1`。Worker 每個雙月視窗向易遊網公開日曆的 `flightLowPrice` 發出一筆固定 POST（停用環境變數代理、不跟隨轉址、送出 `Accept-Encoding: identity`），與明細查價共用鎖、額度、冷卻、`detail_in_flight` 與停查保護。例如 3 月整月只需一筆請求，執行進度仍按 31 個出發日計算。若結束月超過台北當月往後第 13 個月，Worker 會在查詢前以設定錯誤停止，整輪不耗用請求額度。實際可查日期仍由易遊網決定。
+
+在帳本記帳與本地進度寫入完成後、送出網路請求前，`CalendarGuard.reserve`（適用於 Worker 與 `scripts.live_calendar` CLI）會再次核對取消旗標、checkpoint、連線查價開關、剩餘時間（`deadline` 由 Worker 的 `checkpoint()` 強制；`CalendarGuard.__init__` 未設定 `provider.deadline`，除非外部指定）與共用停查狀態。若在送出前確定中止，保留已記帳的請求次數，並僅在 `state_lock` 下確認標記仍為 `detail_in_flight` 後移除，避免覆蓋其他已寫入的停查限制或遮蔽原始錯誤。
+
+收到 HTTP 200 後，以上限 8,000,000 bytes、120 秒期限及逐段讀取（urllib3 `read1`）完整讀完回應串流，確認底層串流關閉且無未消費緩衝，並在串流結束後再次核對期限與取消旗標，才解除 `detail_in_flight`；若串流中斷、超限或送出後取消，則保留 `detail_in_flight` 與請求計數。非 200 回應（含 304 與轉址）不會跟隨轉址或讀取回應內容，交由保護層處理並中止該次工作階段。
 
 以單程和城市代碼查詢，出發與抵達機場欄位留空。日曆以每位成人的參考價呈現。勾選「僅限直飛」會送出 `direct=true`，未勾選則送出 `direct=false`，包含直飛與轉機。城市可能涵蓋多個機場，日曆沒有逐段航班或購票條件，也無法證明每天都同時比較 Ct 和 EzTravel。訂購前請核對實際航班和價格。
 
-即時任務只採用本輪回應，不讀取或覆蓋本機匯入檔，也不補查明細。Worker 會核對回應的起訖城市，從當次回應取出所需的兩個月份。若視窗的第一個月完全沒有有效價格，就停止查詢。網站畫面即使顯示「萬」，只要日曆回傳完整的新台幣整數金額，Worker 就會依該金額記錄參考價。例如回傳 11234 元會存為 1123400 分。請勿從畫面簡寫推算價格。有效視窗中未回傳報價的日期記為 `blank`，無法據此判定售罄。即使所有日期都已處理，整輪仍可能只取得部分票價。
+即時任務只採用本輪回應，不讀取或覆蓋本機匯入檔，也不補查明細。Worker 會核對回應的起訖城市，從當次回應取出所需的兩個月份，並檢查回應若夾帶 `direct`、`directOnly`、`isDirect`、`isDirectFlight`、`nonstop`、`stopCount`、幣別、旅客數、機場或回程日期等欄位時是否與查詢條件矛盾（含單日列內部的直飛與轉機欄位衝突）；任一矛盾會使整份視窗失效。由於並非所有回應都會回傳這些條件欄位，結果仍標示 `verified=false` 為未驗證參考價，無法單憑回應證明供應商實際套用了全部條件。若視窗的第一個月完全沒有有效價格，就停止查詢。網站畫面即使顯示「萬」，只要日曆回傳完整的新台幣整數金額，Worker 就會依該金額記錄參考價。例如回傳 11234 元會存為 1123400 分。請勿從畫面簡寫推算價格。有效視窗中未回傳報價的日期記為 `blank`，無法據此判定售罄。即使所有日期都已處理，整輪仍可能只取得部分票價。
 
 ## 單次命令
 
@@ -114,4 +118,8 @@ EZTRAVEL_ALLOW_LIVE=1 python -m scripts.live_calendar \
 
 資料標示為未驗證。若無法確認回應，請保留既有資料，勿自動重試。遇 401、403、429、503 或傳輸結果不明時請先檢查停查狀態。即使未匯入，請求額度與保護紀錄仍會保留。
 
-若 Worker 記錄 `calendar_capture_failed`，可依 `stage` 判斷失敗位置。收到 HTTP 200 仍可能是存取驗證頁（`access_page`）、其他 HTML（`unexpected_html`）或無法確認的日曆資料（`response`）。這些情形不會寫入該視窗的票價。遇到驗證頁請暫停該任務，先確認網站存取許可。這與 HTTP 403 會觸發共用停查的情況不同。
+若 Worker 記錄 `calendar_capture_failed`，可依 `stage` 判斷失敗位置。收到 HTTP 200 仍可能是存取驗證頁（`access_page`）、其他 HTML（`unexpected_html`）或無法確認的日曆資料（`response`）。這些情形不會寫入該視窗的票價，且日誌不記錄供應商 HTML、Cookie 或識別碼；標準錯誤輸出寫入失敗也不會遮蔽停查錯誤。
+
+辨識到 HTTP 200 存取驗證頁（`access_page`）時，Worker 與單次命令會在完整讀完串流後寫入共用的持久化 `.scraper_state.json` 停查狀態（`request_blocked="access_page"`、`blocked_http_status=200`、`detail_stop.reason="access_page"`、`detail_stop.source="EzTravel"`），並在 `StopQuery`／`runs`／`access_denied` 診斷欄位標示 `origin="response"`（`runs` 為 `stop_origin="response"`），**不會偽造 HTTP 403 或 `Retry-After`**。等待期限依可驗證的 `Retry-After` 計算，確認未提供時採本機預設 300 秒。此停查會一併封鎖後續的明細與即時日曆任務（本機匯入不受影響），必須在等待期滿、停止 Worker 與相關查詢程序並確認存取許可後，由管理員於停查管理頁或 `POST /api/v1/stop/release` 備份並人工解除。若停查狀態寫入失敗，或期間已被其他停查限制取代，系統會保留較具權威性的狀態（`detail_in_flight` 或新的停查標記），該輪改以 `provider` 結束；只有 Worker 會輸出 `access_denied` 事件（`scripts.live_calendar` CLI 不輸出此事件），於此情形記錄 `persistence_failed=true`、`stop_detail="access_page"`、`origin="response"`、`source="EzTravel"` 與 `http_status=200`。
+
+註：先前的本機 Worker 實站測試曾收到 HTTP 200 存取驗證頁而未取得票價；已立即停止實站重試，也未繞過驗證。離線測試與合成回應不代表實站 Worker 查價成功。

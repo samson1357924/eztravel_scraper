@@ -44,7 +44,7 @@ CLI 與 WebUI 使用同一份[提醒規則](alerts.md)、事件和通知設定�
 
 - `channels` 只列出管道名稱、是否已設定、是否啟用與最近測試狀態。
 - `events` 列出事件和各管道的投遞結果。可加 `--task-id TASK_ID` 篩選任務，以 `--limit 50 --offset 0` 分頁，每頁可取 1 至 500 筆。查詢不會發送通知。
-- `test-channel email` 要求 Worker 向已啟用的管道**發送實際測試通知**。可將 `email` 換成 `line` 或 `telegram`。命令成功表示已排入，請稍後以 `channels` 查看結果。即使明細查價停用，Worker 仍會處理通知。
+- `test-channel email` 要求 Worker 向已啟用的管道**發送實際測試通知**。可將 `email` 換成 `line` 或 `telegram`。命令成功表示已排入，請稍後以 `channels` 查看結果。即使連線查價（明細與即時日曆）停用，Worker 仍會處理通知。
 
 在 Compose 環境可用 `docker compose exec -T worker python -m backend.cli --data-dir /data channels` 查看管道。
 
