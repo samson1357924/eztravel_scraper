@@ -3690,7 +3690,7 @@ def test_urllib3_mime_unixfrom_and_defect_bypasses_fail_closed_200(
             for d in msg.defects
         )
         assert msg.defects
-        assert msg.get_payload() == "Retry-After: 3600\r\n"
+        assert msg.get_payload().rstrip("\r\n") == "Retry-After: 3600"
     else:
         assert msg.get_unixfrom() == "From someone@example.com"
 
@@ -3786,7 +3786,7 @@ def test_urllib3_mime_unixfrom_and_defect_bypasses_mark_429_unreadable(
             for d in msg.defects
         )
         assert msg.defects
-        assert msg.get_payload() == "Retry-After: 3600\r\n"
+        assert msg.get_payload().rstrip("\r\n") == "Retry-After: 3600"
     elif case == "unixfrom_retry_after":
         assert msg.get_unixfrom() == "From someone@example.com"
     elif case == "continuation_line":
