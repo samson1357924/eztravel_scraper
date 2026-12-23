@@ -88,13 +88,14 @@ def benchmark(root, target):
                 assert before["slots"].get(key) == after["slots"].get(key)
     primary = path.stat().st_size
     mirror = report_files.mirror_path(path).stat().st_size
+    marker = report_files.marker_path(path).stat().st_size
     return {"input_slots": target,
-            "before": {"bytes_primary": before_bytes, "bytes_mirror": 0,
+            "before": {"bytes_primary": before_bytes, "bytes_mirror": 0, "bytes_marker": 0,
                        "bytes_total": before_bytes, "stats": report_retention.stats(before),
                        "read": before_read, "publish": before_write},
             "compact": compact_time,
-            "after": {"bytes_primary": primary, "bytes_mirror": mirror,
-                      "bytes_total": primary + mirror, "stats": report_retention.stats(after),
+            "after": {"bytes_primary": primary, "bytes_mirror": mirror, "bytes_marker": marker,
+                      "bytes_total": primary + mirror + marker, "stats": report_retention.stats(after),
                       "read": after_read, "publish": after_write}}
 
 

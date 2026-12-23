@@ -110,7 +110,7 @@ docker compose -f compose.yaml -f deploy/compose.https.yaml up -d --wait
 
 **請保留最新的請求限制。** 不論還原或回退，先停止所有相關程序，包括舊 CLI。另存目前的 `.request_ledger.json`、`.scraper_state.json` 與相關鎖檔。請核對備份之後的請求紀錄，避免以舊快照覆蓋新用量、停查、冷卻、`access_page` 或 `detail_in_flight` 標記。確認限制完整保留且回退版本能正確遵守所有現有停查和冷卻標記後才能恢復外部查價。還原驗收時也要停用通知並停止 Worker，因為停用查價不會停用通知。無法確認時請保持 `EZTRAVEL_ALLOW_LIVE=0`、停止舊 CLI，並依[未完成請求的復原流程](detail.md)處理。舊快照中的待送通知也可能重送，請在啟動 Worker 前核對管道與待送事件。
 
-**報表狀態不可隨資料庫直接回退。** 停機後另存最新的 `reports.json`，v2 須同時保存 `reports.current.json` 與 `reports.json.migrated`（若已存在）。依[報表狀態復原演練](recovery.md#報表狀態復原演練)核對外部版本及投遞紀錄。雙檔與遷移標記一起回退仍可能完全一致，舊映像也可能無法辨識 v2、遷移標記或 `unsent`。無法證明報表狀態最新且與目標映像相容時，保持 Worker 停機。
+**報表狀態不可隨資料庫直接回退。** 停機後另存最新的 `reports.json`，v2 須同時保存 `reports.current.json` 與 `reports.json.migrated`，保全所有備份。v2 發送前須有包含序號與摘要的標記，缺失或舊式標記須先停機核實後離線修復。依[報表狀態復原演練](recovery.md#報表狀態復原演練)核對外部版本及投遞紀錄。雙檔與發布標記一起回退且未留下較新的編號備份時仍可能完全一致，舊映像也可能無法辨識 v2、遷移標記或 `unsent`。無法證明報表狀態最新且與目標映像相容時，保持 Worker 停機。
 
 還原時停止 web、worker 及任何其他資料庫使用者，先保存目前資料，再將相容版本的完整備份還原到私有本機 volume，確保目錄 0700、檔案僅擁有者可讀寫，容器 UID/GID 為 10001。SQLite 的 `restore SOURCE DESTINATION` 要求目的地為新檔；切換前不要留下舊資料庫的 WAL/SHM 檔。還原登入資料可能恢復舊密碼及工作階段，重新開放前依上方命令重設密碼。確認 migration 成功、健康狀態和任務資料後再開放存取。
 

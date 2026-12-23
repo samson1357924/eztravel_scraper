@@ -1,6 +1,7 @@
 """Offline report maintenance with synthetic files and no database."""
 
 import fcntl
+import hashlib
 import json
 import os
 import stat
@@ -71,6 +72,8 @@ def test_apply_exact_backup_and_noop(path, capsys):
     assert mirror.read_bytes() == path.read_bytes()
     assert result["after"]["primary_bytes"] == path.stat().st_size
     assert result["after"]["mirror_bytes"] == mirror.stat().st_size
+    assert result["after"]["marker_bytes"] == report_files.marker_path(path).stat().st_size
+    assert result["before"]["generation"] == 0 and result["after"]["generation"] == 1
     saved = report_files.read(path, required=True)
     for key, value in {**CLOSED, **RETRY}.items():
         assert saved["slots"][key] == value
@@ -215,7 +218,9 @@ def test_missing_marker_repair_writes_marker_only(path, capsys):
     assert path.read_bytes() == primary
     assert report_files.mirror_path(path).read_bytes() == primary
     saved_marker = json.loads(report_files.marker_path(path).read_bytes())
-    assert saved_marker == {"version": 2, "digest": report_files._digest(primary)}
+    assert saved_marker == {
+        "version": 2, "generation": 1, "digest": hashlib.sha256(b"1\n" + primary).hexdigest(),
+    }
     assert sorted(path.parent.glob("reports.json.bak.*")) == backups
 
     repeat = command(path, capsys, "--apply")
@@ -248,7 +253,9 @@ def test_legacy_marker_repair_writes_digest_marker_only(path, capsys):
     assert path.read_bytes() == primary
     assert report_files.mirror_path(path).read_bytes() == primary
     saved_marker = json.loads(marker.read_bytes())
-    assert saved_marker == {"version": 2, "digest": report_files._digest(primary)}
+    assert saved_marker == {
+        "version": 2, "generation": 1, "digest": hashlib.sha256(b"1\n" + primary).hexdigest(),
+    }
     assert sorted(path.parent.glob("reports.json.bak.*")) == backups
 
     repeat = command(path, capsys, "--apply")
@@ -329,3 +336,130 @@ def test_backup_temp_uses_resolved_directory_with_symlink_parent(
     result = command(link / ".." / path.name, capsys, "--apply")
     assert parents == [str(private.resolve())]
     assert (private / result["backup"]).read_bytes() == RAW
+
+
+def test_recompaction_backs_up_matching_marker_and_detects_interruption(path, capsys, monkeypatch):
+    command(path, capsys, "--apply")
+    marker = report_files.marker_path(path)
+    assert json.loads(marker.read_bytes())["generation"] == 1
+    with report_files.sender_lock(path):
+        state = report_files.read(path)
+        state["slots"][next(iter(RETRY))] = "closed"
+        report_files.publish(path, state)
+    original = path.read_bytes()
+    old_marker = marker.read_bytes()
+    assert json.loads(old_marker)["generation"] == 2
+    with monkeypatch.context() as patch:
+        def stop(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        patch.setattr(report_files, "publish", stop)
+        with pytest.raises(KeyboardInterrupt):
+            maintenance.main(["compact-reports", str(path.parent), "--apply"])
+    assert path.read_bytes() == original and marker.read_bytes() == old_marker
+    assert next(path.parent.glob("reports.json.bak.2.*")).read_bytes() == original
+    assert next(path.parent.glob("reports.json.migrated.bak.2.*")).read_bytes() == old_marker
+    with pytest.raises(ValueError):
+        report_files.read(path)
+    command(path, capsys, "--apply", error=True)
+
+
+@pytest.mark.parametrize("change", [True, False])
+def test_digest_only_upgrade_and_repair_with_or_without_compaction(path, capsys, change):
+    command(path, capsys, "--apply")
+    marker = report_files.marker_path(path)
+    if change:
+        with report_files.sender_lock(path):
+            state = report_files.read(path)
+            state["slots"][next(iter(RETRY))] = "closed"
+            report_files.publish(path, state)
+    previous = path.read_bytes()
+    old = json.dumps({"version": 2, "digest": report_files._digest(previous)}).encode()
+    marker.write_bytes(old)
+    with pytest.raises(ValueError):
+        report_files.read(path)
+    preview = command(path, capsys)
+    assert preview["repair_marker"] and preview["changed"] is change
+    assert marker.read_bytes() == old
+    result = command(path, capsys, "--apply")
+    assert result["repair_marker"] and result["changed"] is change
+    if change:
+        assert (path.parent / result["backup"]).read_bytes() == previous
+        assert (path.parent / result["marker_backup"]).read_bytes() == old
+        assert path.read_bytes() != previous
+    else:
+        assert result["backup"] is result["marker_backup"] is None
+        assert path.read_bytes() == previous
+    checked = command(path, capsys)
+    assert not checked["changed"] and not checked["repair_marker"]
+    assert report_files.read(path)["version"] == 2
+
+
+@pytest.mark.parametrize("missing", ["fcntl", "O_NOFOLLOW"])
+def test_missing_lock_support_stops_apply_and_sender(path, capsys, monkeypatch, missing):
+    if missing == "fcntl":
+        monkeypatch.setattr(report_files.state_util, "fcntl", None)
+    else:
+        monkeypatch.delattr(os, missing)
+    command(path, capsys, "--apply", error=True)
+    with pytest.raises(OSError), report_files.sender_lock(path):
+        pytest.fail("lock unexpectedly granted")
+    assert path.read_bytes() == RAW
+
+
+def test_backup_and_marker_restore_in_new_private_directory(path, capsys):
+    command(path, capsys, "--apply")
+    with report_files.sender_lock(path):
+        state = report_files.read(path)
+        state["slots"][next(iter(RETRY))] = "closed"
+        report_files.publish(path, state)
+    previous_marker = report_files.marker_path(path).read_bytes()
+    result = command(path, capsys, "--apply")
+    restored = path.parent / "restore"
+    restored.mkdir(mode=0o700)
+    primary = restored / "reports.json"
+    previous = (path.parent / result["backup"]).read_bytes()
+    primary.write_bytes(previous)
+    report_files.mirror_path(primary).write_bytes(previous)
+    marker = report_files.marker_path(primary)
+    marker.write_bytes((path.parent / result["marker_backup"]).read_bytes())
+    for target in restored.iterdir():
+        target.chmod(0o600)
+    assert marker.read_bytes() == previous_marker
+    assert report_files.read(primary, required=True) == state
+    assert command(primary, capsys, "--apply")["changed"]
+    assert command(primary, capsys)["changed"] is False
+
+
+@pytest.mark.parametrize("generation", [True, None, 0, -1, 1.0, "1", 2, 2**63])
+def test_modified_generation_cannot_authorize_a_restore(path, capsys, generation):
+    command(path, capsys, "--apply")
+    marker = report_files.marker_path(path)
+    marker.write_text(json.dumps(dict(json.loads(marker.read_bytes()), generation=generation)))
+    before = marker.read_bytes()
+    with pytest.raises(ValueError):
+        report_files.read(path)
+    command(path, capsys, "--apply", error=True)
+    assert marker.read_bytes() == before
+
+
+def test_upgrade_with_original_unnumbered_backup(path, capsys):
+    first = command(path, capsys, "--apply")
+    backup = path.parent / first["backup"]
+    legacy = backup.rename(path.parent / ("reports.json.bak." + "a" * 32))
+    marker = report_files.marker_path(path)
+    marker.write_bytes(b'{"version":2}')
+    assert command(path, capsys)["repair_marker"]
+    assert command(path, capsys, "--apply")["repair_marker"]
+    assert legacy.read_bytes() == RAW
+    assert report_files.read(path, required=True)["version"] == 2
+
+
+@pytest.mark.parametrize("number", ["0.12345678901234567890123456789", "1e-400"])
+def test_inexact_number_fails_before_backup(path, capsys, number):
+    raw = ('{"version":1,"slots":{"unknown":[' + number + ']}}').encode()
+    path.write_bytes(raw)
+    command(path, capsys, error=True)
+    command(path, capsys, "--apply", error=True)
+    assert path.read_bytes() == raw
+    assert not list(path.parent.glob("reports.json.bak.*"))

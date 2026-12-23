@@ -773,7 +773,7 @@ def main(argv=None):
             parser.error("report maintenance busy; stop worker and senders")
         except (OSError, ValueError, RecursionError, OverflowError):
             parser.error("report maintenance failed; check private directory, storage, "
-                         "state and mirror before restarting")
+                         "report state, mirror, marker and backups before restarting")
         print(json.dumps(result))
         return
     if args.command in ("backup", "restore"):

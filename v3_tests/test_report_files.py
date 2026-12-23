@@ -527,4 +527,82 @@ def test_null_migration_marker_fails_closed(ledger):
     assert len(telegram.messages) == 1
 
 
+def test_restoring_all_three_files_cannot_reopen_a_newer_backed_up_day(ledger):
+    from backend.report_maintenance import compact_reports
 
+    store, telegram, path = ledger
+    key = create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    compact_reports(path.parent, apply=True)
+    files = path, report_files.mirror_path(path), report_files.marker_path(path)
+    first = [p.read_bytes() for p in files]
+    due = NOW + DAY
+    assert send_reports(store, telegram, due) == 1
+    result = compact_reports(path.parent, apply=True)
+    backup = path.parent / result["backup"]
+    assert json.loads(backup.read_bytes())["slots"][f"daily:{key}:{due.date()}:direct"] == "closed"
+    assert not send_reports(Store(store.path), telegram, due)
+
+    for target, original in zip(files, first):
+        target.write_bytes(original)
+    with pytest.raises(ValueError):
+        send_reports(Store(store.path), telegram, due)
+    for apply in (False, True):
+        with pytest.raises(ValueError):
+            compact_reports(path.parent, apply=apply)
+    assert [p.read_bytes() for p in files] == first
+    assert len(telegram.messages) == 2
+
+
+def test_second_sender_is_blocked_during_delivery(ledger, monkeypatch):
+    store, telegram, path = ledger
+    create(store, create(store))
+    send_bound = telegram.send_bound
+
+    def check_exclusive(*args, **kwargs):
+        with pytest.raises(BlockingIOError):
+            send_reports(Store(store.path), telegram, NOW + DAY)
+        return send_bound(*args, **kwargs)
+
+    monkeypatch.setattr(telegram, "send_bound", check_exclusive)
+    assert send_reports(store, telegram, NOW) == 1
+    assert send_reports(store, telegram, NOW + DAY) == 1
+    assert len(telegram.messages) == 2
+
+
+def test_worker_resumes_after_sender_lock_contention(ledger, monkeypatch, capsys):
+    from backend.worker import Worker
+
+    store, telegram, path = ledger
+    create(store, create(store))
+    telegram.send_tests = lambda: None
+    telegram.send = pytest.fail
+    worker = Worker(path.parent, channels=telegram, now=lambda: NOW, provider_factory=pytest.fail)
+    monkeypatch.setattr(worker.store, "enqueue_due", lambda *args, **kwargs: None)
+    with report_files.sender_lock(path):
+        worker.tick()
+        assert "report_error" in capsys.readouterr().err
+        assert not telegram.messages and not path.exists()
+    worker._next_report = 0
+    worker.tick()
+    assert len(telegram.messages) == 1
+
+
+@pytest.mark.parametrize("retry", [True, False])
+def test_compacted_daily_does_not_block_later_independent_end(ledger, monkeypatch, retry):
+    from backend.report_maintenance import compact_reports
+    from v3_tests.test_report_precheck import assert_idle
+
+    store, telegram, path = ledger
+    key = create(store, create(store))
+    telegram.success = not retry
+    assert send_reports(store, telegram, NOW) == int(not retry)
+    compact_reports(path.parent, apply=True)
+    assert_idle(monkeypatch, store, telegram, NOW + timedelta(minutes=1))
+    when = NOW + timedelta(minutes=2)
+    _edit(store, key, NOW, observe=True, observe_until=when)
+    telegram.success = True
+    assert send_reports(store, telegram, when) == 1
+    assert "票價觀察期結束" in telegram.messages[-1]
+    assert_idle(monkeypatch, store, telegram, NOW + timedelta(minutes=4))
+    assert send_reports(store, telegram, NOW + timedelta(minutes=5)) == int(retry)
