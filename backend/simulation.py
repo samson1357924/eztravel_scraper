@@ -234,7 +234,7 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         and raw["clean"]
         and raw["all_completed"]
     )
-    if alternate and status in {"failed", "partial", "scope_gap"}:
+    if alternate and status in {"failed", "partial", "scope_gap", "empty"}:
         status = "partial"
     if status not in {"succeeded", "partial", "scope_gap", "empty"}:
         return skip("failed")
@@ -276,9 +276,12 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
     if alternate and status == "partial" and len(records) == len(results):
         status = "succeeded"
     # A narrowed draft may exclude the source/slot that made the original run
-    # partial; when every required draft slot has usable evidence, replay the
-    # same complete outcome a same-scope task would have produced.
-    if status == "partial" and len(records) == len(results):
+    # partial or scope_gap; when every required draft slot has usable evidence,
+    # replay the same complete outcome a same-scope task would have produced.
+    source_narrowed = spec.fare_scope == original.fare_scope and set(
+        spec.sources
+    ) < set(original.sources)
+    if source_narrowed and status in {"partial", "scope_gap"} and len(records) == len(results):
         status = "succeeded"
     # A missing or out-of-window source must not create a cross-source winner.
     if spec.best_fare and len(records) < len(results) and status == "succeeded":
@@ -303,7 +306,8 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
     for payload in payloads:
         result = results[_key(payload)]
         result["reasons"] = payload["reasons"]
-        result["baseline_minor"] = payload["baseline_minor"]
+        if payload["baseline_minor"] is not None or result["baseline_minor"] is None:
+            result["baseline_minor"] = payload["baseline_minor"]
     for key, result in results.items():
         if result["reasons"]:
             continue
@@ -355,12 +359,15 @@ def simulate(store, task_id, version, spec, start, end):
             for raw in rounds[:MAX_RUNS]:
                 if len(rows) >= MAX_ROWS:
                     break
+                finished = raw["finished_at"]
                 try:
                     run_id = (raw["id"] or b"").decode()
                 except UnicodeError:
+                    rows.extend([_result("", finished, reason="invalid")])
                     count += 1
                     continue
                 if not run_id:
+                    rows.extend([_result("", finished, reason="invalid")])
                     count += 1
                     continue
                 batch = _prices(conn, task_id, run_id, spec, remaining)

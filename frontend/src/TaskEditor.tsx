@@ -408,7 +408,7 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
     save.reset()
   }
 
-  const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || (calendar && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
+  const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
   function readDraft(element: HTMLFormElement) {
     if (cannotSave) return
     const form = new FormData(element)
@@ -701,7 +701,6 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
         <button type="button" disabled={save.isPending} onClick={restoreFilters}>還原直飛與最低價設定</button>
       </>
         : blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
-      {calendar && notifyBaggage && <p role="alert">日曆模式不支援查詢託運行李額度，請先切回明細模式取消勾選。</p>}
     </form>
     {historySource && <NotificationSimulation source={historySource} revision={revision}
       disabled={!!cannotSave} stale={!!copyStale} read={() => {
