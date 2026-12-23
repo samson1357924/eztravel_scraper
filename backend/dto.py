@@ -268,6 +268,7 @@ MoneyMinor = Annotated[
     PlainSerializer(_wire_amount, when_used="json"),
 ]
 
+
 class NotificationSimulationRow(BaseModel):
     run_id: str
     finished_at: AwareDatetime
@@ -275,6 +276,7 @@ class NotificationSimulationRow(BaseModel):
     departure_date: date | None
     price_minor: MoneyMinor | None
     baseline_minor: MoneyMinor | None
+    comparison_minor: MoneyMinor | None = None
     hits: list[str]
     reasons: list[str]
     suppressed: list[str]

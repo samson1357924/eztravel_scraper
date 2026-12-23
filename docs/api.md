@@ -94,7 +94,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 `POST /api/v1/tasks/{id}/notification-simulation` 需要登入、符合來源的 `Origin` 及 `X-CSRF-Token`。JSON body 必填 `version`、`spec`、`start`、`end`。`spec` 是完整的未儲存任務設定。`start` 與 `end` 為含時區的 ISO 8601 時間，區間採 `[start, end)`，必須大於零且不超過 366 天。`version` 必須符合目前任務版本，避免以舊設定模擬。
 
-回應包含 `run_count`（重播輪次數）、`hit_count`（至少有一項提醒理由的結果數）、`truncated` 及 `rows`。每列以 `run_id` 和 `finished_at` 標識輪次，並可能含 `source`、`departure_date`、`price_minor`、`baseline_minor`、`hits`、`reasons`、`suppressed`。`hits` 是符合的規則，`reasons` 是正式評估器產生的提醒理由。每日摘要理由可與同列即時提醒理由並存，即時提醒受抑制時仍可能因每日摘要而計入模擬命中。`suppressed` 說明未觸發或未納入的原因，例如缺價、資料不完整、逾期或未採集範圍。模擬命中按有提醒理由的結果列計數，實際投遞仍取決於管道與投遞時的檢查。金額以台幣分表示。
+回應包含 `run_count`（重播輪次數）、`hit_count`（至少有一項提醒理由的結果數）、`truncated` 及 `rows`。每列以 `run_id` 和 `finished_at` 標識輪次，並可能含 `source`、`departure_date`、`price_minor`、`baseline_minor`、`comparison_minor`、`hits`、`reasons`、`suppressed`。`hits` 是符合的規則，`reasons` 是正式評估器產生的提醒理由。每日摘要理由可與同列即時提醒理由並存，即時提醒受抑制時仍可能因每日摘要而計入模擬命中。`suppressed` 說明未觸發或未納入的原因，例如缺價、資料不完整、逾期或未採集範圍。模擬命中按有提醒理由的結果列計數，實際投遞仍取決於管道與投遞時的檢查。金額以台幣分表示。 金額以台幣分表示，超過 JavaScript 安全整數時以十進位字串傳回。有提醒事件時，`baseline_minor` 沿用事件基準。即時規則的比較值另見 `comparison_minor`，因此只命中摘要時仍可查看即時規則的門檻。
 
 版本過期回 HTTP 409，任務不存在回 404，欄位或區間無效回 422。同一 API 程序已有模擬執行時回 503，錯誤碼為 `simulation_busy`。模擬從區間起點冷啟動，沒有可用的先前歷史基準。自動觀察期以此起點計算，明確設定的 `observe_until` 維持絕對時間。模擬使用虛擬通知管道，不受實際啟用的管道影響。它只使用本機歷史與隔離的暫存資料庫，不呼叫供應商或通知管道，也不寫入正式資料庫。最多重播 100 輪、採用 1,500 筆價格，最多回傳 500 列。容量或上限可能使 `truncated=true`。資料庫讀取量可高於採用或回傳列數，請勿將列數視為掃描成本或完整歷史的保證。
 

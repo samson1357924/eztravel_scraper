@@ -48,7 +48,7 @@ function Results({data}: {data: Simulation}) {
               <time dateTime={row.finished_at}>{stamp(row.finished_at, true)}</time>
               <span>{row.source ?? "—"} · {row.departure_date ? row.departure_date + " 出發" : "整輪"}</span>
             </div>
-            <p>票價 {money(row.price_minor)} · 比價基準 {money(row.baseline_minor)}</p>
+            <p>票價 {money(row.price_minor)} · 比價基準 {money(row.comparison_minor ?? row.baseline_minor)}</p>
             <p>符合規則 {describe(row.hits)}</p>
             <p>提醒理由 {describe(row.reasons)}</p>
             {!!row.suppressed.length && <p className="warning">抑制原因 {describe(row.suppressed)}</p>}
@@ -73,7 +73,6 @@ function failure(error: Error) {
   }
   return "無法完成模擬，請確認連線後重試。"
 }
-
 
 
 // Remount the mutation observer when the draft changes. Late responses belong

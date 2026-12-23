@@ -1640,6 +1640,8 @@ export interface components {
         NotificationSimulationRow: {
             /** Baseline Minor */
             baseline_minor: number | string | null;
+            /** Comparison Minor */
+            comparison_minor?: number | string | null;
             /** Departure Date */
             departure_date: string | null;
             /**

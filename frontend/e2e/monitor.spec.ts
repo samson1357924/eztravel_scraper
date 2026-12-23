@@ -2969,6 +2969,25 @@ test("notification simulation replays draft rules and scopes without saving edit
   await expect(results).toContainText(/3,834/);
   await fits();
 
+  await page.route(baseURL + endpoint, async route => {
+    const row = {...edit.data.rows[0], price_minor:"9007199254740993", baseline_minor:"9223372036854775807", comparison_minor:null};
+    await route.fulfill({json:{...edit.data, rows:Array(11).fill(row)}});
+  }, {times:1});
+  await replay();
+  await panel.getByRole("button", {name:"下一頁"}).click();
+  await expect(results).toContainText("90,071,992,547,409.93");
+  await expect(results).toContainText("92,233,720,368,547,758.07");
+  await fits();
+  await page.route(baseURL + endpoint, async route => {
+    const row = {...edit.data.rows[0], baseline_minor:999, comparison_minor:12345};
+    await route.fulfill({json:{...edit.data, rows:[row]}});
+  }, {times:1});
+  await replay();
+  await expect(results.locator("li")).toHaveCount(1);
+  await expect(results).toContainText("比價基準 123.45");
+  await replay();
+  await expect(results).toContainText(/3,834/);
+
   await end.fill(local(30));
   await expect(results).toBeHidden();
   expect((await replay()).data.run_count).toBe(0);
@@ -3016,6 +3035,58 @@ test("notification simulation replays draft rules and scopes without saving edit
   await expect(results).toBeHidden();
   expect(await read()).toMatchObject({version:original.version, spec:original.spec});
   expect(unexpected).toEqual([]);
+});
+
+
+for (const {zone, end, invalid, valid} of [
+  {zone:"America/New_York", end:"2026-11-01T03:00", invalid:["2026-03-08T02:30", "2026-11-01T01:30"], valid:"2026-11-01T00:59"},
+  {zone:"Australia/Lord_Howe", end:"2026-04-05T03:00", invalid:["2026-04-05T01:45"], valid:"2026-04-05T01:29"},
+  {zone:"Antarctica/Vostok", end:"1994-02-01T00:00", invalid:["1994-01-31T20:00"], valid:"1994-01-31T12:59"},
+  {zone:"Pacific/Kwajalein", end:"1969-10-02T00:00", invalid:["1969-09-30T12:00"], valid:"1969-09-30T00:59"},
+]) {
+  test.describe(`notification simulation clock changes ${zone}`, () => {
+    test.use({timezoneId:zone});
+    test("rejects ambiguous and nonexistent local minutes", async ({page, baseURL}) => {
+      const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "scopes"],
+        {cwd:"..", encoding:"utf8"}).trim();
+      const button = (name:string) => page.getByRole("button", {name, exact:true});
+      await page.goto("/");
+      await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+      await button("登入").click();
+      await expect(button("新增任務")).toBeVisible();
+      await page.goto("/tasks/" + key);
+      await button("編輯任務").click();
+      await page.getByLabel("模擬結束時間").fill(end);
+      const start = page.getByLabel("模擬開始時間");
+      for (const value of invalid) {
+        await start.fill(value);
+        await expect(button("模擬通知")).toBeDisabled();
+      }
+      await start.fill(valid);
+      await expect(button("模擬通知")).toBeEnabled();
+    });
+  });
+}
+
+test.describe("notification simulation UTC range limit", () => {
+  test.use({timezoneId:"UTC"});
+  test("accepts 366 days but rejects one more minute", async ({page, baseURL}) => {
+    const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "scopes"],
+      {cwd:"..", encoding:"utf8"}).trim();
+    const button = (name:string) => page.getByRole("button", {name, exact:true});
+    await page.goto("/");
+    await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+    await button("登入").click();
+    await expect(button("新增任務")).toBeVisible();
+    await page.goto("/tasks/" + key);
+    await button("編輯任務").click();
+    await page.getByLabel("模擬開始時間").fill("2024-01-01T00:00");
+    const end = page.getByLabel("模擬結束時間");
+    await end.fill("2025-01-01T00:00");
+    await expect(button("模擬通知")).toBeEnabled();
+    await end.fill("2025-01-01T00:01");
+    await expect(button("模擬通知")).toBeDisabled();
+  });
 });
 
 test("explicit live calendar choice survives save and clears when switching to detail", async ({page, baseURL}) => {

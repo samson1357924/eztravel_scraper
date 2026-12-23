@@ -390,16 +390,20 @@ def _match(spec, rule, current, state, is_lowest, *, entry=None):
         if not decision.reasons:
             return skip
         return set(decision.reasons), decision.baseline_minor, decision.generation
+    blocked = None
     if current.amount_minor in state.uncertain:
-        return block("uncertain")
-    if not state.last and not spec.notify_first:
-        return block("first_muted")
-    if alert and is_in_cooldown(
+        blocked = "uncertain"
+    elif not state.last and not spec.notify_first:
+        blocked = "first_muted"
+    elif alert and is_in_cooldown(
         datetime.fromisoformat(alert["observed_at"]),
         current.observed_at,
         spec.cooldown_minutes * 60,
     ):
-        return block("cooldown")
+        blocked = "cooldown"
+    # Only tracing needs the underlying tests when an early gate applies.
+    if blocked and entry is None:
+        return skip
 
     # The range minimum describes this run, so evaluate it outside the
     # historical rule engine, which compares against previous runs.
@@ -416,7 +420,9 @@ def _match(spec, rule, current, state, is_lowest, *, entry=None):
         ):
             reasons.add("target")
     if not reasons:
-        return block("no_match")
+        if entry is not None and spec.target_price_minor:
+            entry["baseline_minor"] = spec.target_price_minor
+        return block(blocked or "no_match")
     if hit and hit.comparison_money:
         baseline = hit.comparison_money.amount_minor
     elif "target" in reasons:
@@ -424,15 +430,15 @@ def _match(spec, rule, current, state, is_lowest, *, entry=None):
     else:
         baseline = state.last.amount_minor if state.last else None
     if entry is not None:
-        entry["baseline_minor"] = baseline
+        entry.update(hits=sorted(reasons), baseline_minor=baseline)
+    if blocked:
+        return block(blocked)
     if amount in state.seen:
         if (
             amount != alert["price_minor"]
             or not spec.rearm_pct
             or not should_rearm(amount, state.peak, spec.rearm_pct)
         ):
-            if entry is not None:
-                entry["hits"] = sorted(reasons)
             return block("duplicate")
         generation += 1
         reasons.add("rearm")

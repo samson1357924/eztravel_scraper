@@ -1,6 +1,6 @@
 """Bounded, cold-start replay of locally recorded rounds. No delivery worker."""
 
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from uuid import uuid4
 
 from sqlalchemy import LargeBinary, case, create_engine, event, func, select
@@ -18,7 +18,7 @@ from .schema import (
     price_observations as prices,
     runs,
 )
-from .store import Store, _config_bytes
+from .store import Store, _config_bytes, _readable_id
 
 MAX_RUNS = 100
 MAX_PRICES = 1500
@@ -53,8 +53,19 @@ def _rounds(conn, task_id, version, start, end):
         raise Conflict("stale task version")
     r = runs.c
     finished = func.normalized_due(_bounded(r.finished_at))
+    # Keep snapshots out of the history scan and its temporary sort. Match
+    # alert history even if the clock rolls back between runs.
+    prefix = (
+        select(RUN_SEQUENCE)
+        .select_from(runs)
+        .where(r.task_id == task_id, finished >= start, finished < end)
+        .order_by(RUN_SEQUENCE)
+        .limit(MAX_RUNS + 1)
+        .correlate(None)
+    )
     query = (
         select(
+            RUN_SEQUENCE.label("sequence"),
             _bounded(r.id),
             _bounded(r.snapshot, 65536),
             _bounded(r.status),
@@ -68,12 +79,12 @@ def _rounds(conn, task_id, version, start, end):
             _bounded(r.stop_source),
             _bounded(r.stop_detail),
             _bounded(r.stop_origin),
-            r.requests,
+            case((func.typeof(r.requests) == "integer", r.requests)).label("requests"),
         )
-        .where(r.task_id == task_id, finished >= start, finished < end)
+        .where(RUN_SEQUENCE.in_(prefix))
         .order_by(RUN_SEQUENCE)
     )
-    return conn.execute(query.limit(MAX_RUNS + 1)).mappings().all()
+    return conn.execute(query).mappings().all()
 
 
 def _prices(conn, task_id, run_id, spec, remaining):
@@ -127,6 +138,7 @@ def _result(run_id, finished, source=None, day=None, price=None, reason=None):
         departure_date=day,
         price_minor=price,
         baseline_minor=None,
+        comparison_minor=None,
         hits=[],
         reasons=[],
         suppressed=[reason] if reason else [],
@@ -145,8 +157,6 @@ def _prepare(raw, spec, original, start, finished):
         or row["status"] not in PRICE_STATES
         or row["complete"] is None
         or row["verified"] is None
-        or date.fromisoformat(row["departure_date"]).isoformat()
-        != row["departure_date"]
         or not observed
         or observed > finished
         or row["source"] not in original.sources
@@ -214,8 +224,11 @@ def _promotable_error(raw, spec, original):
     except (UnicodeDecodeError, AttributeError):
         return False
     requests = raw.get("requests")
-    if type(requests) is not int:
-        requests = None
+    if type(requests) is not int or requests <= 0:
+        return False
+    # Only the calendar adapter records an access-page refusal, never a detail source.
+    if detail == "access_page" and original.mode != "calendar":
+        return False
     if not stop or stop not in original.sources or stop in spec.sources:
         return False
     # Only accept an error provably attributable to an excluded source per the
@@ -230,6 +243,11 @@ def _promotable_error(raw, spec, original):
     }
     normalize_stop(row)
     return row["stop_source"] == stop and row["error"] == error
+
+
+def _days(first, last):
+    for offset in range((last - first).days + 1):
+        yield (first + timedelta(days=offset)).isoformat()
 
 
 def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity):
@@ -276,42 +294,58 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         and status in {"failed", "partial", "scope_gap", "empty"}
     ):
         status = "partial"
-    if status not in {"succeeded", "partial", "scope_gap", "empty"}:
+    # A gap in the selected scope followed by a stop can leave the worker
+    # with zero successful slots even when another retained scope has a fare.
+    # Keep failed rounds out of history unless the full draft qualifies below.
+    failed_alternate = status == "failed" and alternate and not raw["clean"]
+    if not failed_alternate and status not in {"succeeded", "partial", "scope_gap", "empty"}:
         return skip("failed")
 
     if status == "succeeded" and (not raw["all_completed"] or not raw["clean"]):
         return skip("invalid")
     if ((last - first).days + 1) * len(spec.sources) > capacity:
         return None
+    # Match canonical days as bytes before parsing any other fields. A broken
+    # date cannot supply coverage or erase another day's independent history.
+    original_days = {day.encode() for day in _days(old_first, old_last)}
+    by_slot = {_key(item): item for item in batch}
+    damaged_dates = {source for source, day in by_slot if day not in original_days}
     results = {}
     records = []
     cached = set()
-    for item in batch:
-        try:
-            row, reason = _prepare(item, spec, original, start, finished)
-        except (ValueError, TypeError, OverflowError):
-            return skip("invalid")
-        source, day = key = _key(row)
-        if not first.isoformat() <= day <= last.isoformat():
-            continue
-        if not old_first.isoformat() <= day <= old_last.isoformat():
-            return skip("invalid")
-        results[key] = _result(
-            run_id, finished, source, day, row["price_minor"], reason
-        )
-        if status == "empty" and row["status"] == "price":
-            return skip("invalid")
-        if (row["diagnostic"] or {}).get("cached"):
-            cached.add(key)
-        if reason in (None, "sold_out", "expired"):
-            records.append(row)
-    for offset in range((last - first).days + 1):
-        day = (first + timedelta(days=offset)).isoformat()
+    for day in _days(first, last):
+        raw_day = day.encode()
         for source in spec.sources:
-            if (source, day) not in results:
-                results[source, day] = _result(
-                    run_id, finished, source, day, reason="uncollected"
+            key = source, day
+            item = by_slot.get((source.encode(), raw_day))
+            if item is None:
+                # Do not attribute a malformed date to an uncollected slot.
+                invalid = (
+                    raw["all_completed"]
+                    and source.encode() in damaged_dates
+                    and raw_day in original_days
+                    and source in original.sources
                 )
+                results[key] = _result(
+                    run_id, finished, source, day, reason="invalid" if invalid else "uncollected"
+                )
+                continue
+            try:
+                row, reason = _prepare(item, spec, original, start, finished)
+                if raw_day not in original_days or (
+                    status == "empty" and row["status"] == "price"
+                ):
+                    raise ValueError("inconsistent observation")
+            except (ValueError, TypeError, OverflowError):
+                results[key] = _result(run_id, finished, source, day, reason="invalid")
+                continue
+            results[key] = _result(
+                run_id, finished, source, day, row["price_minor"], reason
+            )
+            if (row["diagnostic"] or {}).get("cached"):
+                cached.add(key)
+            if reason in (None, "sold_out", "expired"):
+                records.append(row)
 
     # A draft may narrow sources/dates and/or switch to the other retained
     # scope. When every draft-required source×day×scope slot has complete
@@ -332,11 +366,14 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
     )
     if (
         narrowed
-        and status in {"partial", "scope_gap"}
+        and (failed_alternate or status in {"partial", "scope_gap"})
         and len(records) == len(results)
         and _promotable_error(raw, spec, original)
+        and (not failed_alternate or all(spec.alert_fresh(row, now) for row in records))
     ):
-        status = "succeeded"
+        status = "succeeded" if any(row["status"] == "price" for row in records) else "empty"
+    elif failed_alternate:
+        return skip("failed")
     # A missing or out-of-window source must not create a cross-source winner.
     if spec.best_fare and len(records) < len(results) and status == "succeeded":
         status = "partial"
@@ -356,14 +393,14 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
     )
     trace, payloads, enabled = _evaluate(memory, run, records, now)
     for item in trace:
-        results[_key(item)].update(item)
+        results[_key(item)].update(item, comparison_minor=item.get("baseline_minor"))
     for payload in payloads:
         result = results[_key(payload)]
         result["reasons"] = payload["reasons"]
         # Payload is the formal evaluation result; keep parity even when a
         # summary-only send carries no baseline.
         result["baseline_minor"] = payload["baseline_minor"]
-        if result["reasons"]:
+        if set(result["reasons"]) - {"summary"}:
             # Drop only suppressions that contradict an emitted hit. replay and
             # incomplete_coverage can coexist with real hits (summary/watermark,
             # or a target/rule hit on an incomplete range).
@@ -421,17 +458,13 @@ def simulate(store, task_id, version, spec, start, end):
             for raw in rounds[:MAX_RUNS]:
                 if len(rows) >= MAX_ROWS:
                     break
-                finished = raw["finished_at"]
-                try:
-                    run_id = (raw["id"] or b"").decode()
-                except UnicodeError:
-                    rows.extend([_result("", finished, reason="invalid")])
+                if not _readable_id(raw["id"]):
+                    rows.append(_result(
+                        f"invalid-{raw['sequence']}", raw["finished_at"], reason="invalid"
+                    ))
                     count += 1
                     continue
-                if not run_id:
-                    rows.extend([_result("", finished, reason="invalid")])
-                    count += 1
-                    continue
+                run_id = raw["id"].decode()
                 batch = _prices(conn, task_id, run_id, spec, remaining)
                 if len(batch) > remaining:
                     break

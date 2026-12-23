@@ -258,9 +258,9 @@ def test_clock_rollback_preserves_earlier_hits(store, monkeypatch):
     assert truncated["rows"] == result["rows"][:1]
 
 
-@pytest.mark.parametrize("status", ["failed", "scope_gap", "partial"])
+@pytest.mark.parametrize("status", ["failed", "scope_gap", "partial", "empty"])
 def test_complete_alternate_scope_survives_selected_failure(store, status):
-    from backend.schema import runs
+    from backend.schema import price_observations, runs
 
     s = test_scoped_best
     key = store.create_task(s.spec(rules={}), s.NOW)["id"]
@@ -269,6 +269,13 @@ def test_complete_alternate_scope_survives_selected_failure(store, status):
     # while keeping the same independently complete connecting projection.
     with store.write() as conn:
         conn.execute(runs.update().where(runs.c.id == rid).values(status=status))
+        if status == "empty":
+            # Historical sold-out direct projection alongside a connecting fare.
+            conn.execute(price_observations.update().where(
+                price_observations.c.run_id == rid, price_observations.c.selected,
+            ).values(status="sold_out", complete=True))
+    if status == "empty":
+        assert replay(store, key, s.NOW)["rows"][0]["suppressed"] == ["sold_out"]
     s.record(store, key, 1, 250000)
     s.record(store, key, 2, 190000)
     result = replay(store, key, s.NOW, direct_only=False, connecting_only=True)
@@ -277,6 +284,7 @@ def test_complete_alternate_scope_survives_selected_failure(store, status):
     assert not higher["reasons"]
     assert lower["reasons"] == ["history_low"]
     assert lower["baseline_minor"] == 200000
+
 
 def test_narrowed_sources_promote_complete_subset(store):
     spec = test_best_fare.SPEC.model_copy(update=dict(
@@ -703,3 +711,189 @@ def test_hit_keeps_replay_and_incomplete_coverage_suppressions(store, monkeypatc
     assert all("replay" in row["suppressed"] for row in hits)
     assert all("incomplete_coverage" in row["suppressed"] for row in hits)
     assert all("no_match" not in row["suppressed"] for row in hits)
+
+
+@pytest.mark.parametrize("days,sources", [(1, ("Ct", "EzTravel")), (2, ("EzTravel",))])
+def test_partial_coverage_is_complete_for_narrower_best_fare_draft(store, days, sources):
+    settings = dict(rules={}, notify_first=True, history_low=True)
+    key = task(store, days=days, sources=sources, best_fare=days == 1, **settings)
+    draft = dict(sources=("EzTravel",), end_date=test_alerts.DAY, best_fare=True)
+    control = task(store, sources=("EzTravel",), best_fare=True, **settings)
+    batches = []
+    for hour, amount in enumerate([500000, 600000, 450000]):
+        collect(store, key, hour, amount)
+        batches.extend(collect(store, control, hour, amount))
+    if days == 1:
+        assert replay(store, key)["hit_count"] == 0
+    result = replay(store, key, **draft)
+    assert result["hit_count"] == len(batches) == 2
+    assert [(r["reasons"], r["baseline_minor"]) for r in result["rows"] if r["reasons"]] == [
+        (event["payload"]["reasons"], event["payload"]["baseline_minor"]) for event in batches
+    ] == [(["first"], None), (["history_low"], 500000)]
+
+
+def test_narrowed_best_fare_still_requires_complete_and_eligible_slot(store):
+    key = task(store, best_fare=True, rules={}, notify_first=True)
+    collect(store, key, 0, 500000, complete=False)
+    test_alerts.collect(store, key, 1, 400000, status="cancelled")
+    collect(store, key, 2, 300000, source="Ct")
+    result = replay(store, key, sources=("EzTravel",))
+    assert not result["hit_count"]
+    assert [row["suppressed"] for row in result["rows"]] == [
+        ["incomplete"], ["cancelled"], ["uncollected"]
+    ]
+
+
+@pytest.mark.parametrize("damaged", [b"", b"\xff", b"a" * 129])
+def test_bad_run_id_is_flagged_without_hiding_following_round(store, damaged):
+    key = task(store, sources=("EzTravel",), rules={}, notify_first=True)
+    first, = collect(store, key, 0, 490000)
+    assert not collect(store, key, 1, 510000)
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute("UPDATE runs SET id=CAST(? AS TEXT) WHERE id=?", (damaged, first["run_id"]))
+    result = replay(store, key)
+    assert result["run_count"] == 2 and not result["truncated"]
+    invalid, valid = result["rows"]
+    assert invalid["suppressed"] == ["invalid"] and invalid["run_id"].startswith("invalid-")
+    assert valid["reasons"] == ["first"] and valid["price_minor"] == 510000
+
+
+@pytest.mark.parametrize("bad_day", [b"invalid", b"\xff", b"20270302"])
+def test_bad_departure_preserves_other_days_and_their_history(store, bad_day):
+    day = test_alerts.DAY
+    key = task(store, days=2, sources=("EzTravel",), rules={}, notify_first=True)
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    for offset in range(2):
+        store.record_price(rid, day + offset * 24 * HOUR, "EzTravel", NOW, "price", 500000)
+    store.finish(rid, "succeeded", NOW, completed=2)
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute(
+            "UPDATE price_observations SET departure_date=CAST(? AS TEXT) "
+            "WHERE run_id=? AND departure_date<>?", (bad_day, rid, day.isoformat()),
+        )
+    first = test_alerts.evaluate_run(store, rid, NOW, ["line"])
+    store.evaluation_complete(rid)
+    later = collect(store, key, 1, 500000, 501000)
+    result = replay(store, key)
+    compare(result, [first, later])
+    valid, invalid, repeated, new_day = result["rows"]
+    assert valid["reasons"] == new_day["reasons"] == ["first"]
+    assert not repeated["reasons"]
+    assert invalid["suppressed"] == ["invalid"] and invalid["price_minor"] is None
+
+    ranged = replay(store, key, range_lowest=True, daily_summary=True)
+    assert ranged["rows"][0]["reasons"] == ["first"]
+    assert "incomplete_coverage" in ranged["rows"][0]["suppressed"]
+    narrow = replay(store, key, best_fare=True, end_date=day)
+    assert narrow["hit_count"] == 1 and narrow["rows"][0]["reasons"] == ["first"]
+    assert not narrow["rows"][1]["reasons"]
+    expanded = replay(store, key, end_date=day + 48 * HOUR)
+    assert expanded["rows"][2]["suppressed"] == ["uncollected"]
+
+
+def test_invalid_slot_cannot_supply_cross_source_coverage(store):
+    key = task(store, rules={}, notify_first=True)
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    for source in ("Ct", "EzTravel"):
+        store.record_price(rid, test_alerts.DAY, source, NOW, "price", 500000)
+    store.finish(rid, "succeeded", NOW, completed=2)
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute(
+            "UPDATE price_observations SET observed_at='invalid' WHERE run_id=? AND source='Ct'",
+            (rid,),
+        )
+    bad, good = replay(store, key)["rows"]
+    assert bad["suppressed"] == ["invalid"] and not bad["reasons"]
+    assert good["reasons"] == ["first"]
+    result = replay(store, key, best_fare=True)
+    assert result["hit_count"] == 0
+    assert [row["suppressed"] for row in result["rows"]] == [["invalid"], ["incomplete"]]
+
+
+@pytest.mark.parametrize("stop_source,missing", [
+    ("EzTravel", False), ("Ct", False), (None, False), ("EzTravel", True),
+])
+def test_worker_failed_direct_round_requires_complete_alternate_and_excluded_stop(
+    store, stop_source, missing,
+):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from backend.detail import StopQuery
+    from backend.worker import Worker
+    from v3_tests.test_itinerary import via
+    from v3_tests.test_scope_record import projection
+
+    now = test_scoped_best.NOW
+    spec = test_scoped_best.spec(rules={}).model_copy(update={"sources": ("Ct", "EzTravel")})
+    key = store.create_task(spec, now)["id"]
+    gap = dict(status="scope_gap", complete=False)
+    connecting = gap if missing else projection(via(), 200000)
+
+    class Provider:
+        def fetch(self, spec, day, source, when):
+            if source == "EzTravel":
+                raise StopQuery(
+                    "rate_limited", requests=1, detail="http_429", source=stop_source, origin="response"
+                )
+            return dict(
+                **gap, observed_at=when, requests=1,
+                other_scopes={"connecting": connecting, "all": connecting},
+            )
+
+    channels = Mock()
+    worker = Worker(
+        store.path.parent, provider_factory=lambda *_args, **_kwargs: nullcontext(Provider()),
+        now=lambda: now, channels=channels,
+    )
+    store.enqueue(key, now)
+    run = worker.run_one(store.claim(now))
+    assert run["status"] == "failed" and run["error"] == "rate_limited"
+    assert (run["completed"], run["planned"], run["requests"]) == (1, 2, 2)
+    assert run["stop_origin"] == "response" and run["stop_source"] == stop_source
+    assert not channels.mock_calls
+    assert not replay(store, key, now, sources=("Ct",))["hit_count"]
+    assert not replay(store, key, now, direct_only=False, connecting_only=True)["hit_count"]
+    draft = dict(sources=("Ct",), direct_only=False, connecting_only=True)
+    result = replay(store, key, now, **draft)
+    if missing or stop_source != "EzTravel":
+        assert not result["hit_count"]
+        return
+
+    # Compare with a complete same-draft run using the identical projection.
+    control = store.create_task(spec.model_copy(update=draft), now)["id"]
+    rid = store.enqueue(control, now)["id"]
+    assert store.claim(now)["id"] == rid
+    store.record_price(
+        rid, spec.start_date, "Ct", now, **connecting, other_scopes={"direct": gap, "all": connecting}
+    )
+    store.finish(rid, "succeeded", now, completed=1)
+    event, = test_alerts.evaluate_run(store, rid, now, ["line"])
+    winner, = result["rows"]
+    assert winner["price_minor"] == event["payload"]["price_minor"] == 200000
+    assert winner["reasons"] == event["payload"]["reasons"] == ["first"]
+
+
+@pytest.mark.parametrize(
+    "requests, detail", [(-1, "http_429"), (0, "http_429"), (1, "access_page")]
+)
+def test_invalid_detail_stop_cannot_prove_excluded_source(store, requests, detail):
+    key = task(store, best_fare=True, rules={}, notify_first=True)
+    rid = store.enqueue(key, NOW)["id"]
+    store.claim(NOW)
+    store.record_price(rid, test_alerts.DAY, "Ct", NOW, "price", 500000)
+    store.finish(
+        rid, "partial", NOW, completed=1, requests=1, error="rate_limited",
+        stop_detail="http_429", stop_source="EzTravel", stop_origin="response",
+    )
+    assert replay(store, key, sources=("Ct",))["hit_count"] == 1
+    # Simulate damaged historical storage, outside the normal writer contract.
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute("PRAGMA ignore_check_constraints=ON")
+        conn.execute(
+            "UPDATE runs SET requests=?, stop_detail=? WHERE id=?",
+            (requests, detail, rid),
+        )
+    assert not replay(store, key, sources=("Ct",))["hit_count"]

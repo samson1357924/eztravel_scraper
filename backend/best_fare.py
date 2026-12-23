@@ -217,9 +217,8 @@ def _configured(store, run, spec, now, channels, *, trace=None):
     ):
         return []
     entry = trace_row(trace, winner)
-    if not allows(store, task_id, spec, rows, run["id"], now):
-        if entry is not None:
-            entry["suppressed"].append("observation")
+    allowed = allows(store, task_id, spec, rows, run["id"], now)
+    if not allowed and entry is None:
         return []
     amount = winner["price_minor"]
     today = finished.astimezone(ZoneInfo(spec.timezone)).date()
@@ -248,6 +247,10 @@ def _configured(store, run, spec, now, channels, *, trace=None):
         observation_mean=Fraction(sum(learning), len(learning)) if learning else None,
         entry=entry,
     )
+    if not allowed:
+        # Trace the immediate conditions without admitting even a summary.
+        entry["suppressed"].append("observation")
+        return []
     reasons = set(decision.reasons)
     if not summarized and summary_due(spec, finished):
         reasons.add("summary")
@@ -324,13 +327,17 @@ def evaluate(store, run, spec, now, channels, *, trace=None):
     if winner is None or not winner["selected"]:
         return []
     entry = trace_row(trace, winner)
-    if entry is not None and has_baseline:
-        entry["baseline_minor"] = low
+    reason = "first" if not has_baseline else "history_low"
+    matched = not has_baseline or low is None or winner["price_minor"] < low
+    if entry is not None:
+        entry["baseline_minor"] = low if has_baseline else None
+        if matched:
+            entry["hits"].append(reason)
     if not allows(store, run["task_id"], spec, rows, run["id"], now):
         if entry is not None:
             entry["suppressed"].append("observation")
         return []
-    if has_baseline and low is not None and winner["price_minor"] >= low:
+    if not matched:
         if entry is not None:
             entry["suppressed"].append("no_match")
         return []
@@ -340,9 +347,6 @@ def evaluate(store, run, spec, now, channels, *, trace=None):
         if entry is not None:
             entry["suppressed"].append("stale")
         return []
-    reason = "first" if not has_baseline else "history_low"
-    if entry is not None:
-        entry["hits"].append(reason)
     with store.engine.connect() as conn:
         if conn.scalar(
             select(notification_events.c.id).where(
