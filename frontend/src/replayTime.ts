@@ -4,11 +4,13 @@ export function replayTime(value: string) {
   const time = new Date(value)
   if (!Number.isFinite(time.getTime()) || time.getFullYear() > 9999) return
   if (localMinute(time.toISOString()) !== value) return
-  for (const minutes of [30, 45, 60, 90, 120]) {
+  const base = time.getTime()
+  // Probe in 15-minute steps to catch DST/local-offset ambiguities, including
+  // rare large transitions (e.g. 180 minutes), without a small fixed list.
+  for (let minutes = 15; minutes <= 240; minutes += 15) {
     const ms = minutes * 60000
-    const earlier = new Date(time.getTime() - ms)
-    const later = new Date(time.getTime() + ms)
-    if (localMinute(earlier.toISOString()) === value || localMinute(later.toISOString()) === value) return
+    if (localMinute(new Date(base - ms).toISOString()) === value) return
+    if (localMinute(new Date(base + ms).toISOString()) === value) return
   }
   return time.toISOString()
 }

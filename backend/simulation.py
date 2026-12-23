@@ -64,6 +64,8 @@ def _rounds(conn, task_id, version, start, end):
             r.cancel_requested,
             (r.completed == r.planned).label("all_completed"),
             r.error.is_(None).label("clean"),
+            _bounded(r.error),
+            _bounded(r.stop_source),
         )
         .where(r.task_id == task_id, finished >= start, finished < end)
         .order_by(RUN_SEQUENCE)
@@ -196,6 +198,17 @@ def _key(item):
     return item["source"], item["departure_date"]
 
 
+def _promotable_error(raw, spec, original):
+    if raw["clean"]:
+        return True
+    # Fail closed: only allow errors provably attributable to an excluded source/slot.
+    try:
+        stop = (raw.get("stop_source") or b"").decode()
+    except (UnicodeDecodeError, AttributeError):
+        return False
+    return bool(stop) and stop in original.sources and stop not in spec.sources
+
+
 def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity):
     finished = raw["finished_at"]
     now = datetime.fromisoformat(finished)
@@ -289,7 +302,12 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
             or last < old_last
         )
     )
-    if narrowed and raw["clean"] and status in {"partial", "scope_gap"} and len(records) == len(results):
+    if (
+        narrowed
+        and status in {"partial", "scope_gap"}
+        and len(records) == len(results)
+        and _promotable_error(raw, spec, original)
+    ):
         status = "succeeded"
     # A missing or out-of-window source must not create a cross-source winner.
     if spec.best_fare and len(records) < len(results) and status == "succeeded":
@@ -318,7 +336,8 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         # summary-only send carries no baseline.
         result["baseline_minor"] = payload["baseline_minor"]
         if result["reasons"]:
-            contradictory = {"no_match", "incomplete_coverage", "replay"}
+            # Only drop suppressions that contradict an emitted hit.
+            contradictory = {"no_match", "replay", "incomplete_coverage"}
             result["suppressed"] = [
                 item for item in result["suppressed"] if item not in contradictory
             ]
