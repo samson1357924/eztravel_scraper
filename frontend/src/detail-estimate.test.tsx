@@ -374,3 +374,17 @@ it("uses live-pricing wording when promotion budget is not applicable today", ()
   expect(html).toContain("連線查價")
   expect(html).not.toContain("明細")
 })
+
+it("shows known response sources for a partial mid-round supplemental stop, but keeps unknown and local guards unattributed", () => {
+  const run = {id:"supplement", snapshot:{mode:"detail"}, status:"partial", completed:3, planned:8,
+    error:"rate_limited", stop_detail:"http_403", stop_origin:"response", requests:4} as Run
+  const render = (stop_source?: Run["stop_source"], stop_origin: Run["stop_origin"] = "response") =>
+    renderToStaticMarkup(<RunStatus run={{...run, stop_source, stop_origin}}/>)
+  expect(render("Ct")).toContain("Ct · HTTP 403 拒絕存取")
+  expect(render("EzTravel")).toContain("EzTravel · HTTP 403 拒絕存取")
+  expect(render()).not.toContain("Ct")
+  expect(render()).not.toContain("EzTravel")
+  expect(render("Ct", "local_guard")).not.toContain("Ct")
+  expect(render("EzTravel", "local_guard")).not.toContain("EzTravel")
+  expect(render(undefined, "local_guard")).toContain("本機保護")
+})

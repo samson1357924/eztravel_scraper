@@ -302,3 +302,77 @@ def test_timeout_after_prices_body_still_revokes_conflicting_terms(worker, http,
     assert "baggage_kg" not in saved["offers"][0]
     assert "refundable" not in saved["offers"][0]
     assert http.call_count == 4
+
+
+@pytest.mark.parametrize("status", [401, 403, 429, 503])
+@pytest.mark.parametrize("endpoint,data,source", [
+    ("penalties", {"resourceType": "Ct"}, "Ct"),
+    ("penalties", {"resourceType": "EzTravel"}, "EzTravel"),
+    ("penalties", {"resourceType": "ct"}, None),
+    ("penalties", {"resourceType": ["Ct"]}, None),
+    ("penalties", {}, None),
+    ("prices", {"ctripToken": "private-marker"}, "Ct"),
+    ("prices", {"eztravelToken": "private-marker"}, "EzTravel"),
+    ("prices", {"ctripToken": "a", "eztravelToken": "b"}, None),
+    ("prices", {}, None),
+    ("prices", {"ctripToken": None}, None),
+    ("prices", {"eztravelToken": ""}, None),
+    ("prices", {"ctripToken": ["private-marker"]}, None),
+    ("prices", {"ctripToken": "with whitespace"}, None),
+])
+def test_http_refusal_preserves_only_proven_condition_source(active, tmp_path, capsys, status, endpoint, data, source):
+    provider, post = active
+    res = reply(status=status)
+    post.return_value = res
+    with pytest.raises(StopQuery) as stopped:
+        provider.post(endpoint, data)
+    stop = stopped.value
+    assert (stop.reason, stop.detail, stop.origin, stop.requests) == (
+        "rate_limited", f"http_{status}", "response", 1,
+    )
+    assert json.loads(provider._state.read_text())["detail_stop"]["source"] == source
+    assert stop.source == source
+    assert provider.extra_requests == post.call_count == 1
+    res.iter_content.assert_not_called()
+    res.close.assert_called_once()
+    with pytest.raises(StopQuery):
+        provider.post(endpoint, data)
+    assert post.call_count == 1
+    assert "private-marker" not in repr(vars(stop))
+    assert "private-marker" not in str(capsys.readouterr())
+    for path in tmp_path.iterdir():
+        if path.is_file():
+            assert b"private-marker" not in path.read_bytes()
+
+
+def test_condition_local_guard_has_no_inferred_source(active):
+    provider, post = active
+    detail.state_util.atomic_write_json(provider._state, {"request_blocked": "http_403"})
+    with pytest.raises(StopQuery) as stopped:
+        provider.post("prices", {"ctripToken": "private-marker"})
+    assert stopped.value.origin == "local_guard"
+    assert stopped.value.source is None
+    assert stopped.value.requests == 0
+    post.assert_not_called()
+
+
+def test_condition_failed_cooldown_write_keeps_guard(active, monkeypatch, tmp_path, capsys):
+    provider, post = active
+    post.return_value = reply(status=429)
+    monkeypatch.setattr(detail, "_save_cooldown", Mock(side_effect=OSError("private-marker")))
+    with pytest.raises(StopQuery) as stopped:
+        provider.post("penalties", {"resourceType": "Ct", "remarkid": "private-marker"})
+    stop = stopped.value
+    assert (stop.reason, stop.detail, stop.origin, stop.requests, stop.source) == (
+        "provider", "http_429", "response", 1, "Ct",
+    )
+    assert json.loads(provider._state.read_text())["request_blocked"] == "detail_in_flight"
+    assert post.call_count == 1
+    with pytest.raises(StopQuery) as blocked:
+        detail._check_cooldown(json.loads(provider._state.read_text()))
+    assert blocked.value.origin == "local_guard" and blocked.value.source is None
+    assert "private-marker" not in repr(vars(stop))
+    assert "private-marker" not in str(capsys.readouterr())
+    for path in tmp_path.iterdir():
+        if path.is_file():
+            assert b"private-marker" not in path.read_bytes()
