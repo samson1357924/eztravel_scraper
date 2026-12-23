@@ -45,6 +45,7 @@
 !backend/reliability.py
 !backend/schema.py
 !backend/services.py
+!backend/simulation.py
 !backend/store.py
 !backend/stops.py
 !backend/worker.py
@@ -110,3 +111,5 @@
 !migrations/versions/0017_promotion_schedule.py
 !frontend/src/promotion-time.ts
 !frontend/src/PromotionEditor.tsx
+!frontend/src/NotificationSimulation.tsx
+!frontend/src/replayTime.ts

@@ -1,5 +1,6 @@
 import { PromotionEditor, PromotionResult, usePromotion } from "./PromotionEditor"
-import { useEffect, useState } from "react"
+import { NotificationSimulation } from "./NotificationSimulation"
+import { useEffect, useId, useRef, useState } from "react"
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { api, ApiError, type Task, type TaskListItem, type TaskSpec } from "./api"
@@ -213,9 +214,17 @@ const filterReasons = {
   paired: "已配對回程，請先解除配對或複製為新任務。",
 }
 
-export default function TaskEditor({ task, initialSpec, close, blocked }: Props & {
-  initialSpec?: TaskSpec, blocked?: string,
+export default function TaskEditor({ task, initialSpec, copySource, copyStale, close, blocked }: Props & {
+  initialSpec?: TaskSpec, copySource?: Task, copyStale?: boolean, blocked?: string,
 }) {
+  const formId = useId()
+  const formRef = useRef<HTMLFormElement>(null)
+  const historySource = task ?? copySource
+  const [revision, setRevision] = useState(0)
+  function invalidateDraft() {
+    setRevision(value => value + 1)
+    check.reset()
+  }
   const spec = task?.spec ?? initialSpec
   const lock = task?.flight_filter_lock
   const [link, setLink] = useState("")
@@ -375,7 +384,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   function applyLink() {
     if (!parsed) return
     const {origin, destination, day, direct} = parsed
-    check.reset()
+    invalidateDraft()
     setPair("")
     setFrom(origin)
     setTo(destination)
@@ -395,7 +404,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   }
 
   function restoreFilters() {
-    check.reset()
+    invalidateDraft()
     if (!task) return
     setConnecting(task.spec.connecting_only)
     setRetain(task.spec.retain_connecting)
@@ -410,7 +419,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   }
 
   const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
-  function submit(element: HTMLFormElement, previewOnly = false) {
+  function readDraft(element: HTMLFormElement) {
     if (cannotSave) return
     const form = new FormData(element)
     const field = (key: string) => String(form.get(key) ?? "").trim()
@@ -469,6 +478,12 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       cooldown_minutes: Number(field("cooldown")), history_low: (best && !custom) || form.has("history"),
       range_lowest: form.has("lowest"), daily_summary: form.has("summary"), notify_first: (best && !custom) || form.has("first"),
     }
+    return data
+  }
+
+  function submit(element: HTMLFormElement, previewOnly = false) {
+    const data = readDraft(element)
+    if (!data) return
     check.reset()
     if (previewOnly) return check.mutate({data,key:scheduleKey})
     save.mutate(data, {
@@ -485,7 +500,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     {!task && <div className="fields">
       <label className="col-span-full">易遊網單程網址（選填）
         <input autoComplete="off" spellCheck={false} value={link} placeholder="貼上網址，在本機預覽"
-          onChange={e => setLink(e.target.value)}/>
+          onChange={e => { invalidateDraft(); setLink(e.target.value) }}/>
       </label>
       {link && <div className="col-span-full">
         {parsed ? <>
@@ -495,7 +510,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <button type="button" onClick={() => setLink("")}>清除網址</button>
       </div>}
     </div>}
-    <form className="task-editor" onSubmit={event => { event.preventDefault(); submit(event.currentTarget) }} onChange={() => { check.reset(); if (message && !save.error) setMessage("") }}>
+    <form className="task-editor" id={formId} ref={formRef} onSubmit={event => { event.preventDefault(); submit(event.currentTarget) }} onChange={() => { invalidateDraft(); if (message && !save.error) setMessage("") }}>
       <h3>查價範圍與比較方式</h3>
       <div className="fields">
         <label className="col-span-full">任務名稱<input name="name" required maxLength={200} value={name} onChange={e => setName(e.target.value)}/></label>
@@ -713,12 +728,17 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <button type="button" disabled={save.isPending} onClick={restoreFilters}>還原直飛與最低價設定</button>
       </>
         : blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
-      <div className="actions">
+    </form>
+    {historySource && <NotificationSimulation source={historySource} revision={revision}
+      disabled={!!cannotSave} stale={!!copyStale} read={() => {
+        const form = formRef.current
+        if (form?.reportValidity()) return readDraft(form)
+      }}/>}
+    <div className="actions">
         {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending || !!blocked} onClick={() => setRemove(true)}>刪除任務</button>}
         <button type="button" onClick={close}>取消</button>
-        <button className="primary" disabled={cannotSave}>{task ? "儲存變更" : "建立任務"}</button>
-      </div>
-    </form>
+        <button form={formId} className="primary" disabled={cannotSave}>{task ? "儲存變更" : "建立任務"}</button>
+    </div>
     {remove && task && <TaskAction task={task} blocked={blocked} remove close={() => setRemove(false)} done={close}/>}
   </Modal>
 }

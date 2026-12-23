@@ -15,7 +15,7 @@ import cli_policy
 import request_ledger
 import state_util
 
-from . import enrichment_jobs, expansion_jobs
+from . import enrichment_jobs, expansion_jobs, simulation
 from .expansion_lookup import lookup_offer
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
 from .catalog_read import catalog_flags, catalog_page
@@ -328,6 +328,9 @@ class MonitorService(Store):
         self.channels = Channels(data_dir)
         self._calendar_lock = Lock()
         self._exports = ExportCache()
+
+    def notification_simulation(self, task_id, version, spec, start, end):
+        return simulation.simulate(self, task_id, version, spec, start, end)
 
     def promotion_preview(self, spec, task_id, version):
         with self.engine.connect() as conn:
