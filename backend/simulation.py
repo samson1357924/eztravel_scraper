@@ -318,8 +318,9 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         # summary-only send carries no baseline.
         result["baseline_minor"] = payload["baseline_minor"]
         if result["reasons"]:
+            contradictory = {"no_match", "incomplete_coverage", "replay"}
             result["suppressed"] = [
-                item for item in result["suppressed"] if item != "no_match"
+                item for item in result["suppressed"] if item not in contradictory
             ]
     for key, result in results.items():
         if result["reasons"]:
