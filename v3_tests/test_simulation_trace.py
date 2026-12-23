@@ -121,3 +121,17 @@ def test_narrowed_source_keeps_complete_side_of_scope_gap(store):
     assert not replay(store, key, NOW)["hit_count"]
     assert not replay(store, key, NOW, sources=("Ct",))["hit_count"]
     assert replay(store, key, NOW, sources=("EzTravel",))["hit_count"] == 1
+
+
+def test_damaged_date_does_not_identify_multiple_missing_days(store):
+    from contextlib import closing
+    import sqlite3
+
+    key = task(store, days=3, sources=("EzTravel",), rules={}, notify_first=True)
+    collect(store, key, 0, 500000, 501000, 502000)
+    with closing(sqlite3.connect(store.path)) as conn, conn:
+        conn.execute("DELETE FROM price_observations WHERE price_minor=501000")
+        conn.execute("UPDATE price_observations SET departure_date='broken' WHERE price_minor=502000")
+    first, second, third = replay(store, key)["rows"]
+    assert first["reasons"] == ["first"]
+    assert second["suppressed"] == third["suppressed"] == ["uncollected"]

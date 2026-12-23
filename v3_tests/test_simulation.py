@@ -1006,3 +1006,102 @@ def test_failed_alternate_filters_ttl_per_day_without_granting_coverage(store, a
             assert later["reasons"] == payload["reasons"] == ["first", "target"]
         else:
             assert "and_incomplete" in later["suppressed"]
+
+
+def test_expired_alternate_advances_best_fare_watermark_across_clock_rollback(store):
+    from contextlib import nullcontext
+    from datetime import datetime, timedelta
+    from unittest.mock import Mock
+
+    from backend.best_fare import samples
+    from backend.detail import StopQuery
+    from backend.worker import Worker
+    from v3_tests.test_itinerary import via
+    from v3_tests.test_scope_record import DAY, NOW, projection
+
+    spec = test_scoped_best.spec(
+        rules={}, target_price_minor=500000, alert_ttl_minutes=1,
+    ).model_copy(update={"sources": ("Ct", "EzTravel")})
+    key = store.create_task(spec, NOW)["id"]
+    gap = dict(status="scope_gap", complete=False)
+    clock = NOW
+    stop = NOW + timedelta(seconds=5)
+    late = NOW + timedelta(seconds=90)
+    corrected = NOW + timedelta(seconds=30)
+
+    class Provider:
+        def fetch(self, spec, day, source, when):
+            nonlocal clock
+            if when == stop:
+                assert source == "EzTravel"
+                clock = late
+                raise StopQuery(
+                    "rate_limited", requests=1, detail="http_429", source=source, origin="response"
+                )
+            if when == NOW:
+                assert source == "Ct"
+                clock = stop
+            cached = source == "Ct" and when == corrected
+            fare = projection(via(), 200000)
+            fare["offers"][0]["source"] = source
+            return dict(
+                **gap, observed_at=NOW if cached else when, requests=0 if cached else 1,
+                diagnostic={"cached": cached}, other_scopes={"connecting": fare, "all": fare},
+            )
+
+    channels = Mock()
+    channels.enabled.return_value = []
+    worker = Worker(
+        store.path.parent, provider_factory=lambda *_args, **_kwargs: nullcontext(Provider()),
+        now=lambda: clock, channels=channels,
+    )
+    store.enqueue(key, NOW)
+    first = worker.run_one(store.claim(NOW))
+    assert (first["status"], first["stop_source"], first["completed"]) == ("failed", "EzTravel", 1)
+    assert datetime.fromisoformat(first["finished_at"]) == late
+    clock = corrected
+    store.enqueue(key, clock)
+    second = worker.run_one(store.claim(clock))
+    assert (second["status"], second["error"], second["requests"]) == ("scope_gap", None, 1)
+    assert datetime.fromisoformat(second["finished_at"]) == corrected
+    cached, = store.list_prices(key, source="Ct", run_id=second["id"])
+    assert cached["diagnostic"]["cached"] is True
+    channels.send.assert_not_called()
+
+    # The formal evaluator advances the source watermark before checking TTL.
+    draft = dict(sources=("Ct",), direct_only=False, connecting_only=True)
+    control_spec = spec.model_copy(update=draft)
+    control = store.create_task(control_spec, NOW)["id"]
+    for run, started, finished in ((first, NOW, late), (second, corrected, corrected)):
+        row, = store.list_prices(key, source="Ct", scope="connecting", run_id=run["id"])
+        assert datetime.fromisoformat(row["observed_at"]) == NOW
+        assert row["complete"] and row["price_minor"] == 200000
+        fare = {field: row[field] for field in ("status", "complete", "price_minor", "offers")}
+        rid = store.enqueue(control, started)["id"]
+        assert store.claim(started)["id"] == rid
+        store.record_price(
+            rid, DAY, "Ct", NOW, **fare, diagnostic={"cached": run is second},
+            other_scopes={"direct": gap, "all": fare},
+        )
+        store.finish(rid, "succeeded", finished, completed=1, requests=int(run is first))
+        assert not test_alerts.evaluate_run(store, rid, finished, ["line"])
+        store.evaluation_complete(rid)
+    assert not list(samples(store, control, control_spec))
+    # The cached observation would be eligible if the first run were outside the interval.
+    assert replay(store, key, NOW, late, **draft)["hit_count"] == 1
+    result = replay(store, key, NOW, **draft)
+    assert not result["hit_count"]
+    stale, reused = result["rows"]
+    assert stale["suppressed"] == ["expired"]
+    assert reused["run_id"] == second["id"] and not reused["reasons"]
+
+
+def test_fresh_best_fare_cannot_win_against_expired_source(series):
+    db, key, run = configure(series, notify_first=True)
+    assert not run(1, 500000, 200000, offset=30)
+    result = replay(db, key, test_best_fare.NOW)
+    assert result["hit_count"] == 0
+    stale, fresh = result["rows"]
+    assert stale["suppressed"] == ["expired"]
+    assert fresh["price_minor"] == 200000 and not fresh["reasons"]
+    assert replay(db, key, test_best_fare.NOW, sources=("EzTravel",))["hit_count"] == 1

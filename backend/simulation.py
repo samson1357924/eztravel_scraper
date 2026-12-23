@@ -309,7 +309,14 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
     # date cannot supply coverage or erase another day's independent history.
     original_days = {day.encode() for day in _days(old_first, old_last)}
     by_slot = {_key(item): item for item in batch}
-    damaged_dates = {source for source, day in by_slot if day not in original_days}
+    # Only attribute a broken date if exactly one original slot could own
+    # it. Multiple gaps cannot establish which day was actually collected.
+    damaged_dates = set()
+    for source in original.sources:
+        encoded = source.encode()
+        days = [day for candidate, day in by_slot if candidate == encoded]
+        if len(days) == len(original_days) and len(original_days.difference(days)) == 1:
+            damaged_dates.add(encoded)
     results = {}
     records = []
     cached = set()
@@ -369,11 +376,9 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         and (failed_alternate or status in {"partial", "scope_gap"})
         and len(records) == len(results)
         and _promotable_error(raw, spec, original)
-        # Per-source evaluation filters expired dates before testing range
-        # coverage. Only a best-fare comparison needs every quote fresh.
-        and (not failed_alternate or not spec.best_fare
-             or all(spec.alert_fresh(row, now) for row in records))
     ):
+        # A complete observation advances the source watermark even when
+        # expired. The formal evaluator checks freshness before each alert.
         status = "succeeded" if any(row["status"] == "price" for row in records) else "empty"
     elif failed_alternate:
         return skip("failed")
