@@ -138,7 +138,7 @@ def check_context(ignore):
     allowed = (
         r"requirements(?:-v3)?\.lock\.txt"
         r"|(?:cli_policy|domain_models|notification_util|price_rules|request_ledger|"
-        r"sanitize_util|scraper|settings_loader|state_util|deploy/worker_health)\.py"
+        r"sanitize_util|scraper|settings_loader|state_util|deploy/worker_health|scripts/live_calendar)\.py"
         r"|(?:backend/\w+|migrations/env|migrations/versions/\d{4}_\w+)\.py"
         r"|frontend/(?:\.node-version|package(?:-lock)?\.json|tsconfig\.json|"
         r"vite\.config\.ts|index\.html|public/mark\.svg|src/(?:styles\.css|schema\.d\.ts|[\w-]+\.tsx?))"

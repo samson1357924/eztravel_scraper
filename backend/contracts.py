@@ -59,7 +59,7 @@ class ScopeCoverage(BaseModel):
 
 StopOrigin = Literal["response", "local_guard"]
 StopDetail = Literal[
-    "http_401", "http_403", "http_429", "http_503", "cooldown", "detail_in_flight", "blocked"
+    "http_401", "http_403", "access_page", "http_429", "http_503", "cooldown", "detail_in_flight", "blocked"
 ]
 
 
@@ -448,6 +448,7 @@ class TaskSpec(BaseModel):
     )
     enabled: bool = Field(default=True, strict=True)
     mode: Literal["detail", "calendar"] = "detail"
+    live_calendar: bool = Field(default_factory=bool, strict=True, exclude_if=lambda v: not v)
     start_date: date | None = None
     end_date: date | None = None
     rolling_days: int | None = Field(default=None, ge=1, le=366, strict=True)
@@ -557,6 +558,8 @@ class TaskSpec(BaseModel):
                 raise ValueError("calendar promotion interval must be at least 60 minutes")
             if self.promotion.interval_minutes > self.interval_minutes:
                 raise ValueError("promotion interval cannot exceed the normal interval")
+        if self.live_calendar and self.mode != "calendar":
+            raise ValueError("live_calendar requires calendar mode")
         if self.mode == "calendar" and self.interval_minutes < 60:
             raise ValueError("calendar interval must be at least 60 minutes")
         if self.retain_connecting and self.mode != "detail":

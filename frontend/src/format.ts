@@ -21,6 +21,11 @@ export function money(value: number | string | bigint | null) {
   return sign + number.format(abs / 100n) + (cents ? "." + cents.toString().padStart(2, "0") : "")
 }
 
+export function fareMode(spec: TaskSpec) {
+  if (spec.mode === "detail") return "明細票價"
+  return spec.live_calendar ? "即時日曆參考價" : "日曆參考價"
+}
+
 export function firstDay(spec: TaskSpec) {
   if (spec.start_date) return spec.start_date
   return taskToday(spec.timezone)

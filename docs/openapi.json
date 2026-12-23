@@ -24,7 +24,8 @@
               {
                 "enum": [
                   "http_401",
-                  "http_403"
+                  "http_403",
+                  "access_page"
                 ],
                 "type": "string"
               },
@@ -1589,6 +1590,10 @@
             "minimum": 5.0,
             "title": "Interval Minutes",
             "type": "integer"
+          },
+          "live_calendar": {
+            "title": "Live Calendar",
+            "type": "boolean"
           },
           "min_drop_minor": {
             "anyOf": [
@@ -4962,6 +4967,7 @@
                 "enum": [
                   "http_401",
                   "http_403",
+                  "access_page",
                   "http_429",
                   "http_503",
                   "cooldown",
@@ -5327,6 +5333,7 @@
                 "enum": [
                   "http_401",
                   "http_403",
+                  "access_page",
                   "http_429",
                   "http_503",
                   "clock_unavailable",
@@ -5676,6 +5683,10 @@
             "title": "Interval Minutes",
             "type": "integer"
           },
+          "live_calendar": {
+            "title": "Live Calendar",
+            "type": "boolean"
+          },
           "min_drop_minor": {
             "anyOf": [
               {
@@ -6006,6 +6017,10 @@
             "minimum": 5.0,
             "title": "Interval Minutes",
             "type": "integer"
+          },
+          "live_calendar": {
+            "title": "Live Calendar",
+            "type": "boolean"
           },
           "min_drop_minor": {
             "anyOf": [

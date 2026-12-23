@@ -615,7 +615,7 @@ export interface components {
             /** Id */
             id: string;
             /** Reason */
-            reason?: ("http_401" | "http_403") | null;
+            reason?: ("http_401" | "http_403" | "access_page") | null;
             /**
              * Result
              * @enum {string}
@@ -1082,6 +1082,8 @@ export interface components {
              * @default 60
              */
             interval_minutes: number;
+            /** Live Calendar */
+            live_calendar?: boolean;
             /** Min Drop Minor */
             min_drop_minor?: number | null;
             /**
@@ -2043,7 +2045,7 @@ export interface components {
              */
             status: "queued" | "running" | "succeeded" | "empty" | "partial" | "scope_gap" | "failed" | "cancelled" | "interrupted" | "config_error";
             /** Stop Detail */
-            stop_detail?: ("http_401" | "http_403" | "http_429" | "http_503" | "cooldown" | "detail_in_flight" | "blocked") | null;
+            stop_detail?: ("http_401" | "http_403" | "access_page" | "http_429" | "http_503" | "cooldown" | "detail_in_flight" | "blocked") | null;
             /** Stop Origin */
             stop_origin?: ("response" | "local_guard") | null;
             /** Stop Source */
@@ -2160,7 +2162,7 @@ export interface components {
              */
             now?: string;
             /** Reason */
-            reason?: ("http_401" | "http_403" | "http_429" | "http_503" | "clock_unavailable" | "retry_after_out_of_range" | "detail_in_flight") | null;
+            reason?: ("http_401" | "http_403" | "access_page" | "http_429" | "http_503" | "clock_unavailable" | "retry_after_out_of_range" | "detail_in_flight") | null;
             /**
              * Releasable
              * @default false
@@ -2296,6 +2298,8 @@ export interface components {
              * @default 60
              */
             interval_minutes: number;
+            /** Live Calendar */
+            live_calendar?: boolean;
             /** Min Drop Minor */
             min_drop_minor: number | null;
             /**
@@ -2435,6 +2439,8 @@ export interface components {
              * @default 60
              */
             interval_minutes: number;
+            /** Live Calendar */
+            live_calendar?: boolean;
             /** Min Drop Minor */
             min_drop_minor?: number | null;
             /**

@@ -19,6 +19,8 @@
 !backend/auth.py
 !backend/best_fare.py
 !backend/calendar.py
+!backend/calendar_guard.py
+!scripts/live_calendar.py
 !backend/calendar_import.py
 !backend/catalog.py
 !backend/catalog_read.py

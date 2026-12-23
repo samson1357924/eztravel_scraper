@@ -256,7 +256,7 @@ def normalize_stop(row):
         row.update(stop_detail=None, stop_origin=None, stop_source=None)
     elif row["stop_origin"] == "local_guard":
         row["stop_source"] = None
-    elif not detail.startswith("http_") or not row["requests"]:
+    elif (not detail.startswith("http_") and detail != "access_page") or not row["requests"]:
         row["stop_source"] = None
         row["stop_origin"] = None
     elif row["stop_origin"] != "response":
