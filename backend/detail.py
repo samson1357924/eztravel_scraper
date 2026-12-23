@@ -414,8 +414,12 @@ def _condition_source(endpoint, data):
             source = data.get("resourceType")
             if type(source) is str and source in ("Ct", "EzTravel"):
                 return source
-        elif ("ctripToken" in data) != ("eztravelToken" in data):
-            return "Ct" if "ctripToken" in data else "EzTravel"
+        elif endpoint == "prices" and ("ctripToken" in data) != ("eztravelToken" in data):
+            from .fare_matching import _handle
+
+            if "ctripToken" in data:
+                return "Ct" if _handle(data["ctripToken"]) else None
+            return "EzTravel" if _handle(data["eztravelToken"]) else None
     return None
 
 
@@ -556,7 +560,7 @@ class DetailProvider:
         try:
             _check_cooldown(_read(self._state))
             cache = _read(self._cache)
-            with self._request(cache, supplement=True):
+            with self._request(cache, supplement=True, source=_condition_source(endpoint, data)):
                 result = self._post_conditions(endpoint, data)
             if not self._remaining():
                 raise StopQuery("timeout", self._attempted)
@@ -626,9 +630,6 @@ class DetailProvider:
             if type(code) is int and code == 0 and "data" in body:
                 self._valid_reply = True
                 return body["data"]
-        except scraper._RateLimitedError as exc:
-            exc.list_source = _condition_source(endpoint, data)
-            raise
         except (requests.RequestException, HTTPError, TimeoutError) as exc:
             if timeout < scraper.API_TIMEOUT and scraper._is_timeout_error(exc):
                 raise StopQuery("timeout", self._attempted) from None
@@ -646,6 +647,9 @@ class DetailProvider:
         try:
             yield
         except scraper._RateLimitedError as exc:
+            # Use the same request source for the persisted event and StopQuery.
+            safe_source = source if source in ("Ct", "EzTravel") else None
+            exc.list_source = safe_source
             # A failed restriction write must leave the in-flight guard intact.
             try:
                 _save_cooldown(self._state, exc)
@@ -656,7 +660,7 @@ class DetailProvider:
             else:
                 reason = "rate_limited"
             raise StopQuery(
-                reason, self._attempted, detail=f"http_{exc.status_code}", source=source,
+                reason, self._attempted, detail=f"http_{exc.status_code}", source=safe_source,
                 origin="response", response_facts=getattr(exc, "stop_facts", None)
             ) from None
         except (Exception, SystemExit):

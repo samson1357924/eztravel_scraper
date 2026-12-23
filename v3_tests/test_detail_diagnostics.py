@@ -236,7 +236,7 @@ def test_denial_once_for_conditions(tmp_path, monkeypatch, capsys, code, mode):
     events = map(json.loads, capsys.readouterr().err.splitlines())
     event, = [e for e in events if e["event"] == "access_denied"]
     assert event["origin"] == "response" and event["http_status"] == code
-    assert event["source"] is None and event["run_id"] == done["id"]
+    assert event["source"] == "Ct" and event["run_id"] == done["id"]
 
 
 def test_persistent_clamp_keeps_original_status(tmp_path, monkeypatch):
@@ -333,3 +333,45 @@ def test_stop_facts_reports_retry_after_header_with_none_value():
 
     assert _stop_facts({"Retry-After": None}, time.monotonic_ns())["retry_after_present"] is True
     assert _stop_facts({}, time.monotonic_ns())["retry_after_present"] is False
+
+
+@pytest.mark.parametrize("days", [1, 2], ids=["last_day", "mid_round"])
+@pytest.mark.parametrize("source", ["Ct", "EzTravel"])
+def test_supplement_stop_through_runs_api(tmp_path, monkeypatch, capsys, days, source):
+    from backend.auth import set_password
+    from v3_tests.test_api import API, PASSWORD, browser, login
+    from v3_tests.test_worker_conditions import check_count, prices, reply
+
+    worker, http, run = setup(tmp_path, monkeypatch, days=days)
+    amounts = (150, 100, 170, 200) if source == "EzTravel" else (100, 150, 170, 200)
+    rows = [offer(n) for n in amounts]
+    private = "synthetic-denied-body"
+    http.side_effect = [
+        *listings(rows), prices(rows), reply(private.encode(), status=403),
+    ]
+    done = run()
+    check_count(tmp_path, http, done, 4)
+    stop = json.loads((tmp_path / STATE).read_text())["detail_stop"]
+    assert stop["source"] == source and stop["reason"] == "http_403"
+    saved = worker.store.get_run(done["id"])
+    set_password(tmp_path, PASSWORD)
+    with browser(tmp_path) as client:
+        login(client)
+        published, = client.get(API + "/runs").json()
+    logs = capsys.readouterr()
+    output = str((logs, saved, published))
+    assert private not in output
+    for row in rows:
+        assert row["routeSearchToken"] not in output and row["remarkId"] not in output
+    for record in (saved, published):
+        assert record["id"] == done["id"] and record["completed"] == 2
+        if days == 2:
+            assert record["status"] == "partial" and record["error"] == "rate_limited"
+            assert record["stop_detail"] == "http_403" and record["stop_origin"] == "response"
+            assert record["stop_source"] == source
+        else:
+            assert record["status"] == "succeeded" and record["error"] is None
+            assert record["stop_source"] is None
+    events = map(json.loads, logs.err.splitlines())
+    denied, = [event for event in events if event["event"] == "access_denied"]
+    assert denied["source"] == source and denied["origin"] == "response"
