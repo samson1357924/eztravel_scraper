@@ -326,6 +326,40 @@ def test_narrowed_sources_do_not_promote_missing_required_source(store):
     assert any("uncollected" in row["suppressed"] or "incomplete" in row["suppressed"] for row in narrowed["rows"])
 
 
+
+def test_narrowed_sources_do_not_promote_dirty_partial(store):
+    spec = test_best_fare.SPEC.model_copy(update=dict(
+        start_date=test_alerts.DAY, end_date=test_alerts.DAY,
+        sources=("Ct", "EzTravel"), history_low=True, notify_first=False,
+        rules=dict(low_drop_minor=10000),
+    ))
+    key = store.create_task(spec, NOW)["id"]
+
+    def run(hour, ct=None, ez=None):
+        t = NOW + hour * HOUR
+        rid = store.enqueue(key, t)["id"]
+        assert store.claim(t)["id"] == rid
+        completed = 0
+        if ct is not None:
+            store.record_price(rid, test_alerts.DAY, "Ct", t, "price", ct, complete=True)
+            completed += 1
+        if ez is not None:
+            store.record_price(rid, test_alerts.DAY, "EzTravel", t, "price", ez, complete=True)
+            completed += 1
+        store.finish(rid, "partial", t, completed=completed)
+        with store.write() as conn:
+            conn.exec_driver_sql("UPDATE runs SET error='provider' WHERE id=?", (rid,))
+        test_alerts.evaluate_run(store, rid, t, ["telegram"])
+        store.evaluation_complete(rid)
+
+    run(0, ez=650000)
+    run(1, ez=600000)
+
+    narrowed = replay(store, key, sources=("EzTravel",))
+    assert narrowed["hit_count"] == 0
+    assert any(row["suppressed"] for row in narrowed["rows"])
+
+
 def test_narrowed_sources_do_not_promote_incomplete_evidence(store):
     spec = test_best_fare.SPEC.model_copy(update=dict(
         start_date=test_alerts.DAY, end_date=test_alerts.DAY,

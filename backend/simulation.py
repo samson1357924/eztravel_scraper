@@ -317,6 +317,10 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         # Payload is the formal evaluation result; keep parity even when a
         # summary-only send carries no baseline.
         result["baseline_minor"] = payload["baseline_minor"]
+        if result["reasons"]:
+            result["suppressed"] = [
+                item for item in result["suppressed"] if item != "no_match"
+            ]
     for key, result in results.items():
         if result["reasons"]:
             continue
