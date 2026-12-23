@@ -75,8 +75,12 @@ function failure(error: Error) {
 
 function replayTime(value: string) {
   const time = new Date(value)
-  if (Number.isFinite(time.getTime()) && time.getFullYear() <= 9999 && localMinute(time.toISOString()) === value)
-    return time.toISOString()
+  if (!Number.isFinite(time.getTime()) || time.getFullYear() > 9999) return
+  if (localMinute(time.toISOString()) !== value) return
+  const earlier = new Date(time.getTime() - 3600000)
+  const later = new Date(time.getTime() + 3600000)
+  if (localMinute(earlier.toISOString()) === value || localMinute(later.toISOString()) === value) return
+  return time.toISOString()
 }
 
 // Remount the mutation observer when the draft changes. Late responses belong
