@@ -3,6 +3,7 @@ import { useMutation } from "@tanstack/react-query"
 import { api, ApiError, type Simulation, type Task, type TaskSpec } from "./api"
 import { money, stamp } from "./format"
 import { replayTime } from "./replayTime"
+import { localMinute } from "./schedule"
 
 const labels: Record<string, string> = {
   first:"首次有價", history_low:"歷史新低", target:"達目標價", range_lowest:"本輪區間最低",

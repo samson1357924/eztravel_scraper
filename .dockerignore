@@ -110,3 +110,4 @@
 !frontend/src/promotion-time.ts
 !frontend/src/PromotionEditor.tsx
 !frontend/src/NotificationSimulation.tsx
+!frontend/src/replayTime.ts
