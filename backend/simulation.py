@@ -369,7 +369,10 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         and (failed_alternate or status in {"partial", "scope_gap"})
         and len(records) == len(results)
         and _promotable_error(raw, spec, original)
-        and (not failed_alternate or all(spec.alert_fresh(row, now) for row in records))
+        # Per-source evaluation filters expired dates before testing range
+        # coverage. Only a best-fare comparison needs every quote fresh.
+        and (not failed_alternate or not spec.best_fare
+             or all(spec.alert_fresh(row, now) for row in records))
     ):
         status = "succeeded" if any(row["status"] == "price" for row in records) else "empty"
     elif failed_alternate:
@@ -392,7 +395,16 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         planned=len(results),
     )
     trace, payloads, enabled = _evaluate(memory, run, records, now)
+    summary_only = spec.daily_summary and not any((
+        spec.rules is not None and spec.notify_first, spec.history_low, spec.target_price_minor,
+        spec.min_drop_minor, spec.relative_drop_pct, spec.range_lowest,
+    ))
     for item in trace:
+        if summary_only:
+            item["suppressed"] = [
+                "summary_only" if reason == "no_match" else reason
+                for reason in item["suppressed"]
+            ]
         results[_key(item)].update(item, comparison_minor=item.get("baseline_minor"))
     for payload in payloads:
         result = results[_key(payload)]

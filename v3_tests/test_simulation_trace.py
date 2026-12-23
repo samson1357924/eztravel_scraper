@@ -58,3 +58,66 @@ def test_legacy_best_fare_shows_first_and_low_during_observation(series):
     first, low = [row for row in result["rows"] if row["suppressed"] == ["observation"]]
     assert first["hits"] == ["first"] and first["baseline_minor"] is None
     assert low["hits"] == ["history_low"] and low["baseline_minor"] == 490000
+
+
+@pytest.mark.parametrize("rules,notify_first", [(None, False), (None, True), ({}, False)])
+def test_summary_without_immediate_conditions_has_no_false_miss(store, rules, notify_first):
+    key = task(store, sources=("EzTravel",), rules=rules, daily_summary=True, notify_first=notify_first)
+    collect(store, key, 0, 500000)
+    collect(store, key, 1, 501000)
+    first, second = replay(store, key)["rows"]
+    if rules is None and not notify_first:
+        assert not first["reasons"] and first["suppressed"] == ["first_muted"]
+        assert second["reasons"] == ["summary"]
+    else:
+        assert first["reasons"] == ["summary"] and first["suppressed"] == ["summary_only"]
+    assert second["suppressed"] == ["summary_only"]
+
+
+def test_legacy_history_low_miss_shows_previous_low(store):
+    key = task(store, sources=("EzTravel",), history_low=True)
+    for hour, value in enumerate((450000, 480000, 470000)):
+        collect(store, key, hour, value)
+    row = replay(store, key)["rows"][-1]
+    assert row["suppressed"] == ["no_match"]
+    assert row["comparison_minor"] == 450000
+
+
+def test_real_summary_keeps_replayed_watermark(store):
+    from v3_tests.test_alerts import NOW
+
+    key = task(store, sources=("EzTravel",), daily_summary=True, alert_ttl_minutes=180,
+               rules={"summary_time": "23:00"}, target_price_minor=600000)
+    for hour in (0, 1):
+        collect(store, key, hour, 500000, observed=NOW)
+    row = replay(store, key)["rows"][-1]
+    assert row["reasons"] == ["summary"]
+    assert row["suppressed"] == ["replay"]
+
+
+def test_configured_first_is_an_immediate_rule(store):
+    key = task(store, sources=("EzTravel",), rules={}, daily_summary=True, notify_first=True)
+    collect(store, key, 0, 500000)
+    row, = replay(store, key)["rows"]
+    assert row["reasons"] == ["first", "summary"] and not row["suppressed"]
+
+
+def test_narrowed_source_keeps_complete_side_of_scope_gap(store):
+    from v3_tests import test_scoped_best
+    from v3_tests.test_itinerary import nonstop, via
+    from v3_tests.test_scope_record import DAY, NOW, projection
+
+    spec = test_scoped_best.spec(rules={}).model_copy(update={"sources": ("Ct", "EzTravel")})
+    key = store.create_task(spec, NOW)["id"]
+    rid = store.enqueue(key, NOW)["id"]
+    assert store.claim(NOW)["id"] == rid
+    gap = dict(status="scope_gap", complete=False)
+    connecting = projection(via(), 200000)
+    direct = projection([nonstop()], 408200)
+    direct["offers"][0]["source"] = "EzTravel"
+    store.record_price(rid, DAY, "Ct", NOW, **gap, other_scopes={"connecting": connecting, "all": connecting})
+    store.record_price(rid, DAY, "EzTravel", NOW, **direct, other_scopes={"connecting": gap, "all": direct})
+    store.finish(rid, "scope_gap", NOW, completed=2)
+    assert not replay(store, key, NOW)["hit_count"]
+    assert not replay(store, key, NOW, sources=("Ct",))["hit_count"]
+    assert replay(store, key, NOW, sources=("EzTravel",))["hit_count"] == 1

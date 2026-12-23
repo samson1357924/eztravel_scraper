@@ -420,8 +420,13 @@ def _match(spec, rule, current, state, is_lowest, *, entry=None):
         ):
             reasons.add("target")
     if not reasons:
-        if entry is not None and spec.target_price_minor:
-            entry["baseline_minor"] = spec.target_price_minor
+        if entry is not None:
+            if spec.history_low and state.low:
+                entry["baseline_minor"] = state.low.amount_minor
+            elif (spec.min_drop_minor or spec.relative_drop_pct) and state.last:
+                entry["baseline_minor"] = state.last.amount_minor
+            else:
+                entry["baseline_minor"] = spec.target_price_minor
         return block(blocked or "no_match")
     if hit and hit.comparison_money:
         baseline = hit.comparison_money.amount_minor

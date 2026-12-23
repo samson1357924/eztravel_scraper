@@ -2979,12 +2979,12 @@ test("notification simulation replays draft rules and scopes without saving edit
   await expect(results).toContainText("92,233,720,368,547,758.07");
   await fits();
   await page.route(baseURL + endpoint, async route => {
-    const row = {...edit.data.rows[0], baseline_minor:999, comparison_minor:12345};
+    const row = {...edit.data.rows[0], baseline_minor:999, comparison_minor:"9007199254740995"};
     await route.fulfill({json:{...edit.data, rows:[row]}});
   }, {times:1});
   await replay();
   await expect(results.locator("li")).toHaveCount(1);
-  await expect(results).toContainText("比價基準 123.45");
+  await expect(results).toContainText("比價基準 90,071,992,547,409.95");
   await replay();
   await expect(results).toContainText(/3,834/);
 

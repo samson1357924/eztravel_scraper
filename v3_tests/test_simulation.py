@@ -897,3 +897,112 @@ def test_invalid_detail_stop_cannot_prove_excluded_source(store, requests, detai
             (requests, detail, rid),
         )
     assert not replay(store, key, sources=("Ct",))["hit_count"]
+
+
+@pytest.mark.parametrize("all_expired", [False, True])
+def test_failed_alternate_filters_ttl_per_day_without_granting_coverage(store, all_expired):
+    from contextlib import nullcontext
+    from datetime import date, datetime, timedelta
+    from unittest.mock import Mock
+
+    from backend.detail import StopQuery
+    from backend.worker import Worker
+    from v3_tests.test_itinerary import via
+    from v3_tests.test_scope_record import DAY, NOW, projection
+
+    second = DAY + timedelta(days=1)
+    spec = TaskSpec(
+        name="TTL", origin="BKI", destination="TPE", start_date=DAY, end_date=second,
+        direct_only=True, retain_connecting=True, sources=("Ct", "EzTravel"),
+        notify_first=True, target_price_minor=500000, alert_ttl_minutes=1, rules={"mode": "or"},
+    )
+    key = store.create_task(spec, NOW)["id"]
+    gap = dict(status="scope_gap", complete=False)
+    clock = NOW
+    elapsed = timedelta(seconds=90)
+
+    class Provider:
+        def fetch(self, spec, day, source, when):
+            nonlocal clock
+            if day == second and source == "EzTravel":
+                if all_expired:
+                    clock += elapsed
+                raise StopQuery(
+                    "rate_limited", requests=1, detail="http_429", source=source, origin="response"
+                )
+            fare = projection(via(), 200000)
+            offer, = fare["offers"]
+            offer["source"] = source
+            for leg in offer["itinerary"]["legs"]:
+                for field in ("departure", "arrival"):
+                    leg[field] = (datetime.fromisoformat(leg[field]) + (day - DAY)).isoformat()
+            if day == DAY and source == "Ct":
+                clock += elapsed
+            return dict(
+                **gap, observed_at=when, requests=1,
+                other_scopes={"connecting": fare, "all": fare},
+            )
+
+    channels = Mock()
+    worker = Worker(
+        store.path.parent, provider_factory=lambda *_args, **_kwargs: nullcontext(Provider()),
+        now=lambda: clock, channels=channels,
+    )
+    store.enqueue(key, NOW)
+    run = worker.run_one(store.claim(NOW))
+    assert (run["status"], run["error"], run["stop_source"]) == ("failed", "rate_limited", "EzTravel")
+    assert (run["completed"], run["planned"], run["requests"]) == (3, 4, 4)
+    assert datetime.fromisoformat(run["finished_at"]) == clock
+    assert not channels.mock_calls
+    retained = store.list_prices(key, source="Ct", scope="connecting")
+    assert {datetime.fromisoformat(row["observed_at"]) for row in retained} == {NOW, NOW + elapsed}
+    assert all(row["complete"] and not row["selected"] for row in retained)
+
+    draft = dict(sources=("Ct",), direct_only=False, connecting_only=True)
+    end = clock + timedelta(seconds=1)
+    # A stale observation never qualifies for a single-day best-fare decision.
+    assert not replay(store, key, NOW, end, **draft, end_date=DAY, best_fare=True)["hit_count"]
+    assert replay(store, key, NOW, end, **draft, start_date=second, best_fare=True)["hit_count"] == (
+        0 if all_expired else 1
+    )
+
+    coverage = dict(range_lowest=True, daily_summary=True)
+    require_all = dict(coverage, rules={"mode": "and"})
+    # Extending the TTL makes the original two-day coverage usable again.
+    complete = replay(store, key, NOW, end, **draft, **require_all, alert_ttl_minutes=5)
+    assert complete["hit_count"] == 1
+    assert set(complete["rows"][0]["reasons"]) == {"first", "target", "range_lowest", "summary"}
+
+    for options in ({}, coverage, require_all):
+        # Run the formal evaluator against the exact retained prices and times.
+        control_spec = TaskSpec.model_validate(spec.model_dump() | draft | options)
+        control = store.create_task(control_spec, NOW)["id"]
+        rid = store.enqueue(control, NOW)["id"]
+        assert store.claim(NOW)["id"] == rid
+        for row in retained:
+            fare = {field: row[field] for field in ("status", "complete", "price_minor", "offers")}
+            store.record_price(
+                rid, date.fromisoformat(row["departure_date"]), "Ct",
+                datetime.fromisoformat(row["observed_at"]), **fare,
+                other_scopes={"direct": gap, "all": fare},
+            )
+        store.finish(rid, "succeeded", clock, completed=2, requests=2)
+        events = test_alerts.evaluate_run(store, rid, clock, ["line"])
+        store.evaluation_complete(rid)
+        result = replay(store, key, NOW, end, **draft, **options)
+        expected = int(not all_expired and options != require_all)
+        assert result["hit_count"] == len(events) == expected
+        stale, later = result["rows"]
+        assert stale["suppressed"] == ["expired"] and not stale["reasons"]
+        if all_expired:
+            assert later["suppressed"] == ["expired"] and not later["reasons"]
+            continue
+        if options:
+            assert "incomplete_coverage" in later["suppressed"]
+        if expected:
+            payload = events[0]["payload"]
+            assert later["departure_date"] == payload["departure_date"] == second.isoformat()
+            assert later["price_minor"] == payload["price_minor"] == 200000
+            assert later["reasons"] == payload["reasons"] == ["first", "target"]
+        else:
+            assert "and_incomplete" in later["suppressed"]

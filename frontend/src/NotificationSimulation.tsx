@@ -8,7 +8,7 @@ import { localMinute } from "./schedule"
 const labels: Record<string, string> = {
   first:"首次有價", history_low:"歷史新低", target:"達目標價", range_lowest:"本輪區間最低",
   min_drop_minor:"達降價金額", relative_drop_pct:"達降價比例", relative_drop:"達降價門檻",
-  rearm:"回升後再跌", summary:"每日摘要", first_muted:"首次有價不提醒",
+  rearm:"回升後再跌", summary:"每日摘要", summary_only:"僅設定每日摘要", first_muted:"首次有價不提醒",
   and_incomplete:"未符合全部條件", missing_baseline:"缺少比價基準", no_match:"未符合即時條件",
   expired:"已過通知期限或出發日", observation:"觀察期內未符合例外條件", cooldown:"冷卻中",
   duplicate:"重複提醒", uncertain:"先前投遞結果不明", replay:"重複或較舊的觀測",
