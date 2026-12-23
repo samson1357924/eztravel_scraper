@@ -2,7 +2,7 @@
 
 import argparse
 from datetime import UTC, date, datetime, timedelta
-from io import BytesIO
+from io import BufferedIOBase, BytesIO
 import json
 import os
 from pathlib import Path
@@ -13,6 +13,7 @@ import time
 from zoneinfo import ZoneInfo
 
 import requests
+from urllib3.response import BaseHTTPResponse
 
 from backend.calendar import Criteria, Export, advance_month
 from backend.calendar_guard import CalendarGuard
@@ -32,6 +33,57 @@ _HTML_START = re.compile(rb"(?:\xef\xbb\xbf)?\s*<", re.ASCII)
 _INCAPSULA = re.compile(rb"incapsula", re.IGNORECASE)
 
 
+class CalendarSession(requests.Session):
+    def __init__(self):
+        super().__init__()
+        self.trust_env = False
+
+    def resolve_redirects(self, *args, **kwargs):
+        # Even with redirects disabled, Session normally consumes the body
+        # while preparing Response.next. Never prepare a second request.
+        return iter(())
+
+
+def _raw_stream_finished(raw):
+    if not isinstance(raw, BaseHTTPResponse):
+        return True
+    if hasattr(raw, "isclosed"):
+        try:
+            if not raw.isclosed():
+                return False
+        except ValueError:
+            raise CaptureError() from None
+    elif not raw.closed:
+        return False
+    decoded = getattr(raw, "_decoded_buffer", None)
+    if decoded is not None and len(decoded) > 0:
+        return False
+    decoder = getattr(raw, "_decoder", None)
+    if decoder is not None and getattr(decoder, "has_unconsumed_tail", False):
+        return False
+    return True
+
+
+def _iter_chunks(response):
+    raw = response.raw
+    # urllib3 read1 returns after one read, so a trickle of bytes cannot
+    # postpone deadline or cancel checks until a full chunk has filled.
+    if hasattr(raw, "read1") and not isinstance(raw, BufferedIOBase):
+        while True:
+            chunk = raw.read1(16384, decode_content=True)
+            if chunk == b"":
+                if _raw_stream_finished(raw):
+                    response._content_consumed = True
+                    return
+                yield chunk
+                continue
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise CaptureError()
+            yield chunk
+    else:
+        yield from response.iter_content(16384)
+
+
 def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None):
     """Only the public one-way calendar contract, with no browser-controlled URLs."""
     payload = dict(
@@ -43,27 +95,71 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
     guard.reserve(on_attempt=on_attempt, checkpoint=checkpoint)
     deadline = time.monotonic() + 120
     with session.request(
-        "POST", URL, json=payload, timeout=(5, 10), allow_redirects=False, stream=True,
+        "POST", URL, json=payload, headers={"Accept-Encoding": "identity"},
+        timeout=(5, 10), allow_redirects=False, stream=True,
     ) as response:
         status = response.status_code
         headers = dict(response.headers)
-        if not 200 <= status < 300:
+        if type(status) is not int or status != 200:
             guard.complete(status, headers)
             raise CaptureError()
         data = bytearray()
-        for chunk in response.iter_content(65536):
+        for chunk in _iter_chunks(response):
             if len(data) + len(chunk) > 8_000_000 or time.monotonic() >= deadline:
                 raise CaptureError()
             if checkpoint is not None and checkpoint():
                 raise StopQuery("cancelled", guard.requests)
             data.extend(chunk)
-    if status == 200 and _HTML_START.match(data) and _INCAPSULA.search(data):
+    if _HTML_START.match(data) and _INCAPSULA.search(data):
         guard.access_page(headers)
         raise CaptureError()
-    guard.complete(status, headers)
-    if status != 200:
+    if time.monotonic() >= deadline:
         raise CaptureError()
+    if checkpoint is not None and checkpoint():
+        raise StopQuery("cancelled", guard.requests)
+    guard.complete(status, headers)
     return bytes(data)
+
+
+def _check_terms(obj, criteria, *, is_row=False):
+    # These fields are not echoed by all calendar responses. Explicit
+    # contradictions invalidate the entire result, including adjacent days.
+    if not isinstance(obj, dict):
+        raise CaptureError()
+    terms = dict(
+        direct=criteria.direct_only, directOnly=criteria.direct_only,
+        currency="TWD", currencyCode="TWD", tripType="oneway",
+        adults=1, adult=1, adultCount=1, children=0, infants=0,
+        fromAirport="", toAirport="",
+    )
+    for key, expected in terms.items():
+        if key in obj and (type(obj[key]) is not type(expected) or obj[key] != expected):
+            raise CaptureError()
+    for key in ("returnDate", "inboundDate"):
+        if key in obj and obj[key] is not None and obj[key] != "":
+            raise CaptureError()
+    direct_claims = []
+    for key in ("isDirect", "isDirectFlight", "nonstop"):
+        if key in obj and obj[key] is not None:
+            value = obj[key]
+            if type(value) is not bool:
+                raise CaptureError()
+            if criteria.direct_only and not value:
+                raise CaptureError()
+            if not is_row and not criteria.direct_only and value:
+                raise CaptureError()
+            direct_claims.append(value)
+    if "stopCount" in obj and obj["stopCount"] is not None:
+        count = obj["stopCount"]
+        if type(count) is not int or count < 0:
+            raise CaptureError()
+        if criteria.direct_only and count != 0:
+            raise CaptureError()
+        if not is_row and not criteria.direct_only and count == 0:
+            raise CaptureError()
+        direct_claims.append(count == 0)
+    if len(set(direct_claims)) > 1:
+        raise CaptureError()
 
 
 def parse_prices(raw, criteria, month, observed):
@@ -79,8 +175,11 @@ def parse_prices(raw, criteria, month, observed):
             or not isinstance(rows, list) or len(rows) > 730
         ):
             raise CaptureError()
+        _check_terms(result, criteria)
+        _check_terms(data, criteria)
         prices = {}
         for row in rows:
+            _check_terms(row, criteria, is_row=True)
             day = date.fromisoformat(row["outboundDate"])
             price = row["price"]
             if (
@@ -118,8 +217,7 @@ def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None):
     if type(month) is not date or month.day != 1:
         raise CaptureError()
     advance_month(month, 2)
-    with CalendarGuard(root, checkpoint=checkpoint) as guard, requests.Session() as session:
-        session.trust_env = False
+    with CalendarGuard(root, checkpoint=checkpoint) as guard, CalendarSession() as session:
         stage = "request"
         try:
             raw = request_prices(guard, session, criteria, checkpoint=checkpoint, on_attempt=on_attempt)

@@ -72,3 +72,143 @@ def test_response_diagnostic_does_not_leak_or_publish(tmp_path, monkeypatch, cap
         assert current.reason == "access_page" and current.source == "EzTravel"
         assert b"PRIVATE" not in (tmp_path / stops.STATE).read_bytes()
     assert not (tmp_path / "calendar").exists()
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("location", ["root", "data", "price"])
+def test_explicit_terms_must_agree_on_every_level(direct, location):
+    spec = Criteria(origin="SPK", destination="TPE", direct_only=direct)
+    result = json.loads(body([row()]))
+    target = {"root": result, "data": result["data"], "price": result["data"]["lowPriceList"][0]}[location]
+    target.update(
+        direct=direct, directOnly=direct, currency="TWD", currencyCode="TWD",
+        tripType="oneway", adults=1, adult=1, adultCount=1, children=0, infants=0,
+        fromAirport="", toAirport="", returnDate=None,
+    )
+    if location != "price":
+        target["inboundDate"] = ""
+
+    def parse():
+        return parse_prices(json.dumps(result).encode(), spec, MONTH, NOW)
+
+    parsed = parse()
+    assert parsed.criteria == spec and not parsed.verified
+    bad_fields = [
+        ("currency", "USD"), ("currency", "twd"), ("currency", None), ("currencyCode", "JPY"),
+        ("direct", not direct), ("direct", int(direct)), ("direct", None),
+        ("directOnly", not direct), ("directOnly", int(direct)), ("directOnly", None),
+        ("adultCount", True), ("adultCount", 2), ("adults", True), ("adults", 1.0), ("adult", 0),
+        ("children", False), ("children", 1), ("infants", False), ("infants", 1),
+        ("tripType", "roundtrip"), ("tripType", "ONEWAY"),
+        ("fromAirport", "CTS"), ("fromAirport", None),
+        ("toAirport", "TSA"), ("toAirport", None),
+        ("returnDate", "2027-03-02"), ("returnDate", "   "), ("returnDate", 0), ("returnDate", False),
+    ]
+    if location != "price":
+        bad_fields.extend([("inboundDate", "2027-03-02"), ("inboundDate", False)])
+    for key, value in bad_fields:
+        original = dict(target)
+        target[key] = value
+        with pytest.raises(CaptureError):
+            parse()
+        target.clear()
+        target.update(original)
+    # Empty returnDate is accepted on one-way responses, while inboundDate on a row must stay null.
+    target["returnDate"] = ""
+    assert parse().criteria == spec
+    if location == "price":
+        for bad_inbound in ("", False):
+            target["inboundDate"] = bad_inbound
+            with pytest.raises(CaptureError):
+                parse()
+
+
+@pytest.mark.parametrize("location", ["root", "data", "price"])
+def test_stop_fields_validate_envelope_vs_row_and_types(location):
+    def make():
+        return json.loads(body([row()]))
+
+    def target(payload):
+        return {"root": payload, "data": payload["data"], "price": payload["data"]["lowPriceList"][0]}[location]
+
+    unrestricted = Criteria(origin="SPK", destination="TPE", direct_only=False)
+    for key in ("isDirect", "isDirectFlight", "nonstop", "stopCount"):
+        for spec in (SPEC, unrestricted):
+            ok = make()
+            target(ok)[key] = None
+            assert parse_prices(json.dumps(ok).encode(), spec, MONTH, NOW).criteria == spec
+
+    fields = [
+        ("isDirect", True, False, [1, 0, "true", "bad"]),
+        ("isDirectFlight", True, False, [1, 0, "true", "bad"]),
+        ("nonstop", True, False, [1, 0, "true", "bad"]),
+        ("stopCount", 0, 1, [False, True, 0.0, 1.0, -1, "0", "bad"]),
+    ]
+    for key, direct_val, connecting_val, malformed in fields:
+        # direct_only=True requires direct values on all 3 levels.
+        ok = make()
+        target(ok)[key] = direct_val
+        assert parse_prices(json.dumps(ok).encode(), SPEC, MONTH, NOW).criteria == SPEC
+        for bad in [connecting_val, *malformed]:
+            broken = make()
+            target(broken)[key] = bad
+            with pytest.raises(CaptureError):
+                parse_prices(json.dumps(broken).encode(), SPEC, MONTH, NOW)
+
+        # direct_only=False allows connecting values on all 3 levels, rejects
+        # direct claims on envelope levels, allows direct rows, and rejects malformed types.
+        connecting = make()
+        target(connecting)[key] = connecting_val
+        parsed = parse_prices(json.dumps(connecting).encode(), unrestricted, MONTH, NOW)
+        assert parsed.criteria == unrestricted and not parsed.verified
+
+        direct_claim = make()
+        target(direct_claim)[key] = direct_val
+        if location == "price":
+            parsed = parse_prices(json.dumps(direct_claim).encode(), unrestricted, MONTH, NOW)
+            assert parsed.criteria == unrestricted and not parsed.verified
+        else:
+            with pytest.raises(CaptureError):
+                parse_prices(json.dumps(direct_claim).encode(), unrestricted, MONTH, NOW)
+
+        for bad in malformed:
+            broken = make()
+            target(broken)[key] = bad
+            with pytest.raises(CaptureError):
+                parse_prices(json.dumps(broken).encode(), unrestricted, MONTH, NOW)
+
+
+def test_check_terms_rejects_non_dict():
+    from scripts.live_calendar import _check_terms
+
+    for value in (None, [], "direct", 1):
+        with pytest.raises(CaptureError):
+            _check_terms(value, SPEC)
+
+
+@pytest.mark.parametrize("fields", [
+    dict(isDirect=True, stopCount=1),
+    dict(isDirect=False, stopCount=0),
+    dict(isDirect=True, isDirectFlight=False),
+    dict(isDirect=True, nonstop=False),
+    dict(isDirectFlight=False, stopCount=0),
+    dict(nonstop=True, stopCount=2),
+])
+def test_row_rejects_contradictory_stop_fields_when_direct_only_false(fields):
+    unrestricted = Criteria(origin="SPK", destination="TPE", direct_only=False)
+    payload = json.loads(body([row()]))
+    payload["data"]["lowPriceList"][0].update(fields)
+    with pytest.raises(CaptureError):
+        parse_prices(json.dumps(payload).encode(), unrestricted, MONTH, NOW)
+
+
+@pytest.mark.parametrize("fields", [
+    dict(isDirect=True, isDirectFlight=True, nonstop=True, stopCount=0),
+    dict(isDirect=False, isDirectFlight=False, nonstop=False, stopCount=1),
+    dict(isDirect=True, stopCount=None),
+])
+def test_row_accepts_consistent_stop_fields_when_direct_only_false(fields):
+    unrestricted = Criteria(origin="SPK", destination="TPE", direct_only=False)
+    payload = json.loads(body([row()]))
+    payload["data"]["lowPriceList"][0].update(fields)
+    assert parse_prices(json.dumps(payload).encode(), unrestricted, MONTH, NOW).criteria == unrestricted

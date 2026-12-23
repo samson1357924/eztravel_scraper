@@ -145,6 +145,6 @@ class CalendarGuard:
             )
         self._provider._attempted = 1
         self._provider._finish_attempt(self._cache)
-        if status >= 300 and status != 304:
+        if status >= 300:
             raise detail.StopQuery("provider", self.requests)
         self._phase = "ready"

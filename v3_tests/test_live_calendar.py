@@ -41,6 +41,7 @@ def test_sole_calendar_request_binds_criteria(tmp_path, monkeypatch, origin, des
         "POST", "https://flight.eztravel.com.tw/www/api/flightLowPrice",
         json={"tripType": "oneway", "fromCity": origin, "toCity": destination,
               "fromAirport": "", "toAirport": "", "direct": direct},
+        headers={"Accept-Encoding": "identity"},
         timeout=(5, 10), allow_redirects=False, stream=True,
     )
     assert stops.current(tmp_path).kind == "clear"
