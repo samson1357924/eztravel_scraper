@@ -117,16 +117,28 @@ def test_no_conditions_by_default(tmp_path, monkeypatch):
 def test_stop_preserves_known_terms(tmp_path, monkeypatch, days, reason, capsys):
     worker, http, run = setup(tmp_path, monkeypatch, days=days)
     rows = [offer(n) for n in (100, 150, 170, 200)]
-    http.side_effect = [*listings(rows), prices(rows), result({"rebookTag": "TWD30起"}), reply(status=429)]
+    replies = [*listings(rows), prices(rows), result({"rebookTag": "TWD30起"})]
     if reason == "budget":
-        monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", 4)
+        # Leave two supplements beyond the basic lists for all dates.
+        expected = 2 * days + 2
+        monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", expected)
+        if days == 2:
+            replies.extend(listings(rows, DAY + timedelta(days=1)))
+    else:
+        expected = 5
+        replies.append(reply(status=429))
+    http.side_effect = replies
     done = run()
-    check_count(tmp_path, http, done, 4 if reason == "budget" else 5)
-    assert done["completed"] == 2
-    if days == 1:
+    check_count(tmp_path, http, done, expected)
+    if reason == "budget" and days == 2:
+        assert done["completed"] == 4 and done["status"] == "succeeded"
+        assert len(ranked(worker, done, DAY + timedelta(days=1))) == 3
+    elif days == 1:
+        assert done["completed"] == 2
         assert done["status"] == "succeeded"
         assert reason in capsys.readouterr().err
     else:
+        assert done["completed"] == 2
         assert done["status"] == "partial" and done["error"] == reason
     a, b, c = ranked(worker, done)
     assert a["change_fee_minor"] == 3000

@@ -459,7 +459,9 @@ class MonitorService(Store):
         spec = TaskSpec.model_validate(task["spec"])
         if spec.mode != "calendar":
             raise ValueError("expected calendar task")
-        criteria = Criteria(origin=spec.origin, destination=spec.destination)
+        criteria = Criteria(
+            origin=spec.origin, destination=spec.destination, direct_only=spec.direct_only
+        )
         now = datetime.now(UTC)
         start, end = spec.run_dates(now, now)
         max_age = timedelta(days=7)

@@ -146,7 +146,8 @@ def import_calendar(data_dir, stream, confirm=None):
     _check_fresh(incoming.observed_at)
     criteria = incoming.criteria
     month = incoming.first_month
-    target = f"{criteria.origin}-{criteria.destination}-{month.isoformat()}.json"
+    suffix = "-direct" if criteria.direct_only else ""
+    target = f"{criteria.origin}-{criteria.destination}-{month.isoformat()}{suffix}.json"
     if data_dir.resolve() != data_dir.absolute():
         raise ValueError("use the real data directory path")
     with _private_directory(data_dir) as root, ExitStack() as stack:

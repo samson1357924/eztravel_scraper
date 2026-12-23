@@ -622,8 +622,6 @@ class TaskSpec(BaseModel):
             raise ValueError("fare conditions require detail mode")
         if self.notify_baggage and (self.mode == "calendar" or self.enrichment_policy == "manual"):
             raise ValueError("notification baggage requires detail mode and automatic enrichment")
-        if self.mode == "calendar" and self.direct_only:
-            raise ValueError("direct flights require detail mode")
         if self.mode == "calendar" and self.sources != ("EzTravel",):
             raise ValueError("calendar supports only EzTravel")
         if not self.sources or len(set(self.sources)) != len(self.sources):

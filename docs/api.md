@@ -295,7 +295,7 @@ Worker 在清單與補查的 401、403 拒絕事件各寫一次 `access_denied`�
 
 ## 明細航程範圍
 
-`retain_connecting` 預設關閉。開啟後每個日期及來源改用不限直飛清單，同輪分別計算全部、直飛、轉機的候選。`direct_only=true` 選直飛提醒，`connecting_only=true` 選轉機提醒，兩者均為 false 選全部。兩者不能同時為 true。轉機提醒要求保留轉機紀錄，日曆模式不接受這些明細選項。`best_fare` 只控制是否跨來源比較，既有鎖定仍生效。
+`retain_connecting` 預設關閉。開啟後每個日期及來源改用不限直飛清單，同輪分別計算全部、直飛、轉機的候選。`direct_only=true` 選直飛提醒，`connecting_only=true` 選轉機提醒，兩者均為 false 選全部。兩者不能同時為 true。轉機提醒要求保留轉機紀錄，日曆模式不接受 `retain_connecting` 和 `connecting_only`，但可用 `direct_only` 選取相符的離線日曆。`best_fare` 只控制是否跨來源比較，既有鎖定仍生效。
 
 - `GET /tasks/{id}/fare-scopes?version=…` 取得目前提醒範圍、是否有保留紀錄、是否有待評估或待送通知（`pending` 包含到期未完成的結束報表，後者另以 `report_pending` 標示），以及各範圍最早觀測時間、觀測數、完整數和可比較有價筆數。按目前航線及來源彙整，以 `start_date` 和 `end_date` 回傳統計的出發日期區間（含首尾）。固定日期只計指定區間，滾動日期從任務時區的今日起計指定天數。`retained_history` 仍可包含已移出滾動區間的紀錄，以保留切換權限。觀測數與完整數可重複計入快取。可比較有價筆數沿用歷史頁的判定，同一範圍、出發日及來源的觀測時間必須晚於先前所有有效觀測。請勿把觀測筆數視為請求數。某範圍有可比資料也不代表每一天、每個來源都有基準。
 - `calendar`、`prices`、`price-trend` 和 `offers` 可帶 `scope=all`、`scope=direct` 或 `scope=connecting`，省略時依目前任務。讀取不改變通知。前三筆限同輪同日與指定範圍。未採集或完整性不足的資料無法推算售罄。

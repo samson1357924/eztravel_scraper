@@ -27,7 +27,9 @@ class CalendarProvider:
     ):
         if spec.mode != "calendar" or spec.sources != ("EzTravel",):
             raise ValueError("expected a calendar task")
-        criteria = Criteria(origin=spec.origin, destination=spec.destination)
+        criteria = Criteria(
+            origin=spec.origin, destination=spec.destination, direct_only=spec.direct_only
+        )
         self.skipped = calendar.scan(criteria, start, end, now, checkpoint)
         self.has_windows = calendar.has_windows
         self._spec = spec

@@ -25,7 +25,7 @@ SPEC = dict(
 )
 
 
-def export(directory, price=600000, stamp=NOW, name="window.json", month="2028-02-01"):
+def export(directory, price=600000, stamp=NOW, name="window.json", month="2028-02-01", *, direct=False):
     payload = dict(
         criteria=dict(origin="TPE", destination="KIX"),
         first_month=month,
@@ -37,11 +37,13 @@ def export(directory, price=600000, stamp=NOW, name="window.json", month="2028-0
             dict(date="2028-02-28", status="sold_out"),
         ],
     )
+    if direct:
+        payload["criteria"]["direct_only"] = True
     (directory / name).write_text(json.dumps(payload))
 
 
 @pytest.fixture
-def dashboard(tmp_path, monkeypatch):
+def dashboard(tmp_path, monkeypatch, request):
     data = tmp_path / "data"
     migrate(data / "monitor.sqlite3")
     set_password(data, PASSWORD)
@@ -54,7 +56,7 @@ def dashboard(tmp_path, monkeypatch):
     monkeypatch.setattr("backend.services.datetime", Clock)
     with browser(data) as client:
         login(client)
-        task = client.post(API + "/tasks", json=SPEC).json()
+        task = client.post(API + "/tasks", json=SPEC | getattr(request, "param", {})).json()
         yield client, API + f"/tasks/{task['id']}/calendar-status", data
 
 
@@ -118,16 +120,21 @@ def test_calendar_status_stale_conflict_and_lock(dashboard):
     assert client.get(url).json()["fresh_days"] == 2
 
 
-def test_changed_export_triggers_alert_after_repeat(dashboard, monkeypatch):
+@pytest.mark.parametrize(
+    "dashboard, direct, label",
+    [({}, False, "日曆參考價"), ({"direct_only": True}, True, "直飛日曆參考價")],
+    indirect=["dashboard"],
+)
+def test_changed_export_triggers_alert_after_repeat(dashboard, monkeypatch, direct, label):
     client, url, root = dashboard
     directory = root / "calendar"
     directory.mkdir(mode=0o700)
-    export(directory, stamp=NOW - timedelta(hours=2))
+    export(directory, stamp=NOW - timedelta(hours=2), direct=direct)
     sent = []
 
     def capture(provider, text, **options):
         assert options["send_gate"]()
-        sent.append(text)
+        sent.append((text, options["rich"].line_flex))
         return SimpleNamespace(line="sent")
 
     monkeypatch.setattr("backend.channels.send_notification", capture)
@@ -139,7 +146,7 @@ def test_changed_export_triggers_alert_after_repeat(dashboard, monkeypatch):
     for hours in [2, 1, 0]:
         now = NOW - timedelta(hours=hours)
         if not hours:
-            export(directory, price=490000)
+            export(directory, price=490000, direct=direct)
         result = worker.tick()
         assert result["status"] == "partial" and result["requests"] == 0
         status = client.get(url).json()
@@ -148,6 +155,10 @@ def test_changed_export_triggers_alert_after_repeat(dashboard, monkeypatch):
             "2028-02-26T22:00:00Z" if hours else "2028-02-27T00:00:00Z"
         )
         assert len(sent) == int(not hours)
+    ((text, flex),) = sent
+    for body in (text, json.dumps(flex, ensure_ascii=False)):
+        assert label in body and "明細價" not in body
+        assert f"&direct={str(direct).lower()}&" in body
     (event,) = client.get(API + "/events").json()
     assert event["payload"]["price_minor"] == 490000
 
@@ -357,3 +368,22 @@ def test_last_success_at_ignores_older_versions(dashboard):
     assert updated["version"] == 2
     assert client.get(url).json()["last_success_at"] is None
     assert client.get(url + "?version=1").status_code == 409
+
+
+def test_calendar_direct_status_and_history_are_isolated(dashboard):
+    client, url, root = dashboard
+    direct = client.post(API + "/tasks", json=dict(SPEC, name="Direct", direct_only=True)).json()
+    direct_url = API + f"/tasks/{direct['id']}/calendar-status"
+    directory = root / "calendar"
+    directory.mkdir(mode=0o700)
+    export(directory)
+    assert client.get(direct_url).json()["fresh_days"] == 0
+    export(directory, price=700000, name="direct.json", direct=True)
+    assert client.get(direct_url).json()["fresh_days"] == 2
+    worker = Worker(root, now=lambda: NOW)
+    for _ in range(2):
+        result = worker.tick()
+        assert result["status"] == "partial" and result["requests"] == 0
+    for endpoint, expected in ((url, 600000), (direct_url, 700000)):
+        rows = client.get(endpoint.replace("calendar-status", "prices")).json()
+        assert [r["price_minor"] for r in rows if r["status"] == "price"] == [expected]

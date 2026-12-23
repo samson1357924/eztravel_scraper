@@ -725,8 +725,13 @@ def test_direct_only_locked_after_enqueue_and_no_legacy_baseline(store, tmp_path
         store.update_task(key, SPEC.model_copy(update={"enabled": False}), 1, NOW)
     with pytest.raises(Conflict):
         store.update_task(unrestricted, direct, 1, NOW)
-    with pytest.raises(ValueError):
-        store.create_task(direct.model_copy(update={"mode": "calendar", "sources": ("EzTravel",)}), NOW)
+    calendar = store.create_task(
+        direct.model_copy(update={"mode": "calendar", "sources": ("EzTravel",)}), NOW
+    )
+    saved = TaskSpec.model_validate(store.get_task(calendar["id"])["spec"])
+    assert saved.mode == "calendar" and saved.direct_only and saved.fare_scope == "direct"
+    with pytest.raises(ValueError, match="calendar supports only EzTravel"):
+        store.create_task(direct.model_copy(update={"mode": "calendar", "sources": ("Ct",)}), NOW)
     path = tmp_path / "state.json"
     path.write_text('{"notified":{"TPE->NRT|2026-10-08":1234}}')
     with pytest.raises(ValueError, match="task does not match"):

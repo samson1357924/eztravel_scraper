@@ -1033,3 +1033,14 @@ def test_cache_ignores_unusable_flight_labels_and_continues(tmp_path, post, pric
         assert post.call_count == 1
         provider.fetch(TASK, DAY + timedelta(days=1), "Ct", NOW)
         assert post.call_count == 2
+
+
+def test_reentered_provider_does_not_hold_old_run_budget(tmp_path, post, monkeypatch):
+    monkeypatch.setattr(request_ledger, "DAILY_REQUEST_BUDGET", 1)
+    provider = DetailProvider(tmp_path, allow_live=True)
+    with provider:
+        provider.remaining_pairs = 1  # An interrupted run still had a list to fetch.
+    with provider:
+        provider.prepare_conditions(TASK)
+        provider.post_matched("prices", {})
+    assert post.call_count == 1

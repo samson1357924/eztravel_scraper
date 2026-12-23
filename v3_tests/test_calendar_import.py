@@ -495,3 +495,22 @@ def test_stale_input_rejected_before_scanning_calendar(tmp_path, monkeypatch):
         import_calendar(tmp_path, BytesIO(window(age=8 * 24)))
     with pytest.raises(ValueError, match="stale or future observation"):
         import_calendar(tmp_path, BytesIO(window(age=-2)))
+
+
+def test_direct_window_is_separate_from_legacy(tmp_path):
+    raw = window()
+    legacy = publish(tmp_path, raw)
+    payload = json.loads(raw)
+    payload["criteria"]["direct_only"] = True
+    direct = json.dumps(payload).encode()
+    preview = import_calendar(tmp_path, BytesIO(direct))
+    assert preview["criteria"]["direct_only"] is True
+    assert preview["action"] == "create"
+    with pytest.raises(ValueError, match="preview changed"):
+        import_calendar(tmp_path, BytesIO(raw), preview["digest"])
+    assert publish(tmp_path, direct).name == "TPE-NRT-2028-02-01-direct.json"
+    assert legacy.read_bytes() == raw
+    for invalid in ("true", 1, None):
+        payload["criteria"]["direct_only"] = invalid
+        with pytest.raises(ValueError):
+            Export.model_validate(payload)
