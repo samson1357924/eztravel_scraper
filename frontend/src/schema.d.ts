@@ -1637,7 +1637,7 @@ export interface components {
         /** NotificationSimulationRow */
         NotificationSimulationRow: {
             /** Baseline Minor */
-            baseline_minor: number | null;
+            baseline_minor: number | string | null;
             /** Departure Date */
             departure_date: string | null;
             /**
@@ -1648,7 +1648,7 @@ export interface components {
             /** Hits */
             hits: string[];
             /** Price Minor */
-            price_minor: number | null;
+            price_minor: number | string | null;
             /** Reasons */
             reasons: string[];
             /** Run Id */

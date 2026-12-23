@@ -2,7 +2,7 @@ import { useState } from "react"
 import { useMutation } from "@tanstack/react-query"
 import { api, ApiError, type Simulation, type Task, type TaskSpec } from "./api"
 import { money, stamp } from "./format"
-import { localMinute } from "./schedule"
+import { replayTime } from "./replayTime"
 
 const labels: Record<string, string> = {
   first:"首次有價", history_low:"歷史新低", target:"達目標價", range_lowest:"本輪區間最低",
@@ -73,15 +73,7 @@ function failure(error: Error) {
   return "無法完成模擬，請確認連線後重試。"
 }
 
-function replayTime(value: string) {
-  const time = new Date(value)
-  if (!Number.isFinite(time.getTime()) || time.getFullYear() > 9999) return
-  if (localMinute(time.toISOString()) !== value) return
-  const earlier = new Date(time.getTime() - 3600000)
-  const later = new Date(time.getTime() + 3600000)
-  if (localMinute(earlier.toISOString()) === value || localMinute(later.toISOString()) === value) return
-  return time.toISOString()
-}
+
 
 // Remount the mutation observer when the draft changes. Late responses belong
 // to the previous observer, even if a user changes a field back to its old value.
@@ -119,7 +111,7 @@ export function NotificationSimulation({revision, stale, ...draft}: Draft & {rev
       <label>模擬結束時間<input type="datetime-local" value={end} onChange={e => setEnd(e.target.value)}/></label>
     </div>
     {stale && <p role="alert">原任務設定已變更，請重新複製後再模擬。</p>}
-    {!valid && <p role="alert">請填寫有效的瀏覽器時間，結束須晚於開始且區間不得超過 366 天。</p>}
+    {!valid && <p role="alert">請填寫有效的瀏覽器時間，結束須晚於開始且區間不得超過 366 天；日光節約時間重複或不存在的本地時間請改選其他分鐘。</p>}
     <Replay {...draft} key={JSON.stringify([draft.source.id, draft.source.version, revision, draft.disabled, stale, start, end])}
       disabled={draft.disabled || stale || !valid} start={from ?? ""} end={to ?? ""}/>
   </section>

@@ -254,8 +254,8 @@ class NotificationSimulationRow(BaseModel):
     finished_at: AwareDatetime
     source: Source | None
     departure_date: date | None
-    price_minor: int | None
-    baseline_minor: int | None
+    price_minor: MoneyMinor | None
+    baseline_minor: MoneyMinor | None
     hits: list[str]
     reasons: list[str]
     suppressed: list[str]

@@ -289,7 +289,7 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
             or last < old_last
         )
     )
-    if narrowed and status in {"partial", "scope_gap"} and len(records) == len(results):
+    if narrowed and raw["clean"] and status in {"partial", "scope_gap"} and len(records) == len(results):
         status = "succeeded"
     # A missing or out-of-window source must not create a cross-source winner.
     if spec.best_fare and len(records) < len(results) and status == "succeeded":
@@ -314,8 +314,9 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
     for payload in payloads:
         result = results[_key(payload)]
         result["reasons"] = payload["reasons"]
-        if payload["baseline_minor"] is not None or result["baseline_minor"] is None:
-            result["baseline_minor"] = payload["baseline_minor"]
+        # Payload is the formal evaluation result; keep parity even when a
+        # summary-only send carries no baseline.
+        result["baseline_minor"] = payload["baseline_minor"]
     for key, result in results.items():
         if result["reasons"]:
             continue
