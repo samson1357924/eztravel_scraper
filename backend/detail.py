@@ -460,6 +460,7 @@ class DetailProvider:
         self._budget_deferred = False
         self.extra_requests = 0
         self._retried = False
+        self.remaining_pairs = 0
         self._referer = None
         return self
 
@@ -698,9 +699,8 @@ class DetailProvider:
             self._check_cancelled()
             if not self._remaining():
                 raise StopQuery("timeout")
-            # The worker sets remaining_pairs only for retry-enabled tasks.
-            # Enforce the reduced cap under the ledger lock for every optional
-            # request, including prices and penalties after a successful retry.
+            # Protect pending lists from both retries and conditions lookups
+            # under the ledger lock, even when timeout retries are disabled.
             optional = retry or (supplement and self.remaining_pairs > 0)
             notification = supplement and self._notification and self.cancelled is not None
             if retry and self._remaining() <= self._retry_seconds():

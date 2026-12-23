@@ -266,7 +266,7 @@ class Worker:
                 self._finish_expansion(expansion, task_id, run_id, day, version, 0)
 
     def run_one(self, run):
-        from .detail import StopQuery
+        from .detail import DetailProvider, StopQuery
 
         run_id = run["id"]
         completed = requests = good = errors = prices = gaps = 0
@@ -340,7 +340,7 @@ class Worker:
                     if time.monotonic() >= deadline:
                         error = "timeout"
                         raise TimeoutError()
-                    if spec.retry_timeouts:
+                    if isinstance(provider, DetailProvider):
                         provider.remaining_pairs = run["planned"] - completed - 1
                     if collect_matches:
                         from .fare_matching import FareMatching
