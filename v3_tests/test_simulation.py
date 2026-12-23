@@ -387,12 +387,10 @@ def test_narrowed_sources_promote_excluded_source_stop(store):
         assert store.claim(t)["id"] == rid
         # Ct complete; EzTravel stopped (excluded in narrowed draft).
         store.record_price(rid, test_alerts.DAY, "Ct", t, "price", amount, complete=True)
-        store.finish(rid, "partial", t, completed=1)
-        with store.write() as conn:
-            conn.exec_driver_sql(
-                "UPDATE runs SET error='rate_limited', stop_source='EzTravel' WHERE id=?",
-                (rid,),
-            )
+        store.finish(
+            rid, "partial", t, completed=1, requests=1, error="rate_limited",
+            stop_detail="http_429", stop_source="EzTravel", stop_origin="response",
+        )
         test_alerts.evaluate_run(store, rid, t, ["telegram"])
         store.evaluation_complete(rid)
 
@@ -418,21 +416,27 @@ def test_narrowed_sources_do_not_promote_retained_source_error(store):
         rules=dict(low_drop_minor=10000),
     ))
     key = store.create_task(spec, NOW)["id"]
-    t = NOW + 2 * HOUR
-    rid = store.enqueue(key, t)["id"]
-    assert store.claim(t)["id"] == rid
-    store.record_price(rid, test_alerts.DAY, "Ct", t, "price", 500000, complete=True)
-    store.finish(rid, "partial", t, completed=1)
-    with store.write() as conn:
-        conn.exec_driver_sql(
-            "UPDATE runs SET error='rate_limited', stop_source='Ct' WHERE id=?",
-            (rid,),
+
+    def run(hour, amount):
+        t = NOW + hour * HOUR
+        rid = store.enqueue(key, t)["id"]
+        assert store.claim(t)["id"] == rid
+        # Ct complete; EzTravel missing. Stop is attributed to retained Ct
+        # (contract-shaped) so promotion must fail closed.
+        store.record_price(rid, test_alerts.DAY, "Ct", t, "price", amount, complete=True)
+        store.finish(
+            rid, "partial", t, completed=1, requests=1, error="rate_limited",
+            stop_detail="http_429", stop_source="Ct", stop_origin="response",
         )
-    test_alerts.evaluate_run(store, rid, t, ["telegram"])
-    store.evaluation_complete(rid)
+        test_alerts.evaluate_run(store, rid, t, ["telegram"])
+        store.evaluation_complete(rid)
+
+    run(0, 650000)
+    run(1, 600000)
 
     narrowed = replay(store, key, sources=("Ct",))
     assert narrowed["hit_count"] == 0
+    assert not any(row["reasons"] for row in narrowed["rows"])
 
 
 def test_narrowed_sources_do_not_promote_unknown_global_error(store):
@@ -442,19 +446,176 @@ def test_narrowed_sources_do_not_promote_unknown_global_error(store):
         rules=dict(low_drop_minor=10000),
     ))
     key = store.create_task(spec, NOW)["id"]
-    t = NOW + 2 * HOUR
-    rid = store.enqueue(key, t)["id"]
-    assert store.claim(t)["id"] == rid
-    store.record_price(rid, test_alerts.DAY, "Ct", t, "price", 500000, complete=True)
-    store.finish(rid, "partial", t, completed=1)
-    with store.write() as conn:
-        conn.exec_driver_sql("UPDATE runs SET error='provider', stop_source=NULL WHERE id=?", (rid,))
-    test_alerts.evaluate_run(store, rid, t, ["telegram"])
-    store.evaluation_complete(rid)
+
+    def run(hour, amount):
+        t = NOW + hour * HOUR
+        rid = store.enqueue(key, t)["id"]
+        assert store.claim(t)["id"] == rid
+        store.record_price(rid, test_alerts.DAY, "Ct", t, "price", amount, complete=True)
+        store.finish(rid, "partial", t, completed=1)
+        with store.write() as conn:
+            conn.exec_driver_sql(
+                "UPDATE runs SET error='provider', stop_source=NULL WHERE id=?", (rid,)
+            )
+        test_alerts.evaluate_run(store, rid, t, ["telegram"])
+        store.evaluation_complete(rid)
+
+    run(0, 650000)
+    run(1, 600000)
 
     narrowed = replay(store, key, sources=("Ct",))
     assert narrowed["hit_count"] == 0
 
+
+def test_narrowed_sources_do_not_promote_malformed_stop_contract(store):
+    spec = test_best_fare.SPEC.model_copy(update=dict(
+        start_date=test_alerts.DAY, end_date=test_alerts.DAY,
+        sources=("Ct", "EzTravel"), history_low=True, notify_first=False,
+        rules=dict(low_drop_minor=10000),
+    ))
+    key = store.create_task(spec, NOW)["id"]
+
+    def run(hour, amount):
+        t = NOW + hour * HOUR
+        rid = store.enqueue(key, t)["id"]
+        assert store.claim(t)["id"] == rid
+        store.record_price(rid, test_alerts.DAY, "Ct", t, "price", amount, complete=True)
+        store.finish(rid, "partial", t, completed=1)
+        # Excluded source is named, but error/stop contract is inconsistent.
+        with store.write() as conn:
+            conn.exec_driver_sql(
+                """
+                UPDATE runs
+                SET error='provider', stop_source='EzTravel',
+                    stop_detail=NULL, stop_origin=NULL, requests=0
+                WHERE id=?
+                """,
+                (rid,),
+            )
+        test_alerts.evaluate_run(store, rid, t, ["telegram"])
+        store.evaluation_complete(rid)
+
+    run(0, 650000)
+    run(1, 600000)
+
+    narrowed = replay(store, key, sources=("Ct",))
+    assert narrowed["hit_count"] == 0
+
+
+def test_narrowed_sources_promote_excluded_source_stop_with_scope_switch(store):
+    spec = test_scoped_best.spec().model_copy(update=dict(
+        sources=("Ct", "EzTravel"), history_low=True, notify_first=False,
+        rules=dict(low_drop_minor=10000),
+    ))
+    day = spec.start_date
+    key = store.create_task(spec, NOW)["id"]
+
+    def run(hour, amount):
+        from v3_tests.test_itinerary import nonstop, via
+        from v3_tests.test_scope_record import projection
+        t = NOW + hour * HOUR
+        rid = store.enqueue(key, t)["id"]
+        assert store.claim(t)["id"] == rid
+        # Direct selected + connecting retained for Ct; EzTravel stopped (excluded).
+        direct = projection([nonstop()], amount + 100000)
+        connecting = projection(via(), amount)
+        offers = sorted(
+            (direct["offers"][0], connecting["offers"][0]),
+            key=lambda item: item["price_minor"],
+        )
+        store.record_price(
+            rid, day, "Ct", t, "price", amount + 100000,
+            complete=True, offers=direct["offers"],
+            other_scopes={
+                "connecting": connecting,
+                "all": dict(status="price", complete=True, price_minor=offers[0]["price_minor"], offers=offers),
+            },
+        )
+        store.finish(
+            rid, "partial", t, completed=1, requests=1, error="rate_limited",
+            stop_detail="http_429", stop_source="EzTravel", stop_origin="response",
+        )
+        test_alerts.evaluate_run(store, rid, t, ["telegram"])
+        store.evaluation_complete(rid)
+
+    run(0, 650000)
+    run(1, 600000)
+
+    narrowed = replay(store, key, sources=("Ct",), direct_only=False, connecting_only=True)
+    single = store.create_task(
+        spec.model_copy(update=dict(sources=("Ct",), direct_only=False, connecting_only=True)), NOW
+    )["id"]
+    for hour, amount in enumerate([650000, 600000]):
+        from v3_tests.test_itinerary import nonstop, via
+        from v3_tests.test_scope_record import projection
+        t = NOW + hour * HOUR
+        rid = store.enqueue(single, t)["id"]
+        store.claim(t)
+        connecting = projection(via(), amount)
+        direct = projection([nonstop()], amount + 100000)
+        offers = sorted(
+            (direct["offers"][0], connecting["offers"][0]),
+            key=lambda item: item["price_minor"],
+        )
+        store.record_price(
+            rid, day, "Ct", t, "price", amount,
+            complete=True, offers=connecting["offers"],
+            other_scopes={
+                "direct": direct,
+                "all": dict(status="price", complete=True, price_minor=offers[0]["price_minor"], offers=offers),
+            },
+        )
+        store.finish(rid, "succeeded", t, completed=1)
+        test_alerts.evaluate_run(store, rid, t, ["telegram"])
+        store.evaluation_complete(rid)
+    expected = replay(store, single)
+    assert narrowed["hit_count"] == expected["hit_count"] == 1
+    pick = lambda rows: [(r["departure_date"], r["price_minor"], r["reasons"], r["baseline_minor"])
+                         for r in rows if r["reasons"]]
+    assert pick(narrowed["rows"]) == pick(expected["rows"])
+
+
+def test_narrowed_scope_switch_does_not_promote_retained_source_error(store):
+    spec = test_scoped_best.spec().model_copy(update=dict(
+        sources=("Ct", "EzTravel"), history_low=True, notify_first=False,
+        rules=dict(low_drop_minor=10000),
+    ))
+    day = spec.start_date
+    key = store.create_task(spec, NOW)["id"]
+
+    def run(hour, amount):
+        from v3_tests.test_itinerary import nonstop, via
+        from v3_tests.test_scope_record import projection
+        t = NOW + hour * HOUR
+        rid = store.enqueue(key, t)["id"]
+        assert store.claim(t)["id"] == rid
+        direct = projection([nonstop()], amount + 100000)
+        connecting = projection(via(), amount)
+        offers = sorted(
+            (direct["offers"][0], connecting["offers"][0]),
+            key=lambda item: item["price_minor"],
+        )
+        store.record_price(
+            rid, day, "Ct", t, "price", amount + 100000,
+            complete=True, offers=direct["offers"],
+            other_scopes={
+                "connecting": connecting,
+                "all": dict(status="price", complete=True, price_minor=offers[0]["price_minor"], offers=offers),
+            },
+        )
+        # Error attributed to retained source Ct - must not promote.
+        store.finish(
+            rid, "partial", t, completed=1, requests=1, error="rate_limited",
+            stop_detail="http_429", stop_source="Ct", stop_origin="response",
+        )
+        test_alerts.evaluate_run(store, rid, t, ["telegram"])
+        store.evaluation_complete(rid)
+
+    run(0, 650000)
+    run(1, 600000)
+
+    narrowed = replay(store, key, sources=("Ct",), direct_only=False, connecting_only=True)
+    assert narrowed["hit_count"] == 0
 
 
 def test_narrowed_sources_do_not_promote_incomplete_evidence(store):
@@ -464,14 +625,81 @@ def test_narrowed_sources_do_not_promote_incomplete_evidence(store):
         rules=dict(low_drop_minor=10000),
     ))
     key = store.create_task(spec, NOW)["id"]
-    t = NOW + 2 * HOUR
-    rid = store.enqueue(key, t)["id"]
-    assert store.claim(t)["id"] == rid
-    store.record_price(rid, test_alerts.DAY, "EzTravel", t, "price", 500000, complete=False)
-    store.finish(rid, "partial", t, completed=1)
-    test_alerts.evaluate_run(store, rid, t, ["telegram"])
-    store.evaluation_complete(rid)
+
+    def run(hour, amount):
+        t = NOW + hour * HOUR
+        rid = store.enqueue(key, t)["id"]
+        assert store.claim(t)["id"] == rid
+        store.record_price(rid, test_alerts.DAY, "EzTravel", t, "price", amount, complete=False)
+        store.finish(rid, "partial", t, completed=1)
+        test_alerts.evaluate_run(store, rid, t, ["telegram"])
+        store.evaluation_complete(rid)
+
+    run(0, 650000)
+    run(1, 600000)
 
     narrowed = replay(store, key, sources=("EzTravel",))
     assert narrowed["hit_count"] == 0
     assert any("incomplete" in row["suppressed"] for row in narrowed["rows"])
+
+
+def test_target_hit_keeps_incomplete_coverage_suppression(store):
+    from datetime import timedelta as _td
+    spec = test_best_fare.SPEC.model_copy(update=dict(
+        best_fare=False,
+        start_date=test_alerts.DAY,
+        end_date=test_alerts.DAY + _td(days=1),
+        sources=("Ct",), target_price_minor=600000, range_lowest=True, rules={},
+    ))
+    key = store.create_task(spec, NOW)["id"]
+    t = NOW + 2 * HOUR
+    rid = store.enqueue(key, t)["id"]
+    store.claim(t)
+    # Only one of two required days collected; target hit still fires.
+    store.record_price(rid, test_alerts.DAY, "Ct", t, "price", 500000, complete=True)
+    store.finish(rid, "partial", t, completed=1)
+    test_alerts.evaluate_run(store, rid, t, ["telegram"])
+    store.evaluation_complete(rid)
+
+    result = replay(store, key)
+    hits = [row for row in result["rows"] if row["reasons"]]
+    assert hits
+    assert any("target" in row["reasons"] for row in hits)
+    assert all("incomplete_coverage" in row["suppressed"] for row in hits)
+
+
+def test_hit_keeps_replay_and_incomplete_coverage_suppressions(store, monkeypatch):
+    spec = test_best_fare.SPEC.model_copy(update=dict(
+        start_date=test_alerts.DAY, end_date=test_alerts.DAY,
+        sources=("Ct",), target_price_minor=600000, rules={},
+    ))
+    key = store.create_task(spec, NOW)["id"]
+    t = NOW + 2 * HOUR
+    rid = store.enqueue(key, t)["id"]
+    store.claim(t)
+    store.record_price(rid, test_alerts.DAY, "Ct", t, "price", 500000, complete=True)
+    store.finish(rid, "succeeded", t, completed=1)
+    test_alerts.evaluate_run(store, rid, t, ["telegram"])
+    store.evaluation_complete(rid)
+
+    real = simulation.alerts.evaluate_run
+
+    def fake(memory, run_id, now, channels, trace=None):
+        events = real(memory, run_id, now, channels, trace=trace)
+        for item in (trace or []):
+            item.setdefault("suppressed", [])
+            if "replay" not in item["suppressed"]:
+                item["suppressed"].append("replay")
+            if "incomplete_coverage" not in item["suppressed"]:
+                item["suppressed"].append("incomplete_coverage")
+        for payload in events:
+            payload["reasons"] = list(dict.fromkeys([*payload.get("reasons", []), "summary", "target"]))
+        return events
+
+    monkeypatch.setattr(simulation.alerts, "evaluate_run", fake)
+    result = replay(store, key)
+    hits = [row for row in result["rows"] if row["reasons"]]
+    assert hits
+    assert all("replay" in row["suppressed"] for row in hits)
+    assert all("incomplete_coverage" in row["suppressed"] for row in hits)
+    assert all("no_match" not in row["suppressed"] for row in hits)

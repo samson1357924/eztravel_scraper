@@ -8,7 +8,7 @@ from sqlalchemy.pool import QueuePool
 
 from . import alerts
 from .contracts import TaskSpec
-from .database import Conflict, NotFound, _foreign_keys, normalized_due, utc
+from .database import Conflict, NotFound, _foreign_keys, normalize_stop, normalized_due, utc
 from .history import RUN_SEQUENCE
 from .observations import PRICE_STATES
 from .schema import (
@@ -66,6 +66,9 @@ def _rounds(conn, task_id, version, start, end):
             r.error.is_(None).label("clean"),
             _bounded(r.error),
             _bounded(r.stop_source),
+            _bounded(r.stop_detail),
+            _bounded(r.stop_origin),
+            r.requests,
         )
         .where(r.task_id == task_id, finished >= start, finished < end)
         .order_by(RUN_SEQUENCE)
@@ -204,9 +207,29 @@ def _promotable_error(raw, spec, original):
     # Fail closed: only allow errors provably attributable to an excluded source/slot.
     try:
         stop = (raw.get("stop_source") or b"").decode()
+        error = (raw.get("error") or b"").decode() or None
+        detail = (raw.get("stop_detail") or b"").decode() or None
+        origin = (raw.get("stop_origin") or b"").decode() or None
+        status = (raw.get("status") or b"").decode()
     except (UnicodeDecodeError, AttributeError):
         return False
-    return bool(stop) and stop in original.sources and stop not in spec.sources
+    requests = raw.get("requests")
+    if type(requests) is not int:
+        requests = None
+    if not stop or stop not in original.sources or stop in spec.sources:
+        return False
+    # Only accept an error provably attributable to an excluded source per the
+    # formal store/normalize_stop contract. Missing/inconsistent evidence fails closed.
+    row = {
+        "status": status,
+        "error": error,
+        "stop_detail": detail,
+        "stop_source": stop,
+        "stop_origin": origin,
+        "requests": requests,
+    }
+    normalize_stop(row)
+    return row["stop_source"] == stop and row["error"] == error
 
 
 def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity):
@@ -244,10 +267,14 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
     alternate = (
         original.retain_connecting
         and original.fare_scope != spec.fare_scope
+    )
+    scope_ok = spec.fare_scope == original.fare_scope or alternate
+    if (
+        alternate
         and raw["clean"]
         and raw["all_completed"]
-    )
-    if alternate and status in {"failed", "partial", "scope_gap", "empty"}:
+        and status in {"failed", "partial", "scope_gap", "empty"}
+    ):
         status = "partial"
     if status not in {"succeeded", "partial", "scope_gap", "empty"}:
         return skip("failed")
@@ -286,18 +313,19 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
                     run_id, finished, source, day, reason="uncollected"
                 )
 
-    if alternate and status == "partial" and len(records) == len(results):
-        status = "succeeded"
-    # A narrowed draft may exclude the source/slot that made the original run
-    # partial or scope_gap; when every required draft slot has usable evidence,
-    # replay the same complete outcome a same-scope task would have produced.
+    # A draft may narrow sources/dates and/or switch to the other retained
+    # scope. When every draft-required source×day×scope slot has complete
+    # valid evidence and the original error is attributable only outside that
+    # draft scope, replay the same complete outcome a same-scope complete run
+    # would have produced.
     narrowed = (
-        spec.fare_scope == original.fare_scope
+        scope_ok
         and set(spec.sources) <= set(original.sources)
         and first >= old_first
         and last <= old_last
         and (
-            set(spec.sources) < set(original.sources)
+            alternate
+            or set(spec.sources) < set(original.sources)
             or first > old_first
             or last < old_last
         )
@@ -336,10 +364,11 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         # summary-only send carries no baseline.
         result["baseline_minor"] = payload["baseline_minor"]
         if result["reasons"]:
-            # Only drop suppressions that contradict an emitted hit.
-            contradictory = {"no_match", "replay", "incomplete_coverage"}
+            # Drop only suppressions that contradict an emitted hit. replay and
+            # incomplete_coverage can coexist with real hits (summary/watermark,
+            # or a target/rule hit on an incomplete range).
             result["suppressed"] = [
-                item for item in result["suppressed"] if item not in contradictory
+                item for item in result["suppressed"] if item != "no_match"
             ]
     for key, result in results.items():
         if result["reasons"]:
