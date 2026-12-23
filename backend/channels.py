@@ -191,7 +191,12 @@ class Channels:
             )
         return result
 
-    def enabled_revisions(self, *, warnings=False):
+    def enabled_revisions(self, *, warnings=False, only=None):
+        """Enabled channel bindings, optionally restricted to one channel.
+
+        ``only`` is for prechecks that must not be deferred by damage to an
+        unrelated channel. The delivery path validates every row instead.
+        """
         rows = self._read()
         if not rows and self.marker.exists():
             raise ConfigUnavailable
@@ -204,6 +209,8 @@ class Channels:
                 self._mark_configured()
         enabled = {}
         for channel, row in rows.items():
+            if only is not None and channel != only:
+                continue
             if isinstance(row, dict) and row.get("enabled") is False:
                 continue
             if warnings and not self._configured(channel, row):

@@ -29,7 +29,7 @@ class FakeChannel:
     def __init__(self, enabled):
         self.enabled = enabled
 
-    def enabled_revisions(self):
+    def enabled_revisions(self, **_):
         return {"telegram": "fixture"} if self.enabled else {}
 
     def send_bound(self, *args, **kwargs):

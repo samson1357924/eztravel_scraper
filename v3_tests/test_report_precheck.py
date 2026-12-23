@@ -1,14 +1,32 @@
 """Count history reads and slot writes during ineligible report polls."""
 
 from datetime import timedelta
+import json
+import re
 from unittest.mock import Mock
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import event
 
 from backend import reports
+from backend.channels import Channels, ConfigUnavailable
+from backend.contracts import TaskSpec
 from backend.store import Store, migrate
-from v3_tests.test_reports import HOUR, NOW, Telegram, create, record
+from backend.worker import Worker
+from v3_tests.test_reports import HOUR, NOW, Telegram, _edit, create, record
+
+TAIPEI = ZoneInfo("Asia/Taipei")
+# Anything the report path would only touch after the precheck lets it through.
+REPORT_TABLES = (
+    "runs",
+    "price_observations",
+    "notification_events",
+    "deliveries",
+    "legacy_baselines",
+    "pending_evaluations",
+    "detail_progress",
+)
 
 
 @pytest.fixture
@@ -16,6 +34,11 @@ def store(tmp_path):
     path = tmp_path / "monitor.sqlite3"
     migrate(path)
     return Store(path)
+
+
+def touched_history(statement):
+    lowered = statement.lower()
+    return any(re.search(rf"\b{table}\b", lowered) for table in REPORT_TABLES)
 
 
 def assert_idle(monkeypatch, store, channel, when):
@@ -30,7 +53,7 @@ def assert_idle(monkeypatch, store, channel, when):
 
         @event.listens_for(reopened.engine, "before_cursor_execute")
         def capture(conn, cursor, statement, parameters, context, executemany):
-            if "price_observations" in statement.lower():
+            if touched_history(statement):
                 history_sql.append(statement)
 
         try:
@@ -43,6 +66,30 @@ def assert_idle(monkeypatch, store, channel, when):
         reads.assert_not_called()
 
 
+def save_slots(store, slots):
+    store.path.with_name("reports.json").write_text(
+        json.dumps({"version": 1, "slots": slots})
+    )
+
+
+def daily_key(task_id, when):
+    return f"daily:{task_id}:{when.astimezone(TAIPEI).date()}"
+
+
+def configured_channels(store, **damage):
+    channels = Channels(store.path.parent)
+    channels.update(
+        "telegram",
+        True,
+        {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"},
+    )
+    rows = json.loads(channels.path.read_text())
+    rows.update(damage)
+    channels.path.write_text(json.dumps(rows))
+    channels.path.chmod(0o600)
+    return channels
+
+
 def test_daily_waits_for_telegram(store, monkeypatch):
     out = create(store)
     back = create(store, out)
@@ -50,7 +97,7 @@ def test_daily_waits_for_telegram(store, monkeypatch):
     record(store, back, NOW, 20000)
     channel = Telegram()
     with monkeypatch.context() as patch:
-        patch.setattr(channel, "enabled_revisions", lambda: {})
+        patch.setattr(channel, "enabled_revisions", lambda **_: {})
         assert_idle(monkeypatch, store, channel, NOW)
     assert reports.send_reports(store, channel, NOW + timedelta(minutes=1)) == 1
     assert_idle(monkeypatch, store, channel, NOW + timedelta(minutes=2))
@@ -112,4 +159,163 @@ def test_recipient_disabled_during_history_read(store, monkeypatch):
     assert reports.send_reports(store, channel, NOW) == 0
     assert channel.revision is None
     assert not channel.messages
+    assert not store.path.with_name("reports.json").exists()
+
+
+def test_automatic_indicator_retry_not_due_is_idle(store, monkeypatch):
+    key = create(store, observe=True)
+    end = f"end:{key}:{NOW.isoformat()}"
+    save_slots(store, {
+        f"auto:{key}": end,
+        end: {"revision": "binding", "attempt": 1, "retry": (NOW + HOUR).isoformat()},
+    })
+    assert_idle(monkeypatch, store, Telegram(), NOW)
+
+
+@pytest.mark.parametrize("slot", [
+    {"revision": "binding", "attempt": True},
+    {"revision": "binding", "attempt": 1, "retry": "not-a-timestamp"},
+    {"status": "closed"},
+    [],
+])
+def test_corrupt_slot_is_idle(store, monkeypatch, slot):
+    key = create(store, observe=True, observe_until=NOW)
+    save_slots(store, {f"end:{key}:{NOW.isoformat()}": slot})
+    assert_idle(monkeypatch, store, Telegram(), NOW + HOUR)
+
+
+def test_preexisting_recipient_mismatch_is_idle(store, monkeypatch):
+    key = create(store, observe=True, observe_until=NOW)
+    save_slots(store, {
+        f"end:{key}:{NOW.isoformat()}": {
+            "revision": "other",
+            "attempt": 1,
+            "retry": (NOW - HOUR).isoformat(),
+        },
+    })
+    assert_idle(monkeypatch, store, Telegram(), NOW)
+
+
+@pytest.mark.parametrize("daily", ["closed", "retry"])
+def test_blocked_daily_still_sends_end(store, daily):
+    out = create(store)
+    key = create(store, out, observe=True, observe_until=NOW)
+    slot = daily_key(key, NOW)
+    value = (
+        "closed"
+        if daily == "closed"
+        else {"revision": "binding", "attempt": 1, "retry": (NOW + HOUR).isoformat()}
+    )
+    save_slots(store, {slot: value})
+    channel = Telegram()
+    assert reports.send_reports(Store(store.path), channel, NOW) == 1
+    (message,) = channel.messages
+    assert "票價觀察期結束" in message
+    assert json.loads(store.path.with_name("reports.json").read_text())["slots"][slot] == value
+
+
+def test_daily_and_end_retries_not_due_is_idle(store, monkeypatch):
+    out = create(store)
+    key = create(store, out, observe=True, observe_until=NOW)
+    retry = {"revision": "binding", "attempt": 1, "retry": (NOW + HOUR).isoformat()}
+    save_slots(store, {
+        daily_key(key, NOW): retry,
+        f"end:{key}:{NOW.isoformat()}": retry,
+    })
+    assert_idle(monkeypatch, store, Telegram(), NOW)
+
+
+def test_late_scope_switch_expires_end_slot(store, monkeypatch):
+    key = create(store, observe=True, observe_until=NOW)
+    assert reports.send_reports(store, Telegram(), NOW) == 1
+    _edit(store, key, NOW + HOUR, direct_only=False)
+    assert_idle(monkeypatch, store, Telegram(), NOW + 2 * HOUR)
+
+
+def test_invalid_pairing_is_idle(store, monkeypatch):
+    out = create(store)
+    create(store, out)
+    task = store.get_task(out)
+    spec = TaskSpec.model_validate(task["spec"]).model_copy(update={"timezone": "UTC"})
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET spec=? WHERE id=?",
+            (spec.model_dump_json(), out),
+        )
+    assert_idle(monkeypatch, store, Telegram(), NOW)
+
+
+def test_cross_day_daily_slot_starts_over(store, monkeypatch):
+    create(store, create(store))
+    channel = Telegram()
+    assert reports.send_reports(store, channel, NOW) == 1
+    # A new local date before 20:00 is idle even though the old slot is closed.
+    assert_idle(monkeypatch, store, channel, NOW + 4 * HOUR)
+    assert reports.send_reports(Store(store.path), channel, NOW + 24 * HOUR) == 1
+    assert len(channel.messages) == 2
+
+
+def test_precheck_config_unavailable_stops_before_history(store, monkeypatch):
+    create(store, observe=True, observe_until=NOW)
+
+    class Broken(Telegram):
+        def enabled_revisions(self, **_):
+            raise ConfigUnavailable
+
+    with monkeypatch.context() as patch:
+        reads = Mock(wraps=reports.samples)
+        writes = Mock(wraps=reports.atomic_write_json)
+        patch.setattr(reports, "samples", reads)
+        patch.setattr(reports, "atomic_write_json", writes)
+        with pytest.raises(ConfigUnavailable):
+            reports.send_reports(store, Broken(), NOW)
+        reads.assert_not_called()
+        writes.assert_not_called()
+
+
+def test_broken_other_channel_does_not_defer_telegram(store, monkeypatch):
+    create(store, observe=True, observe_until=NOW + HOUR)
+    channels = configured_channels(store, line={"enabled": True})
+    with monkeypatch.context() as patch:
+        reads = Mock(wraps=reports.samples)
+        patch.setattr(reports, "samples", reads)
+        assert reports.send_reports(store, channels, NOW) == 0
+        reads.assert_not_called()
+
+
+def test_worker_does_not_log_report_error_for_other_channel_damage(tmp_path, capsys):
+    migrate(tmp_path / "monitor.sqlite3")
+    store = Store(tmp_path / "monitor.sqlite3")
+    create(store, observe=True, observe_until=NOW + HOUR)
+    channels = configured_channels(store, line={"enabled": True})
+    with store.write() as conn:
+        conn.exec_driver_sql(
+            "UPDATE monitor_tasks SET next_run_at=?",
+            ((NOW + HOUR).isoformat(),),
+        )
+    Worker(tmp_path, channels=channels, now=lambda: NOW).tick()
+    assert "report_error" not in capsys.readouterr().err
+
+
+def test_corrupt_telegram_channel_fails_before_history(store, monkeypatch):
+    create(store, observe=True, observe_until=NOW)
+    channels = configured_channels(store, telegram={"enabled": True})
+    with monkeypatch.context() as patch:
+        reads = Mock(wraps=reports.samples)
+        writes = Mock(wraps=reports.atomic_write_json)
+        patch.setattr(reports, "samples", reads)
+        patch.setattr(reports, "atomic_write_json", writes)
+        with pytest.raises(ConfigUnavailable):
+            reports.send_reports(store, channels, NOW)
+        reads.assert_not_called()
+        writes.assert_not_called()
+    assert not store.path.with_name("reports.json").exists()
+
+
+def test_due_report_still_checks_every_channel(store):
+    create(store, observe=True, observe_until=NOW)
+    channels = configured_channels(store, line={"enabled": True})
+    # The precheck resolves Telegram, but the send gate validates all rows.
+    with pytest.raises(ConfigUnavailable):
+        reports.send_reports(store, channels, NOW)
     assert not store.path.with_name("reports.json").exists()

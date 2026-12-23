@@ -257,6 +257,19 @@ def test_invalid_copies_never_reach_storage(store):
     assert store.list_tasks() == [task]
 
 
+def test_list_tasks_variants_keep_their_fields(store):
+    store.create_task(SPEC, NOW)
+    base = {"id", "version", "spec", "next_run_at", "created_at", "updated_at", "deleted"}
+    (editable,) = store.list_tasks()
+    assert set(editable) == base | {"flight_filter_lock", "custom_source_lock"}
+    (latest,) = store.list_tasks(include_latest=True)
+    assert set(latest) == set(editable) | {"latest_status"}
+    (reporting,) = store.list_tasks(include_report_scope=True)
+    assert set(reporting) == base | {"raw_scope_changed_at", "raw_initial_scope"}
+    assert reporting["raw_scope_changed_at"] is None
+    assert reporting["raw_initial_scope"] is None
+
+
 def test_invalid_legacy_rows_do_not_starve_queue(store, caplog):
     from backend.schema import monitor_tasks, runs
 
