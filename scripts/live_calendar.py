@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 from urllib3.response import BaseHTTPResponse
+from urllib3.util.response import assert_header_parsing
 
 from backend.calendar import Criteria, Export, advance_month
 from backend.calendar_guard import CalendarGuard
@@ -284,8 +285,34 @@ def _validate_declared_trailers(items, response, *, chunked):
         raise CaptureError()
 
 
+def _has_header_parse_defect(response) -> bool:
+    try:
+        raw = getattr(response, "raw", None)
+        if raw is None:
+            return False
+        seen = set()
+        for attr in ("_original_response", "_fp"):
+            obj = getattr(raw, attr, None)
+            if obj is None or id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            if not isinstance(obj, http.client.HTTPResponse):
+                continue
+            msg = obj.msg
+            if not isinstance(msg, http.client.HTTPMessage):
+                return True
+            assert_header_parsing(msg)
+            if msg.is_multipart() or msg.get_payload() or msg.get_unixfrom() is not None:
+                return True
+        return False
+    except Exception:
+        return True
+
+
 def _headers_for_guard(response, headers):
     try:
+        if _has_header_parse_defect(response):
+            return ()
         if _trailer_header_issue(headers.items(), forbidden=_GUARD_FORBIDDEN_TRAILERS):
             return ()
         raw_headers = getattr(getattr(response, "raw", None), "headers", None)
@@ -410,6 +437,8 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
                 else headers
             )
             guard.complete(status, guard_headers)
+            raise CaptureError()
+        if _has_header_parse_defect(response):
             raise CaptureError()
         encoding = _parse_content_encoding(items)
         transfer_encoding = _parse_transfer_encoding(items)

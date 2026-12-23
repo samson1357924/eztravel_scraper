@@ -2,10 +2,17 @@
 
 from collections.abc import Mapping
 from datetime import date
+from email.errors import (
+    FirstHeaderLineIsContinuationDefect,
+    InvalidHeaderDefect,
+    MultipartInvariantViolationDefect,
+    StartBoundaryNotFoundDefect,
+)
 import gzip
 import http.client
 from io import BytesIO
 import json
+import logging
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -15,11 +22,12 @@ import requests
 from requests.structures import CaseInsensitiveDict
 from urllib3 import HTTPResponse
 from urllib3._collections import HTTPHeaderDict
+import urllib3.connection
 from urllib3.exceptions import ProtocolError
 from urllib3.response import BaseHTTPResponse
 
 import request_ledger
-from backend import stops
+from backend import detail, stops
 from backend.calendar_guard import CalendarGuard
 from backend.detail import StopQuery
 from scripts import live_calendar as live
@@ -2460,6 +2468,7 @@ def test_stop_status_with_unreadable_headers_persists_stop_marker(
     status = stops.current(tmp_path)
     assert status.kind == "blocked"
     assert status.reason == expected_reason
+    assert status.source == "EzTravel"
     assert status.wait_verified is False
     assert status.releasable is False
 
@@ -2485,7 +2494,8 @@ class _TrackingBytesIO(BytesIO):
         return out
 
     def close(self):
-        self.last_pos = self.tell()
+        if not self.closed:
+            self.last_pos = self.tell()
         super().close()
 
 
@@ -2959,6 +2969,7 @@ def test_stop_status_with_retry_after_or_bad_trailer_marks_unreadable(
     status = stops.current(tmp_path)
     assert status.kind == "blocked"
     assert status.reason == expected_reason
+    assert status.source == "EzTravel"
     assert status.wait_verified is False
     assert status.releasable is False
 
@@ -3142,3 +3153,855 @@ def test_urllib3_content_length_with_extra_trailing_bytes_isolated(tmp_path, mon
     assert adapters_seen[1] in adapters_closed
     assert raw2.isclosed() is True
     assert stops.current(tmp_path).kind == "clear"
+
+
+class _FakeConnSocket:
+    def __init__(self, data: bytes):
+        self.buf = _TrackingBytesIO(data)
+        self.closed = False
+
+    def sendall(self, data):
+        pass
+
+    def makefile(self, *args, **kwargs):
+        return self.buf
+
+    def settimeout(self, timeout):
+        pass
+
+    def gettimeout(self):
+        return None
+
+    def close(self):
+        self.closed = True
+
+
+def _raw_from_wire(wire: bytes, *, original_response: bool = True):
+    buf = _TrackingBytesIO(wire)
+    hr = http.client.HTTPResponse(_FakeSocket(buf))
+    hr.begin()
+    before_pos = buf.tell()
+    raw = HTTPResponse(
+        body=hr,
+        headers=HTTPHeaderDict(list(hr.headers.items())),
+        status=hr.status,
+        version=hr.version,
+        reason=hr.reason,
+        original_response=hr if original_response else None,
+        preload_content=False,
+        decode_content=False,
+    )
+    return raw, hr, buf, before_pos
+
+
+def _build_response_via_urllib3(wire: bytes):
+    sock = _FakeConnSocket(wire)
+    conn = urllib3.connection.HTTPConnection("flight.eztravel.com.tw", 80)
+    conn.sock = sock
+    conn.request(
+        "POST", "/www/api/flightLowPrice", body=b"{}",
+        preload_content=False, decode_content=False,
+    )
+    uresp = conn.getresponse()
+    before_pos = sock.buf.tell()
+    adapter = requests.adapters.HTTPAdapter()
+    req = requests.Request("POST", live.URL).prepare()
+    reply = adapter.build_response(req, uresp)
+    return reply, uresp, sock.buf, before_pos
+
+
+@pytest.mark.parametrize("header_block", [
+    b"X-Broken\r\nRetry-After: 3600\r\n",
+    b"Retry-After : 3600\r\n",
+    b"Retry-After: 60\r\nX-Broken\r\nRetry-After: 3600\r\n",
+    b" X-Bad: 1\r\nRetry-After: 3600\r\n",
+    b": 1\r\nRetry-After: 3600\r\n",
+    b"Retry-After\t: 3600\r\n",
+    b"Content-Type: multipart/mixed; boundary=foo\r\nX-Broken\r\n--foo\r\nRetry-After: 3600\r\n--foo--\r\n",
+])
+def test_http_200_access_page_malformed_headers_fail_closed(
+    tmp_path, monkeypatch, header_block,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    body = b"<html>Incapsula access page</html>"
+    prefix = b"" if header_block.startswith(b" ") else f"Content-Length: {len(body)}\r\n".encode("ascii")
+    suffix = f"Content-Length: {len(body)}\r\n".encode("ascii") if header_block.startswith(b" ") else b""
+    wire = b"HTTP/1.1 200 OK\r\n" + prefix + header_block + suffix + b"\r\n" + body
+    raw, hr, buf, before_pos = _raw_from_wire(wire)
+    assert hr.msg.defects
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.headers = CaseInsensitiveDict(raw.headers)
+    reply.raw = raw
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(live.CaptureError):
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    assert buf.last_pos == before_pos
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert not (tmp_path / "calendar").exists()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+
+    now += 301
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "chunked_te_broken_cl",
+    "chunked_te_broken_trailer",
+    "non_chunked_cl_broken",
+    "msg_none",
+    "msg_non_http_message",
+    "msg_deleted",
+    "original_response_defect_fp_replaced",
+    "fp_only_defect",
+])
+def test_http_200_json_header_defect_or_corrupt_msg_fails_closed(
+    tmp_path, monkeypatch, case,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    original_response = True
+    if case == "chunked_te_broken_cl":
+        wire = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Transfer-Encoding: chunked\r\nX-Broken\r\nContent-Length: 1\r\n\r\n"
+            + _wire_chunk(payload)
+        )
+    elif case == "chunked_te_broken_trailer":
+        wire = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Transfer-Encoding: chunked\r\nX-Broken\r\nTrailer: Retry-After\r\n\r\n"
+            + _wire_chunk(payload)
+        )
+    elif case == "non_chunked_cl_broken":
+        wire = (
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\nX-Broken\r\n\r\n".encode("ascii")
+            + payload
+        )
+    elif case == "fp_only_defect":
+        original_response = False
+        wire = (
+            b"HTTP/1.1 200 OK\r\n"
+            b"Transfer-Encoding: chunked\r\nX-Broken\r\nContent-Length: 1\r\n\r\n"
+            + _wire_chunk(payload)
+        )
+    elif case == "original_response_defect_fp_replaced":
+        wire = (
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\nX-Broken\r\n\r\n".encode("ascii")
+            + payload
+        )
+    else:
+        original_response = False
+        wire = (
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n\r\n".encode("ascii")
+            + payload
+        )
+
+    raw, hr, buf, before_pos = _raw_from_wire(wire, original_response=original_response)
+    replacement_fp = None
+    displaced_hr = None
+    try:
+        if case == "msg_none":
+            hr.msg = None
+        elif case == "msg_non_http_message":
+            hr.msg = {"Retry-After": "3600"}
+        elif case == "msg_deleted":
+            del hr.msg
+        elif case == "original_response_defect_fp_replaced":
+            assert hr.msg.defects
+            replacement_fp = _TrackingBytesIO(payload)
+            raw._fp = replacement_fp
+            displaced_hr = hr
+        else:
+            assert hr.msg.defects
+
+        close_spy = MagicMock(wraps=raw.close)
+        monkeypatch.setattr(raw, "close", close_spy)
+        reply = requests.Response()
+        reply.status_code = 200
+        reply.headers = CaseInsensitiveDict(raw.headers)
+        reply.raw = raw
+        send = MagicMock(return_value=reply)
+        monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+        with pytest.raises(live.CaptureError):
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        send.assert_called_once()
+        assert buf.last_pos == before_pos
+        if replacement_fp is not None:
+            assert replacement_fp.last_pos == 0
+        assert reply._content_consumed is False
+        assert raw.isclosed() is True
+        close_spy.assert_called_once()
+        assert not (tmp_path / "calendar").exists()
+        assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+        assert stops.current(tmp_path).kind == "in_flight"
+        assert stops.current(tmp_path).releasable is False
+
+        send.reset_mock()
+        with pytest.raises(StopQuery, match="rate_limited") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+        assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+        send.assert_not_called()
+    finally:
+        if displaced_hr is not None:
+            displaced_hr.close()
+
+
+@pytest.mark.parametrize("corrupt_kind", ["none", "non_http_message", "deleted"])
+def test_original_response_corrupt_msg_fails_closed(tmp_path, monkeypatch, corrupt_kind):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    payload = _valid_calendar_json()
+    wire = (
+        f"HTTP/1.1 200 OK\r\nContent-Length: {len(payload)}\r\n\r\n".encode("ascii")
+        + payload
+    )
+    raw, hr, buf, before_pos = _raw_from_wire(wire, original_response=True)
+    replacement_fp = _TrackingBytesIO(payload)
+    raw._fp = replacement_fp
+    try:
+        if corrupt_kind == "none":
+            hr.msg = None
+        elif corrupt_kind == "non_http_message":
+            hr.msg = {"Retry-After": "3600"}
+        else:
+            del hr.msg
+        close_spy = MagicMock(wraps=raw.close)
+        monkeypatch.setattr(raw, "close", close_spy)
+        reply = requests.Response()
+        reply.status_code = 200
+        reply.headers = CaseInsensitiveDict(raw.headers)
+        reply.raw = raw
+
+        # Mock session.request directly because requests.Session.send invokes
+        # extract_cookies_to_jar on raw._original_response.msg before returning.
+        session = MagicMock()
+        session.request.return_value = reply
+        with pytest.raises(live.CaptureError), CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+        assert replacement_fp.last_pos == 0
+        assert buf.last_pos == before_pos
+        assert reply._content_consumed is False
+        assert raw.isclosed() is True
+        close_spy.assert_called_once()
+        assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+        assert not (tmp_path / "calendar").exists()
+        assert stops.current(tmp_path).kind == "in_flight"
+        assert stops.current(tmp_path).releasable is False
+
+        now += 301
+        assert stops.current(tmp_path).kind == "in_flight"
+        assert stops.current(tmp_path).releasable is False
+
+        send = MagicMock()
+        monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+        with pytest.raises(StopQuery, match="rate_limited") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+        assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+        send.assert_not_called()
+    finally:
+        hr.close()
+
+
+@pytest.mark.parametrize("status_code,expected_reason", [
+    (401, "http_401"),
+    (403, "http_403"),
+    (429, "clock_unavailable"),
+    (503, "clock_unavailable"),
+])
+@pytest.mark.parametrize("header_block", [
+    b"X-Broken\r\nRetry-After: 3600\r\n",
+    b"Retry-After : 3600\r\n",
+    b"Retry-After: 60\r\nX-Broken\r\nRetry-After: 3600\r\n",
+])
+def test_stop_status_malformed_headers_mark_unreadable_and_block_after_301s(
+    tmp_path, monkeypatch, status_code, expected_reason, header_block,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    body = b"stop body"
+    wire = (
+        f"HTTP/1.1 {status_code} Error\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+        + header_block
+        + b"\r\n"
+        + body
+    )
+    raw, hr, buf, before_pos = _raw_from_wire(wire)
+    assert hr.msg.defects
+    close_spy = MagicMock(wraps=raw.close)
+    monkeypatch.setattr(raw, "close", close_spy)
+    reply = requests.Response()
+    reply.status_code = status_code
+    reply.headers = CaseInsensitiveDict(raw.headers)
+    reply.raw = raw
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    assert (caught.value.reason, caught.value.detail, caught.value.origin, caught.value.source) == (
+        "rate_limited", f"http_{status_code}", "response", "EzTravel",
+    )
+    assert buf.last_pos == before_pos
+    assert reply._content_consumed is False
+    assert raw.isclosed() is True
+    close_spy.assert_called_once()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+    saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+    assert saved["request_blocked"] == expected_reason
+    assert saved["blocked_http_status"] == status_code
+    assert saved["detail_stop"]["reason"] == f"http_{status_code}"
+    assert saved["detail_stop"]["source"] == "EzTravel"
+    assert saved["detail_stop"]["retry_after_evidence"] == "unreadable"
+    assert saved["detail_stop"]["clock_unavailable"] is True
+    status = stops.current(tmp_path)
+    assert status.kind == "blocked"
+    assert status.reason == expected_reason
+    assert status.source == "EzTravel"
+    assert status.wait_verified is False
+    assert status.releasable is False
+
+    now += 301
+    assert stops.current(tmp_path).releasable is False
+    with pytest.raises(StopQuery, match="rate_limited") as guard_exc:
+        detail._check_cooldown(saved)
+    assert guard_exc.value.origin == "local_guard"
+
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as followup_exc:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (followup_exc.value.origin, followup_exc.value.requests) == ("local_guard", 0)
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    send.assert_not_called()
+
+
+def test_urllib3_getresponse_truncates_headers_but_capture_fails_closed_200_chunked(
+    tmp_path, monkeypatch, caplog,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    payload = _valid_calendar_json()
+    wire = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Transfer-Encoding: chunked\r\nX-Broken\r\nContent-Length: 1\r\n\r\n"
+        + _wire_chunk(payload)
+    )
+    reply, uresp, buf, before_pos = _build_response_via_urllib3(wire)
+    assert list(reply.headers.items()) == [("Transfer-Encoding", "chunked")]
+    assert list(reply.raw.headers.items()) == [("Transfer-Encoding", "chunked")]
+    assert uresp._original_response.msg.defects
+    assert caplog.records
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(live.CaptureError):
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    assert buf.last_pos == before_pos
+    assert reply._content_consumed is False
+    assert uresp.isclosed() is True
+    assert not (tmp_path / "calendar").exists()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+
+    now += 301
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+    send.assert_not_called()
+
+
+def test_urllib3_getresponse_truncates_retry_after_but_capture_marks_429_unreadable(
+    tmp_path, monkeypatch, caplog,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    body = b"rate limited"
+    wire = (
+        f"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+        + b"X-Broken\r\nRetry-After: 3600\r\n\r\n"
+        + body
+    )
+    reply, uresp, buf, before_pos = _build_response_via_urllib3(wire)
+    assert "retry-after" not in {k.lower() for k in reply.headers}
+    assert "retry-after" not in {k.lower() for k in reply.raw.headers}
+    assert uresp._original_response.msg.defects
+    assert caplog.records
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    assert (caught.value.detail, caught.value.origin, caught.value.source) == (
+        "http_429", "response", "EzTravel",
+    )
+    assert buf.last_pos == before_pos
+    assert reply._content_consumed is False
+    assert uresp.isclosed() is True
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+    assert saved["request_blocked"] == "clock_unavailable"
+    assert saved["blocked_http_status"] == 429
+    assert saved["detail_stop"]["retry_after_evidence"] == "unreadable"
+    assert saved["detail_stop"]["clock_unavailable"] is True
+    status = stops.current(tmp_path)
+    assert status.source == "EzTravel"
+    assert status.wait_verified is False
+    assert status.releasable is False
+
+    now += 301
+    assert stops.current(tmp_path).releasable is False
+    with pytest.raises(StopQuery, match="rate_limited"):
+        detail._check_cooldown(saved)
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as followup_exc:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (followup_exc.value.origin, followup_exc.value.requests) == ("local_guard", 0)
+    send.assert_not_called()
+
+
+class _RawErrorResponse(requests.Response):
+    # Response.__init__ assigns self.raw = None, and Response.close() accesses
+    # self.raw.close(); stub both so the test isolates header/guard inspection.
+    @property
+    def raw(self):
+        raise RuntimeError("raw boom")
+
+    @raw.setter
+    def raw(self, value):
+        pass
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("case", [
+    "multipart_chunked_json",
+    "rfc822_chunked_json",
+    "multipart_access_page",
+    "rfc822_access_page",
+    "multipart_unparsed_access_page",
+    "unixfrom_access_page",
+])
+def test_urllib3_mime_unixfrom_and_defect_bypasses_fail_closed_200(
+    tmp_path, monkeypatch, case,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    payload = _valid_calendar_json()
+    access_body = b"<html>Incapsula access page</html>"
+    if case == "multipart_chunked_json":
+        wire = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+            b"Content-Type: multipart/mixed; boundary=foo\r\nX-Ok: 1\r\r\n"
+            b"--foo\r\nContent-Length: 1\r\n--foo--\r\n\r\n"
+            + _wire_chunk(payload)
+        )
+    elif case == "rfc822_chunked_json":
+        wire = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+            b"Content-Type: message/rfc822\r\nX-Ok: 1\r\r\n"
+            b"Content-Length: 1\r\n\r\n"
+            + _wire_chunk(payload)
+        )
+    elif case == "multipart_access_page":
+        wire = (
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(access_body)}\r\n".encode("ascii")
+            + b"Content-Type: multipart/mixed; boundary=foo\r\nX-Ok: 1\r\r\n"
+            b"--foo\r\nRetry-After: 3600\r\n--foo--\r\n\r\n"
+            + access_body
+        )
+    elif case == "rfc822_access_page":
+        wire = (
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(access_body)}\r\n".encode("ascii")
+            + b"Content-Type: message/rfc822\r\nX-Ok: 1\r\r\n"
+            b"Retry-After: 3600\r\n\r\n"
+            + access_body
+        )
+    elif case == "multipart_unparsed_access_page":
+        wire = (
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(access_body)}\r\n".encode("ascii")
+            + b"Content-Type: multipart/mixed; boundary=foo\r\nX-Ok: 1\r\r\n"
+            b"Retry-After: 3600\r\n\r\n"
+            + access_body
+        )
+    else:
+        wire = (
+            b"HTTP/1.1 200 OK\r\nFrom someone@example.com\r\n"
+            + f"Content-Length: {len(access_body)}\r\n\r\n".encode("ascii")
+            + access_body
+        )
+
+    reply, uresp, buf, before_pos = _build_response_via_urllib3(wire)
+    msg = uresp._original_response.msg
+    if case in ("multipart_chunked_json", "rfc822_chunked_json", "multipart_access_page", "rfc822_access_page"):
+        assert msg.is_multipart() is True
+    elif case == "multipart_unparsed_access_page":
+        assert all(
+            isinstance(d, (StartBoundaryNotFoundDefect, MultipartInvariantViolationDefect))
+            for d in msg.defects
+        )
+        assert msg.defects
+        assert msg.get_payload() == "Retry-After: 3600\r\n"
+    else:
+        assert msg.get_unixfrom() == "From someone@example.com"
+
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(live.CaptureError):
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    assert buf.last_pos == before_pos
+    assert reply._content_consumed is False
+    assert uresp.isclosed() is True
+    assert not (tmp_path / "calendar").exists()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+
+    now += 301
+    assert stops.current(tmp_path).kind == "in_flight"
+    assert stops.current(tmp_path).releasable is False
+
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "multipart_hidden_retry_after",
+    "rfc822_hidden_retry_after",
+    "multipart_unparsed_retry_after",
+    "unixfrom_retry_after",
+    "continuation_line",
+    "invalid_header_name",
+])
+def test_urllib3_mime_unixfrom_and_defect_bypasses_mark_429_unreadable(
+    tmp_path, monkeypatch, case,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    body = b"rate limited"
+    if case == "multipart_hidden_retry_after":
+        wire = (
+            f"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+            + b"Content-Type: multipart/mixed; boundary=foo\r\nX-Ok: 1\r\r\n"
+            b"--foo\r\nRetry-After: 3600\r\n--foo--\r\n\r\n"
+            + body
+        )
+    elif case == "rfc822_hidden_retry_after":
+        wire = (
+            f"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+            + b"Content-Type: message/rfc822\r\nX-Ok: 1\r\r\n"
+            b"Retry-After: 3600\r\n\r\n"
+            + body
+        )
+    elif case == "multipart_unparsed_retry_after":
+        wire = (
+            f"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+            + b"Content-Type: multipart/mixed; boundary=foo\r\nX-Ok: 1\r\r\n"
+            b"Retry-After: 3600\r\n\r\n"
+            + body
+        )
+    elif case == "unixfrom_retry_after":
+        wire = (
+            b"HTTP/1.1 429 Too Many Requests\r\nFrom someone@example.com\r\n"
+            + f"Retry-After: 3600\r\nContent-Length: {len(body)}\r\n\r\n".encode("ascii")
+            + body
+        )
+    elif case == "continuation_line":
+        wire = (
+            b"HTTP/1.1 429 Too Many Requests\r\n X-Bad: 1\r\n"
+            + f"Retry-After: 3600\r\nContent-Length: {len(body)}\r\n\r\n".encode("ascii")
+            + body
+        )
+    else:
+        wire = (
+            b"HTTP/1.1 429 Too Many Requests\r\n: 1\r\n"
+            + f"Retry-After: 3600\r\nContent-Length: {len(body)}\r\n\r\n".encode("ascii")
+            + body
+        )
+
+    reply, uresp, buf, before_pos = _build_response_via_urllib3(wire)
+    msg = uresp._original_response.msg
+    if case in ("multipart_hidden_retry_after", "rfc822_hidden_retry_after"):
+        assert msg.is_multipart() is True
+    elif case == "multipart_unparsed_retry_after":
+        assert all(
+            isinstance(d, (StartBoundaryNotFoundDefect, MultipartInvariantViolationDefect))
+            for d in msg.defects
+        )
+        assert msg.defects
+        assert msg.get_payload() == "Retry-After: 3600\r\n"
+    elif case == "unixfrom_retry_after":
+        assert msg.get_unixfrom() == "From someone@example.com"
+    elif case == "continuation_line":
+        assert any(isinstance(d, FirstHeaderLineIsContinuationDefect) for d in msg.defects)
+    else:
+        assert any(isinstance(d, InvalidHeaderDefect) for d in msg.defects)
+
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    send.assert_called_once()
+    assert (caught.value.detail, caught.value.origin, caught.value.source) == (
+        "http_429", "response", "EzTravel",
+    )
+    assert buf.last_pos == before_pos
+    assert reply._content_consumed is False
+    assert uresp.isclosed() is True
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+    saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+    assert saved["request_blocked"] == "clock_unavailable"
+    assert saved["blocked_http_status"] == 429
+    assert saved["detail_stop"]["retry_after_evidence"] == "unreadable"
+    assert saved["detail_stop"]["clock_unavailable"] is True
+    status = stops.current(tmp_path)
+    assert status.kind == "blocked"
+    assert status.reason == "clock_unavailable"
+    assert status.source == "EzTravel"
+    assert status.wait_verified is False
+    assert status.releasable is False
+
+    now += 301
+    assert stops.current(tmp_path).releasable is False
+    with pytest.raises(StopQuery, match="rate_limited") as guard_exc:
+        detail._check_cooldown(saved)
+    assert guard_exc.value.origin == "local_guard"
+
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as followup_exc:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    assert (followup_exc.value.origin, followup_exc.value.requests) == ("local_guard", 0)
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize("status_code", [200, 429])
+def test_response_raw_runtime_error_fails_closed(tmp_path, monkeypatch, status_code):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    reply = _RawErrorResponse()
+    reply.status_code = status_code
+    reply.headers = CaseInsensitiveDict({"Content-Length": "4", "Retry-After": "3600"})
+    # Mock session.request directly because requests.Session.send accesses
+    # r.raw in extract_cookies_to_jar before returning to request_prices().
+    session = MagicMock()
+    session.request.return_value = reply
+    send = MagicMock()
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    if status_code == 200:
+        with pytest.raises(live.CaptureError), CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+        session.request.assert_called_once()
+        assert not (tmp_path / "calendar").exists()
+        assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+        assert stops.current(tmp_path).kind == "in_flight"
+        assert stops.current(tmp_path).releasable is False
+
+        now += 301
+        assert stops.current(tmp_path).kind == "in_flight"
+        assert stops.current(tmp_path).releasable is False
+        with pytest.raises(StopQuery, match="rate_limited") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+        send.assert_not_called()
+    else:
+        with pytest.raises(StopQuery, match="rate_limited") as caught, CalendarGuard(tmp_path) as guard:
+            live.request_prices(guard, session, DIRECT)
+        session.request.assert_called_once()
+        assert (caught.value.detail, caught.value.origin, caught.value.source) == (
+            "http_429", "response", "EzTravel",
+        )
+        assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+        saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+        assert saved["request_blocked"] == "clock_unavailable"
+        assert saved["blocked_http_status"] == 429
+        assert saved["detail_stop"]["retry_after_evidence"] == "unreadable"
+        assert saved["detail_stop"]["clock_unavailable"] is True
+        status = stops.current(tmp_path)
+        assert status.source == "EzTravel"
+        assert status.wait_verified is False
+        assert status.releasable is False
+
+        now += 301
+        assert stops.current(tmp_path).releasable is False
+        with pytest.raises(StopQuery, match="rate_limited") as guard_exc:
+            detail._check_cooldown(saved)
+        assert guard_exc.value.origin == "local_guard"
+        with pytest.raises(StopQuery, match="rate_limited") as followup_exc:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert (followup_exc.value.origin, followup_exc.value.requests) == ("local_guard", 0)
+        send.assert_not_called()
+
+
+@pytest.mark.parametrize("status_code", [200, 429])
+def test_malformed_header_secret_not_leaked_to_stderr(tmp_path, monkeypatch, capsys, caplog, status_code):
+    # Exercises scripts/live_calendar.py via _raw_from_wire; upstream urllib3
+    # logs header-parsing warnings during HTTPConnection.getresponse() when
+    # Python logging is configured.
+    caplog.set_level(logging.DEBUG)
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    body = b"<html>Incapsula access page</html>" if status_code == 200 else b"rate limited"
+    wire = (
+        f"HTTP/1.1 {status_code} Status\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+        + b"X-Secret-Broken-Token\r\nRetry-After: 3600\r\n\r\n"
+        + body
+    )
+    raw, hr, _, _ = _raw_from_wire(wire)
+    assert hr.msg.defects
+    reply = requests.Response()
+    reply.status_code = status_code
+    reply.headers = CaseInsensitiveDict(raw.headers)
+    reply.raw = raw
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(return_value=reply))
+
+    expected = live.CaptureError if status_code == 200 else StopQuery
+    with pytest.raises(expected) as exc_info:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+    captured = capsys.readouterr()
+    combined = captured.out + captured.err + caplog.text + str(exc_info.value)
+    if status_code == 429:
+        combined += (tmp_path / ".scraper_state.json").read_text()
+    assert "X-Secret-Broken-Token" not in combined
+    assert "HeaderParsingError" not in combined
+    assert "Retry-After" not in combined
+
+
+@pytest.mark.parametrize("case", [
+    "chunked_json",
+    "multipart_clean_json",
+    "access_page_retry_after_3600",
+    "status_429_retry_after_3600",
+])
+def test_valid_wire_headers_positive_controls(tmp_path, monkeypatch, case):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    payload = _valid_calendar_json()
+    if case == "chunked_json":
+        wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + _wire_chunk(payload)
+    elif case == "multipart_clean_json":
+        wire = (
+            b"HTTP/1.1 200 OK\r\nContent-Type: multipart/mixed; boundary=foo\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode("ascii")
+            + payload
+        )
+    elif case == "access_page_retry_after_3600":
+        body = b"<html>Incapsula access page</html>"
+        wire = (
+            f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nRetry-After: 3600\r\n\r\n".encode("ascii")
+            + body
+        )
+    else:
+        body = b"rate limited"
+        wire = (
+            f"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+            + b"Retry-After: 3600\r\n\r\n"
+            + body
+        )
+
+    reply, _, _, _ = _build_response_via_urllib3(wire)
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    if case in ("chunked_json", "multipart_clean_json"):
+        exported, attempts = live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert attempts == 1
+        assert next(d.price_minor for d in exported.days if d.date == date(2027, 3, 1)) == 631400
+        assert stops.current(tmp_path).kind == "clear"
+    elif case == "access_page_retry_after_3600":
+        with pytest.raises(StopQuery, match="rate_limited") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert (caught.value.detail, caught.value.origin, caught.value.source) == (
+            "access_page", "response", "EzTravel",
+        )
+        saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+        assert saved["detail_stop"]["retry_after_evidence"] == "parsed"
+        assert saved["rate_limit_until"] - saved["rate_limit_issued_at"] == pytest.approx(3600)
+        assert stops.current(tmp_path).wait_verified is True
+        now += 301
+        assert stops.current(tmp_path).releasable is False
+    else:
+        with pytest.raises(StopQuery, match="rate_limited") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert (caught.value.detail, caught.value.origin, caught.value.source) == (
+            "http_429", "response", "EzTravel",
+        )
+        saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+        assert saved["detail_stop"]["retry_after_evidence"] == "parsed"
+        assert saved["rate_limit_until"] - saved["rate_limit_issued_at"] == pytest.approx(3600)
+        assert stops.current(tmp_path).kind == "cooldown"
+        assert stops.current(tmp_path).wait_verified is True
+        now += 301
+        with pytest.raises(StopQuery, match="rate_limited") as guard_exc:
+            detail._check_cooldown(saved)
+        assert guard_exc.value.detail == "cooldown"
+        send.reset_mock()
+        with pytest.raises(StopQuery, match="rate_limited") as followup_exc:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert (followup_exc.value.detail, followup_exc.value.requests) == ("cooldown", 0)
+        send.assert_not_called()
