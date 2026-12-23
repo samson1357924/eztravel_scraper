@@ -63,8 +63,16 @@ def _rounds(conn, task_id, version, start, end):
         .limit(MAX_RUNS + 1)
         .correlate(None)
     )
+    p = prices.c
+    stopped_slots = (
+        select(func.count())
+        .where(p.run_id == r.id, p.source == r.stop_source, p.selected)
+        .correlate(runs)
+        .scalar_subquery()
+    )
     query = (
         select(
+            case((r.status == "failed", stopped_slots)).label("stopped_slots"),
             RUN_SEQUENCE.label("sequence"),
             _bounded(r.id),
             _bounded(r.snapshot, 65536),
@@ -188,8 +196,8 @@ def _prepare(raw, spec, original, start, finished):
     return row, None
 
 
-def _evaluate(memory, run, records, now):
-    enabled = alerts.evaluation_intent(run, _CHANNELS) is not None
+def _evaluate(memory, run, records, now, *, history_only):
+    enabled = not history_only and alerts.evaluation_intent(run, _CHANNELS) is not None
     with memory.write() as conn:
         conn.execute(runs.insert().values(run))
         for record in records:
@@ -211,10 +219,8 @@ def _key(item):
     return item["source"], item["departure_date"]
 
 
-def _promotable_error(raw, spec, original):
-    if raw["clean"]:
-        return True
-    # Fail closed: only allow errors provably attributable to an excluded source/slot.
+def _validated_stop_source(raw, original):
+    """Validate the recorded response independently of the draft's sources."""
     try:
         stop = (raw.get("stop_source") or b"").decode()
         error = (raw.get("error") or b"").decode() or None
@@ -222,17 +228,16 @@ def _promotable_error(raw, spec, original):
         origin = (raw.get("stop_origin") or b"").decode() or None
         status = (raw.get("status") or b"").decode()
     except (UnicodeDecodeError, AttributeError):
-        return False
+        return None
     requests = raw.get("requests")
     if type(requests) is not int or requests <= 0:
-        return False
+        return None
     # Only the calendar adapter records an access-page refusal, never a detail source.
     if detail == "access_page" and original.mode != "calendar":
-        return False
-    if not stop or stop not in original.sources or stop in spec.sources:
-        return False
-    # Only accept an error provably attributable to an excluded source per the
-    # formal store/normalize_stop contract. Missing/inconsistent evidence fails closed.
+        return None
+    if not stop or stop not in original.sources:
+        return None
+    # Use the same diagnostic contract as the formal store.
     row = {
         "status": status,
         "error": error,
@@ -242,7 +247,7 @@ def _promotable_error(raw, spec, original):
         "requests": requests,
     }
     normalize_stop(row)
-    return row["stop_source"] == stop and row["error"] == error
+    return row["stop_source"]
 
 
 def _days(first, last):
@@ -296,9 +301,22 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         status = "partial"
     # A gap in the selected scope followed by a stop can leave the worker
     # with zero successful slots even when another retained scope has a fare.
-    # Keep failed rounds out of history unless the full draft qualifies below.
+    # Only a verified source-specific stop can explain a failed projection.
+    stop = None if raw["clean"] else _validated_stop_source(raw, original)
     failed_alternate = status == "failed" and alternate and not raw["clean"]
-    if not failed_alternate and status not in {"succeeded", "partial", "scope_gap", "empty"}:
+    history_only = False
+    if failed_alternate:
+        # A failed selected scope has no usable fare to enrich. A list stop
+        # must leave at least one uncollected date for the named source.
+        history_only = (
+            stop is None or raw["all_completed"]
+            or raw["stopped_slots"] >= (old_last - old_first).days + 1
+        )
+        # Preserve complete evidence for subsequent cache comparisons. The
+        # history reader excludes failed selected rows, so represent these
+        # observations as a partial draft and gate evaluation separately.
+        status = "partial"
+    if status not in {"succeeded", "partial", "scope_gap", "empty"}:
         return skip("failed")
 
     if status == "succeeded" and (not raw["all_completed"] or not raw["clean"]):
@@ -354,6 +372,12 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
             if reason in (None, "sold_out", "expired"):
                 records.append(row)
 
+    # Replay complete observations even when another source stopped. A partial
+    # round can trigger per-source rules and advances source watermarks, but
+    # cannot be a best-fare winner.
+    if failed_alternate and not records:
+        return skip("failed")
+
     # A draft may narrow sources/dates and/or switch to the other retained
     # scope. When every draft-required source×day×scope slot has complete
     # valid evidence and the original error is attributable only outside that
@@ -373,15 +397,14 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
     )
     if (
         narrowed
-        and (failed_alternate or status in {"partial", "scope_gap"})
+        and not history_only
+        and status in {"partial", "scope_gap"}
         and len(records) == len(results)
-        and _promotable_error(raw, spec, original)
+        and (raw["clean"] or (stop is not None and stop not in spec.sources))
     ):
         # A complete observation advances the source watermark even when
         # expired. The formal evaluator checks freshness before each alert.
         status = "succeeded" if any(row["status"] == "price" for row in records) else "empty"
-    elif failed_alternate:
-        return skip("failed")
     # A missing or out-of-window source must not create a cross-source winner.
     if spec.best_fare and len(records) < len(results) and status == "succeeded":
         status = "partial"
@@ -399,7 +422,12 @@ def _replay(memory, task_id, version, spec, start, raw, run_id, batch, capacity)
         completed=len(records),
         planned=len(results),
     )
-    trace, payloads, enabled = _evaluate(memory, run, records, now)
+    trace, payloads, enabled = _evaluate(memory, run, records, now, history_only=history_only)
+    if history_only:
+        # With no trustworthy stop attribution, the round cannot notify.
+        # Retain its validated observations only in the isolated history so
+        # that a later cache hit cannot masquerade as a new observation.
+        return skip("failed")
     summary_only = spec.daily_summary and not any((
         spec.rules is not None and spec.notify_first, spec.history_low, spec.target_price_minor,
         spec.min_drop_minor, spec.relative_drop_pct, spec.range_lowest,

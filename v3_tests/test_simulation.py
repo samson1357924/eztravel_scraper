@@ -1105,3 +1105,185 @@ def test_fresh_best_fare_cannot_win_against_expired_source(series):
     assert stale["suppressed"] == ["expired"]
     assert fresh["price_minor"] == 200000 and not fresh["reasons"]
     assert replay(db, key, test_best_fare.NOW, sources=("EzTravel",))["hit_count"] == 1
+
+
+def _worker_retained_stop(
+    store, spec, *, repeat=False, reuse=True, stop_source="EzTravel", stop_day=None,
+):
+    """Collect the same synthetic provider responses under either selected scope."""
+    from contextlib import nullcontext
+    from datetime import datetime, timedelta
+    from unittest.mock import Mock
+
+    from backend.detail import StopQuery
+    from backend.worker import Worker
+    from v3_tests.test_itinerary import via
+    from v3_tests.test_scope_record import NOW, projection
+
+    class Provider:
+        def fetch(self, spec, day, source, when):
+            if source == "EzTravel" and when == NOW and day == (stop_day or spec.start_date):
+                raise StopQuery(
+                    "rate_limited", requests=1, detail="http_429", source=stop_source, origin="response"
+                )
+            cached = reuse and source == "Ct" and when > NOW
+            fare = projection(via(), 200000 if source == "Ct" else 250000)
+            fare["offers"][0]["source"] = source
+            for leg in fare["offers"][0]["itinerary"]["legs"]:
+                for field in ("departure", "arrival"):
+                    stamp = datetime.fromisoformat(leg[field]) + (day - spec.start_date)
+                    leg[field] = stamp.isoformat()
+            gap = dict(status="scope_gap", complete=False)
+            scopes = {"direct": gap, "connecting": fare, "all": fare}
+            full = dict(routes=1, offers=1, affected_routes=0, affected_offers=0, issues={})
+            empty = dict(full, routes=0, offers=0, issues={"scope_gap": 1})
+            coverage = {"direct": empty, "connecting": full, "all": full}
+            return dict(
+                **scopes.pop(spec.fare_scope), other_scopes=scopes,
+                diagnostic={"cached": cached, "coverage": coverage},
+                observed_at=NOW if cached else when, requests=0 if cached else 1,
+            )
+
+    channels = Mock()
+    channels.enabled.return_value = ["line"]
+    clock = NOW
+    worker = Worker(
+        store.path.parent, provider_factory=lambda *_args, **_kwargs: nullcontext(Provider()),
+        now=lambda: clock, channels=channels,
+    )
+    key = store.create_task(spec, NOW)["id"]
+    store.enqueue(key, clock)
+    first = worker.run_one(store.claim(clock))
+    assert first["status"] == ("failed" if spec.direct_only else "partial")
+    assert first["stop_source"] == stop_source and first["error"] == "rate_limited"
+    planned = ((spec.end_date - spec.start_date).days + 1) * len(spec.sources)
+    completed = 1 + ((stop_day or spec.start_date) - spec.start_date).days * len(spec.sources)
+    assert (first["completed"], first["planned"], first["requests"]) == (completed, planned, completed + 1)
+    if repeat:
+        clock += timedelta(minutes=1)
+        store.enqueue(key, clock)
+        second = worker.run_one(store.claim(clock))
+        assert second["status"] == ("scope_gap" if spec.direct_only else "succeeded")
+        assert (second["completed"], second["requests"]) == (2, 1 if reuse else 2)
+        row, = store.list_prices(key, source="Ct", scope="connecting", run_id=second["id"])
+        assert row["diagnostic"]["cached"] is reuse and row["complete"]
+    channels.send.assert_not_called()
+    assert not store.unfinished_evaluations(task_id=key)
+    return key
+
+
+def test_retained_stop_keeps_independent_target_without_inventing_other_price(store):
+    spec = test_scoped_best.spec(rules={}, target_price_minor=500000).model_copy(
+        update=dict(sources=("Ct", "EzTravel"), best_fare=False, history_low=False)
+    )
+    draft = dict(direct_only=False, connecting_only=True)
+    key = _worker_retained_stop(store, spec)
+    control = _worker_retained_stop(store, spec.model_copy(update=draft))
+    event, = store.list_events(control)
+    result = replay(store, key, test_scoped_best.NOW, **draft)
+    assert result["hit_count"] == 1
+    known, missing = result["rows"]
+    assert known["source"] == event["payload"]["source"] == "Ct"
+    assert known["price_minor"] == event["payload"]["price_minor"] == 200000
+    assert known["reasons"] == event["payload"]["reasons"] == ["first", "target"]
+    assert missing["source"] == "EzTravel" and missing["price_minor"] is None
+    assert not missing["reasons"] and not missing["hits"]
+    assert not replay(store, key, test_scoped_best.NOW, **draft, best_fare=True)["hit_count"]
+    assert not replay(store, key, test_scoped_best.NOW, **draft, sources=("EzTravel",))["hit_count"]
+
+
+def test_retained_stop_does_not_supply_missing_date_to_and_or_summary(store):
+    spec = TaskSpec(
+        name="Coverage", origin="BKI", destination="TPE", sources=("Ct", "EzTravel"),
+        start_date=test_scoped_best.DAY, end_date=test_scoped_best.DAY + 24 * HOUR,
+        direct_only=True, retain_connecting=True, range_lowest=True, daily_summary=True,
+        target_price_minor=500000, notify_first=True, rules={"mode": "and"},
+    )
+    draft = dict(direct_only=False, connecting_only=True)
+    key = _worker_retained_stop(store, spec)
+    control = _worker_retained_stop(store, spec.model_copy(update=draft))
+    assert not store.list_events(control)
+    result = replay(store, key, test_scoped_best.NOW, **draft)
+    assert not result["hit_count"]
+    known = result["rows"][0]
+    assert known["hits"] == ["first", "target"]
+    assert {"and_incomplete", "incomplete_coverage"} <= set(known["suppressed"])
+    relaxed = replay(store, key, test_scoped_best.NOW, **draft, rules={"mode": "or"})
+    assert relaxed["hit_count"] == 1 and relaxed["rows"][0]["reasons"] == ["first", "target"]
+
+
+@pytest.mark.parametrize("stop_source", [None, "Ct"])
+def test_unknown_stop_cannot_recover_failed_alternate_as_partial(store, stop_source):
+    spec = test_scoped_best.spec(rules={}, target_price_minor=500000).model_copy(
+        update=dict(sources=("Ct", "EzTravel"), best_fare=False, history_low=False)
+    )
+    key = _worker_retained_stop(store, spec, stop_source=stop_source)
+    result = replay(store, key, test_scoped_best.NOW, direct_only=False, connecting_only=True)
+    assert not result["hit_count"]
+    assert result["rows"][0]["suppressed"] == ["failed"]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("stop_source", ["EzTravel", None])
+def test_retained_stop_preserves_partial_best_fare_watermark_before_cached_round(
+    store, legacy, stop_source,
+):
+    from backend.best_fare import samples
+
+    spec = test_scoped_best.spec(
+        rules=None if legacy else {}, target_price_minor=None if legacy else 500000,
+        alert_ttl_minutes=60,
+    ).model_copy(update={"sources": ("Ct", "EzTravel")})
+    draft = dict(direct_only=False, connecting_only=True)
+    key = _worker_retained_stop(store, spec, repeat=True, stop_source=stop_source)
+    control_spec = spec.model_copy(update=draft)
+    control = _worker_retained_stop(store, control_spec, repeat=True, stop_source=stop_source)
+    assert not store.list_events(control)
+    assert not list(samples(store, control, control_spec))
+    result = replay(store, key, test_scoped_best.NOW, **draft)
+    assert result["run_count"] == 2 and not result["hit_count"]
+    assert all(not row["reasons"] for row in result["rows"])
+    if stop_source is None:
+        assert result["rows"][0]["suppressed"] == ["failed"]
+
+
+def test_unknown_stop_does_not_block_a_later_fresh_best_fare(store):
+    spec = test_scoped_best.spec(rules={}).model_copy(update={"sources": ("Ct", "EzTravel")})
+    draft = dict(direct_only=False, connecting_only=True)
+    opts = dict(repeat=True, reuse=False, stop_source=None)
+    key = _worker_retained_stop(store, spec, **opts)
+    control = _worker_retained_stop(store, spec.model_copy(update=draft), **opts)
+    event, = store.list_events(control)
+    result = replay(store, key, test_scoped_best.NOW, **draft)
+    assert result["rows"][0]["suppressed"] == ["failed"]
+    assert result["run_count"] == 2 and result["hit_count"] == 1
+    hit, = [row for row in result["rows"] if row["reasons"]]
+    assert hit["reasons"] == event["payload"]["reasons"] == ["first"]
+    assert hit["source"] == event["payload"]["source"] == "Ct"
+
+
+def test_retained_stop_preserves_earlier_day_from_stopped_source(store):
+    start = test_scoped_best.DAY
+    end = start + 24 * HOUR
+    spec = TaskSpec(
+        name="Earlier fare", origin="BKI", destination="TPE", sources=("Ct", "EzTravel"),
+        start_date=start, end_date=end, direct_only=True, retain_connecting=True,
+        target_price_minor=500000, notify_first=True, rules={},
+    )
+    draft = dict(direct_only=False, connecting_only=True)
+    key = _worker_retained_stop(store, spec, stop_day=end)
+    control = _worker_retained_stop(store, spec.model_copy(update=draft), stop_day=end)
+    result = replay(store, key, test_scoped_best.NOW, **draft)
+    expected = [event["payload"] for event in store.list_events(control)]
+    assert result["hit_count"] == len(expected) == 3
+
+    def event_key(row):
+        return row["source"], row["departure_date"], row["price_minor"], row["reasons"]
+
+    observed = [row for row in result["rows"] if row["reasons"]]
+    assert sorted(map(event_key, observed)) == sorted(map(event_key, expected))
+    ez = [row for row in result["rows"] if row["source"] == "EzTravel"]
+    assert event_key(ez[0]) == ("EzTravel", start.isoformat(), 250000, ["first", "target"])
+    assert ez[1]["price_minor"] is None and not ez[1]["reasons"]
+    narrowed = replay(store, key, test_scoped_best.NOW, **draft, sources=("EzTravel",))
+    assert narrowed["hit_count"] == 1 and event_key(narrowed["rows"][0]) == event_key(ez[0])
