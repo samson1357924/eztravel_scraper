@@ -4323,3 +4323,175 @@ def test_request_prices_closes_and_rejects_reused_calendar_session(tmp_path, mon
     send.assert_called_once()
     assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
     assert stops.current(tmp_path).kind == "clear"
+
+
+@pytest.mark.parametrize("case", ["ok_200", "access_page", "http_429"])
+def test_request_prices_close_error_does_not_mask_outcome_or_stops(tmp_path, monkeypatch, case):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    if case == "ok_200":
+        reply = response(200, payload)
+    elif case == "access_page":
+        reply = response(200, b"<html>Incapsula</html>")
+    else:
+        reply = response(429, b"")
+        reply.headers["Retry-After"] = "60"
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    events = []
+    session = live.CalendarSession()
+
+    def failing_close():
+        events.append("close")
+        raise RuntimeError("close boom")
+
+    close_spy = MagicMock(side_effect=failing_close)
+    monkeypatch.setattr(session, "close", close_spy)
+    try:
+        with CalendarGuard(tmp_path) as guard:
+            real_complete = guard.complete
+            real_access_page = guard.access_page
+
+            def wrapped_complete(*args, **kwargs):
+                events.append("guard_complete")
+                return real_complete(*args, **kwargs)
+
+            def wrapped_access_page(*args, **kwargs):
+                events.append("guard_access_page")
+                return real_access_page(*args, **kwargs)
+
+            monkeypatch.setattr(guard, "complete", wrapped_complete)
+            monkeypatch.setattr(guard, "access_page", wrapped_access_page)
+
+            if case == "ok_200":
+                assert live.request_prices(guard, session, DIRECT) == payload
+                assert events == ["guard_complete", "close"]
+                assert stops.current(tmp_path).kind == "clear"
+            elif case == "access_page":
+                with pytest.raises(StopQuery, match="rate_limited") as caught:
+                    live.request_prices(guard, session, DIRECT)
+                assert (caught.value.detail, caught.value.origin, caught.value.source, caught.value.requests) == (
+                    "access_page", "response", "EzTravel", 1,
+                )
+                assert events == ["guard_access_page", "close"]
+                status = stops.current(tmp_path)
+                assert (status.kind, status.reason, status.source) == ("blocked", "access_page", "EzTravel")
+            else:
+                with pytest.raises(StopQuery, match="rate_limited") as caught:
+                    live.request_prices(guard, session, DIRECT)
+                assert (caught.value.detail, caught.value.origin, caught.value.source, caught.value.requests) == (
+                    "http_429", "response", "EzTravel", 1,
+                )
+                assert events == ["guard_complete", "close"]
+                status = stops.current(tmp_path)
+                assert (status.kind, status.reason, status.source) == ("cooldown", "http_429", "EzTravel")
+    finally:
+        live.CalendarSession.close(session)
+
+    close_spy.assert_called_once()
+    send.assert_called_once()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+
+@pytest.mark.parametrize("case", ["ok_200", "access_page", "http_429"])
+def test_capture_close_error_does_not_mask_outcome_or_stops(tmp_path, monkeypatch, case):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    if case == "ok_200":
+        reply = response(200, payload)
+    elif case == "access_page":
+        reply = response(200, b"<html>Incapsula</html>")
+    else:
+        reply = response(429, b"")
+        reply.headers["Retry-After"] = "60"
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    close_calls = 0
+    orig_close = requests.Session.close
+
+    def failing_close(self):
+        nonlocal close_calls
+        close_calls += 1
+        orig_close(self)
+        raise RuntimeError("close boom")
+
+    monkeypatch.setattr(live.CalendarSession, "close", failing_close)
+
+    if case == "ok_200":
+        export, attempts = live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert isinstance(export, live.Export)
+        assert (export.criteria, export.first_month, attempts) == (DIRECT, date(2027, 3, 1), 1)
+        assert stops.current(tmp_path).kind == "clear"
+    elif case == "access_page":
+        with pytest.raises(StopQuery, match="rate_limited") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert (
+            caught.value.reason,
+            caught.value.detail,
+            caught.value.origin,
+            caught.value.source,
+            caught.value.requests,
+        ) == ("rate_limited", "access_page", "response", "EzTravel", 1)
+        status = stops.current(tmp_path)
+        assert (status.kind, status.reason, status.source) == ("blocked", "access_page", "EzTravel")
+    else:
+        with pytest.raises(StopQuery, match="rate_limited") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert (
+            caught.value.reason,
+            caught.value.detail,
+            caught.value.origin,
+            caught.value.source,
+            caught.value.requests,
+        ) == ("rate_limited", "http_429", "response", "EzTravel", 1)
+        status = stops.current(tmp_path)
+        assert (status.kind, status.reason, status.source) == ("cooldown", "http_429", "EzTravel")
+
+    assert close_calls == 2
+    send.assert_called_once()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+
+@pytest.mark.parametrize("trigger", ["checkpoint", "deadline"])
+def test_validator_cancel_or_timeout_keeps_in_flight(tmp_path, monkeypatch, trigger):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    reply = response(200, payload)
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    clock = MagicMock()
+    clock.monotonic.return_value = 0
+    monkeypatch.setattr(live, "time", clock)
+    cancelled = False
+    validated = []
+
+    def validate(raw):
+        nonlocal cancelled
+        validated.append(raw)
+        if trigger == "checkpoint":
+            cancelled = True
+        else:
+            clock.monotonic.return_value = 121
+        return object()
+
+    expected = StopQuery if trigger == "checkpoint" else live.CaptureError
+    with pytest.raises(expected) as caught, live.CalendarSession() as session:
+        with CalendarGuard(tmp_path) as guard:
+            live.request_prices(
+                guard, session, DIRECT,
+                checkpoint=lambda: cancelled,
+                validate=validate,
+            )
+    if trigger == "checkpoint":
+        assert (caught.value.reason, caught.value.requests) == ("cancelled", 1)
+    assert validated == [payload]
+    assert type(validated[0]) is bytes
+    status = stops.current(tmp_path)
+    assert status.kind == "in_flight"
+    assert status.reason == "detail_in_flight"
+    assert status.releasable is False
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    send.assert_called_once()

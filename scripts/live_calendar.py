@@ -383,6 +383,12 @@ class CalendarSession(requests.Session):
         self.trust_env = False
         self._used = False
 
+    def __exit__(self, *args):
+        try:
+            self.close()
+        except Exception:
+            pass
+
     def send(self, *args, **kwargs):
         if self._used:
             raise CaptureError()
@@ -559,24 +565,27 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
                 response._content_consumed = True
             is_access_page = bool(_HTML_START.match(data) and _INCAPSULA.search(data))
             guard_headers = _headers_for_guard(response, headers) if is_access_page else headers
+        if is_access_page:
+            guard.access_page(guard_headers)
+            raise CaptureError()
+        check()
+        data_bytes = bytes(data)
+        del data
+        if validate is not None:
+            result = validate(data_bytes)
+            check()
+            guard.complete(status, headers)
+            return result
+        if _HTML_START.match(data_bytes):
+            raise CaptureError()
+        guard.complete(status, headers)
+        return data_bytes
     finally:
         if isinstance(session, CalendarSession):
-            session.close()
-    if is_access_page:
-        guard.access_page(guard_headers)
-        raise CaptureError()
-    check()
-    data_bytes = bytes(data)
-    del data
-    if validate is not None:
-        result = validate(data_bytes)
-        check()
-        guard.complete(status, headers)
-        return result
-    if _HTML_START.match(data_bytes):
-        raise CaptureError()
-    guard.complete(status, headers)
-    return data_bytes
+            try:
+                session.close()
+            except Exception:
+                pass
 
 
 def _check_terms(obj, criteria, *, is_row=False):
