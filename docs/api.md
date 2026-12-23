@@ -81,7 +81,7 @@ const saved = await fetch(api + "/tasks/" + task.id)
 
 `mode=calendar` 可另傳嚴格布林值 `live_calendar=true`，明確選用即時查詢。舊任務或未指定時為本機匯入，回應省略 false。更新即時日曆時請保留該欄或明確改為 false（省略會回傳 409 `flight_filter_omitted`）。即時日曆不可查詢離線匯入狀態，該端點會回 422。來源固定為 EzTravel，資料仍屬未驗證日曆參考價。
 
-即時日曆每個雙月視窗一筆固定 POST 請求（停用環境變數代理、不跟隨轉址、`Accept-Encoding: identity`、有界串流讀取），與明細共用鎖、額度、冷卻、`detail_in_flight` 與停查保護（含 `access_page`）。Worker 使用城市代碼、單程和 `direct_only` 指定的直飛條件，不指定機場，並拒絕回應中若夾帶與查詢條件矛盾的可選欄位；但因回應未必回傳所有條件欄位，仍維持 `verified=false`。回傳的新台幣整數金額轉成 `price_minor`（百分之一元）。有效視窗內沒有報價的日期記為 `blank`，不以本機匯入或明細補價。
+即時日曆每個雙月視窗一筆固定 POST 請求（停用環境變數代理、不跟隨轉址、`Accept-Encoding: identity`、以 `decode_content=False` 進行有界串流讀取，僅接受單一 `identity`（或缺省／空值），並嚴格解碼單一成員 `gzip`／`x-gzip` 且驗證 CRC32／ISIZE，拒收其他／串接編碼或截斷尾碼），與明細共用鎖、額度、冷卻、`detail_in_flight` 與停查保護（含 `access_page`）。Worker 使用城市代碼、單程和 `direct_only` 指定的直飛條件，不指定機場，並拒絕回應中若夾帶與查詢條件矛盾的可選欄位；但因回應未必回傳所有條件欄位，仍維持 `verified=false`。回傳的新台幣整數金額轉成 `price_minor`（百分之一元）。有效視窗內沒有報價的日期記為 `blank`，不以本機匯入或明細補價。
 
 查詢日曆匯入狀態時，請按需讀取，避免週期性輪詢。每個 API 程序同時只允許一次掃描。忙碌、掃描超過兩秒的合作式期限、資料夾無法安全讀取或有效匯出內容衝突時回傳 503。沒有資料夾視為尚未匯入。個別無法使用的檔案計入 `skipped_files`。
 

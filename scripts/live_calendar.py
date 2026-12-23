@@ -1,6 +1,7 @@
 """One opt-in public calendar read. Never perform a detail search or retry."""
 
 import argparse
+from collections.abc import Mapping
 from datetime import UTC, date, datetime, timedelta
 from io import BufferedIOBase, BytesIO
 import json
@@ -10,6 +11,7 @@ import re
 import stat
 import sys
 import time
+import zlib
 from zoneinfo import ZoneInfo
 
 import requests
@@ -31,6 +33,58 @@ URL = "https://flight.eztravel.com.tw/www/api/flightLowPrice"
 
 _HTML_START = re.compile(rb"(?:\xef\xbb\xbf)?\s*<", re.ASCII)
 _INCAPSULA = re.compile(rb"incapsula", re.IGNORECASE)
+_MAX_BODY_BYTES = 8_000_000
+
+
+class _HeaderSnapshot(Mapping):
+    def __init__(self, items):
+        self._items = tuple(items)
+        self._values = dict(self._items)
+
+    def __getitem__(self, key):
+        return self._values[key]
+
+    def __iter__(self):
+        return iter(self._values)
+
+    def __len__(self):
+        return len(self._values)
+
+    def items(self):
+        return iter(self._items)
+
+
+def _snapshot_headers(headers):
+    try:
+        if not isinstance(headers, Mapping):
+            raise CaptureError()
+        items = list(headers.items())
+        for key, _ in items:
+            if type(key) is not str:
+                raise CaptureError()
+        return items
+    except CaptureError:
+        raise
+    except Exception:
+        raise CaptureError() from None
+
+
+def _parse_content_encoding(items):
+    values = [value for key, value in items if key.lower() == "content-encoding"]
+    if not values:
+        return "identity"
+    if len(values) != 1 or type(values[0]) is not str:
+        raise CaptureError()
+    token = values[0].strip(" \t").lower()
+    if token in ("", "identity"):
+        return "identity"
+    if token in ("gzip", "x-gzip"):
+        return "gzip"
+    raise CaptureError()
+
+
+def _content_encoding(headers):
+    return _parse_content_encoding(_snapshot_headers(headers))
 
 
 class CalendarSession(requests.Session):
@@ -53,14 +107,12 @@ def _raw_stream_finished(raw):
                 return False
         except ValueError:
             raise CaptureError() from None
-    elif not raw.closed:
-        return False
-    decoded = getattr(raw, "_decoded_buffer", None)
-    if decoded is not None and len(decoded) > 0:
-        return False
-    decoder = getattr(raw, "_decoder", None)
-    if decoder is not None and getattr(decoder, "has_unconsumed_tail", False):
-        return False
+    else:
+        try:
+            if not raw.closed:
+                return False
+        except ValueError:
+            raise CaptureError() from None
     return True
 
 
@@ -70,18 +122,19 @@ def _iter_chunks(response):
     # postpone deadline or cancel checks until a full chunk has filled.
     if hasattr(raw, "read1") and not isinstance(raw, BufferedIOBase):
         while True:
-            chunk = raw.read1(16384, decode_content=True)
+            chunk = raw.read1(16384, decode_content=False)
             if chunk == b"":
                 if _raw_stream_finished(raw):
-                    response._content_consumed = True
                     return
                 yield chunk
                 continue
             if not isinstance(chunk, (bytes, bytearray)):
                 raise CaptureError()
             yield chunk
-    else:
+    elif raw is None or not hasattr(raw, "stream"):
         yield from response.iter_content(16384)
+    else:
+        raise CaptureError()
 
 
 def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None):
@@ -99,17 +152,61 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
         timeout=(5, 10), allow_redirects=False, stream=True,
     ) as response:
         status = response.status_code
-        headers = dict(response.headers)
+        try:
+            items = _snapshot_headers(response.headers)
+        except CaptureError:
+            raise
+        except Exception:
+            raise CaptureError() from None
+        headers = _HeaderSnapshot(items)
         if type(status) is not int or status != 200:
             guard.complete(status, headers)
             raise CaptureError()
+        encoding = _parse_content_encoding(items)
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+        raw_size = 0
         data = bytearray()
         for chunk in _iter_chunks(response):
-            if len(data) + len(chunk) > 8_000_000 or time.monotonic() >= deadline:
+            raw_size += len(chunk)
+            if raw_size > _MAX_BODY_BYTES or time.monotonic() >= deadline:
                 raise CaptureError()
             if checkpoint is not None and checkpoint():
                 raise StopQuery("cancelled", guard.requests)
-            data.extend(chunk)
+            if decoder is None:
+                data.extend(chunk)
+                continue
+            if not chunk:
+                continue
+            if decoder.eof:
+                raise CaptureError()
+            try:
+                while chunk:
+                    limit = _MAX_BODY_BYTES - len(data) + 1
+                    piece = decoder.decompress(chunk, max_length=limit)
+                    if len(data) + len(piece) > _MAX_BODY_BYTES or time.monotonic() >= deadline:
+                        raise CaptureError()
+                    if checkpoint is not None and checkpoint():
+                        raise StopQuery("cancelled", guard.requests)
+                    data.extend(piece)
+                    if decoder.eof:
+                        if decoder.unused_data:
+                            raise CaptureError()
+                        chunk = b""
+                    else:
+                        chunk = decoder.unconsumed_tail
+                        if chunk and not piece:
+                            raise CaptureError()
+            except zlib.error:
+                raise CaptureError() from None
+        if decoder is not None:
+            try:
+                tail = decoder.flush()
+            except zlib.error:
+                raise CaptureError() from None
+            if len(data) + len(tail) > _MAX_BODY_BYTES or not decoder.eof or decoder.unused_data:
+                raise CaptureError()
+            data.extend(tail)
+        response._content_consumed = True
     if _HTML_START.match(data) and _INCAPSULA.search(data):
         guard.access_page(headers)
         raise CaptureError()

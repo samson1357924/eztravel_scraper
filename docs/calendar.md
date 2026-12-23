@@ -99,7 +99,7 @@ Worker 在完成掃描後離開日曆處理流程時會輸出一筆 `calendar_im
 
 在帳本記帳與本地進度寫入完成後、送出網路請求前，`CalendarGuard.reserve`（適用於 Worker 與 `scripts.live_calendar` CLI）會再次核對取消旗標、checkpoint、連線查價開關、剩餘時間（`deadline` 由 Worker 的 `checkpoint()` 強制；`CalendarGuard.__init__` 未設定 `provider.deadline`，除非外部指定）與共用停查狀態。若在送出前確定中止，保留已記帳的請求次數，並僅在 `state_lock` 下確認標記仍為 `detail_in_flight` 後移除，避免覆蓋其他已寫入的停查限制或遮蔽原始錯誤。
 
-收到 HTTP 200 後，以上限 8,000,000 bytes、120 秒期限及逐段讀取（urllib3 `read1`）完整讀完回應串流，確認底層串流關閉且無未消費緩衝，並在串流結束後再次核對期限與取消旗標，才解除 `detail_in_flight`；若串流中斷、超限或送出後取消，則保留 `detail_in_flight` 與請求計數。非 200 回應（含 304 與轉址）不會跟隨轉址或讀取回應內容，交由保護層處理並中止該次工作階段。
+收到 HTTP 200 後，以 `decode_content=False` 逐段讀取原始回應串流（urllib3 `read1`，每次讀取後即核對 120 秒期限與取消旗標；標頭階段與單次阻塞 socket 讀取僅能合作式檢查）。若回應標示 `Content-Encoding`，僅接受單一 `identity`（或缺省／空值，上限 8,000,000 bytes），以及單一 `gzip`／`x-gzip`：後者以嚴格單一成員 RFC 1952 gzip 增量解碼，原始與解壓後大小各自上限 8,000,000 bytes，須確認完整 `eof`、CRC32／ISIZE 尾碼且無多餘位元組；其他編碼、串接編碼、格式錯誤或重複標頭皆直接 fail-closed。確認底層串流關閉，並在串流結束後再次核對期限與取消旗標，才解除 `detail_in_flight`；若串流中斷、解碼或尾碼不完整、超限或送出後取消，則保留 `detail_in_flight` 與請求計數。非 200 回應（含 304 與轉址）不會跟隨轉址或讀取回應內容，交由保護層處理並中止該次工作階段。
 
 以單程和城市代碼查詢，出發與抵達機場欄位留空。日曆以每位成人的參考價呈現。勾選「僅限直飛」會送出 `direct=true`，未勾選則送出 `direct=false`，包含直飛與轉機。城市可能涵蓋多個機場，日曆沒有逐段航班或購票條件，也無法證明每天都同時比較 Ct 和 EzTravel。訂購前請核對實際航班和價格。
 
