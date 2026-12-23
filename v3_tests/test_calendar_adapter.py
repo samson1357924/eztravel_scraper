@@ -4495,3 +4495,248 @@ def test_validator_cancel_or_timeout_keeps_in_flight(tmp_path, monkeypatch, trig
     assert status.releasable is False
     assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
     send.assert_called_once()
+
+
+def _build_response_with_close_fault(wire: bytes, *, fault="sock"):
+    close_attempts = []
+    sock = _FakeConnSocket(wire)
+    conn = urllib3.connection.HTTPConnection("flight.eztravel.com.tw", 80)
+    conn.sock = sock
+    conn.request(
+        "POST", "/www/api/flightLowPrice", body=b"{}",
+        preload_content=False, decode_content=False,
+    )
+    uresp = conn.getresponse()
+    uresp._connection = conn
+    before_pos = sock.buf.tell()
+    adapter = requests.adapters.HTTPAdapter()
+    req = requests.Request("POST", live.URL).prepare()
+    reply = adapter.build_response(req, uresp)
+    if fault == "sock":
+        def failing_sock_close():
+            close_attempts.append("sock")
+            sock.closed = True
+            raise OSError("socket close boom")
+
+        sock.close = failing_sock_close
+    elif fault == "conn":
+        orig_conn_close = conn.close
+
+        def failing_conn_close():
+            close_attempts.append("conn")
+            orig_conn_close()
+            raise OSError("conn close boom")
+
+        conn.close = failing_conn_close
+    elif fault == "http_fp":
+        orig_fp_close = uresp._fp.close
+
+        def failing_fp_close():
+            # Mirrors http.client.HTTPResponse._close_conn() clearing self.fp on the first close.
+            had_fp = uresp._fp.fp is not None
+            orig_fp_close()
+            if had_fp:
+                close_attempts.append("http_fp")
+                raise OSError("http close boom")
+
+        uresp._fp.close = failing_fp_close
+    else:
+        raise AssertionError(fault)
+    return reply, uresp, sock, before_pos, close_attempts
+
+
+@pytest.mark.parametrize("case,fault", [
+    ("http_429", "sock"),
+    ("http_429", "conn"),
+    ("http_403", "sock"),
+    ("access_page_chunked", "sock"),
+    ("access_page_chunked", "conn"),
+    ("access_page_chunked", "http_fp"),
+    ("valid_json_chunked", "sock"),
+    ("valid_json_chunked", "http_fp"),
+    ("cancelled_chunked", "sock"),
+    ("invalid_chunked", "sock"),
+])
+def test_urllib3_wire_close_error_preserves_outcome_and_diagnostics(
+    tmp_path, monkeypatch, capsys, case, fault,
+):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    access_body = b"<html>Incapsula access page</html>"
+    payload = _valid_calendar_json()
+    if case == "http_429":
+        body = b"rate limited"
+        wire = (
+            f"HTTP/1.1 429 Too Many Requests\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+            + b"Retry-After: 3600\r\n\r\n"
+            + body
+        )
+    elif case == "http_403":
+        body = b"forbidden"
+        wire = (
+            f"HTTP/1.1 403 Forbidden\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+            + b"Retry-After: 3600\r\n\r\n"
+            + body
+        )
+    elif case == "access_page_chunked":
+        wire = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n"
+            b"Retry-After: 3600\r\n\r\n"
+            + _wire_chunk(access_body)
+        )
+    elif case in ("valid_json_chunked", "cancelled_chunked"):
+        wire = (
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + _wire_chunk(payload)
+        )
+    else:
+        wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n"
+
+    reply, uresp, sock, before_pos, close_attempts = _build_response_with_close_fault(wire, fault=fault)
+    cancelled = False
+    if case == "cancelled_chunked":
+        orig_read1 = sock.buf.read1
+
+        def cancelling_read1(size=-1):
+            nonlocal cancelled
+            chunk = orig_read1(size)
+            cancelled = True
+            return chunk
+
+        sock.buf.read1 = cancelling_read1
+
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+
+    if case == "http_429":
+        with pytest.raises(StopQuery, match="rate_limited") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        captured = capsys.readouterr()
+        assert (
+            caught.value.detail, caught.value.origin, caught.value.source, caught.value.requests,
+        ) == ("http_429", "response", "EzTravel", 1)
+        assert json.loads(captured.err) == {
+            "event": "calendar_capture_failed", "stage": "request",
+            "http_status": None, "requests": 1,
+        }
+        assert sock.buf.last_pos == before_pos
+        assert reply._content_consumed is False
+        saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+        assert saved["detail_stop"]["retry_after_evidence"] == "parsed"
+        assert saved["rate_limit_until"] - saved["rate_limit_issued_at"] == pytest.approx(3600)
+        status = stops.current(tmp_path)
+        assert (status.kind, status.reason, status.source, status.wait_verified) == (
+            "cooldown", "http_429", "EzTravel", True,
+        )
+    elif case == "http_403":
+        with pytest.raises(StopQuery, match="rate_limited") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        captured = capsys.readouterr()
+        assert (
+            caught.value.detail, caught.value.origin, caught.value.source, caught.value.requests,
+        ) == ("http_403", "response", "EzTravel", 1)
+        assert json.loads(captured.err) == {
+            "event": "calendar_capture_failed", "stage": "request",
+            "http_status": None, "requests": 1,
+        }
+        assert sock.buf.last_pos == before_pos
+        assert reply._content_consumed is False
+        saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+        assert saved["detail_stop"]["retry_after_evidence"] == "parsed"
+        assert saved["rate_limit_until"] - saved["rate_limit_issued_at"] == pytest.approx(3600)
+        status = stops.current(tmp_path)
+        assert (status.kind, status.reason, status.source, status.wait_verified) == (
+            "blocked", "http_403", "EzTravel", True,
+        )
+    elif case == "access_page_chunked":
+        with pytest.raises(StopQuery, match="rate_limited") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        captured = capsys.readouterr()
+        assert (
+            caught.value.detail, caught.value.origin, caught.value.source, caught.value.requests,
+        ) == ("access_page", "response", "EzTravel", 1)
+        assert json.loads(captured.err) == {
+            "event": "calendar_capture_failed", "stage": "access_page",
+            "http_status": 200, "requests": 1,
+        }
+        assert reply._content_consumed is False
+        saved = json.loads((tmp_path / ".scraper_state.json").read_text())
+        assert saved["request_blocked"] == "access_page"
+        assert saved["blocked_http_status"] == 200
+        assert saved["detail_stop"]["retry_after_evidence"] == "parsed"
+        assert saved["rate_limit_until"] - saved["rate_limit_issued_at"] == pytest.approx(3600)
+        status = stops.current(tmp_path)
+        assert (status.kind, status.reason, status.source, status.wait_verified, status.releasable) == (
+            "blocked", "access_page", "EzTravel", True, False,
+        )
+    elif case == "valid_json_chunked":
+        exported, attempts = live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        captured = capsys.readouterr()
+        assert attempts == 1
+        assert next(d.price_minor for d in exported.days if d.date == date(2027, 3, 1)) == 631400
+        assert "calendar_capture_failed" not in captured.err
+        assert reply._content_consumed is False
+        assert stops.current(tmp_path).kind == "clear"
+    elif case == "cancelled_chunked":
+        with pytest.raises(StopQuery, match="cancelled") as caught:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1), checkpoint=lambda: cancelled)
+        captured = capsys.readouterr()
+        assert cancelled is True
+        assert (caught.value.reason, caught.value.requests) == ("cancelled", 1)
+        assert json.loads(captured.err) == {
+            "event": "calendar_capture_failed", "stage": "request",
+            "http_status": None, "requests": 1,
+        }
+        assert reply._content_consumed is False
+        status = stops.current(tmp_path)
+        assert (status.kind, status.releasable) == ("in_flight", False)
+    else:
+        with pytest.raises(live.CaptureError):
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        captured = capsys.readouterr()
+        assert json.loads(captured.err) == {
+            "event": "calendar_capture_failed", "stage": "request",
+            "http_status": None, "requests": 1,
+        }
+        assert reply._content_consumed is False
+        status = stops.current(tmp_path)
+        assert (status.kind, status.releasable) == ("in_flight", False)
+
+    assert close_attempts == [fault]
+    assert sock.closed is True
+    assert uresp.isclosed() is True
+    send.assert_called_once()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+
+    if case != "valid_json_chunked":
+        send.reset_mock()
+        with pytest.raises(StopQuery, match="rate_limited") as followup:
+            live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+        assert (followup.value.origin, followup.value.requests) == ("local_guard", 0)
+        send.assert_not_called()
+
+
+def test_safe_close_suppresses_exception_and_propagates_base_exception():
+    class _CustomBase(BaseException):
+        pass
+
+    closed = []
+
+    class _Obj:
+        def __init__(self, exc):
+            self._exc = exc
+
+        def close(self):
+            closed.append(self._exc)
+            raise self._exc
+
+    os_err = OSError("close boom")
+    base_err = _CustomBase("stop now")
+    live._safe_close(_Obj(os_err))
+    assert closed == [os_err]
+    with pytest.raises(_CustomBase):
+        live._safe_close(_Obj(base_err))
+    assert closed == [os_err, base_err]

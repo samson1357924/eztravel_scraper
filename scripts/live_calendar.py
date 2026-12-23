@@ -214,6 +214,13 @@ def _validate_trailer_line(content):
         raise CaptureError()
 
 
+def _safe_close(obj):
+    try:
+        obj.close()
+    except Exception:
+        pass
+
+
 def _iter_chunked_fp(http_resp, *, check):
     reader = _ChunkedReader(http_resp.fp, check=check)
     meta_used = 0
@@ -238,7 +245,7 @@ def _iter_chunked_fp(http_resp, *, check):
                 if trailers > _MAX_TRAILERS:
                     raise CaptureError()
                 _validate_trailer_line(line[:-2])
-            http_resp.close()
+            _safe_close(http_resp)
             return
         body_used += chunk_size
         yield from reader.read_chunk_bytes(chunk_size)
@@ -384,10 +391,7 @@ class CalendarSession(requests.Session):
         self._used = False
 
     def __exit__(self, *args):
-        try:
-            self.close()
-        except Exception:
-            pass
+        _safe_close(self)
 
     def send(self, *args, **kwargs):
         if self._used:
@@ -483,88 +487,92 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
         if checkpoint is not None and checkpoint():
             raise StopQuery("cancelled", guard.requests)
 
+    response = None
+    response_closed = False
     try:
-        with session.request(
+        response = session.request(
             "POST", URL, json=payload, headers={"Accept-Encoding": "identity"},
             timeout=(5, 10), allow_redirects=False, stream=True,
-        ) as response:
-            status = response.status_code
+        )
+        status = response.status_code
+        try:
+            items = _snapshot_headers(response.headers)
+        except CaptureError:
+            if type(status) is int and status in scraper.STOP_STATUSES:
+                guard.complete(status, ())
+            raise
+        except Exception:
+            if type(status) is int and status in scraper.STOP_STATUSES:
+                guard.complete(status, ())
+            raise CaptureError() from None
+        headers = _HeaderSnapshot(items)
+        if type(status) is not int or status != 200:
+            guard_headers = (
+                _headers_for_guard(response, headers)
+                if type(status) is int and status in scraper.STOP_STATUSES
+                else headers
+            )
+            guard.complete(status, guard_headers)
+            raise CaptureError()
+        if _has_header_parse_defect(response):
+            raise CaptureError()
+        encoding = _parse_content_encoding(items)
+        transfer_encoding = _parse_transfer_encoding(items)
+        content_length = _parse_content_length(items)
+        if transfer_encoding is not None and content_length is not None:
+            raise CaptureError()
+        _validate_declared_trailers(items, response, chunked=transfer_encoding == "chunked")
+        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+        raw_size = 0
+        data = bytearray()
+        for chunk in _iter_chunks(response, transfer_encoding=transfer_encoding, check=check):
+            raw_size += len(chunk)
+            if raw_size > _MAX_BODY_BYTES:
+                raise CaptureError()
+            if content_length is not None and raw_size > content_length:
+                raise CaptureError()
+            check()
+            if decoder is None:
+                data.extend(chunk)
+                continue
+            if not chunk:
+                continue
+            if decoder.eof:
+                raise CaptureError()
             try:
-                items = _snapshot_headers(response.headers)
-            except CaptureError:
-                if type(status) is int and status in scraper.STOP_STATUSES:
-                    guard.complete(status, ())
-                raise
-            except Exception:
-                if type(status) is int and status in scraper.STOP_STATUSES:
-                    guard.complete(status, ())
-                raise CaptureError() from None
-            headers = _HeaderSnapshot(items)
-            if type(status) is not int or status != 200:
-                guard_headers = (
-                    _headers_for_guard(response, headers)
-                    if type(status) is int and status in scraper.STOP_STATUSES
-                    else headers
-                )
-                guard.complete(status, guard_headers)
-                raise CaptureError()
-            if _has_header_parse_defect(response):
-                raise CaptureError()
-            encoding = _parse_content_encoding(items)
-            transfer_encoding = _parse_transfer_encoding(items)
-            content_length = _parse_content_length(items)
-            if transfer_encoding is not None and content_length is not None:
-                raise CaptureError()
-            _validate_declared_trailers(items, response, chunked=transfer_encoding == "chunked")
-            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
-            raw_size = 0
-            data = bytearray()
-            for chunk in _iter_chunks(response, transfer_encoding=transfer_encoding, check=check):
-                raw_size += len(chunk)
-                if raw_size > _MAX_BODY_BYTES:
-                    raise CaptureError()
-                if content_length is not None and raw_size > content_length:
-                    raise CaptureError()
-                check()
-                if decoder is None:
-                    data.extend(chunk)
-                    continue
-                if not chunk:
-                    continue
-                if decoder.eof:
-                    raise CaptureError()
-                try:
-                    while chunk:
-                        limit = _MAX_BODY_BYTES - len(data) + 1
-                        piece = decoder.decompress(chunk, max_length=limit)
-                        if len(data) + len(piece) > _MAX_BODY_BYTES:
+                while chunk:
+                    limit = _MAX_BODY_BYTES - len(data) + 1
+                    piece = decoder.decompress(chunk, max_length=limit)
+                    if len(data) + len(piece) > _MAX_BODY_BYTES:
+                        raise CaptureError()
+                    check()
+                    data.extend(piece)
+                    if decoder.eof:
+                        if decoder.unused_data:
                             raise CaptureError()
-                        check()
-                        data.extend(piece)
-                        if decoder.eof:
-                            if decoder.unused_data:
-                                raise CaptureError()
-                            chunk = b""
-                        else:
-                            chunk = decoder.unconsumed_tail
-                            if chunk and not piece:
-                                raise CaptureError()
-                except zlib.error:
-                    raise CaptureError() from None
-            if content_length is not None and raw_size != content_length:
+                        chunk = b""
+                    else:
+                        chunk = decoder.unconsumed_tail
+                        if chunk and not piece:
+                            raise CaptureError()
+            except zlib.error:
+                raise CaptureError() from None
+        if content_length is not None and raw_size != content_length:
+            raise CaptureError()
+        if decoder is not None:
+            try:
+                tail = decoder.flush()
+            except zlib.error:
+                raise CaptureError() from None
+            if len(data) + len(tail) > _MAX_BODY_BYTES or not decoder.eof or decoder.unused_data:
                 raise CaptureError()
-            if decoder is not None:
-                try:
-                    tail = decoder.flush()
-                except zlib.error:
-                    raise CaptureError() from None
-                if len(data) + len(tail) > _MAX_BODY_BYTES or not decoder.eof or decoder.unused_data:
-                    raise CaptureError()
-                data.extend(tail)
-            if transfer_encoding != "chunked":
-                response._content_consumed = True
-            is_access_page = bool(_HTML_START.match(data) and _INCAPSULA.search(data))
-            guard_headers = _headers_for_guard(response, headers) if is_access_page else headers
+            data.extend(tail)
+        if transfer_encoding != "chunked":
+            response._content_consumed = True
+        is_access_page = bool(_HTML_START.match(data) and _INCAPSULA.search(data))
+        guard_headers = _headers_for_guard(response, headers) if is_access_page else headers
+        response_closed = True
+        _safe_close(response)
         if is_access_page:
             guard.access_page(guard_headers)
             raise CaptureError()
@@ -581,11 +589,12 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
         guard.complete(status, headers)
         return data_bytes
     finally:
-        if isinstance(session, CalendarSession):
-            try:
-                session.close()
-            except Exception:
-                pass
+        try:
+            if response is not None and not response_closed:
+                _safe_close(response)
+        finally:
+            if isinstance(session, CalendarSession):
+                _safe_close(session)
 
 
 def _check_terms(obj, criteria, *, is_row=False):

@@ -52,26 +52,50 @@ def test_progress_cleanup_preserves_changed_stop(root):
     assert used(root) == 1
 
 
-@pytest.mark.parametrize("failure", [requests.Timeout, OSError, SystemExit, CaptureError, "close"])
+@pytest.mark.parametrize("failure", [requests.Timeout, OSError, SystemExit, CaptureError])
 def test_incomplete_stream_preserves_reservation(root, failure):
     def stream(size):
         yield b"partial"
         assert stops.current(root).kind == "in_flight"
         if failure is CaptureError:
             yield bytes(8_000_000)
-        elif failure != "close":
+        else:
             raise failure()
 
     reply = response()
     reply.iter_content = stream
-    if failure == "close":
-        reply.close = MagicMock(side_effect=OSError("close"))
     session = MagicMock()
     session.request.return_value = reply
-    with pytest.raises(OSError if failure == "close" else failure), CalendarGuard(root) as guard:
+    with pytest.raises(failure), CalendarGuard(root) as guard:
         request_prices(guard, session, DIRECT)
     assert session.request.call_count == 1
     assert stops.current(root).kind == "in_flight"
+    assert used(root) == 1
+
+
+@pytest.mark.parametrize("exc_cls,expected_kind", [(OSError, "clear"), (SystemExit, "in_flight")])
+def test_complete_stream_close_fault_handling(root, exc_cls, expected_kind):
+    def stream(size):
+        yield b"partial"
+
+    def close():
+        assert stops.current(root).kind == "in_flight"
+        raise exc_cls("close")
+
+    reply = response()
+    reply.iter_content = stream
+    reply.close = MagicMock(side_effect=close)
+    session = MagicMock()
+    session.request.return_value = reply
+    if exc_cls is OSError:
+        with CalendarGuard(root) as guard:
+            assert request_prices(guard, session, DIRECT) == b"partial"
+    else:
+        with pytest.raises(SystemExit), CalendarGuard(root) as guard:
+            request_prices(guard, session, DIRECT)
+    reply.close.assert_called_once_with()
+    assert session.request.call_count == 1
+    assert stops.current(root).kind == expected_kind
     assert used(root) == 1
 
 
