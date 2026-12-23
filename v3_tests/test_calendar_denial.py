@@ -519,10 +519,50 @@ def test_operational_stop_notifications_use_live_pricing_wording(tmp_path, monke
 def test_ordinary_parse_failure_is_not_a_denial(tmp_path, monkeypatch, body):
     (tmp_path / "monitor.sqlite3").touch()
     monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
-    monkeypatch.setattr("requests.Session.request", Mock(return_value=response(200, body)))
+    send = Mock(return_value=response(200, body))
+    monkeypatch.setattr("requests.Session.request", send)
     with pytest.raises(live_calendar.CaptureError):
         live_calendar.capture(tmp_path, DIRECT, MARCH)
-    assert stops.current(tmp_path).kind == "clear"
+    status = stops.current(tmp_path)
+    assert status.kind == "in_flight"
+    assert status.reason == "detail_in_flight"
+    assert status.releasable is False
+    # Still not classified as a denial / access_page stop.
+    assert status.kind != "blocked" and status.reason != "access_page"
+    saved = json.loads((tmp_path / stops.STATE).read_bytes())
+    assert saved["request_blocked"] == "detail_in_flight"
+    for key in ("blocked_http_status", "detail_stop", "rate_limit_until", "rate_limit_issued_at"):
+        assert key not in saved
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live_calendar.capture(tmp_path, DIRECT, MARCH)
+    assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+    send.assert_not_called()
+
+
+def test_direct_request_prices_unexpected_html_keeps_in_flight(tmp_path, monkeypatch):
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    send = Mock(return_value=response(200, b"<html>maintenance</html>"))
+    monkeypatch.setattr("requests.Session.request", send)
+    session = Mock()
+    session.request = send
+    with pytest.raises(live_calendar.CaptureError), CalendarGuard(tmp_path) as guard:
+        live_calendar.request_prices(guard, session, DIRECT)
+    status = stops.current(tmp_path)
+    assert status.kind == "in_flight"
+    assert status.reason == "detail_in_flight"
+    assert status.releasable is False
+    saved = json.loads((tmp_path / stops.STATE).read_bytes())
+    assert saved["request_blocked"] == "detail_in_flight"
+    for key in ("blocked_http_status", "detail_stop", "rate_limit_until", "rate_limit_issued_at"):
+        assert key not in saved
+    send.assert_called_once()
+    send.reset_mock()
+    with pytest.raises(StopQuery, match="rate_limited") as caught:
+        live_calendar.capture(tmp_path, DIRECT, MARCH)
+    assert (caught.value.detail, caught.value.requests) == ("detail_in_flight", 0)
+    send.assert_not_called()
 
 
 def test_stream_failure_after_access_page_prefix_keeps_in_flight(tmp_path, monkeypatch):

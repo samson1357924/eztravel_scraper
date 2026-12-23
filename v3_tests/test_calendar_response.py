@@ -66,11 +66,19 @@ def test_response_diagnostic_does_not_leak_or_publish(tmp_path, monkeypatch, cap
     assert json.loads(capsys.readouterr().err) == dict(
         event="calendar_capture_failed", stage=stage, http_status=200, requests=1,
     )
-    assert stops.current(tmp_path).kind == ("blocked" if stage == "access_page" else "clear")
+    current = stops.current(tmp_path)
+    assert current.kind == ("blocked" if stage == "access_page" else "in_flight")
     if stage == "access_page":
-        current = stops.current(tmp_path)
         assert current.reason == "access_page" and current.source == "EzTravel"
         assert b"PRIVATE" not in (tmp_path / stops.STATE).read_bytes()
+    else:
+        assert current.reason == "detail_in_flight" and current.releasable is False
+        state_bytes = (tmp_path / stops.STATE).read_bytes()
+        assert b"PRIVATE" not in state_bytes
+        saved = json.loads(state_bytes)
+        assert saved["request_blocked"] == "detail_in_flight"
+        for key in ("blocked_http_status", "detail_stop", "rate_limit_until", "rate_limit_issued_at"):
+            assert key not in saved
     assert not (tmp_path / "calendar").exists()
 
 

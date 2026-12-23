@@ -13,6 +13,7 @@ import http.client
 from io import BytesIO
 import json
 import logging
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -23,7 +24,7 @@ from requests.structures import CaseInsensitiveDict
 from urllib3 import HTTPResponse
 from urllib3._collections import HTTPHeaderDict
 import urllib3.connection
-from urllib3.exceptions import ProtocolError
+from urllib3.exceptions import HeaderParsingError, ProtocolError
 from urllib3.response import BaseHTTPResponse
 
 import request_ledger
@@ -3897,9 +3898,10 @@ def test_response_raw_runtime_error_fails_closed(tmp_path, monkeypatch, status_c
 
 @pytest.mark.parametrize("status_code", [200, 429])
 def test_malformed_header_secret_not_leaked_to_stderr(tmp_path, monkeypatch, capsys, caplog, status_code):
-    # Exercises scripts/live_calendar.py via _raw_from_wire; upstream urllib3
-    # logs header-parsing warnings during HTTPConnection.getresponse() when
-    # Python logging is configured.
+    # Exercises scripts/live_calendar.py via _raw_from_wire; CalendarSession.send()
+    # now attaches a redaction filter to urllib3.connection during send(), while raw
+    # HTTPConnection.getresponse() calls outside CalendarSession.send() still log
+    # header-parsing warnings when Python logging is configured.
     caplog.set_level(logging.DEBUG)
     (tmp_path / "monitor.sqlite3").touch()
     monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
@@ -4005,3 +4007,319 @@ def test_valid_wire_headers_positive_controls(tmp_path, monkeypatch, case):
             live.capture(tmp_path, DIRECT, date(2027, 3, 1))
         assert (followup_exc.value.detail, followup_exc.value.requests) == ("cooldown", 0)
         send.assert_not_called()
+
+
+@pytest.mark.parametrize("status_code", [200, 429])
+def test_urllib3_header_parse_warning_redacted_in_calendar_session(
+    tmp_path, monkeypatch, capsys, caplog, status_code,
+):
+    caplog.set_level(logging.DEBUG)
+    (tmp_path / "monitor.sqlite3").touch()
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+
+    body = b"<html>Incapsula access page</html>" if status_code == 200 else b"rate limited"
+    wire = (
+        f"HTTP/1.1 {status_code} Status\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+        + b"X-Secret-Broken-Token\r\nRetry-After: 3600\r\n\r\n"
+        + body
+    )
+    logger = logging.getLogger("urllib3.connection")
+    main_tid = threading.get_ident()
+    worker_info = {}
+
+    def fake_send(request, **kwargs):
+        logger.debug("Starting new HTTPS connection (1): %s:%s", "example.invalid", 443)
+
+        def other_thread():
+            worker_info["tid"] = threading.get_ident()
+            worker_info["filter_present"] = live._HEADER_FILTER in logger.filters
+            worker_reply, worker_uresp, _, _ = _build_response_via_urllib3(wire)
+            try:
+                worker_info["has_defects"] = bool(worker_uresp._original_response.msg.defects)
+            finally:
+                worker_reply.close()
+                worker_uresp.close()
+
+        thread = threading.Thread(target=other_thread)
+        thread.start()
+        thread.join(timeout=5)
+        assert not thread.is_alive()
+
+        reply, uresp, _, _ = _build_response_via_urllib3(wire)
+        assert uresp._original_response.msg.defects
+        return reply
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", MagicMock(side_effect=fake_send))
+
+    expected = live.CaptureError if status_code == 200 else StopQuery
+    with pytest.raises(expected) as exc_info:
+        live.capture(tmp_path, DIRECT, date(2027, 3, 1))
+
+    assert worker_info["filter_present"] is True
+    assert worker_info["has_defects"] is True
+    assert live._HEADER_FILTER not in logger.filters
+    assert live._HEADER_FILTER_REFS == 0
+    assert not getattr(live._HEADER_FILTER_STATE, "active", False)
+
+    formatter = logging.Formatter()
+    main_records = [r for r in caplog.records if r.thread == main_tid]
+    worker_records = [r for r in caplog.records if r.thread == worker_info["tid"]]
+    main_formatted = "\n".join(formatter.format(r) for r in main_records)
+    worker_formatted = "\n".join(formatter.format(r) for r in worker_records)
+
+    redacted_records = [r for r in main_records if "Failed to parse headers (redacted)" in r.getMessage()]
+    assert len(redacted_records) == 1
+    assert redacted_records[0].getMessage() == "Failed to parse headers (redacted)"
+    assert redacted_records[0].args == ()
+    assert redacted_records[0].exc_info is None
+    assert redacted_records[0].exc_text is None
+    assert redacted_records[0].stack_info is None
+    assert "Starting new HTTPS connection (1): example.invalid:443" in main_formatted
+
+    assert "X-Secret-Broken-Token" in worker_formatted
+    assert "flightLowPrice" in worker_formatted
+
+    captured = capsys.readouterr()
+    state_text = (tmp_path / ".scraper_state.json").read_text()
+    combined = main_formatted + "\n" + captured.out + captured.err + str(exc_info.value) + state_text
+    for secret in ("X-Secret-Broken-Token", "HeaderParsingError", "Retry-After", "flightLowPrice", "Traceback"):
+        assert secret not in combined
+
+    status = stops.current(tmp_path)
+    if status_code == 200:
+        assert status.kind == "in_flight"
+        assert status.reason == "detail_in_flight"
+        assert status.releasable is False
+    else:
+        saved = json.loads(state_text)
+        assert saved["request_blocked"] == "clock_unavailable"
+        assert saved["detail_stop"]["retry_after_evidence"] == "unreadable"
+        assert saved["detail_stop"]["clock_unavailable"] is True
+        assert status.kind == "blocked"
+        assert status.reason == "clock_unavailable"
+        assert status.releasable is False
+
+
+def test_urllib3_header_filter_detached_on_send_exception(monkeypatch):
+    logger = logging.getLogger("urllib3.connection")
+    monkeypatch.setattr(
+        requests.adapters.HTTPAdapter, "send", MagicMock(side_effect=RuntimeError("boom")),
+    )
+    req = requests.Request("POST", live.URL).prepare()
+    with live.CalendarSession() as session:
+        with pytest.raises(RuntimeError, match="boom"):
+            session.send(req, stream=True)
+        assert session._used is True
+    assert live._HEADER_FILTER not in logger.filters
+    assert live._HEADER_FILTER_REFS == 0
+    assert not getattr(live._HEADER_FILTER_STATE, "active", False)
+
+
+def test_urllib3_header_warning_filter_edge_cases():
+    class _ExplodingMessage:
+        def __str__(self):
+            raise AssertionError("must not stringify non-str log message")
+
+    filt = live._Urllib3HeaderWarningFilter()
+    prev = getattr(live._HEADER_FILTER_STATE, "active", False)
+    try:
+        live._HEADER_FILTER_STATE.active = True
+        for exc in (HeaderParsingError([], "secret"), TypeError("secret")):
+            record = logging.LogRecord(
+                "urllib3.connection", logging.WARNING, __file__, 1,
+                "other message", ("https://example.invalid/secret",), (type(exc), exc, None),
+            )
+            record.exc_text = "Traceback secret"
+            record.message = "cached secret"
+            assert filt.filter(record) is True
+            assert record.getMessage() == "Failed to parse headers (redacted)"
+            assert record.args == ()
+            assert record.exc_info is None
+            assert record.exc_text is None
+            assert "message" not in record.__dict__
+
+        msg_record = logging.LogRecord(
+            "urllib3.connection", logging.WARNING, __file__, 1,
+            "Failed to parse headers (url=https://example.invalid/secret)",
+            ("https://example.invalid/secret",), None,
+            sinfo="Stack info",
+        )
+        msg_record.exc_text = "Traceback secret"
+        msg_record.message = "cached secret"
+        assert filt.filter(msg_record) is True
+        assert msg_record.getMessage() == "Failed to parse headers (redacted)"
+        assert msg_record.args == ()
+        assert msg_record.exc_info is None
+        assert msg_record.exc_text is None
+        assert msg_record.stack_info is None
+        assert "message" not in msg_record.__dict__
+
+        non_str = _ExplodingMessage()
+        obj_record = logging.LogRecord(
+            "urllib3.connection", logging.WARNING, __file__, 1, non_str, (), None,
+        )
+        assert filt.filter(obj_record) is True
+        assert obj_record.msg is non_str
+
+        live._HEADER_FILTER_STATE.active = False
+        inactive_record = logging.LogRecord(
+            "urllib3.connection", logging.WARNING, __file__, 1,
+            "Failed to parse headers (url=https://example.invalid/secret)", (), None,
+        )
+        assert filt.filter(inactive_record) is True
+        assert inactive_record.getMessage() == "Failed to parse headers (url=https://example.invalid/secret)"
+    finally:
+        live._HEADER_FILTER_STATE.active = prev
+
+
+def test_calendar_session_single_use_send(monkeypatch):
+    reply = requests.Response()
+    reply.status_code = 200
+    reply.raw = MagicMock()
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    req = requests.Request("POST", live.URL).prepare()
+    with live.CalendarSession() as session:
+        assert session.send(req, stream=True) is reply
+        with pytest.raises(live.CaptureError):
+            session.send(req, stream=True)
+    send.assert_called_once()
+    assert live._HEADER_FILTER not in logging.getLogger("urllib3.connection").filters
+    assert live._HEADER_FILTER_REFS == 0
+    assert not getattr(live._HEADER_FILTER_STATE, "active", False)
+
+
+def test_urllib3_header_filter_refcount_with_concurrent_sessions(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    logger = logging.getLogger("urllib3.connection")
+    body = b"rate limited"
+    wire = (
+        f"HTTP/1.1 429 Status\r\nContent-Length: {len(body)}\r\n".encode("ascii")
+        + b"X-Secret-Broken-Token\r\nRetry-After: 3600\r\n\r\n"
+        + body
+    )
+    t1_entered = threading.Event()
+    t2_entered = threading.Event()
+    allow_t1_exit = threading.Event()
+    t2_check_redaction = threading.Event()
+    t2_checked = threading.Event()
+    allow_t2_exit = threading.Event()
+    errors = {}
+    info = {}
+
+    def _dummy_response():
+        reply = requests.Response()
+        reply.status_code = 200
+        reply.raw = BytesIO(b"")
+        return reply
+
+    def fake_send(self, request, **kwargs):
+        tag = request.headers["X-Test-Thread"]
+        if tag == "1":
+            t1_entered.set()
+            if not allow_t1_exit.wait(timeout=5):
+                raise RuntimeError("timed out waiting to release thread 1")
+            return _dummy_response()
+        info["t2_tid"] = threading.get_ident()
+        t2_entered.set()
+        try:
+            if not t2_check_redaction.wait(timeout=5):
+                raise RuntimeError("timed out waiting for thread 2 redaction check")
+            reply, uresp, _, _ = _build_response_via_urllib3(wire)
+            try:
+                info["t2_has_defects"] = bool(uresp._original_response.msg.defects)
+            finally:
+                reply.close()
+                uresp.close()
+        finally:
+            t2_checked.set()
+        if not allow_t2_exit.wait(timeout=5):
+            raise RuntimeError("timed out waiting to release thread 2")
+        return _dummy_response()
+
+    def run_session(tag):
+        try:
+            req = requests.Request("POST", live.URL, headers={"X-Test-Thread": tag}).prepare()
+            with live.CalendarSession() as session:
+                reply = session.send(req, stream=True)
+                reply.close()
+            info[f"t{tag}_active_after"] = getattr(live._HEADER_FILTER_STATE, "active", False)
+        except BaseException as exc:
+            errors[tag] = exc
+            if tag == "1":
+                t1_entered.set()
+            else:
+                t2_entered.set()
+                t2_checked.set()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", fake_send)
+    t1 = threading.Thread(target=run_session, args=("1",))
+    t2 = threading.Thread(target=run_session, args=("2",))
+    t1.start()
+    t2.start()
+    try:
+        assert t1_entered.wait(timeout=5)
+        assert t2_entered.wait(timeout=5)
+        assert "1" not in errors and "2" not in errors
+        assert live._HEADER_FILTER_REFS == 2
+        assert live._HEADER_FILTER in logger.filters
+
+        allow_t1_exit.set()
+        t1.join(timeout=5)
+        assert not t1.is_alive()
+        assert "1" not in errors
+        assert info["t1_active_after"] is False
+        assert live._HEADER_FILTER_REFS == 1
+        assert live._HEADER_FILTER in logger.filters
+
+        t2_check_redaction.set()
+        assert t2_checked.wait(timeout=5)
+        assert "2" not in errors
+        assert info["t2_has_defects"] is True
+
+        allow_t2_exit.set()
+        t2.join(timeout=5)
+        assert not t2.is_alive()
+        assert "2" not in errors
+        assert info["t2_active_after"] is False
+        assert live._HEADER_FILTER_REFS == 0
+        assert live._HEADER_FILTER not in logger.filters
+        assert not getattr(live._HEADER_FILTER_STATE, "active", False)
+    finally:
+        allow_t1_exit.set()
+        t2_check_redaction.set()
+        allow_t2_exit.set()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+    formatter = logging.Formatter()
+    t2_records = [r for r in caplog.records if r.thread == info["t2_tid"]]
+    t2_formatted = "\n".join(formatter.format(r) for r in t2_records)
+    redacted_records = [r for r in t2_records if r.getMessage() == "Failed to parse headers (redacted)"]
+    assert len(redacted_records) == 1
+    assert redacted_records[0].args == ()
+    assert redacted_records[0].exc_info is None
+    assert redacted_records[0].exc_text is None
+    assert redacted_records[0].stack_info is None
+    for secret in ("X-Secret-Broken-Token", "HeaderParsingError", "Retry-After", "flightLowPrice", "Traceback"):
+        assert secret not in t2_formatted
+
+
+def test_request_prices_closes_and_rejects_reused_calendar_session(tmp_path, monkeypatch):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    payload = _valid_calendar_json()
+    reply = response(200, payload)
+    send = MagicMock(return_value=reply)
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    with live.CalendarSession() as session, CalendarGuard(tmp_path) as guard:
+        close_spy = MagicMock(wraps=session.close)
+        monkeypatch.setattr(session, "close", close_spy)
+        assert live.request_prices(guard, session, DIRECT) == payload
+        close_spy.assert_called_once()
+        with pytest.raises(live.CaptureError):
+            live.request_prices(guard, session, DIRECT)
+    send.assert_called_once()
+    assert request_ledger.read_used(tmp_path / request_ledger.LEDGER_FILENAME) == 1
+    assert stops.current(tmp_path).kind == "clear"

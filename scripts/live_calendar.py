@@ -6,16 +6,19 @@ from datetime import UTC, date, datetime, timedelta
 from io import BufferedIOBase, BytesIO
 import http.client
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import stat
 import sys
+import threading
 import time
 import zlib
 from zoneinfo import ZoneInfo
 
 import requests
+from urllib3.exceptions import HeaderParsingError
 from urllib3.response import BaseHTTPResponse
 from urllib3.util.response import assert_header_parsing
 
@@ -330,10 +333,68 @@ def _headers_for_guard(response, headers):
     return headers
 
 
+class _Urllib3HeaderWarningFilter(logging.Filter):
+    def filter(self, record):
+        if not getattr(_HEADER_FILTER_STATE, "active", False):
+            return True
+        exc = (
+            record.exc_info[1]
+            if isinstance(record.exc_info, tuple) and len(record.exc_info) >= 2
+            else None
+        )
+        msg = record.msg
+        if isinstance(exc, (HeaderParsingError, TypeError)) or (
+            type(msg) is str and "Failed to parse headers" in msg
+        ):
+            record.msg = "Failed to parse headers (redacted)"
+            record.args = ()
+            record.exc_info = None
+            record.exc_text = None
+            record.stack_info = None
+            record.__dict__.pop("message", None)
+        return True
+
+
+_HEADER_FILTER_STATE = threading.local()
+_HEADER_FILTER_LOCK = threading.Lock()
+_HEADER_FILTER_REFS = 0
+_HEADER_FILTER = _Urllib3HeaderWarningFilter()
+
+
+def _acquire_header_warning_filter():
+    global _HEADER_FILTER_REFS
+    with _HEADER_FILTER_LOCK:
+        if _HEADER_FILTER_REFS == 0:
+            logging.getLogger("urllib3.connection").addFilter(_HEADER_FILTER)
+        _HEADER_FILTER_REFS += 1
+
+
+def _release_header_warning_filter():
+    global _HEADER_FILTER_REFS
+    with _HEADER_FILTER_LOCK:
+        _HEADER_FILTER_REFS -= 1
+        if _HEADER_FILTER_REFS == 0:
+            logging.getLogger("urllib3.connection").removeFilter(_HEADER_FILTER)
+
+
 class CalendarSession(requests.Session):
     def __init__(self):
         super().__init__()
         self.trust_env = False
+        self._used = False
+
+    def send(self, *args, **kwargs):
+        if self._used:
+            raise CaptureError()
+        self._used = True
+        prev = getattr(_HEADER_FILTER_STATE, "active", False)
+        _acquire_header_warning_filter()
+        try:
+            _HEADER_FILTER_STATE.active = True
+            return super().send(*args, **kwargs)
+        finally:
+            _HEADER_FILTER_STATE.active = prev
+            _release_header_warning_filter()
 
     def resolve_redirects(self, *args, **kwargs):
         # Even with redirects disabled, Session normally consumes the body
@@ -397,7 +458,7 @@ def _iter_chunks(response, *, transfer_encoding=None, check=None):
         raise CaptureError()
 
 
-def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None):
+def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None, validate=None):
     """Only the public one-way calendar contract, with no browser-controlled URLs."""
     payload = dict(
         tripType="oneway", fromCity=criteria.origin, toCity=criteria.destination,
@@ -405,6 +466,8 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
     )
     if checkpoint is not None and checkpoint():
         raise StopQuery("cancelled")
+    if isinstance(session, CalendarSession) and session._used:
+        raise CaptureError()
     guard.reserve(on_attempt=on_attempt, checkpoint=checkpoint)
     deadline = time.monotonic() + 120
 
@@ -414,93 +477,106 @@ def request_prices(guard, session, criteria, *, checkpoint=None, on_attempt=None
         if checkpoint is not None and checkpoint():
             raise StopQuery("cancelled", guard.requests)
 
-    with session.request(
-        "POST", URL, json=payload, headers={"Accept-Encoding": "identity"},
-        timeout=(5, 10), allow_redirects=False, stream=True,
-    ) as response:
-        status = response.status_code
-        try:
-            items = _snapshot_headers(response.headers)
-        except CaptureError:
-            if type(status) is int and status in scraper.STOP_STATUSES:
-                guard.complete(status, ())
-            raise
-        except Exception:
-            if type(status) is int and status in scraper.STOP_STATUSES:
-                guard.complete(status, ())
-            raise CaptureError() from None
-        headers = _HeaderSnapshot(items)
-        if type(status) is not int or status != 200:
-            guard_headers = (
-                _headers_for_guard(response, headers)
-                if type(status) is int and status in scraper.STOP_STATUSES
-                else headers
-            )
-            guard.complete(status, guard_headers)
-            raise CaptureError()
-        if _has_header_parse_defect(response):
-            raise CaptureError()
-        encoding = _parse_content_encoding(items)
-        transfer_encoding = _parse_transfer_encoding(items)
-        content_length = _parse_content_length(items)
-        if transfer_encoding is not None and content_length is not None:
-            raise CaptureError()
-        _validate_declared_trailers(items, response, chunked=transfer_encoding == "chunked")
-        decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
-        raw_size = 0
-        data = bytearray()
-        for chunk in _iter_chunks(response, transfer_encoding=transfer_encoding, check=check):
-            raw_size += len(chunk)
-            if raw_size > _MAX_BODY_BYTES:
-                raise CaptureError()
-            if content_length is not None and raw_size > content_length:
-                raise CaptureError()
-            check()
-            if decoder is None:
-                data.extend(chunk)
-                continue
-            if not chunk:
-                continue
-            if decoder.eof:
-                raise CaptureError()
+    try:
+        with session.request(
+            "POST", URL, json=payload, headers={"Accept-Encoding": "identity"},
+            timeout=(5, 10), allow_redirects=False, stream=True,
+        ) as response:
+            status = response.status_code
             try:
-                while chunk:
-                    limit = _MAX_BODY_BYTES - len(data) + 1
-                    piece = decoder.decompress(chunk, max_length=limit)
-                    if len(data) + len(piece) > _MAX_BODY_BYTES:
-                        raise CaptureError()
-                    check()
-                    data.extend(piece)
-                    if decoder.eof:
-                        if decoder.unused_data:
-                            raise CaptureError()
-                        chunk = b""
-                    else:
-                        chunk = decoder.unconsumed_tail
-                        if chunk and not piece:
-                            raise CaptureError()
-            except zlib.error:
+                items = _snapshot_headers(response.headers)
+            except CaptureError:
+                if type(status) is int and status in scraper.STOP_STATUSES:
+                    guard.complete(status, ())
+                raise
+            except Exception:
+                if type(status) is int and status in scraper.STOP_STATUSES:
+                    guard.complete(status, ())
                 raise CaptureError() from None
-        if content_length is not None and raw_size != content_length:
-            raise CaptureError()
-        if decoder is not None:
-            try:
-                tail = decoder.flush()
-            except zlib.error:
-                raise CaptureError() from None
-            if len(data) + len(tail) > _MAX_BODY_BYTES or not decoder.eof or decoder.unused_data:
+            headers = _HeaderSnapshot(items)
+            if type(status) is not int or status != 200:
+                guard_headers = (
+                    _headers_for_guard(response, headers)
+                    if type(status) is int and status in scraper.STOP_STATUSES
+                    else headers
+                )
+                guard.complete(status, guard_headers)
                 raise CaptureError()
-            data.extend(tail)
-        if transfer_encoding != "chunked":
-            response._content_consumed = True
-        is_access_page = bool(_HTML_START.match(data) and _INCAPSULA.search(data))
-        guard_headers = _headers_for_guard(response, headers) if is_access_page else headers
+            if _has_header_parse_defect(response):
+                raise CaptureError()
+            encoding = _parse_content_encoding(items)
+            transfer_encoding = _parse_transfer_encoding(items)
+            content_length = _parse_content_length(items)
+            if transfer_encoding is not None and content_length is not None:
+                raise CaptureError()
+            _validate_declared_trailers(items, response, chunked=transfer_encoding == "chunked")
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+            raw_size = 0
+            data = bytearray()
+            for chunk in _iter_chunks(response, transfer_encoding=transfer_encoding, check=check):
+                raw_size += len(chunk)
+                if raw_size > _MAX_BODY_BYTES:
+                    raise CaptureError()
+                if content_length is not None and raw_size > content_length:
+                    raise CaptureError()
+                check()
+                if decoder is None:
+                    data.extend(chunk)
+                    continue
+                if not chunk:
+                    continue
+                if decoder.eof:
+                    raise CaptureError()
+                try:
+                    while chunk:
+                        limit = _MAX_BODY_BYTES - len(data) + 1
+                        piece = decoder.decompress(chunk, max_length=limit)
+                        if len(data) + len(piece) > _MAX_BODY_BYTES:
+                            raise CaptureError()
+                        check()
+                        data.extend(piece)
+                        if decoder.eof:
+                            if decoder.unused_data:
+                                raise CaptureError()
+                            chunk = b""
+                        else:
+                            chunk = decoder.unconsumed_tail
+                            if chunk and not piece:
+                                raise CaptureError()
+                except zlib.error:
+                    raise CaptureError() from None
+            if content_length is not None and raw_size != content_length:
+                raise CaptureError()
+            if decoder is not None:
+                try:
+                    tail = decoder.flush()
+                except zlib.error:
+                    raise CaptureError() from None
+                if len(data) + len(tail) > _MAX_BODY_BYTES or not decoder.eof or decoder.unused_data:
+                    raise CaptureError()
+                data.extend(tail)
+            if transfer_encoding != "chunked":
+                response._content_consumed = True
+            is_access_page = bool(_HTML_START.match(data) and _INCAPSULA.search(data))
+            guard_headers = _headers_for_guard(response, headers) if is_access_page else headers
+    finally:
+        if isinstance(session, CalendarSession):
+            session.close()
     if is_access_page:
         guard.access_page(guard_headers)
         raise CaptureError()
     check()
+    data_bytes = bytes(data)
+    del data
+    if validate is not None:
+        result = validate(data_bytes)
+        check()
+        guard.complete(status, headers)
+        return result
+    if _HTML_START.match(data_bytes):
+        raise CaptureError()
     guard.complete(status, headers)
-    return bytes(data)
+    return data_bytes
 
 
 def _check_terms(obj, criteria, *, is_row=False):
@@ -602,13 +678,20 @@ def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None):
     with CalendarGuard(root, checkpoint=checkpoint) as guard, CalendarSession() as session:
         stage = "request"
         try:
-            raw = request_prices(guard, session, criteria, checkpoint=checkpoint, on_attempt=on_attempt)
-            stage = "response"
-            # Classify a 200 interstitial without logging vendor HTML, IDs or cookies.
-            if _HTML_START.match(raw):
-                stage = "unexpected_html"
-                raise CaptureError()
-            return parse_prices(raw, criteria, month, datetime.now(UTC)), guard.requests
+            def validate(raw):
+                nonlocal stage
+                stage = "response"
+                # Classify a 200 interstitial without logging vendor HTML, IDs or cookies.
+                if _HTML_START.match(raw):
+                    stage = "unexpected_html"
+                    raise CaptureError()
+                return parse_prices(raw, criteria, month, datetime.now(UTC))
+
+            result = request_prices(
+                guard, session, criteria,
+                checkpoint=checkpoint, on_attempt=on_attempt, validate=validate,
+            )
+            return result, guard.requests
         except Exception as exc:
             if isinstance(exc, StopQuery) and exc.detail == "access_page" and exc.origin == "response":
                 stage = "access_page"
