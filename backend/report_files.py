@@ -84,6 +84,9 @@ def read(path, *, required=False, verified_marker=True):
     Normal sender/scope reads require a digest-bound v2 marker. The offline
     maintenance path may read a consistent v2 pair with a missing or legacy
     (digest-less) marker only to verify and stamp a digest marker.
+
+    Lockless readers can observe a transient fail-closed state during publish;
+    hold sender_lock when the read must not race a writer.
     """
     try:
         stream = _open_regular_state_file(path)
@@ -154,7 +157,11 @@ def read(path, *, required=False, verified_marker=True):
 
 
 def publish(path, saved, *, writer=None):
-    """Mirror first so a stale primary or interrupted publication blocks sending."""
+    """Mirror first so a stale primary or interrupted publication blocks sending.
+
+    Readers must hold sender_lock or tolerate a transient fail-closed mismatch
+    while mirror/marker/main are published in separate steps.
+    """
     write = writer if writer is not None else atomic_write_json
     _validate_strict_json_value(saved)
     state = prepare(saved)

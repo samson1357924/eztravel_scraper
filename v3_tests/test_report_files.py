@@ -292,6 +292,32 @@ def test_float_numbers_fail_closed(tmp_path):
         report_files.read(path)
 
 
+def test_nested_unknown_float_fails_closed_before_publish_or_send(ledger):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    original = path.read_bytes()
+    bad = json.loads(original)
+    bad.setdefault("meta", {})["nested"] = [1, {"x": 1.0}]
+    path.write_bytes(json.dumps(bad, ensure_ascii=False).encode())
+
+    before = {p.name: p.read_bytes() for p in path.parent.iterdir() if p.name.startswith("reports.json")}
+    with pytest.raises(ValueError, match="non-integer number"):
+        report_files.read(path)
+    with pytest.raises(ValueError, match="report state contains non-integer number"):
+        send_reports(Store(store.path), telegram, NOW + DAY)
+    after = {p.name: p.read_bytes() for p in path.parent.iterdir() if p.name.startswith("reports.json")}
+    assert after == before
+    assert len(telegram.messages) == 1
+
+    clean = store.path.with_name("clean.json")
+    clean.write_text(json.dumps({"version": 1, "slots": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="report state contains non-integer number"):
+        report_files.publish(clean, {"version": 1, "slots": {}, "meta": {"nested": [1, {"x": 1.0}]}})
+    assert json.loads(clean.read_text()) == {"version": 1, "slots": {}}
+    assert not report_files.mirror_path(clean).exists()
+
+
 def test_v1_primary_with_backup_residue_fails_closed(ledger):
     store, telegram, path = ledger
     create(store, create(store))

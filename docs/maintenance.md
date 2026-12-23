@@ -122,7 +122,9 @@ Worker 與資料庫清理都不會自動壓縮。先看[合成資料量測](repo
 
 只將值恰為 `"closed"`、任務 ID 為 32 位小寫十六進位、日期為有效 `YYYY-MM-DD` 且明列 `all`、`direct` 或 `connecting` 的 daily 紀錄，按任務與 scope 合併為含首尾的連續日期區間 `daily_ranges`。不填補缺日。即使任務已停用或刪除，也永久保留去重證據，回撥時鐘、重啟或切回原 scope 仍視為已處理。
 
-未標 scope 的舊紀錄、end、auto 指向、retry、unsent、收件版本與無法辨識的個別紀錄都原樣保留。發送中的預約受發送鎖保護。當機後留下的 `"closed"` 仍算已處理，不能據此推斷已送達。整份 JSON、版本或區間結構無效時中止。
+未標 scope 的舊紀錄、end、auto 指向、retry、unsent、收件版本與無法辨識的個別紀錄都原樣保留，但 `reports.json` 中任何非整數 JSON 數字（包含 `1.0`）都會使發送與離線維護 fail-closed 中止；這不是可忽略的未知欄位。發送中的預約受發送鎖保護。當機後留下的 `"closed"` 仍算已處理，不能據此推斷已送達。整份 JSON、版本、區間結構或數值型別無效時中止。
+
+若因非整數數字而中止，先停機並保全原檔、mirror/marker/備份殘留與外部版本紀錄，不要刪除或偽造任何投遞證據。在隔離副本離線檢查該數字的來源與語意；只有在能從同次備份與外部紀錄確認它不是投遞證據、且移除後狀態仍與實際投遞一致時，才可手工修正副本並重新預覽。無法證明時維持停機，改用已核實的完整備份還原。
 
 1. 停止排程、Web、Worker、CLI 與所有發送程序。依[復原演練](recovery.md)另存同一時間點的完整備份。確認本機磁碟支援檔案鎖、硬連結與目錄同步，預留雙檔、備份、暫存及 inode 空間。
 2. 在專案根目錄用服務帳號執行。參數是已有 `reports.json` 的私有目錄（0700），目錄與檔案須由該帳號擁有。狀態與鎖檔用一般檔案（建議 0600），不得有其他硬連結、符號連結或群組及其他使用者寫入權限。預設等同 `--dry-run`，不建鎖也不寫檔。
@@ -137,7 +139,7 @@ python -m backend.maintenance compact-reports /private/data
 python -m backend.maintenance compact-reports /private/data --apply
 ```
 
-4. 套用依序取得 Worker、發送與報表狀態鎖。遇忙先查明占用者，勿刪鎖。`changed=true` 時先在原目錄建立並驗證主檔原始副本 `reports.json.bak.<隨機識別碼>`，再先寫 `reports.current.json`、寫入遷移標記 `reports.json.migrated`、後寫 `reports.json`，逐檔同步並讀回驗證。記錄輸出的 `backup` 檔名，私下保管。無變更時不另備份；若 v2 主檔與 mirror 一致且內容本身已是 compact、只有遷移標記缺失或仍是舊版無 digest 標記（`changed=false`、`repair_marker=true`），套用只會補寫 digest 標記，不重寫主檔/mirror，也不建立備份。若內容同時需要 compact，則會走完整備份＋原子發布流程（主檔/mirror 一併更新，marker 也會被修正）。再次預覽應為 `changed=false`、`repair_marker=false`，核對計數、雙檔與標記後才重啟。任何失敗都先保持停機，依復原文件處理。
+4. 套用依序取得 Worker、發送與報表狀態鎖。遇忙先查明占用者，勿刪鎖。`changed=true` 時先在原目錄建立並驗證主檔原始副本 `reports.json.bak.<隨機識別碼>`，再先寫 `reports.current.json`、寫入遷移標記 `reports.json.migrated`、後寫 `reports.json`，逐檔同步並讀回驗證。記錄輸出的 `backup` 檔名，私下保管。無變更時不另備份；若 v2 主檔與 mirror 一致且內容本身已是 compact、只有遷移標記缺失或仍是舊版無 digest 標記（`changed=false`、`repair_marker=true`），套用只會補寫 digest 標記，不重寫主檔/mirror，也不建立備份。**`repair_marker` 套用前必須先有外部投遞證據確認這組主檔/mirror 是最新已發送狀態；若無法確認，維持停機，不要只因 dry-run 成功就重啟或套用。** 若內容同時需要 compact，則會走完整備份＋原子發布流程（主檔/mirror 一併更新，marker 也會被修正）。再次預覽應為 `changed=false`、`repair_marker=false`，核對計數、雙檔與標記後才重啟。任何失敗都先保持停機，依復原文件處理。
 
 ## 升級至 0010
 

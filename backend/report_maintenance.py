@@ -73,15 +73,12 @@ def _describe(saved, size):
     )
 
 
-def _marker_needs_repair(path, raw):
+def _marker_needs_repair(path):
     try:
         marker_raw = _bytes(report_files.marker_path(path))
     except FileNotFoundError:
         return True
-    try:
-        current = json.loads(marker_raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return False
+    current = json.loads(marker_raw.decode("utf-8"))
     return current == {"version": 2}
 
 
@@ -95,7 +92,7 @@ def _run(path, apply):
     candidate = compact(saved)
     changed = candidate != saved
     expected = json.dumps(candidate, ensure_ascii=False).encode() if changed else raw
-    repair_marker = saved["version"] == 2 and _marker_needs_repair(path, raw)
+    repair_marker = saved["version"] == 2 and _marker_needs_repair(path)
     result = dict(
         dry_run=not apply,
         changed=changed,
