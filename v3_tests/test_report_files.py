@@ -350,3 +350,30 @@ def test_old_v2_pair_with_latest_marker_fails_closed(ledger):
     assert len(telegram.messages) == 2
 
 
+def test_null_migration_marker_fails_closed(ledger):
+    store, telegram, path = ledger
+    create(store, create(store))
+    assert send_reports(store, telegram, NOW) == 1
+    compress(path)
+    marker = report_files.marker_path(path)
+    marker.write_bytes(b"null")
+
+    def snapshot():
+        return {
+            p.name: p.read_bytes()
+            for p in path.parent.iterdir()
+            if p.name.startswith("reports.json")
+        }
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="invalid report migration marker"):
+        report_files.read(path)
+    with pytest.raises(ValueError, match="invalid report migration marker"):
+        report_files.read(path, required=True)
+    with pytest.raises(ValueError, match="invalid report migration marker"):
+        send_reports(Store(store.path), telegram, NOW + DAY)
+    assert snapshot() == before
+    assert len(telegram.messages) == 1
+
+
+

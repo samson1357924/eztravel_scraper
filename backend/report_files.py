@@ -120,6 +120,9 @@ def read(path, *, required=False):
             saved_marker = None
         except (ValueError, UnicodeDecodeError, RecursionError):
             raise ValueError("invalid report migration marker") from None
+        else:
+            if not isinstance(saved_marker, dict):
+                raise ValueError("invalid report migration marker")
         if isinstance(saved_marker, dict) and "digest" in saved_marker:
             if saved_marker.get("digest") != _digest(raw):
                 raise ValueError("report migration marker mismatch")
