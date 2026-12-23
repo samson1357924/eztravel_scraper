@@ -424,18 +424,22 @@ def _match(spec, rule, current, state, is_lowest, *, entry=None):
     else:
         baseline = state.last.amount_minor if state.last else None
     if entry is not None:
-        entry.update(hits=sorted(reasons), baseline_minor=baseline)
+        entry["baseline_minor"] = baseline
     if amount in state.seen:
         if (
             amount != alert["price_minor"]
             or not spec.rearm_pct
             or not should_rearm(amount, state.peak, spec.rearm_pct)
         ):
+            if entry is not None:
+                entry["hits"] = sorted(reasons)
             return block("duplicate")
         generation += 1
         reasons.add("rearm")
     if not state.last:
         reasons.add("first")
+    if entry is not None:
+        entry["hits"] = sorted(reasons)
     return reasons, baseline, generation
 
 

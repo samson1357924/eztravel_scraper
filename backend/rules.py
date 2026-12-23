@@ -158,6 +158,8 @@ def decide(
     reasons = {"relative_drop" if key in ("min_drop_minor", "relative_drop_pct") else key for key in hits}
     if rearmed:
         reasons.add("rearm")
+    if entry is not None and rearmed:
+        entry["hits"] = [*entry["hits"], "rearm"]
     return Decision(frozenset(reasons), reference, generation + int(repeat), (), hits)
 
 
