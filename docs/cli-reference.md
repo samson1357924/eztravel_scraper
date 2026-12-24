@@ -129,18 +129,24 @@ if code == 0:
 | `TARGET_PRICE` | 票價門檻（價格不高於（≤）門檻才通知；數值、純數字（含千分位）字串、僅接受開頭單一 ASCII NT$/NT/TWD/裸 $ 前綴標記者，或條目缺 currency/currencyCode 鍵、鍵值 None/正規化後為空（純空白或控制/格式字元），依暫定 TWD 假設以 NT$ 比價；價格字串（含全形/控制字元切斷形，NFKC 正規化後判定）含明確外幣標記（USD/US$/JPY/EUR/GBP/HKD/HK$/CNY/RMB/SGD/AUD/KRW 與 ¥€£￥₹₩₽ 等），或幣別欄位存在且非空、無法辨認為 TWD 同義形（TWD/NTD/NT$/NT/TWD$/NTD$ 含全形/空白/控制字元正規化變體；含未知代碼、數字碼、非字串值、裸 $ 值）者跳過不比價——裸 $ 字串接受、幣別欄位裸 $ 值跳過；僅檢查條目上精確鍵名 currency/currencyCode（其他鍵名變體與 routing 層幣別不檢查，屬殘餘風險）；幣別／含稅／艙等未經 API 證實，通知每批內含聲明、CLI 完成查詢迴圈後每輪印一次聲明，價格以訂票頁為準；同一來源若同時有可比較與無法比較價格，仍成功回傳最低可比較價，並以僅含筆數、不含原始 API 價格的警告標示解析失敗或非正數項目） | 數字，如 `4000`；`<=0` 或 bool 只警告，門檻幾乎永遠不會觸發 |
 | `FROM_CITY` / `TO_CITY` | 起降城市 IATA 代碼 | 字串 trim 後須先為 ASCII，再轉大寫並符合 3–4 碼 ASCII 英文字母，如 `SPK`、`TYO`、`TPE`；缺欄位、`None`、空字串或純空白字串分別套用預設 `SPK` / `TPE`；其他明確值必須是字串 |
 | `SCHEDULE_INTERVAL_MINUTES` | 排程間隔（分鐘，僅排程器使用） | 預設 `60`，實際下限 5（0 或負值等低於地板值夾限為 5 分鐘，僅 `EZTRAVEL_ALLOW_SHORT_INTERVAL=1` 時下限 1；非錯誤）；執行中修改後主迴圈每輪以快照偵測並即時重排（新間隔自重排時刻起算、不立即執行，快照失敗或間隔值非法維持原間隔）；**不建議低於 60**（ezTravel 會擋頻繁請求） |
+| `SCHEDULE_JITTER_ENABLED` | 排程雙向偏移開關 | 預設 `false`；JSON 設定用 `true`／`false`，Python 設定用 `True`／`False` |
+| `SCHEDULE_JITTER_RATIO` / `SCHEDULE_JITTER_MAX_SECONDS` | 排程偏移比例／上限 | 預設 `0.025`／`120` 秒；比例範圍 0–0.25，上限範圍 0–3600 秒，非法值拒絕設定 |
 | `LINE_CHANNEL_ACCESS_TOKEN` | LINE Messaging API 長效 Channel Access Token | `LINE Developers` 發行，約 170 碼；須與 `LINE_USER_ID` 同時設定才啟用；token 含空白/控制字元或非 ASCII 時，警告並略過 LINE 管道 |
 | `LINE_USER_ID` | LINE User ID | 通常 `U` + 32 碼小寫 hex；`C`/`R` 開頭的群組/房間 ID 亦接受；格式不符只警告、仍嘗試送出 |
 | `GMAIL_USER` / `GMAIL_PASSWORD` / `TO_EMAIL` | Gmail 寄件帳號 / App Password / 收件人 | 三者缺一即不啟用 Email；見 Email 設定 |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | Telegram bot（**選配**） | 留空即停用；兩者必須同時設定；token 須為 `數字:secret` 形狀（如 `123456789:AAxxxx...`），不符會警告並略過 |
 | `RESOURCE_TYPES` | 訂票來源（進階） | 預設 `['Ct', 'EzTravel']`（兩種來源的報價可能不同）；白名單僅 `Ct`、`EzTravel`（精確字串），格式合法但白名單外項目 → exit 1 並印出不合法項目名稱、零查詢；空清單或過濾後無合法項目則退回預設（維持既有行為） |
 | `REQUEST_DELAY_SECONDS` | API 請求間隔秒數（進階） | 預設 `0.7`，夾限 0.3–60（僅 `EZTRAVEL_ALLOW_SHORT_DELAY=1` 時下限 0）；非法值退回 `0.7` |
+| `REQUEST_JITTER_ENABLED` | 是否啟用請求延遲隨機化 | 預設 `false`；JSON 設定用 `true`／`false`，Python 設定用 `True`／`False` |
+| `REQUEST_DELAY_MIN_SECONDS` / `REQUEST_DELAY_MAX_SECONDS` | 啟用請求延遲隨機化時的上下限 | 預設 `0.7` / `1.2` 秒，各須在 0.3–60 秒內；啟用時每次延遲均勻抽取於 `max(REQUEST_DELAY_SECONDS, min)` 至 `max(REQUEST_DELAY_SECONDS, max)` |
 
 匯入 `scraper` 或 `run_schedule` 不會載入使用者設定、建立日誌或結束行程。`scraper.main()` 與 `run_scraper()` 在每輪開始時呼叫 `load_cli_settings()` 取得不可變的查詢設定快照。`run_schedule.main()` 則在啟動時呼叫 `initialize_cli()` 讀取設定並初始化日誌。
 
 設定值 fallback（`scraper.py` 於載入設定時處理）：
 - `RESOURCE_TYPES`：非清單/空清單、或元素非法（非字串、空白、非英文字母、重複）時，先過濾非法與重複元素；過濾後為空則退回預設 `['Ct', 'EzTravel']`。清洗後再驗白名單：僅允許 `Ct`、`EzTravel` 精確字串（strip 後比對），含任何格式合法但白名單外項目 → 設定錯誤 exit 1（印出不合法項目名稱本身），零查詢；空清單維持既有退回預設行為、不 exit。
 - `REQUEST_DELAY_SECONDS`：非法/非有限值退回 `0.7`；低於下限夾至 `0.3`（含負值、`0`、`0.1`，除非環境變數 `EZTRAVEL_ALLOW_SHORT_DELAY=1` 精確值 `'1'` 時維持原下限 `0`，此時負值改為 `0`）；超過 `60` 夾限為 `60`。排程器逾時推導鏡像同一地板語意。
+- `SCHEDULE_JITTER_ENABLED` 開啟時，每輪在原訂時間前後各 `min(SCHEDULE_INTERVAL_MINUTES × 60 × SCHEDULE_JITTER_RATIO, SCHEDULE_JITTER_MAX_SECONDS)` 秒內均勻抽樣。互動式終端顯示原訂時間、範圍和預計時間。第一次啟動立即查詢，之後以原訂時刻推算下一輪。預設狀態檔 `.scheduler_state.json.slots` 只保存下次原訂時刻與間隔。重啟可以重抽，已過期窗口跳過。關閉偏移後仍照已保存的原訂時刻續行。為避免重抓，啟動子程序前先推進原訂時刻。若此時程序崩潰，該輪可能未執行，重啟不會重送。
+- `REQUEST_JITTER_ENABLED` 開啟時每次均勻抽取請求間隔。上下限須為 0.3 至 60 秒內的有限數值，下限不可大於上限。抽樣不會縮短 `REQUEST_DELAY_SECONDS`，也不改變 Retry-After 或每日請求預算。
 - `FROM_CITY` / `TO_CITY`：缺欄位、明確 `None`、空字串或純空白字串套用各自預設 `SPK` / `TPE`；其他明確值必須是字串，不會以 `str()` 轉型（例如 bool、數字、清單等非字串值為設定錯誤）。字串先 strip，確認修剪後內容為 ASCII 才轉大寫，並須符合 3–4 碼 ASCII 大寫英文字母城市碼；型別或格式錯誤均 exit 1 並拒絕執行、零查詢，錯誤訊息有界且不輸出非字串原值（比照 `RESOURCE_TYPES` 白名單的 fail-closed；不合法值會流入 Referer 標頭／訂票連結／通知航線，故不再 warn-continue）。
 - `TARGET_PRICE`：`<=0` 或 bool 只警告（不改值、不退出），門檻幾乎永遠不會觸發；金額不高於（≤）門檻才會通知。票價在輸出與通知中以 `NT$` 呈現：價格為數值、純數字（含千分位）字串、僅含 ASCII NT$/NT/TWD/裸 $ 標記者，或條目缺少 currency/currencyCode 鍵、鍵值為 None/正規化後為空（純空白或控制/格式字元）者，依暫定 TWD 假設以 NT$ 比價。價格字串（含全形/控制字元切斷形，NFKC 正規化後判定）含明確外幣標記（USD/US$/JPY/EUR/GBP/HKD/HK$/CNY/RMB/SGD/AUD/KRW 與 ¥€£￥₹₩₽ 等）者，或幣別欄位存在且非空、無法辨認為 TWD 同義形（TWD/NTD/NT$/NT/TWD$/NTD$ 含全形/空白/控制字元正規化變體；含未知代碼、數字碼、非字串值、裸 $ 值）者，跳過不比價（裸 $：價格字串接受、幣別欄位值跳過，兩者不同）。目前僅檢查條目上精確鍵名 currency/currencyCode（其他鍵名變體與 routing 層幣別不檢查，屬殘餘風險）。CHF、CA$ 未列入 marker 清單：價格字串靠嚴格數字文法拒絕，幣別欄位則因非 TWD 同義形跳過。幣別／含稅／艙等未經 API 證實，通知每批內含聲明、CLI 完成查詢迴圈後每輪印一次聲明，價格以訂票頁為準。另：價格/幣別字串長度上限 128（超長價格回不可解析、超長幣別欄位跳過）；NT/TWD/$ 標記僅剔除字串開頭單一錨定前綴，標記插入數字中間、重複或後綴出現時由嚴格數字文法拒絕回不可解析，不再被拼接為另一金額。
 - `SCHEDULE_INTERVAL_MINUTES`：僅 `run_schedule.py` 使用，實際下限為 5 分鐘（0 或負值等低於地板值夾限為 5 分鐘，非錯誤；除非環境變數 `EZTRAVEL_ALLOW_SHORT_INTERVAL=1` 精確值 `'1'`，此時下限為 1 分鐘）；啟動先讀一次作為初始值，執行中變更由主迴圈每輪快照檢查後，先以新間隔註冊新 job、成功後再取消舊 job（自重排時刻起算），快照失敗或間隔值非法維持目前有效間隔。

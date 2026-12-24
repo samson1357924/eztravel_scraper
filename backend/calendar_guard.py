@@ -39,6 +39,10 @@ class CalendarGuard:
         self.requests = 0
         self._phase = "new"
 
+    def set_pacing(self, pacing, deadline):
+        self._provider.deadline = deadline
+        self._provider.pacing = pacing
+
     @staticmethod
     def _check_enabled():
         if os.environ.get("EZTRAVEL_ALLOW_LIVE") != "1":

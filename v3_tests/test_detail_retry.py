@@ -410,3 +410,24 @@ def test_lower_limit_below_usage_during_collection(trial, tmp_path):
     assert done["completed"] == done["requests"] == http.call_count == used(tmp_path) == 2
     assert len(worker.store.list_prices(key, run_id=done["id"])) == 2
     assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+
+
+def test_jitter_retry_and_subsequent_source_share_pacing(trial, monkeypatch):
+    import timing_policy
+
+    worker, _, setup = trial
+    monkeypatch.setattr(timing_policy, "request_delay",
+                        lambda base, enabled, low, high: high if enabled else base)
+    run = setup(sources=("Ct", "EzTravel"), request_jitter_enabled=True)
+    done, rows = run(requests.ReadTimeout(), fare(), fare())
+    assert done["requests"] == 3
+    assert rows["Ct"]["diagnostic"]["retry_count"] == 1
+    assert worker.now() == NOW + timedelta(seconds=4.5)
+
+
+def test_retry_respects_longer_custom_floor(trial):
+    worker, _, setup = trial
+    run = setup(request_jitter_enabled=True, request_delay_min_seconds=5, request_delay_max_seconds=5)
+    done, _ = run(requests.ReadTimeout(), fare())
+    assert done["requests"] == 2
+    assert worker.now() == NOW + timedelta(seconds=5)

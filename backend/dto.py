@@ -337,6 +337,12 @@ class TaskSnapshot(TaskSpec):
     enrich_conditions: bool = Field(default=False, strict=True)
     notify_baggage: bool = Field(default=False, strict=True)
     telegram_offer_count: int = Field(default=3, strict=True, ge=1, le=10)
+    schedule_jitter_enabled: bool = Field(default=False, strict=True)
+    schedule_jitter_ratio: float = Field(default=0.025, ge=0, le=0.25, strict=True, allow_inf_nan=False)
+    schedule_jitter_max_seconds: float = Field(default=120, ge=0, le=3600, strict=True, allow_inf_nan=False)
+    request_jitter_enabled: bool = Field(default=False, strict=True)
+    request_delay_min_seconds: float = Field(default=1, ge=1, le=60, strict=True, allow_inf_nan=False)
+    request_delay_max_seconds: float = Field(default=1.5, ge=1, le=60, strict=True, allow_inf_nan=False)
 
 
 class Task(BaseModel):

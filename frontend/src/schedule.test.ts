@@ -95,3 +95,25 @@ it("does not present an unswept promotion slot as the next normal run", () => {
   expect(scheduleLabel(early, new Date(promotion.start_at))).toContain("下次")
   expect(scheduleLabel({spec, next_run_at:promotion.end_at}, now)).toContain("下次")
 })
+
+
+it("shows the scheduled instant and possible jitter window", () => {
+  const spec = {...task.spec, end_date:"2028-03-02", interval_minutes:30,
+    schedule_jitter_enabled:true, schedule_jitter_ratio:0.025, schedule_jitter_max_seconds:120}
+  const due = "2028-02-29T16:30:00Z"
+  const label = scheduleLabel({spec, next_run_at:due}, now)
+  expect(label).toContain("下次原訂 ")
+  expect(label).toContain(":00")
+  expect(label).toContain(":15")
+  expect(label).toContain(":45")
+})
+
+it("uses the promotion interval for the jitter window", () => {
+  const spec = {...task.spec, end_date:"2028-03-02", interval_minutes:60,
+    schedule_jitter_enabled:true, schedule_jitter_ratio:0.025, schedule_jitter_max_seconds:120,
+    promotion:{start_at:"2028-02-29T16:00:00Z", end_at:"2028-02-29T17:00:00Z", timezone:"Asia/Taipei", interval_minutes:30}}
+  const label = scheduleLabel({spec, next_run_at:"2028-02-29T16:30:00Z"}, now)
+  expect(label).toContain(":15")
+  expect(label).toContain(":45")
+  expect(label).toContain("實際範圍可能較窄")
+})

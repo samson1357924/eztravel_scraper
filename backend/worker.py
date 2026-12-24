@@ -28,6 +28,7 @@ from .observations import EVALUATION_RETRY_SECONDS
 from .pending_fares import PendingFares
 from .pending_expansions import DayExpansion, PendingExpansions
 from .providers import CalendarProvider, LiveCalendarProvider, Provider
+from .schedule_jitter import DEFAULT_POLL_SECONDS
 from .store import Conflict, NotFound, Store
 
 
@@ -185,7 +186,7 @@ class Worker:
                 raise StopQuery("config")
             provider = LiveCalendarProvider(
                 self.data_dir, spec, start, end, self.now,
-                checkpoint=lambda: checkpoint(0), on_attempt=on_calendar_attempt,
+                checkpoint=lambda: checkpoint(0), on_attempt=on_calendar_attempt, deadline=deadline,
             )
             try:
                 yield provider
@@ -1228,7 +1229,7 @@ class Worker:
             self._manual_job()
         return finished
 
-    def serve(self, once=False, poll=5):
+    def serve(self, once=False, poll=DEFAULT_POLL_SECONDS):
         with self.store.worker_lock(
             self.now(),
             live_enabled=self.live_enabled,
@@ -1239,7 +1240,7 @@ class Worker:
                 self.tick()
                 if once:
                     break
-                self.stop.wait(poll)
+                self.stop.wait(self.store.schedule_jitter.wait_seconds(self.now(), poll))
         _log("worker_stopped")
 
 

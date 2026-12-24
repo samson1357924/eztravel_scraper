@@ -17,10 +17,11 @@ from datetime import datetime, timedelta
 import schedule
 
 import cli_policy
+import timing_policy
 import notification_util
 import sanitize_util
 from sanitize_util import sanitize_truncated, config_permission_warning
-from state_util import try_acquire_lock, update_state
+from state_util import _read_dict_strict, atomic_write_json, try_acquire_lock, update_state
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 SCRAPER_PATH = os.path.join(SCRIPT_DIR, 'scraper.py')
@@ -50,10 +51,13 @@ _config_name = 'config.py'
 _initialized = False
 
 
+_initial_jitter = (False, 0.025, 120)
+
+
 def initialize_cli():
     """Pin the scheduler's source and initial timeout at startup only."""
     global INTERVAL_MINUTES, JOB_TIMEOUT_SECONDS, _LAST_GOOD_JOB_TIMEOUT_SECONDS
-    global _config_name, _initialized
+    global _config_name, _initialized, _initial_jitter
     if _initialized:
         return EXIT_OK
     interval = 60
@@ -80,6 +84,11 @@ def initialize_cli():
     # 設定檔權限過寬時提醒（啟動時僅警告、不退出；實際發送時由 notify_failure fail-closed 阻斷）
     if _perm_warning := config_permission_warning():
         print(_perm_warning, file=sys.stderr)
+    try:
+        _initial_jitter = cli_policy.schedule_jitter(config)
+    except (TypeError, ValueError, OverflowError):
+        print("排程偏移設定無效，請檢查比例與秒數上限", file=sys.stderr)
+        return EXIT_CONFIG_ERROR
     INTERVAL_MINUTES = interval
     JOB_TIMEOUT_SECONDS = _compute_job_timeout_seconds(config)
     _LAST_GOOD_JOB_TIMEOUT_SECONDS = JOB_TIMEOUT_SECONDS
@@ -257,6 +266,9 @@ def _compute_job_timeout_seconds_with_status(config_snapshot=_CONFIG_SNAPSHOT_UN
         resource_types, _ = cli_policy.normalize_resource_types(raw_types)
         n_rt = len(resource_types)
         delay, _ = cli_policy.request_delay_seconds(config)
+        enabled, _, upper = cli_policy.request_jitter(config)
+        if enabled:
+            delay = max(delay, upper)
         override = os.environ.get('EZTRAVEL_ALLOW_LONG_RANGE') == '1'
         days = min(days, 400 if override else 62)  # 與 scraper 的 62 天上限（override 時 400 天硬上限）對齊
         # Notify budget：與 scraper／adapter 共用存在性＋佔位符語意（不做格式驗證）；
@@ -536,12 +548,17 @@ def _maybe_reschedule(current_interval, scheduled_job=None, *, scheduler=None, j
     # cleanup 已成功（本函式最先執行且未拋錯）且已取得合法間隔：此時才重置警告抑制狀態，
     # 並置於同間隔早退之前（快照恢復成功不再重複警告，下次失敗可重新警告）。
     _reset_reschedule_warning_state()
+    options = cli_policy.schedule_jitter(snapshot)
     if new_interval == current_interval:
+        if isinstance(scheduled_job, schedule.Job):
+            scheduled_job.jitter_options = options
         return current_interval, scheduled_job
     # 原子順序：先註冊新 job（失敗時舊 job 不動、例外上拋），成功後再 cancel 舊 job；
     # cancel 失敗 rollback 新 job 再拋出原始例外，rollback 失敗則登記 pending 待下輪清理；
     # 皆成功後才記 log 且 log 失敗不外拋。
     new_job = scheduler.every(new_interval).minutes.do(job_func)
+    if isinstance(new_job, schedule.Job):
+        new_job.jitter_options = options
     if scheduled_job is not None:
         try:
             scheduler.cancel_job(scheduled_job)
@@ -1023,6 +1040,70 @@ def _release_run_lock(acquired_fd, owner_token):
             pass
 
 
+class NominalSchedule:
+    """Advance before launching a child, under the scheduler's singleton lock."""
+
+    def __init__(self, path, sampler=None):
+        self.path = path
+        self.sampler = sampler or timing_policy.SlotSampler()
+        self.nominal = None
+        self.target = None
+        self.interval = None
+        self.width = None
+
+    def _save(self, nominal, interval):
+        atomic_write_json(self.path, {"nominal": nominal, "minutes": interval},
+                          require_dir_sync=os.name == "posix")
+        self.nominal, self.interval = nominal, interval
+        self.target = None
+        self.sampler.discard("cli")
+
+    def start(self, now, interval, enabled):
+        try:
+            stored = _read_dict_strict(self.path, max_bytes=1024)
+        except FileNotFoundError:
+            if enabled:
+                self._save(now + interval * 60, interval)
+            return True
+        if (set(stored) != {"nominal", "minutes"} or type(stored["minutes"]) is not int
+                or stored["minutes"] < 1):
+            raise ValueError("invalid schedule state")
+        nominal = stored["nominal"]
+        if type(nominal) not in (int, float) or not math.isfinite(nominal) or nominal <= 0:
+            raise ValueError("invalid nominal slot")
+        datetime.fromtimestamp(nominal)  # Reject unusable timestamps before dispatch.
+        if stored["minutes"] == interval:
+            self.nominal, self.interval = nominal, interval
+        else:
+            self._save(now + interval * 60, interval)
+        return False
+
+    def claim(self, now, interval, options, first_due):
+        enabled, ratio, cap = options
+        step = interval * 60
+        width = timing_policy.window_seconds(interval, ratio, cap) if enabled else 0
+        if self.interval != interval:
+            self._save(first_due, interval)
+        # Only a running scheduler may use one poll of grace at a late boundary.
+        grace = 1 if self.target is not None else 0
+        late = now - self.nominal
+        if width and late > width + grace:
+            self._save(self.nominal + math.ceil((late - width) / step) * step, interval)
+        elif not width and late >= step:
+            self._save(self.nominal + math.floor(late / step) * step, interval)
+        if self.target is None or self.width != width:
+            self.width = width
+            self.target = self.nominal + self.sampler.offset("cli", width)
+            # The file logger must never persist a sampled target.
+            if sys.stderr.isatty():
+                print(f"原訂 {datetime.fromtimestamp(self.nominal)}，偏移 ±{width:g} 秒，"
+                      f"預計 {datetime.fromtimestamp(self.target)}", file=sys.stderr)
+        if now < self.target:
+            return False
+        self._save(self.nominal + step, interval)
+        return True
+
+
 def main():
     global _RUN_LOCK_FD, _RUN_LOCK_OWNER_TOKEN
     if initialize_cli() != EXIT_OK:
@@ -1111,9 +1192,15 @@ def main():
     try:
         logger.info(f"🚀 排程系統已啟動 (每 {INTERVAL_MINUTES} 分鐘執行一次) ...")
 
-        # 啟動時先執行一次，不用等第一個排程週期；失敗只記 log 並繼續進入排程迴圈（縱深防禦）
+        anchor = NominalSchedule(os.fspath(STATE_PATH) + ".slots")
         try:
-            job()
+            first_launch = anchor.start(time.time(), INTERVAL_MINUTES, _initial_jitter[0])
+        except (OSError, ValueError, TypeError, KeyError, OverflowError):
+            logger.error("無法確認原訂排程，停止以避免重複查價")
+            return 1
+        try:
+            if first_launch:
+                job()
         except KeyboardInterrupt:
             logger.info("排程已停止（使用者中斷）")
             sys.exit(0)
@@ -1182,13 +1269,18 @@ def main():
             # time.sleep(1) 留在本 try 內：兩路徑皆睡 1 秒不忙轉，
             # 且其 KeyboardInterrupt/Exception 沿用既有處理。
             try:
-                if not _PENDING_ROLLBACK_JOBS:
+                options = getattr(scheduled_job, "jitter_options", _initial_jitter)
+                if options[0] or anchor.nominal is not None:
+                    if anchor.claim(time.time(), current_interval, options, scheduled_job.next_run.timestamp()):
+                        job()
+                elif not _PENDING_ROLLBACK_JOBS:
                     schedule.run_pending()
                 else:
                     _dispatch_committed_job_if_due(scheduled_job)
                 if _SAFETY_STOPPED:
                     break
-                time.sleep(1)
+                wait = 1 if anchor.target is None else max(0, min(1, anchor.target - time.time()))
+                time.sleep(wait)
             except KeyboardInterrupt:
                 logger.info("排程已停止（使用者中斷）")
                 sys.exit(0)

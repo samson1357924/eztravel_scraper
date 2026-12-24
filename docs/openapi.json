@@ -1708,6 +1708,25 @@
             ],
             "title": "Relative Drop Pct"
           },
+          "request_delay_max_seconds": {
+            "default": 1.5,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Max Seconds",
+            "type": "number"
+          },
+          "request_delay_min_seconds": {
+            "default": 1,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Min Seconds",
+            "type": "number"
+          },
+          "request_jitter_enabled": {
+            "default": false,
+            "title": "Request Jitter Enabled",
+            "type": "boolean"
+          },
           "retain_connecting": {
             "default": false,
             "title": "Retain Connecting",
@@ -1740,6 +1759,25 @@
                 "type": "null"
               }
             ]
+          },
+          "schedule_jitter_enabled": {
+            "default": false,
+            "title": "Schedule Jitter Enabled",
+            "type": "boolean"
+          },
+          "schedule_jitter_max_seconds": {
+            "default": 120,
+            "maximum": 3600.0,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Max Seconds",
+            "type": "number"
+          },
+          "schedule_jitter_ratio": {
+            "default": 0.025,
+            "maximum": 0.25,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Ratio",
+            "type": "number"
           },
           "sources": {
             "default": [
@@ -5993,6 +6031,25 @@
             ],
             "title": "Relative Drop Pct"
           },
+          "request_delay_max_seconds": {
+            "default": 1.5,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Max Seconds",
+            "type": "number"
+          },
+          "request_delay_min_seconds": {
+            "default": 1,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Min Seconds",
+            "type": "number"
+          },
+          "request_jitter_enabled": {
+            "default": false,
+            "title": "Request Jitter Enabled",
+            "type": "boolean"
+          },
           "retain_connecting": {
             "default": false,
             "title": "Retain Connecting",
@@ -6025,6 +6082,25 @@
                 "type": "null"
               }
             ]
+          },
+          "schedule_jitter_enabled": {
+            "default": false,
+            "title": "Schedule Jitter Enabled",
+            "type": "boolean"
+          },
+          "schedule_jitter_max_seconds": {
+            "default": 120,
+            "maximum": 3600.0,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Max Seconds",
+            "type": "number"
+          },
+          "schedule_jitter_ratio": {
+            "default": 0.025,
+            "maximum": 0.25,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Ratio",
+            "type": "number"
           },
           "sources": {
             "default": [
@@ -6101,6 +6177,12 @@
           "rolling_days",
           "timezone",
           "interval_minutes",
+          "schedule_jitter_enabled",
+          "schedule_jitter_ratio",
+          "schedule_jitter_max_seconds",
+          "request_jitter_enabled",
+          "request_delay_min_seconds",
+          "request_delay_max_seconds",
           "sources",
           "target_price_minor",
           "history_low",
@@ -6328,6 +6410,25 @@
             ],
             "title": "Relative Drop Pct"
           },
+          "request_delay_max_seconds": {
+            "default": 1.5,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Max Seconds",
+            "type": "number"
+          },
+          "request_delay_min_seconds": {
+            "default": 1,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Min Seconds",
+            "type": "number"
+          },
+          "request_jitter_enabled": {
+            "default": false,
+            "title": "Request Jitter Enabled",
+            "type": "boolean"
+          },
           "retain_connecting": {
             "default": false,
             "title": "Retain Connecting",
@@ -6360,6 +6461,25 @@
                 "type": "null"
               }
             ]
+          },
+          "schedule_jitter_enabled": {
+            "default": false,
+            "title": "Schedule Jitter Enabled",
+            "type": "boolean"
+          },
+          "schedule_jitter_max_seconds": {
+            "default": 120,
+            "maximum": 3600.0,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Max Seconds",
+            "type": "number"
+          },
+          "schedule_jitter_ratio": {
+            "default": 0.025,
+            "maximum": 0.25,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Ratio",
+            "type": "number"
           },
           "sources": {
             "default": [

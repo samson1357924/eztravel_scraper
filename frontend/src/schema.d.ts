@@ -1150,6 +1150,21 @@ export interface components {
             /** Relative Drop Pct */
             relative_drop_pct?: number | null;
             /**
+             * Request Delay Max Seconds
+             * @default 1.5
+             */
+            request_delay_max_seconds: number;
+            /**
+             * Request Delay Min Seconds
+             * @default 1
+             */
+            request_delay_min_seconds: number;
+            /**
+             * Request Jitter Enabled
+             * @default false
+             */
+            request_jitter_enabled: boolean;
+            /**
              * Retain Connecting
              * @default false
              */
@@ -1162,6 +1177,21 @@ export interface components {
             /** Rolling Days */
             rolling_days?: number | null;
             rules?: components["schemas"]["RuleOptions"] | null;
+            /**
+             * Schedule Jitter Enabled
+             * @default false
+             */
+            schedule_jitter_enabled: boolean;
+            /**
+             * Schedule Jitter Max Seconds
+             * @default 120
+             */
+            schedule_jitter_max_seconds: number;
+            /**
+             * Schedule Jitter Ratio
+             * @default 0.025
+             */
+            schedule_jitter_ratio: number;
             /**
              * Sources
              * @default [
@@ -2419,6 +2449,21 @@ export interface components {
             /** Relative Drop Pct */
             relative_drop_pct: number | null;
             /**
+             * Request Delay Max Seconds
+             * @default 1.5
+             */
+            request_delay_max_seconds: number;
+            /**
+             * Request Delay Min Seconds
+             * @default 1
+             */
+            request_delay_min_seconds: number;
+            /**
+             * Request Jitter Enabled
+             * @default false
+             */
+            request_jitter_enabled: boolean;
+            /**
              * Retain Connecting
              * @default false
              */
@@ -2431,6 +2476,21 @@ export interface components {
             /** Rolling Days */
             rolling_days: number | null;
             rules?: components["schemas"]["RuleOptions"] | null;
+            /**
+             * Schedule Jitter Enabled
+             * @default false
+             */
+            schedule_jitter_enabled: boolean;
+            /**
+             * Schedule Jitter Max Seconds
+             * @default 120
+             */
+            schedule_jitter_max_seconds: number;
+            /**
+             * Schedule Jitter Ratio
+             * @default 0.025
+             */
+            schedule_jitter_ratio: number;
             /**
              * Sources
              * @default [
@@ -2560,6 +2620,21 @@ export interface components {
             /** Relative Drop Pct */
             relative_drop_pct?: number | null;
             /**
+             * Request Delay Max Seconds
+             * @default 1.5
+             */
+            request_delay_max_seconds: number;
+            /**
+             * Request Delay Min Seconds
+             * @default 1
+             */
+            request_delay_min_seconds: number;
+            /**
+             * Request Jitter Enabled
+             * @default false
+             */
+            request_jitter_enabled: boolean;
+            /**
              * Retain Connecting
              * @default false
              */
@@ -2572,6 +2647,21 @@ export interface components {
             /** Rolling Days */
             rolling_days?: number | null;
             rules?: components["schemas"]["RuleOptions"] | null;
+            /**
+             * Schedule Jitter Enabled
+             * @default false
+             */
+            schedule_jitter_enabled: boolean;
+            /**
+             * Schedule Jitter Max Seconds
+             * @default 120
+             */
+            schedule_jitter_max_seconds: number;
+            /**
+             * Schedule Jitter Ratio
+             * @default 0.025
+             */
+            schedule_jitter_ratio: number;
             /**
              * Sources
              * @default [

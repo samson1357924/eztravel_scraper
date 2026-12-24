@@ -318,6 +318,12 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
   const [timezone, setTimezone] = useState(spec?.timezone ?? "Asia/Taipei")
   const [enabled, setEnabled] = useState(spec?.enabled ?? true)
   const [interval, setIntervalMinutes] = useState(spec?.interval_minutes ?? 60)
+  const [scheduleJitter, setScheduleJitter] = useState(spec?.schedule_jitter_enabled ?? false)
+  const [jitterRatio, setJitterRatio] = useState(spec?.schedule_jitter_ratio ?? 0.025)
+  const [jitterCap, setJitterCap] = useState(spec?.schedule_jitter_max_seconds ?? 120)
+  const [requestJitter, setRequestJitter] = useState(spec?.request_jitter_enabled ?? false)
+  const [requestMin, setRequestMin] = useState(spec?.request_delay_min_seconds ?? 1)
+  const [requestMax, setRequestMax] = useState(spec?.request_delay_max_seconds ?? 1.5)
   const estimate = observationEstimate(start, timezone.trim(), created)
   const options = useInfiniteQuery({
     queryKey:["tasks","outbound"], enabled:best,
@@ -470,6 +476,7 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
       return setMessage("首次有價無歷史可比較，請取消首次有價或改用任一符合。")
     if (options?.baseline === "observation_mean" && !(best && observe))
       return setMessage("使用觀察期平均價須啟用跨來源最低價和觀察期，或請改選降價基準。")
+    if (requestMin > requestMax) return setMessage("請求延遲下限不可大於上限。")
     const data: TaskSpec = {
       ...(showPromotion && {promotion:promotion.window}),
       ...(custom || spec?.rules ? {rules: options} : {}),
@@ -485,6 +492,9 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
       ...(!calendar && {enrichment}),
       start_date: rolling ? null : start, end_date: rolling ? null : end, rolling_days: rolling ? days : null,
       enabled, interval_minutes: interval, best_fare: best, direct_only: directOnly,
+      schedule_jitter_enabled:scheduleJitter, schedule_jitter_ratio:jitterRatio,
+      schedule_jitter_max_seconds:jitterCap, request_jitter_enabled:requestJitter,
+      request_delay_min_seconds:requestMin, request_delay_max_seconds:requestMax,
       target_price_minor: amount("target"), min_drop_minor: amount("drop"),
       relative_drop_pct: Number(field("percent")) || null, rearm_pct: Number(field("rearm")) || null,
       alert_ttl_minutes: Number(field("ttl")),
@@ -663,6 +673,16 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
         </div>}
         <label>間隔（分鐘）<input required type="number" min={minInterval[mode]} max={maxInterval}
           aria-invalid={!intervalOK} aria-describedby="interval-help" defaultValue={interval} onChange={e => setIntervalMinutes(Number(e.target.value))}/></label>
+        <div className="col-span-full">
+          <label><input type="checkbox" checked={scheduleJitter} onChange={e => setScheduleJitter(e.target.checked)}/>排程時間隨機偏移</label>
+          <p className="muted">每輪以原訂時間為基準，在設定範圍內雙向偏移；介面顯示可能的時間窗口。</p>
+          <label>偏移比例（0～0.25）<input type="number" min={0} max={0.25} step="any" required value={Number.isFinite(jitterRatio) ? jitterRatio : ""} onChange={e => setJitterRatio(e.target.valueAsNumber)}/></label>
+          <label>偏移上限（秒）<input type="number" min={0} max={3600} step="any" required value={Number.isFinite(jitterCap) ? jitterCap : ""} onChange={e => setJitterCap(e.target.valueAsNumber)}/></label>
+          <label><input type="checkbox" checked={requestJitter} onChange={e => setRequestJitter(e.target.checked)}/>請求延遲隨機化</label>
+          <p className="muted">啟用後每次請求在所選範圍等待，仍遵守限流與最低間隔。</p>
+          <label>請求延遲下限（秒）<input type="number" min={1} max={60} step="any" required value={Number.isFinite(requestMin) ? requestMin : ""} onChange={e => setRequestMin(e.target.valueAsNumber)}/></label>
+          <label>請求延遲上限（秒）<input type="number" min={requestMin || 1} max={60} step="any" required value={Number.isFinite(requestMax) ? requestMax : ""} onChange={e => setRequestMax(e.target.valueAsNumber)}/></label>
+        </div>
         {!task && <label><input type="checkbox" name="enabled" checked={enabled} onChange={e => setEnabled(e.target.checked)}/>啟用排程</label>}
         <div className="muted col-span-full">
           <p id="interval-help" className={intervalOK ? "" : "warning"} aria-live="polite">

@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ from sqlalchemy import LargeBinary, bindparam, case, func, literal, literal_colu
 from sqlalchemy.dialects.sqlite import insert
 
 from .contracts import TaskSpec
+from .schedule_jitter import LOOKAHEAD, ScheduleJitter
 from .database import (
     STOP_FIELDS,
     normalize_stop,
@@ -661,6 +663,10 @@ class Store(Observations):
     _future_cursor = ""
     _legacy_swept = False
 
+    @cached_property
+    def schedule_jitter(self):
+        return ScheduleJitter()
+
     def create_task(self, spec: TaskSpec, now: datetime):
         spec = TaskSpec.model_validate(spec)
         key, stamp = uuid4().hex, utc(now)
@@ -868,6 +874,9 @@ class Store(Observations):
 
     def enqueue_due(self, now, *, pause_detail=False):
         stamp = utc(now)
+        jitter = self.schedule_jitter
+        jitter.wake = None
+        pending = set()
         with self.write() as conn:
             if pause_detail and not conn.get_execution_options().get("legacy_schedule"):
                 # The original slot can precede the task's next slot. Retire
@@ -915,14 +924,19 @@ class Store(Observations):
                 tasks.c.spec.cast(LargeBinary).label("raw_spec"),
                 slot.cast(LargeBinary).label("raw_due"),
                 *_schedule_columns(conn),
+                _config_bytes(tasks.c.updated_at).label("raw_updated"),
             ).where(*scheduled)
-            due = (
-                conn.execute(
-                    query.where(slot <= stamp).order_by(slot, tasks.c.id).limit(100)
-                )
-                .mappings()
-                .all()
-            )
+            # A delayed slot must not occupy one of the 100 ordinary due
+            # positions on every poll, starving other tasks until its draw.
+            enabled = func.coalesce(func.json_extract(
+                case((func.json_valid(tasks.c.spec), tasks.c.spec), else_="{}"),
+                "$.schedule_jitter_enabled",
+            ), 0) == 1
+            ordinary = query.where(slot <= stamp, ~enabled).order_by(slot, tasks.c.id).limit(100)
+            early = query.where(slot <= utc(now + LOOKAHEAD), enabled)
+            due = conn.execute(
+                select(ordinary.subquery()).union_all(early).order_by("raw_due", "id")
+            ).mappings().all()
             # Rotate through future rows without revalidating every task on
             # every tick. A restart can safely begin the sweep again.
             future = (
@@ -935,7 +949,8 @@ class Store(Observations):
                 .all()
             )
             result = []
-            for task in [*due, *future]:
+            candidates = {row["id"]: row for row in [*due, *future]}
+            for task in candidates.values():
                 key = task["id"]
                 next_run_at = normal_due_at = None
                 retired = False
@@ -948,21 +963,33 @@ class Store(Observations):
                     if parsed_due is not None:
                         if effective == raw_due:
                             normal_due_at = fallback
-                        if parsed_due > now:
-                            if utc(parsed_due).encode() == task["raw_due"]:
-                                continue
-                            next_run_at = utc(parsed_due)
+                        anchor = now
+                        ready = parsed_due <= now
+                        if spec.schedule_jitter_enabled and parsed_due <= now + LOOKAHEAD:
+                            parsed_due, normal, ready = jitter.evaluate(
+                                key, spec, parsed_due, _parse_due(normal_due_at), now,
+                                initial=_parse_due(normalized_due(task["raw_updated"])),
+                            )
+                            normal_due_at = utc(normal) if normal else None
+                            if parsed_due is not None:
+                                anchor = parsed_due
+                                if not ready or len(result) >= 100:
+                                    pending.add(key)
+                        fallback = normal_due_at if normal_due_at and normal_due_at > stamp else None
+                        if not ready:
+                            if parsed_due is not None:
+                                if utc(parsed_due).encode() == task["raw_due"]:
+                                    continue
+                                next_run_at = utc(parsed_due)
                         elif pause_detail and (spec.mode == "detail" or spec.live_calendar):
                             # Skipping an advance does not consume a future normal slot.
-                            next_run_at, normal_due_at = _next_slots(
-                                spec, now, reserved=fallback if fallback and fallback > stamp else None,
-                            )
+                            next_run_at, normal_due_at = _next_slots(spec, anchor, reserved=fallback)
                         elif len(result) < 100:
                             reserved = None
                             try:
                                 run, reserved = _enqueue(
                                     conn, task, now, "scheduled", spec,
-                                    promotion_due=fallback if fallback and fallback > stamp else None,
+                                    promotion_due=fallback,
                                 )
                                 result.append(run)
                             except _DamagedActiveRun:
@@ -970,7 +997,7 @@ class Store(Observations):
                                 logging.getLogger(__name__).warning(
                                     "Invalid active run for task %s", key
                                 )
-                            next_run_at, normal_due_at = _next_slots(spec, now, reserved=reserved)
+                            next_run_at, normal_due_at = _next_slots(spec, anchor, reserved=reserved)
                         else:
                             next_run_at = utc(parsed_due)
                     retired = spec.enabled and raw_due is not None and next_run_at is None
@@ -981,6 +1008,8 @@ class Store(Observations):
                     .where(tasks.c.id == key)
                     .values(next_run_at=next_run_at, **_schedule_values(conn, normal_due_at, retired))
                 )
+        for key in jitter.slots.keys() - pending:
+            jitter.forget(key)
         self._legacy_swept = swept
         self._future_cursor = future[-1]["id"] if len(future) == 100 else ""
         return result

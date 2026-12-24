@@ -51,7 +51,7 @@ COPY --from=openssl /extensions/ /usr/local/lib/python3.15/lib-dynload/
 
 # Docker copies this directory's ownership and mode to a new local volume.
 RUN install -d -m 0700 -o 10001 -g 10001 /data
-COPY cli_policy.py domain_models.py notification_util.py price_rules.py request_ledger.py \
+COPY timing_policy.py cli_policy.py domain_models.py notification_util.py price_rules.py request_ledger.py \
      sanitize_util.py scraper.py settings_loader.py state_util.py ./
 COPY backend/ backend/
 COPY scripts/live_calendar.py scripts/

@@ -3350,8 +3350,14 @@ def test_settings_defaults_match_documented_values():
         'FROM_CITY': 'SPK',
         'TO_CITY': 'TPE',
         'SCHEDULE_INTERVAL_MINUTES': 60,
+        'SCHEDULE_JITTER_ENABLED': False,
+        'SCHEDULE_JITTER_RATIO': 0.025,
+        'SCHEDULE_JITTER_MAX_SECONDS': 120,
         'RESOURCE_TYPES': ('Ct', 'EzTravel'),
         'REQUEST_DELAY_SECONDS': 0.7,
+        'REQUEST_JITTER_ENABLED': False,
+        'REQUEST_DELAY_MIN_SECONDS': 0.7,
+        'REQUEST_DELAY_MAX_SECONDS': 1.2,
         'TELEGRAM_BOT_TOKEN': '',
         'TELEGRAM_CHAT_ID': '',
     }
@@ -5172,3 +5178,19 @@ def test_r3_2_convert_target_huge_integral_float_writes_exact_int(tmp_path):
     settings = load_settings(tmp_path)
     assert settings.TARGET_PRICE == int(1e308)
     assert type(settings.TARGET_PRICE) is int
+
+
+@pytest.mark.parametrize("field,value", [
+    ("SCHEDULE_JITTER_ENABLED", 1), ("REQUEST_JITTER_ENABLED", "true"),
+    ("SCHEDULE_JITTER_RATIO", -0.01), ("SCHEDULE_JITTER_RATIO", 0.251),
+    ("SCHEDULE_JITTER_MAX_SECONDS", 3601), ("REQUEST_DELAY_MIN_SECONDS", 0.29),
+    ("REQUEST_DELAY_MAX_SECONDS", 61), ("REQUEST_DELAY_MAX_SECONDS", float("nan")),
+])
+def test_jitter_settings_reject_invalid_values(field, value):
+    with pytest.raises(SettingsError):
+        Settings(source="json", **{field: value})
+
+
+def test_jitter_settings_reject_reversed_delay_range():
+    with pytest.raises(SettingsError):
+        Settings(source="json", REQUEST_DELAY_MIN_SECONDS=2, REQUEST_DELAY_MAX_SECONDS=1)

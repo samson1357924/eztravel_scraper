@@ -100,3 +100,33 @@ def _active_cooldown_state_unverifiable(state, now):
     if not issued_present:
         return until - now > LEGACY_RATE_LIMIT_MAX_COOLDOWN_SECONDS
     return False
+
+
+def _bounded_setting(config, name, default, minimum, maximum):
+    value = getattr(config, name, default)
+    if type(value) not in (int, float) or not minimum <= value <= maximum:
+        raise ValueError(f"{name} 必須介於 {minimum} 與 {maximum} 之間")
+    return float(value)
+
+
+def _switch(config, name):
+    value = getattr(config, name, False)
+    if type(value) is not bool:
+        raise ValueError(f"{name} 必須是布林值")
+    return value
+
+
+def request_jitter(config):
+    if not _switch(config, "REQUEST_JITTER_ENABLED"):
+        return False, 0.7, 1.2
+    low = _bounded_setting(config, "REQUEST_DELAY_MIN_SECONDS", 0.7, 0.3, 60)
+    high = _bounded_setting(config, "REQUEST_DELAY_MAX_SECONDS", 1.2, low, 60)
+    return True, low, high
+
+
+def schedule_jitter(config):
+    if not _switch(config, "SCHEDULE_JITTER_ENABLED"):
+        return False, 0.025, 120
+    ratio = _bounded_setting(config, "SCHEDULE_JITTER_RATIO", 0.025, 0, 0.25)
+    cap = _bounded_setting(config, "SCHEDULE_JITTER_MAX_SECONDS", 120, 0, 3600)
+    return True, ratio, cap

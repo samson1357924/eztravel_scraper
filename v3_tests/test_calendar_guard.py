@@ -127,3 +127,21 @@ def test_checkpoint_stops_before_charging(root, monkeypatch, phase, reason):
         assert guard.requests == 1
     assert stops.current(root).kind == "clear"
     assert request_ledger.read_used(root / request_ledger.LEDGER_FILENAME) == 1
+
+
+def test_custom_calendar_pacing_respects_deadline_and_clock_rollback(root, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda seconds: pytest.fail("must stop before sleeping"))
+    with CalendarGuard(root) as guard:
+        guard.reserve()
+        guard.complete(200, {})
+    with CalendarGuard(root) as guard:
+        guard.set_pacing((True, 5, 5), time.monotonic() + 2)
+        with pytest.raises(StopQuery, match="timeout"):
+            guard.reserve()
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now - 10)
+    with CalendarGuard(root) as guard:
+        guard.set_pacing((True, 1, 1.5), None)
+        with pytest.raises(StopQuery, match="rate_limited"):
+            guard.reserve()
+    assert request_ledger.read_used(root / request_ledger.LEDGER_FILENAME) == 1

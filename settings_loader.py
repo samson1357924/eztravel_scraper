@@ -82,8 +82,14 @@ SETTINGS_FIELDS = (
     'FROM_CITY',
     'TO_CITY',
     'SCHEDULE_INTERVAL_MINUTES',
+    'SCHEDULE_JITTER_ENABLED',
+    'SCHEDULE_JITTER_RATIO',
+    'SCHEDULE_JITTER_MAX_SECONDS',
     'RESOURCE_TYPES',
     'REQUEST_DELAY_SECONDS',
+    'REQUEST_JITTER_ENABLED',
+    'REQUEST_DELAY_MIN_SECONDS',
+    'REQUEST_DELAY_MAX_SECONDS',
     'TELEGRAM_BOT_TOKEN',
     'TELEGRAM_CHAT_ID',
 )
@@ -111,8 +117,14 @@ _DEFAULTS = {
     'FROM_CITY': 'SPK',
     'TO_CITY': 'TPE',
     'SCHEDULE_INTERVAL_MINUTES': 60,
+    'SCHEDULE_JITTER_ENABLED': False,
+    'SCHEDULE_JITTER_RATIO': 0.025,
+    'SCHEDULE_JITTER_MAX_SECONDS': 120,
     'RESOURCE_TYPES': ('Ct', 'EzTravel'),
     'REQUEST_DELAY_SECONDS': 0.7,
+    'REQUEST_JITTER_ENABLED': False,
+    'REQUEST_DELAY_MIN_SECONDS': 0.7,
+    'REQUEST_DELAY_MAX_SECONDS': 1.2,
     'TELEGRAM_BOT_TOKEN': '',
     'TELEGRAM_CHAT_ID': '',
 }
@@ -438,6 +450,27 @@ def _validate_and_normalize(raw):
             if value < 1:
                 _fail(field_name, '>= 1 的 int')
             normalized[field_name] = value
+        elif field_name in ('SCHEDULE_JITTER_ENABLED', 'REQUEST_JITTER_ENABLED'):
+            if type(value) is not bool:
+                _fail(field_name, 'bool')
+            normalized[field_name] = value
+        elif field_name in ('SCHEDULE_JITTER_RATIO', 'SCHEDULE_JITTER_MAX_SECONDS',
+                            'REQUEST_DELAY_MIN_SECONDS', 'REQUEST_DELAY_MAX_SECONDS'):
+            bounds = {'SCHEDULE_JITTER_RATIO': (0, 0.25),
+                      'SCHEDULE_JITTER_MAX_SECONDS': (0, 3600),
+                      'REQUEST_DELAY_MIN_SECONDS': (0.3, 60),
+                      'REQUEST_DELAY_MAX_SECONDS': (0.3, 60)}
+            if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+                _fail(field_name, '有限的 int/float')
+            try:
+                number = Decimal(str(value))
+                low, high = (Decimal(str(x)) for x in bounds[field_name])
+                valid = number.is_finite() and low <= number <= high
+            except Exception:
+                valid = False
+            if not valid:
+                _fail(field_name, '範圍內的有限數字')
+            normalized[field_name] = float(number)
         elif field_name == 'REQUEST_DELAY_SECONDS':
             if (isinstance(value, bool)
                     or not isinstance(value, (int, float, Decimal))):
@@ -499,6 +532,8 @@ def _validate_and_normalize(raw):
             normalized[field_name] = tuple(value)
         else:  # pragma: no cover - SETTINGS_FIELDS 已全部分類
             normalized[field_name] = value
+    if normalized['REQUEST_DELAY_MIN_SECONDS'] > normalized['REQUEST_DELAY_MAX_SECONDS']:
+        _fail('REQUEST_DELAY_MIN_SECONDS', '<= REQUEST_DELAY_MAX_SECONDS')
     return normalized
 
 
@@ -512,7 +547,7 @@ class Settings:
     ``None`` 表示未設定、``FROM_CITY``／``TO_CITY`` 預設
     ``'SPK'``／``'TPE'``、``SCHEDULE_INTERVAL_MINUTES`` 預設 ``60``、
     ``RESOURCE_TYPES`` 預設 ``('Ct', 'EzTravel')``、
-    ``REQUEST_DELAY_SECONDS`` 預設 ``0.7``）。``source`` 為來源標記
+    ``REQUEST_DELAY_SECONDS`` 預設 ``0.7``；隨機排程預設關閉、比例 0.025、上限 120 秒；隨機請求延遲預設關閉、範圍 0.7～1.2 秒）。``source`` 為來源標記
     ``'json'`` 或 ``'py'``；``skipped_fields`` 為來源為 ``config.py``
     時因非字面量指派、或阻擋掃描命中（區塊內指派／except 綁定／import
     alias／Subscript 常數鍵／walrus／``del`` 等，見 ``load_settings``
@@ -544,8 +579,14 @@ class Settings:
     FROM_CITY: str = 'SPK'
     TO_CITY: str = 'TPE'
     SCHEDULE_INTERVAL_MINUTES: int = 60
+    SCHEDULE_JITTER_ENABLED: bool = False
+    SCHEDULE_JITTER_RATIO: float = 0.025
+    SCHEDULE_JITTER_MAX_SECONDS: float = 120
     RESOURCE_TYPES: tuple[str, ...] = ('Ct', 'EzTravel')
     REQUEST_DELAY_SECONDS: float = 0.7
+    REQUEST_JITTER_ENABLED: bool = False
+    REQUEST_DELAY_MIN_SECONDS: float = 0.7
+    REQUEST_DELAY_MAX_SECONDS: float = 1.2
     TELEGRAM_BOT_TOKEN: str = field(default='', repr=False)
     TELEGRAM_CHAT_ID: str = field(default='', repr=False)
     source: str

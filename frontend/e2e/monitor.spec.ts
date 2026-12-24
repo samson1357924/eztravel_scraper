@@ -3153,3 +3153,29 @@ test("explicit live calendar choice survives save and clears when switching to d
   expect((await saved()).live_calendar).toBeFalsy();
   expect(unexpected).toEqual([]);
 });
+
+test("jitter settings save and show the nominal window", async ({page}) => {
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  await page.getByRole("button", {name:"新增任務", exact:true}).click();
+  await page.getByLabel("任務名稱").fill("偏移設定驗證");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("KIX");
+  await page.getByLabel("查詢模式").selectOption("detail");
+  await page.getByLabel("天數").fill("7");
+  await page.getByLabel("排程時間隨機偏移").check();
+  await page.getByLabel("偏移比例（0～0.25）").fill("0.1");
+  await page.getByLabel("偏移上限（秒）").fill("90");
+  await page.getByLabel("請求延遲隨機化").check();
+  await page.getByLabel("請求延遲下限（秒）").fill("2");
+  await page.getByLabel("請求延遲上限（秒）").fill("3");
+  await page.getByRole("button", {name:"建立任務", exact:true}).click();
+  await expect(page).toHaveURL(/\/tasks\//);
+  await expect(page.getByText("下次原訂", {exact:false}).first()).toContainText("可能時間");
+  const id = new URL(page.url()).pathname.split("/").pop();
+  const task = await (await page.request.get(`/api/v1/tasks/${id}`)).json();
+  expect(task.spec).toMatchObject({schedule_jitter_enabled:true, schedule_jitter_ratio:0.1,
+    schedule_jitter_max_seconds:90, request_jitter_enabled:true,
+    request_delay_min_seconds:2, request_delay_max_seconds:3});
+});

@@ -75,7 +75,8 @@ _EXPECTED_README_INDIVIDUAL_COMMANDS = frozenset({
     'test_telegram_flow', 'test_conftest_network_guard',
     'test_doc_test_counts', 'test_check_lock', 'test_ci_compileall',
     'test_domain_models', 'test_settings_loader', 'test_notification_util',
-    'test_sanitize_util', 'test_price_rules', 'test_cli_settings',
+    'test_sanitize_util', 'test_price_rules', 'test_cli_settings', 'test_timing_policy',
+    'test_jitter_integration',
 })
 _HISTORICAL_POLICIES = {
     ('README.md', 'changelog-v2.3', 'v23-historical-total-list'),
@@ -83,14 +84,14 @@ _HISTORICAL_POLICIES = {
 }
 _EXPECTED_CLAIM_OCCURRENCES = {
     ('README.md', 'test-section', 'test-section-total'): 1,
-    ('README.md', 'test-section', 'individual-command'): 15,
-    ('README.md', 'other', 'file-structure'): 17,
+    ('README.md', 'test-section', 'individual-command'): 17,
+    ('README.md', 'other', 'file-structure'): 19,
     ('README.md', 'changelog-unreleased', 'changelog-unreleased-total'): 1,
     ('README.md', 'changelog-v2.3', 'v23-historical-total-list'): 1,
     ('README.md', 'changelog-v2.2', 'replaced-by-current'): 1,
     ('README.md', 'changelog-v2.1', 'replaced-by-current'): 1,
     ('SKILL.md', 'test-section', 'test-section-total'): 1,
-    ('SKILL.md', 'test-section', 'individual-command'): 17,
+    ('SKILL.md', 'test-section', 'individual-command'): 19,
     ('SKILL.md', 'changelog-unreleased', 'changelog-unreleased-total'): 1,
     ('SKILL.md', 'changelog-v2.3', 'v23-historical-total'): 1,
     ('SKILL.md', 'changelog-v2.2', 'replaced-by-current'): 1,

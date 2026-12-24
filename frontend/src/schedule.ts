@@ -34,9 +34,19 @@ export function scheduleLabel(
       parsed.getTime() < Date.parse(window.end_at) && Date.parse(window.end_at) <= now.getTime()) {
     return "促銷已結束，待背景服務核對排程"
   }
-  return parsed && !expired(spec, parsed)
-    ? "下次 " + stamp(parsed.toISOString(), true)
-    : "無後續排程"
+  if (!parsed || expired(spec, parsed)) return "無後續排程"
+  const precise = (at: Date) => new Intl.DateTimeFormat("zh-TW", {
+    year:"numeric", month:"2-digit", day:"2-digit", hour:"2-digit", minute:"2-digit", second:"2-digit", hourCycle:"h23",
+  }).format(at)
+  const original = stamp(parsed.toISOString(), true)
+  if (!spec.schedule_jitter_enabled) return "下次 " + original
+  const promotion = spec.promotion
+  const interval = promotion && parsed.getTime() >= Date.parse(promotion.start_at) &&
+    parsed.getTime() < Date.parse(promotion.end_at) ? promotion.interval_minutes : spec.interval_minutes
+  const width = Math.min(interval * 60 * spec.schedule_jitter_ratio, spec.schedule_jitter_max_seconds) * 1000
+  const start = precise(new Date(parsed.getTime() - width))
+  const end = precise(new Date(parsed.getTime() + width))
+  return `下次原訂 ${precise(parsed)}；可能時間 ${start}～${end}${promotion ? "（促銷期間實際範圍可能較窄）" : ""}`
 }
 
 // Mirror the store's update precedence. The server uses its own save timestamp.

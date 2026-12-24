@@ -20,6 +20,7 @@ from uuid import uuid4
 import requests
 
 import cli_policy
+import timing_policy
 import notification_util
 import sanitize_util
 from sanitize_util import sanitize  # noqa: F401 （sanitize 為 scraper.sanitize 重匯出，測試直接存取）
@@ -115,6 +116,7 @@ class CliSettings:
     state_file: str
     config_name: str
     version: tuple | None
+    request_jitter: tuple = (False, 0.7, 1.2)
 
 
 # Keep the legacy two-argument query and notification helpers callable while
@@ -229,9 +231,13 @@ def _normalize_settings(config, config_name, version):
     if _delay_warning:
         print(f"警告：{_delay_warning}")
 
+    try:
+        jitter = cli_policy.request_jitter(config)
+    except ValueError as exc:
+        raise ConfigError(f"{config_name} 請求延遲設定無效：{exc}") from None
     return CliSettings(str(config.START_DATE), str(config.END_DATE), TARGET_PRICE,
                        FROM_CITY, TO_CITY, tuple(RESOURCE_TYPES), REQUEST_DELAY,
-                       _state_path(), config_name, version)
+                       _state_path(), config_name, version, jitter)
 
 
 def _settings():
@@ -3226,7 +3232,7 @@ def _run_scraper_core_body(start_date_str, end_date_str):
             # 除了整個執行流程的最後一次請求外，每次 API 請求後都要禮貌延遲
             is_last_request = idx == len(date_range) - 1 and r_idx == len(settings.RESOURCE_TYPES) - 1
             if not is_last_request:
-                time.sleep(settings.REQUEST_DELAY)
+                time.sleep(timing_policy.request_delay(settings.REQUEST_DELAY, *settings.request_jitter))
 
         if day_min is not None:
             # 至少一種 resourceType 成功有價：照常評估門檻；真實來源查詢失敗或限流停止 → partial。
