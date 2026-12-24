@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 import json
 import logging
 import os
@@ -12,11 +13,13 @@ from pydantic import AwareDatetime, TypeAdapter
 from sqlalchemy import LargeBinary, bindparam, case, func, literal, literal_column, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from .contracts import TaskSpec
+from .contracts import PreservedSettingsError, TaskSpec, UpdateTaskSpec
+from .schedule_jitter import LOOKAHEAD, ScheduleJitter
 from .database import (
     STOP_FIELDS,
     normalize_stop,
     run_query,
+    initial_due,
     task_query,
     normalized_due,
     migrate,
@@ -159,8 +162,22 @@ class PromotionMigrationRequired(RuntimeError):
     """Legacy stores cannot bind a promotion to its persisted schedule."""
 
 
-def _require_promotion_schema(conn, spec):
-    if spec.promotion is not None and conn.get_execution_options().get("legacy_schedule"):
+class JitterMigrationRequired(RuntimeError):
+    """Older workers reject task and run JSON containing jitter fields."""
+
+
+_JITTER_FIELDS = {
+    "schedule_jitter_enabled", "schedule_jitter_ratio", "schedule_jitter_max_seconds",
+    "request_jitter_enabled", "request_delay_min_seconds", "request_delay_max_seconds",
+}
+
+
+def _require_schedule_schema(conn, spec):
+    options = conn.get_execution_options()
+    # TaskSpec omits defaults even when a new editor sends all six fields.
+    if options.get("legacy_initial") and spec.model_dump(include=_JITTER_FIELDS):
+        raise JitterMigrationRequired("migrate the database to 0018 before using jitter")
+    if spec.promotion is not None and options.get("legacy_schedule"):
         raise PromotionMigrationRequired("migrate the database to 0017 before using promotions")
 
 
@@ -170,10 +187,13 @@ def _schedule_columns(conn):
     return tasks.c.normal_due_at.cast(LargeBinary).label("raw_normal_due"), tasks.c.schedule_retired
 
 
-def _schedule_values(conn, normal=None, retired=False):
+def _schedule_values(conn, normal=None, retired=False, initial=None):
     if conn.get_execution_options().get("legacy_schedule"):
         return {}
-    return dict(normal_due_at=normal, schedule_retired=retired)
+    values = dict(normal_due_at=normal, schedule_retired=retired)
+    if not conn.get_execution_options().get("legacy_initial"):
+        values["initial_due_at"] = initial
+    return values
 
 
 def _schedule_version():
@@ -184,6 +204,27 @@ def _same_schedule(previous, spec):
     fields = ("enabled", "timezone", "start_date", "end_date", "rolling_days", "mode",
               "interval_minutes", "promotion")
     return all(getattr(previous, field) == getattr(spec, field) for field in fields)
+
+
+def _jitter_enabled(column):
+    safe = case((func.json_valid(column), column), else_="{}")
+    return func.coalesce(func.json_extract(safe, "$.schedule_jitter_enabled"), 0) == 1
+
+
+def _last_scheduled(enabled):
+    # Read in task_runs index order. A delayed claim may be recent even for
+    # an old enqueue. Keep the floor across an edit turning jitter off, never
+    # for manual runs. Damaged historical timestamps must not retire a task.
+    def timestamp(column):
+        return func.coalesce(func.normalized_due(_config_bytes(column)), "")
+
+    last_time = func.max(timestamp(runs.c.created_at), timestamp(runs.c.started_at))
+    return (
+        select(case((enabled | _jitter_enabled(runs.c.snapshot), last_time)))
+        .where(runs.c.task_id == tasks.c.id, runs.c.trigger == "scheduled")
+        .order_by(runs.c.created_at.desc(), _RUN_ROWID.desc())
+        .limit(1).correlate(tasks).scalar_subquery()
+    )
 
 
 def _active_runs(conn):
@@ -225,7 +266,7 @@ def _active_config(conn, row, now):
 
 def _enqueue(conn, task, now, trigger, spec, *, promotion_due=None):
     """Return the active run and any unconsumed normal slot of a newer schedule."""
-    _require_promotion_schema(conn, spec)
+    _require_schedule_schema(conn, spec)
     old = conn.execute(
         _active_runs(conn).where(runs.c.task_id == task["id"], runs.c.status.in_(ACTIVE))
     ).first()
@@ -326,6 +367,7 @@ def _editable_task(conn, task_id, version):
                 tasks.c.version,
                 tasks.c.next_run_at.cast(LargeBinary).label("raw_due"),
                 *_schedule_columns(conn),
+                initial_due(conn).cast(LargeBinary).label("raw_initial"),
                 tasks.c.spec.cast(LargeBinary).label("raw_spec"),
             ).where(tasks.c.id == task_id, ~tasks.c.deleted)
         )
@@ -521,14 +563,26 @@ def _schedule_slots(spec, normal, now, *, anchor=None):
     return utc(due), utc(normal) if due < normal else None
 
 
-def _next_slots(spec, now, *, reserved=None):
+def _next_slots(spec, now, *, reserved=None, consumed_at=None):
     # Intervals measure elapsed time even across daylight-saving transitions.
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     try:
         anchor = now.astimezone(UTC)
-        normal = datetime.fromisoformat(reserved) if reserved else anchor + timedelta(minutes=spec.interval_minutes)
-        return _schedule_slots(spec, normal, now, anchor=anchor)
+        step = timedelta(minutes=spec.interval_minutes)
+        consumed = max(anchor, consumed_at) if consumed_at else anchor
+        # A late first check consumes all elapsed rounds at once. Advance
+        # arithmetically, preserving the original cadence and any reservation.
+        if not reserved:
+            anchor += ((consumed - anchor) // step) * step
+        normal = datetime.fromisoformat(reserved) if reserved else anchor + step
+        window = spec.promotion
+        if window and window.start_at <= consumed < window.end_at:
+            fast = timedelta(minutes=window.interval_minutes)
+            first = max(window.start_at, anchor + fast)
+            if first <= consumed:
+                anchor = first + ((consumed - first) // fast) * fast
+        return _schedule_slots(spec, normal, consumed, anchor=anchor)
     except OverflowError as exc:
         raise ValueError("schedule time outside supported range") from exc
 
@@ -550,33 +604,37 @@ def _effective_due(spec, due, normal_due_at, now):
     return None if spec.expired(parsed) else utc(parsed)
 
 
-def _updated_slots(previous, spec, due, now, normal_due_at=None, *, schedule_retired=False):
+def _updated_slots(previous, spec, due, now, normal_due_at=None, *, schedule_retired=False, initial=None):
+    """Return the next, reserved normal and unconsumed initial slots."""
+    def restart():
+        return utc(now), None, utc(now)
+
     if not spec.enabled or spec.expired(now):
-        return None, None
+        return None, None, None
     if previous.enabled and due is None and not schedule_retired and (previous.promotion or spec.promotion):
         # Only a known natural retirement can resume when the dates change.
-        return None, None
+        return None, None, None
     if not previous.enabled or previous.expired(now):
-        return utc(now), None
+        return restart()
     parsed = _parse_due(due)
     if due is not None and parsed is None:
-        return utc(now), None
+        return restart()
     try:
         if parsed is not None and previous.expired(parsed):
             parsed = None
     except OverflowError:
-        return utc(now), None
+        return restart()
     if parsed is None and (
         previous.end_date is None
         or spec.end_date is None
         or spec.end_date > previous.end_date
         or spec.timezone != previous.timezone
     ):
-        return utc(now), None
+        return restart()
     if previous.interval_minutes != spec.interval_minutes:
-        return _next_slots(spec, now)
+        return (*_next_slots(spec, now), None)
     if parsed is None:
-        return None, None
+        return None, None, None
     try:
         normal = _parse_due(normal_due_at)
         if previous.promotion != spec.promotion:
@@ -585,12 +643,12 @@ def _updated_slots(previous, spec, due, now, normal_due_at=None, *, schedule_ret
             if normal and normal > parsed:
                 parsed = normal
             if parsed > now:
-                return _schedule_slots(spec, parsed, now)
+                return (*_schedule_slots(spec, parsed, now), None)
             normal_due_at = None
         effective = _effective_due(spec, utc(parsed), normal_due_at, now)
-        return effective, normal_due_at if effective == utc(parsed) else None
+        return effective, normal_due_at if effective == utc(parsed) else None, initial if effective == initial else None
     except OverflowError:
-        return utc(now), None
+        return restart()
 
 
 def _updated_schedule(previous, spec, due, now, normal_due_at=None, *, schedule_retired=False):
@@ -661,23 +719,26 @@ class Store(Observations):
     _future_cursor = ""
     _legacy_swept = False
 
+    @cached_property
+    def schedule_jitter(self):
+        return ScheduleJitter()
+
     def create_task(self, spec: TaskSpec, now: datetime):
         spec = TaskSpec.model_validate(spec)
         key, stamp = uuid4().hex, utc(now)
         with self.write() as conn:
-            _require_promotion_schema(conn, spec)
+            _require_schedule_schema(conn, spec)
             _validate_pair(conn, spec)
+            first = stamp if spec.enabled and not spec.expired(now) else None
             conn.execute(
                 tasks.insert().values(
                     id=key,
                     version=1,
                     spec=spec.model_dump(mode="json"),
-                    **_schedule_values(conn, retired=spec.enabled and spec.expired(now)),
+                    **_schedule_values(conn, retired=spec.enabled and first is None, initial=first),
                     created_at=stamp,
                     updated_at=stamp,
-                    next_run_at=stamp
-                    if spec.enabled and not spec.expired(now)
-                    else None,
+                    next_run_at=first,
                 )
             )
             return dict(_get(conn, tasks, key), flight_filter_lock=None, custom_source_lock=False)
@@ -701,7 +762,7 @@ class Store(Observations):
         """
         with self.engine.connect() as conn:
             query = (
-                task_query()
+                task_query(conn)
                 .where(~tasks.c.deleted)
                 .order_by(tasks.c.created_at, tasks.c.id)
             )
@@ -728,6 +789,7 @@ class Store(Observations):
                 query = query.add_columns(latest.label("latest_status"))
             rows = _config_page(conn, query, _TASK_FIELDS, _decode_task, limit, offset)
             for row in rows:
+                row["initial_due_at"] = normalized_due(row["initial_due_at"])
                 row["next_run_at"] = normalized_due(row["next_run_at"])
             return rows
 
@@ -742,7 +804,8 @@ class Store(Observations):
     ):
         with self.write() as conn:
             task = _editable_task(conn, task_id, version)
-            spec = TaskSpec.model_validate(spec)
+            if not isinstance(spec, UpdateTaskSpec):
+                spec = TaskSpec.model_validate(spec)
             try:
                 previous = TaskSpec.model_validate_json(task["raw_spec"])
             except _INVALID_CONFIG:
@@ -753,6 +816,10 @@ class Store(Observations):
                 ):
                     raise Conflict("create a new task for this flight filter") from None
                 previous = None
+                try:
+                    spec = TaskSpec.model_validate(spec)
+                except ValueError as exc:
+                    raise PreservedSettingsError("invalid update settings") from exc
             else:
                 spec = spec.preserve_enrichment(previous)
                 _check_filter_change(self, conn, task_id, previous, spec, now)
@@ -764,8 +831,8 @@ class Store(Observations):
                     or previous.timezone != spec.timezone
                 ):
                     raise Conflict("create a new task to change the best fare series")
-            # Check the effective spec: an omitted promotion may have been preserved.
-            _require_promotion_schema(conn, spec)
+            # Check the effective spec: omitted schedule settings may have been preserved.
+            _require_schedule_schema(conn, spec)
             # Losing the outbound leg must never prevent stopping a schedule.
             stopping = (
                 previous is not None
@@ -783,15 +850,15 @@ class Store(Observations):
                 # Legacy callers repair a damaged slot immediately. Editors
                 # explicitly confirming null use the displayed empty schedule.
                 due = task["raw_due"]
-            normal_due_at = None
+            normal_due_at = initial = None
             if not spec.enabled or spec.expired(now):
                 next_run_at = None
             elif previous is None:
-                next_run_at = utc(now)  # A repaired task starts a new schedule.
+                next_run_at = initial = utc(now)  # A repaired task starts a new schedule.
             else:
-                next_run_at, normal_due_at = _updated_slots(
+                next_run_at, normal_due_at, initial = _updated_slots(
                     previous, spec, due, now, normalized_due(task["raw_normal_due"]),
-                    schedule_retired=task["schedule_retired"],
+                    schedule_retired=task["schedule_retired"], initial=normalized_due(task["raw_initial"]),
                 )
             retired = bool(
                 spec.enabled and next_run_at is None
@@ -824,7 +891,7 @@ class Store(Observations):
                     **scope_change,
                     spec=spec.model_dump(mode="json"),
                     next_run_at=next_run_at,
-                    **_schedule_values(conn, normal_due_at, retired),
+                    **_schedule_values(conn, normal_due_at, retired, initial),
                 )
             )
             return dict(
@@ -868,6 +935,10 @@ class Store(Observations):
 
     def enqueue_due(self, now, *, pause_detail=False):
         stamp = utc(now)
+        now = now.astimezone(UTC)
+        jitter = self.schedule_jitter
+        waking = jitter.ready_keys(now, 100)
+        pending = set()
         with self.write() as conn:
             if pause_detail and not conn.get_execution_options().get("legacy_schedule"):
                 # The original slot can precede the task's next slot. Retire
@@ -909,20 +980,31 @@ class Store(Observations):
                     )
                 swept = len(legacy) < 100
 
+            enabled = _jitter_enabled(tasks.c.spec)
             query = select(
                 tasks.c.id,
                 tasks.c.version,
                 tasks.c.spec.cast(LargeBinary).label("raw_spec"),
                 slot.cast(LargeBinary).label("raw_due"),
                 *_schedule_columns(conn),
+                initial_due(conn).cast(LargeBinary).label("raw_initial"),
+                case((slot <= utc(now + LOOKAHEAD), _last_scheduled(enabled))).label("last_scheduled"),
             ).where(*scheduled)
-            due = (
-                conn.execute(
-                    query.where(slot <= stamp).order_by(slot, tasks.c.id).limit(100)
-                )
-                .mappings()
-                .all()
+            # Each stream is bounded. Sleeping jitter slots never block the
+            # next page of due work, nor do they consume ordinary positions.
+            conn.connection.driver_connection.create_function(
+                "schedule_waiting", 3,
+                lambda key, version, due: jitter.waiting(key, version, due, now),
             )
+            awake = ~func.schedule_waiting(tasks.c.id, tasks.c.version, slot.cast(LargeBinary))
+            ordinary = query.where(slot <= stamp, ~enabled, awake).order_by(slot, tasks.c.id).limit(100)
+            due_jitter = query.where(slot <= stamp, enabled, awake).order_by(slot, tasks.c.id).limit(100)
+            due = conn.execute(
+                select(ordinary.subquery(), literal("ordinary").label("stream")).union_all(
+                    select(due_jitter.subquery(), literal("jitter")),
+                    query.where(tasks.c.id.in_(waking)).add_columns(literal("wake")),
+                ).order_by("raw_due", "id")
+            ).mappings().all()
             # Rotate through future rows without revalidating every task on
             # every tick. A restart can safely begin the sweep again.
             future = (
@@ -935,8 +1017,12 @@ class Store(Observations):
                 .all()
             )
             result = []
-            for task in [*due, *future]:
+            candidates = {row["id"]: row for row in [*due, *future]}
+            for task in candidates.values():
                 key = task["id"]
+                if jitter.waiting(key, task["version"], task["raw_due"], now):
+                    pending.add(key)
+                    continue
                 next_run_at = normal_due_at = None
                 retired = False
                 try:
@@ -948,21 +1034,43 @@ class Store(Observations):
                     if parsed_due is not None:
                         if effective == raw_due:
                             normal_due_at = fallback
-                        if parsed_due > now:
-                            if utc(parsed_due).encode() == task["raw_due"]:
-                                continue
-                            next_run_at = utc(parsed_due)
+                        anchor = now
+                        ready = parsed_due <= now
+                        earliest = _parse_due(task["last_scheduled"])
+                        if earliest:
+                            earliest += timedelta(minutes=60 if spec.mode == "calendar" else 5)
+                        if spec.schedule_jitter_enabled and parsed_due <= now + LOOKAHEAD:
+                            parsed_due, normal, ready = jitter.evaluate(
+                                key, spec, parsed_due, _parse_due(normal_due_at), now,
+                                initial=_parse_due(normalized_due(task["raw_initial"])),
+                                version=task["version"], earliest=earliest,
+                            )
+                            normal_due_at = utc(normal) if normal else None
+                            if parsed_due is not None:
+                                # An acceleration consumed at or beyond its
+                                # reserved normal slot advances from that slot.
+                                anchor = normal if normal and normal <= now else parsed_due
+                                if not ready or len(result) >= 100:
+                                    pending.add(key)
+                        elif ready and earliest and earliest > now:
+                            ready = False
+                            jitter.defer(key, task["version"], parsed_due, earliest)
+                            pending.add(key)
+                        fallback = normal_due_at if normal_due_at and normal_due_at > stamp else None
+                        if not ready:
+                            if parsed_due is not None:
+                                if utc(parsed_due).encode() == task["raw_due"]:
+                                    continue
+                                next_run_at = utc(parsed_due)
                         elif pause_detail and (spec.mode == "detail" or spec.live_calendar):
                             # Skipping an advance does not consume a future normal slot.
-                            next_run_at, normal_due_at = _next_slots(
-                                spec, now, reserved=fallback if fallback and fallback > stamp else None,
-                            )
+                            next_run_at, normal_due_at = _next_slots(spec, anchor, reserved=fallback, consumed_at=now)
                         elif len(result) < 100:
                             reserved = None
                             try:
                                 run, reserved = _enqueue(
                                     conn, task, now, "scheduled", spec,
-                                    promotion_due=fallback if fallback and fallback > stamp else None,
+                                    promotion_due=fallback,
                                 )
                                 result.append(run)
                             except _DamagedActiveRun:
@@ -970,8 +1078,11 @@ class Store(Observations):
                                 logging.getLogger(__name__).warning(
                                     "Invalid active run for task %s", key
                                 )
-                            next_run_at, normal_due_at = _next_slots(spec, now, reserved=reserved)
+                            next_run_at, normal_due_at = _next_slots(spec, anchor, reserved=reserved, consumed_at=now)
                         else:
+                            # A full batch must not clear an unconsumed first slot.
+                            if utc(parsed_due).encode() == task["raw_due"]:
+                                continue
                             next_run_at = utc(parsed_due)
                     retired = spec.enabled and raw_due is not None and next_run_at is None
                 except _INVALID_CONFIG:
@@ -981,6 +1092,13 @@ class Store(Observations):
                     .where(tasks.c.id == key)
                     .values(next_run_at=next_run_at, **_schedule_values(conn, normal_due_at, retired))
                 )
+        for key in (candidates.keys() | set(waking)) - pending:
+            jitter.forget(key)
+        # Waking rows can duplicate either due stream. They already have a
+        # recorded target and cannot establish coverage for unseen rows.
+        streams = [row["stream"] for row in due]
+        jitter.scanned(now, len(future) == 100 or streams.count("ordinary") == 100
+                       or streams.count("jitter") == 100)
         self._legacy_swept = swept
         self._future_cursor = future[-1]["id"] if len(future) == 100 else ""
         return result
@@ -1166,11 +1284,17 @@ class Store(Observations):
         }
 
     def claim(self, now, *, pause_detail=False):
-        utc(now)
+        stamp = utc(now)
         with self.write() as conn:
             if conn.scalar(select(1).where(runs.c.status == "running")):
                 return None
-            queued = _active_runs(conn).where(runs.c.status == "queued")
+            # A clock rollback after automatic enqueue must not bypass
+            # spacing at dispatch. Invalid timestamps still reach quarantine.
+            created = func.normalized_due(_config_bytes(runs.c.created_at))
+            queued = _active_runs(conn).where(
+                runs.c.status == "queued",
+                (runs.c.trigger != "scheduled") | (func.coalesce(created, "") <= stamp),
+            )
             if pause_detail:
                 # A different job in the same due batch may have triggered the stop.
                 snapshot = case((func.json_valid(runs.c.snapshot), runs.c.snapshot), else_="{}")

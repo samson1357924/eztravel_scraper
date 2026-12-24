@@ -3,6 +3,7 @@
 !requirements.lock.txt
 !requirements-v3.lock.txt
 !cli_policy.py
+!timing_policy.py
 !domain_models.py
 !notification_util.py
 !price_rules.py
@@ -46,6 +47,7 @@
 !backend/rules.py
 !backend/providers.py
 !backend/reliability.py
+!backend/schedule_jitter.py
 !backend/schema.py
 !backend/services.py
 !backend/simulation.py
@@ -112,6 +114,7 @@
 !backend/revocations.py
 
 !migrations/versions/0017_promotion_schedule.py
+!migrations/versions/0018_initial_due.py
 !frontend/src/promotion-time.ts
 !frontend/src/PromotionEditor.tsx
 !frontend/src/NotificationSimulation.tsx

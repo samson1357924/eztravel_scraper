@@ -14,6 +14,7 @@ import requests
 from urllib3.exceptions import HTTPError
 
 import cli_policy
+import timing_policy
 import request_ledger
 import scraper
 import state_util
@@ -440,6 +441,8 @@ class DetailProvider:
         self.collect_catalog = False
         self._live = allow_live is True
         self._notification = False
+        self.pacing = (False, MIN_DELAY_SECONDS, MIN_DELAY_SECONDS)
+        self._retry_spacing = MIN_DELAY_SECONDS
         self.deadline: float | None = None
         self.cancelled = None
         self.scheduled_at: datetime | None = None
@@ -509,6 +512,25 @@ class DetailProvider:
         if self.cancelled is not None and self.cancelled():
             raise StopQuery("cancelled")
 
+    def _wait(self, seconds):
+        """Wait the full pacing interval while keeping long waits observable."""
+        until = time.monotonic() + seconds
+        while seconds > 5:
+            time.sleep(5)
+            self._check_cancelled()
+            if not self._remaining():
+                raise StopQuery("timeout")
+            # The detail worker supplies a heartbeat clock. Calendar's
+            # cancellation checkpoint already publishes its heartbeat.
+            if self.retry_now is not None:
+                self.retry_now()
+            # Checkpoint I/O also counts towards the sampled interval.
+            seconds = max(0, until - time.monotonic())
+            if self._remaining() <= seconds:
+                raise StopQuery("timeout")
+        if seconds > 0:
+            time.sleep(seconds)
+
     def _request_timeout(self, *, retry=False):
         # Requests applies the same limit separately to connect and read.
         self._check_cancelled()
@@ -523,6 +545,7 @@ class DetailProvider:
 
     def prepare_conditions(self, spec, *, notification=False):
         # Only Worker.supplement opts in after checking delivery eligibility.
+        self.pacing = (spec.request_jitter_enabled, spec.request_delay_min_seconds, spec.request_delay_max_seconds)
         self._notification = notification and spec.notify_conditions
         self._referer = (
             "https://flight.eztravel.com.tw/tickets-oneway-"
@@ -687,13 +710,17 @@ class DetailProvider:
         last_response = cli_policy._finite_epoch_number(cache.get("last_response_at", 0))
         if last_response is None:
             raise StopQuery("rate_limited", detail="blocked", origin="local_guard")
-        remaining = last_response + MIN_DELAY_SECONDS - time.time()
-        if remaining > MIN_DELAY_SECONDS:
+        now = time.time()
+        if last_response > now:
             raise StopQuery("rate_limited", detail="blocked", origin="local_guard")  # local clock rolled back
+        spacing = self._retry_spacing if retry else timing_policy.request_delay(MIN_DELAY_SECONDS, *self.pacing)
+        remaining = last_response + spacing - now
         if remaining > 0:
             if remaining >= self._remaining():
                 raise StopQuery("timeout")
-            time.sleep(remaining)
+            self._wait(remaining)
+            if time.time() < last_response:
+                raise StopQuery("rate_limited", detail="blocked", origin="local_guard")
         self._check_cancelled()
         if not self._remaining():
             raise StopQuery("timeout")
@@ -734,7 +761,7 @@ class DetailProvider:
         return self._request_timeout(retry=True)
 
     def _retry_seconds(self):
-        return 2 * scraper.API_TIMEOUT + self.remaining_pairs * MIN_DELAY_SECONDS
+        return 2 * scraper.API_TIMEOUT + self.remaining_pairs * (self.pacing[2] if self.pacing[0] else MIN_DELAY_SECONDS)
 
     def _retry_fits(self, delay):
         self._check_cancelled()
@@ -883,8 +910,12 @@ class DetailProvider:
 
         # The first attempt persisted only the pacing timestamp. Never
         # release the provider lock or re-enter through a cache lookup.
-        if self._retry_fits(RETRY_DELAY_SECONDS):
-            time.sleep(RETRY_DELAY_SECONDS)
+        # Draw once before budgeting. A custom pacing floor may exceed the backoff.
+        self._retry_spacing = timing_policy.request_delay(MIN_DELAY_SECONDS, *self.pacing)
+        retry_delay = max(self._retry_spacing,
+                          timing_policy.request_delay(RETRY_DELAY_SECONDS, self.pacing[0], 2, 3))
+        if self._retry_fits(retry_delay):
+            self._wait(retry_delay)
             if self._retry_fits(0):
                 self._retried = True
                 self._prior_attempts = self._attempted

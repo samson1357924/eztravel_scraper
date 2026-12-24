@@ -458,6 +458,12 @@ class TaskSpec(BaseModel):
         default=60, ge=5, le=525600, strict=True,
         description="Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.",
     )
+    schedule_jitter_enabled: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    schedule_jitter_ratio: float = Field(default=0.025, ge=0, le=0.25, strict=True, allow_inf_nan=False, exclude_if=lambda v: v == 0.025)
+    schedule_jitter_max_seconds: float = Field(default=120, ge=0, le=3600, strict=True, allow_inf_nan=False, exclude_if=lambda v: v == 120)
+    request_jitter_enabled: bool = Field(default=False, strict=True, exclude_if=lambda v: not v)
+    request_delay_min_seconds: float = Field(default=1, ge=1, le=60, strict=True, allow_inf_nan=False, exclude_if=lambda v: v == 1)
+    request_delay_max_seconds: float = Field(default=1.5, ge=1, le=60, strict=True, allow_inf_nan=False, exclude_if=lambda v: v == 1.5)
     sources: tuple[Literal["Ct", "EzTravel"], ...] = ("Ct", "EzTravel")
     target_price_minor: int | None = Field(
         default=None, gt=0, le=2147483647, strict=True
@@ -485,6 +491,12 @@ class TaskSpec(BaseModel):
         ):
             return {**value, "sources": ("EzTravel",)}
         return value
+
+    @model_validator(mode="after")
+    def ordered_request_delays(self):
+        if self.request_delay_min_seconds > self.request_delay_max_seconds:
+            raise ValueError("request delay minimum exceeds maximum")
+        return self
 
     @field_validator("name", mode="before")
     @classmethod
@@ -515,6 +527,10 @@ class TaskSpec(BaseModel):
     def preserve_enrichment(self, previous):
         """A client unaware of the policy cannot silently disable or reset it."""
         updates = {}
+        for field in ("schedule_jitter_enabled", "schedule_jitter_ratio", "schedule_jitter_max_seconds",
+                      "request_jitter_enabled", "request_delay_min_seconds", "request_delay_max_seconds"):
+            if field not in self.model_fields_set:
+                updates[field] = getattr(previous, field)
         if "promotion" not in self.model_fields_set:
             updates["promotion"] = previous.promotion
         if "alert_ttl_minutes" not in self.model_fields_set:
@@ -530,10 +546,8 @@ class TaskSpec(BaseModel):
             )
         ):
             updates.update(enrichment=previous.enrichment, enrich_conditions=previous.enrich_conditions)
-        if not updates:
-            return self
         try:
-            return type(self).model_validate(self.model_copy(update=updates))
+            return TaskSpec.model_validate(self.model_copy(update=updates))
         except ValueError as exc:
             raise PreservedSettingsError("preserved settings conflict with update") from exc
 
@@ -699,6 +713,16 @@ class TaskSpec(BaseModel):
         if started_at.utcoffset() is None:
             raise ValueError("started_at must be timezone-aware")
         return max(start, started_at.astimezone(ZoneInfo(self.timezone)).date()), end
+
+
+class UpdateTaskSpec(TaskSpec):
+    """Validate an update's effective delay range after preserving omitted fields."""
+
+    @model_validator(mode="after")
+    def ordered_request_delays(self):
+        if {"request_delay_min_seconds", "request_delay_max_seconds"} <= self.model_fields_set:
+            return super().ordered_request_delays()
+        return self
 
 
 class CreateTaskSpec(TaskSpec):

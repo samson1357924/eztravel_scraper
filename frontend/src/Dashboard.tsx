@@ -15,7 +15,8 @@ import { Events } from "./Notifications"
 function TaskList({ tasks, selected }: { tasks: TaskListItem[], selected?: string }) {
   const { data: current } = useRuns(selected)
   return <ul className="task-list">
-    {tasks.map(({ id, spec, next_run_at, latest_status }) => {
+    {tasks.map(task => {
+      const { id, spec, latest_status } = task
       const run = id === selected ? current?.[0] : undefined
       const label = run ? runLabel(run) : latest_status && status[latest_status]
       return <li key={id}>
@@ -25,7 +26,7 @@ function TaskList({ tasks, selected }: { tasks: TaskListItem[], selected?: strin
             <small>{label || "尚未執行"}</small>
           </div>
           <p className="truncate">{spec.live_calendar && "即時日曆 · "}{spec.direct_only ? "僅直飛 · " : spec.connecting_only && "僅轉機 · "}{spec.name}</p>
-          <p className="muted">{scheduleLabel({spec,next_run_at})}</p>
+          <p className="muted">{scheduleLabel(task)}</p>
         </Link>
       </li>
     })}

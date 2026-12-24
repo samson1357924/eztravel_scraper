@@ -1150,6 +1150,21 @@ export interface components {
             /** Relative Drop Pct */
             relative_drop_pct?: number | null;
             /**
+             * Request Delay Max Seconds
+             * @default 1.5
+             */
+            request_delay_max_seconds: number;
+            /**
+             * Request Delay Min Seconds
+             * @default 1
+             */
+            request_delay_min_seconds: number;
+            /**
+             * Request Jitter Enabled
+             * @default false
+             */
+            request_jitter_enabled: boolean;
+            /**
              * Retain Connecting
              * @default false
              */
@@ -1162,6 +1177,21 @@ export interface components {
             /** Rolling Days */
             rolling_days?: number | null;
             rules?: components["schemas"]["RuleOptions"] | null;
+            /**
+             * Schedule Jitter Enabled
+             * @default false
+             */
+            schedule_jitter_enabled: boolean;
+            /**
+             * Schedule Jitter Max Seconds
+             * @default 120
+             */
+            schedule_jitter_max_seconds: number;
+            /**
+             * Schedule Jitter Ratio
+             * @default 0.025
+             */
+            schedule_jitter_ratio: number;
             /**
              * Sources
              * @default [
@@ -1844,7 +1874,7 @@ export interface components {
         };
         /** PromotionPreviewRequest */
         PromotionPreviewRequest: {
-            spec: components["schemas"]["TaskSpec"];
+            spec: components["schemas"]["UpdateTaskSpec"];
             /** Task Id */
             task_id?: string | null;
             /** Version */
@@ -2274,6 +2304,8 @@ export interface components {
             flight_filter_lock: ("active" | "history" | "paired") | null;
             /** Id */
             id: string;
+            /** Initial Due At */
+            initial_due_at?: string | null;
             /** Next Run At */
             next_run_at: string | null;
             spec: components["schemas"]["TaskSnapshot"];
@@ -2300,6 +2332,8 @@ export interface components {
             flight_filter_lock: ("active" | "history" | "paired") | null;
             /** Id */
             id: string;
+            /** Initial Due At */
+            initial_due_at?: string | null;
             /** Latest Status */
             latest_status: ("queued" | "running" | "succeeded" | "empty" | "partial" | "scope_gap" | "failed" | "cancelled" | "interrupted" | "config_error") | null;
             /** Next Run At */
@@ -2419,6 +2453,21 @@ export interface components {
             /** Relative Drop Pct */
             relative_drop_pct: number | null;
             /**
+             * Request Delay Max Seconds
+             * @default 1.5
+             */
+            request_delay_max_seconds: number;
+            /**
+             * Request Delay Min Seconds
+             * @default 1
+             */
+            request_delay_min_seconds: number;
+            /**
+             * Request Jitter Enabled
+             * @default false
+             */
+            request_jitter_enabled: boolean;
+            /**
              * Retain Connecting
              * @default false
              */
@@ -2431,6 +2480,21 @@ export interface components {
             /** Rolling Days */
             rolling_days: number | null;
             rules?: components["schemas"]["RuleOptions"] | null;
+            /**
+             * Schedule Jitter Enabled
+             * @default false
+             */
+            schedule_jitter_enabled: boolean;
+            /**
+             * Schedule Jitter Max Seconds
+             * @default 120
+             */
+            schedule_jitter_max_seconds: number;
+            /**
+             * Schedule Jitter Ratio
+             * @default 0.025
+             */
+            schedule_jitter_ratio: number;
             /**
              * Sources
              * @default [
@@ -2560,6 +2624,21 @@ export interface components {
             /** Relative Drop Pct */
             relative_drop_pct?: number | null;
             /**
+             * Request Delay Max Seconds
+             * @default 1.5
+             */
+            request_delay_max_seconds: number;
+            /**
+             * Request Delay Min Seconds
+             * @default 1
+             */
+            request_delay_min_seconds: number;
+            /**
+             * Request Jitter Enabled
+             * @default false
+             */
+            request_jitter_enabled: boolean;
+            /**
              * Retain Connecting
              * @default false
              */
@@ -2572,6 +2651,21 @@ export interface components {
             /** Rolling Days */
             rolling_days?: number | null;
             rules?: components["schemas"]["RuleOptions"] | null;
+            /**
+             * Schedule Jitter Enabled
+             * @default false
+             */
+            schedule_jitter_enabled: boolean;
+            /**
+             * Schedule Jitter Max Seconds
+             * @default 120
+             */
+            schedule_jitter_max_seconds: number;
+            /**
+             * Schedule Jitter Ratio
+             * @default 0.025
+             */
+            schedule_jitter_ratio: number;
             /**
              * Sources
              * @default [
@@ -2600,9 +2694,184 @@ export interface components {
         TaskUpdate: {
             /** Expected Next Run At */
             expected_next_run_at?: string | null;
-            spec: components["schemas"]["TaskSpec"];
+            spec: components["schemas"]["UpdateTaskSpec"];
             /** Version */
             version: number;
+        };
+        /**
+         * UpdateTaskSpec
+         * @description Validate an update's effective delay range after preserving omitted fields.
+         */
+        UpdateTaskSpec: {
+            /**
+             * Alert Ttl Minutes
+             * @description PUT omission preserves the existing value. Legacy records without this field use 1440 minutes.
+             */
+            alert_ttl_minutes?: number;
+            /**
+             * Best Fare
+             * @default false
+             */
+            best_fare: boolean;
+            /**
+             * Connecting Only
+             * @default false
+             */
+            connecting_only: boolean;
+            /**
+             * Cooldown Minutes
+             * @default 0
+             */
+            cooldown_minutes: number;
+            /**
+             * Daily Summary
+             * @default false
+             */
+            daily_summary: boolean;
+            /** Destination */
+            destination: string;
+            /**
+             * Direct Only
+             * @default false
+             */
+            direct_only: boolean;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /** End Date */
+            end_date?: string | null;
+            /**
+             * Enrich Conditions
+             * @default false
+             */
+            enrich_conditions: boolean;
+            /**
+             * Enrichment
+             * @description New detail tasks default to notify if both condition fields are omitted. Older snapshots without a policy use enrich_conditions.
+             */
+            enrichment?: ("never" | "notify" | "always" | "manual") | null;
+            /**
+             * History Low
+             * @default false
+             */
+            history_low: boolean;
+            /**
+             * Interval Minutes
+             * @description Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.
+             * @default 60
+             */
+            interval_minutes: number;
+            /** Live Calendar */
+            live_calendar?: boolean;
+            /** Min Drop Minor */
+            min_drop_minor?: number | null;
+            /**
+             * Mode
+             * @default detail
+             * @enum {string}
+             */
+            mode: "detail" | "calendar";
+            /** Name */
+            name: string;
+            /**
+             * Notify Baggage
+             * @default false
+             */
+            notify_baggage: boolean;
+            /**
+             * Notify First
+             * @default false
+             */
+            notify_first: boolean;
+            /**
+             * Observe
+             * @default false
+             */
+            observe: boolean;
+            /** Observe Until */
+            observe_until?: string | null;
+            /** Origin */
+            origin: string;
+            /** Pair With */
+            pair_with?: string | null;
+            promotion?: components["schemas"]["PromotionWindow"] | null;
+            /**
+             * Range Lowest
+             * @default false
+             */
+            range_lowest: boolean;
+            /** Rearm Pct */
+            rearm_pct?: number | null;
+            /** Relative Drop Pct */
+            relative_drop_pct?: number | null;
+            /**
+             * Request Delay Max Seconds
+             * @default 1.5
+             */
+            request_delay_max_seconds: number;
+            /**
+             * Request Delay Min Seconds
+             * @default 1
+             */
+            request_delay_min_seconds: number;
+            /**
+             * Request Jitter Enabled
+             * @default false
+             */
+            request_jitter_enabled: boolean;
+            /**
+             * Retain Connecting
+             * @default false
+             */
+            retain_connecting: boolean;
+            /**
+             * Retry Timeouts
+             * @default false
+             */
+            retry_timeouts: boolean;
+            /** Rolling Days */
+            rolling_days?: number | null;
+            rules?: components["schemas"]["RuleOptions"] | null;
+            /**
+             * Schedule Jitter Enabled
+             * @default false
+             */
+            schedule_jitter_enabled: boolean;
+            /**
+             * Schedule Jitter Max Seconds
+             * @default 120
+             */
+            schedule_jitter_max_seconds: number;
+            /**
+             * Schedule Jitter Ratio
+             * @default 0.025
+             */
+            schedule_jitter_ratio: number;
+            /**
+             * Sources
+             * @default [
+             *       "Ct",
+             *       "EzTravel"
+             *     ]
+             */
+            sources: ("Ct" | "EzTravel")[];
+            /** Start Date */
+            start_date?: string | null;
+            /** Target Price Minor */
+            target_price_minor?: number | null;
+            /**
+             * Telegram Offer Count
+             * @description Telegram-only same-round comparison count (1–10, default 3). PUT omission preserves the existing value. Values >3 require EZTRAVEL_FARE_CATALOG=1 and verified complete local catalogs (otherwise falls back to 3). Ignored by calendar tasks.
+             * @default 3
+             */
+            telegram_offer_count: number;
+            /**
+             * Timezone
+             * @default Asia/Taipei
+             */
+            timezone: string;
         };
     };
     responses: never;

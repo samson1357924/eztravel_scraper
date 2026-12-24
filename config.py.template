@@ -20,12 +20,18 @@ FROM_CITY = 'SPK'          # 出發城市 IATA 代碼（如 SPK 札幌、TYO 東
 TO_CITY = 'TPE'            # 目的城市 IATA 代碼
 
 # === 排程設定 ===
+SCHEDULE_JITTER_ENABLED = False   # 開啟後每輪相對原訂時間雙向偏移
+SCHEDULE_JITTER_RATIO = 0.025     # 間隔比例，0～0.25
+SCHEDULE_JITTER_MAX_SECONDS = 120 # 偏移上限，0～3600 秒
 SCHEDULE_INTERVAL_MINUTES = 60   # 排程間隔（分鐘，僅排程器使用，實際下限 5；僅環境變數 EZTRAVEL_ALLOW_SHORT_INTERVAL=1 時下限 1）；ezTravel 會擋頻繁請求，建議 ≥ 60（甚至每日 1 次）
 # 注意：裁切後的查詢日期範圍上限 62 天，超過會拒絕執行（需 EZTRAVEL_ALLOW_LONG_RANGE=1 放行，且即使放行仍硬上限 400 天）
 # 每日滾動請求預算（#6/D3，無 config 欄位可調，常數 DAILY_REQUEST_BUDGET=800 於 request_ledger.py）：跨輪累計實際嘗試上限 800 次／自然日（time.localtime 本地日期，手動與排程共用帳本須同 TZ）；今日已用＋本輪計劃＞800 時整輪拒絕（exit 7、零查詢），且每次查詢前鎖內執行 record_attempt(..., budget=DAILY_REQUEST_BUDGET) 原子閘門記帳——若開輪至查詢間跨日／時鐘變動致 used+1>800，BudgetExhausted 立即潔淨停輪（不寫入亦不計入該次嘗試、保留已取得便宜票並維持 2/3/4>7>8 優先序，mid-round 停止歸因與 ledger_record_failed 分開標示，stderr 輸出 EZTRAVEL_STOP_REASON=daily_budget_exhausted）。排程器僅對 daily_budget_exhausted 與 partial_failure_alert_delivered 以 INFO 記錄且不發失敗通知、不消耗冷卻；其餘 5 種 EZTRAVEL_STOP_REASON（ledger_read_failed／ledger_record_failed／clock_rollback_unverifiable／rate_limit_cooldown／rate_limited_stop）及未帶標記／無效之 rc=7 仍發失敗通知。帳本 .request_ledger.json（與狀態檔同目錄、POSIX 0600，schema version=1）含選填 history 欄位（寫入保留最近 7 日、讀取至多 16 筆且 key < date_local；缺欄位與舊版相容，顯式 null 或非法值視同損壞）：時鐘回撥至 history 內日期沿用並僅更新 history[today]；回撥至無歷史可驗證日期則拋 UnverifiableClockRollbackError fail-closed 不寫檔並輸出 clock_rollback_unverifiable。讀檔僅於 O_NOFOLLOW/O_NONBLOCK 經 os.lstat 確認為 symlink（S_ISLNK）或非一般/非目錄（ENXIO/EOPNOTSUPP）時自癒，未確認 OSError／lstat 失敗則上拋 fail-closed 不覆寫。跨日（超過帳本日期次日）自動重置；手動重置須先停止所有爬蟲與排程器實例後再刪該檔，並保留 .lock／.run.lock 勿刪；順序為鎖錯誤 5/6 > 日期錯誤 rc1 > Retry-After 冷卻 rc7 > 帳本讀取／預算 rc7，單輪 800 次預檢（rc1）不變。
 
 # === 進階（通常不用動）===
 # RESOURCE_TYPES = ['Ct', 'EzTravel']   # 查詢的訂票來源；預設兩種都查取全域最低價，只打一種會漏價（白名單僅 'Ct'、'EzTravel' 精確字串：格式合法但白名單外項目 exit 1 並印名稱、零查詢；非法/空元素會被過濾，空清單或過濾後無合法項目退回預設）
+# REQUEST_JITTER_ENABLED = False       # 開啟每次請求的隨機延遲
+# REQUEST_DELAY_MIN_SECONDS = 0.7       # 0.3～60 秒
+# REQUEST_DELAY_MAX_SECONDS = 1.2       # 0.3～60 秒，須不小於下限
 # REQUEST_DELAY_SECONDS = 0.7           # 每個 API 請求之間的間隔（秒），避免觸發 ezTravel 風控（非法值退回 0.7，低於下限夾至 0.3；僅環境變數 EZTRAVEL_ALLOW_SHORT_DELAY=1 時下限 0，超過 60 夾限 60）
 #（SCHEDULE_INTERVAL_MINUTES 下限 5、REQUEST_DELAY 下限 0.3 為政策地板，僅各別以 EZTRAVEL_ALLOW_SHORT_INTERVAL=1／EZTRAVEL_ALLOW_SHORT_DELAY=1 放寬；頻率越高越容易觸發 ezTravel 限流）
 

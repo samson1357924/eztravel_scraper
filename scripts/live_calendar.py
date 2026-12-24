@@ -680,7 +680,7 @@ def parse_prices(raw, criteria, month, observed):
                   currency="TWD", verified=False, days=days)
 
 
-def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None):
+def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None, pacing=None, deadline=None):
     if root.resolve() != root.absolute():
         raise CaptureError()
     info = root.stat()
@@ -694,6 +694,8 @@ def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None):
         raise CaptureError()
     advance_month(month, 2)
     with CalendarGuard(root, checkpoint=checkpoint) as guard, CalendarSession() as session:
+        if pacing is not None:
+            guard.set_pacing(pacing, deadline)
         stage = "request"
         try:
             def validate(raw):

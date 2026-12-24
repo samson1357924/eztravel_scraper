@@ -15,7 +15,7 @@ from pydantic import (
     model_validator,
 )
 
-from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, PromotionWindow, StopDetail, StopOrigin, TaskSpec, iso_date
+from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, PromotionWindow, StopDetail, StopOrigin, TaskSpec, UpdateTaskSpec, iso_date
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
@@ -291,7 +291,7 @@ class NotificationSimulation(BaseModel):
 
 class PromotionPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    spec: TaskSpec
+    spec: UpdateTaskSpec
     task_id: str | None = Field(default=None, min_length=1)
     version: int | None = Field(default=None, strict=True, gt=0)
 
@@ -299,6 +299,8 @@ class PromotionPreviewRequest(BaseModel):
     def paired(self):
         if (self.task_id is None) != (self.version is None):
             raise ValueError("task_id and version must be supplied together")
+        if self.task_id is None:
+            TaskSpec.model_validate(self.spec)
         return self
 
 
@@ -323,7 +325,7 @@ class PromotionPreview(BaseModel):
 
 class TaskUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    spec: TaskSpec
+    spec: UpdateTaskSpec
     version: int = Field(strict=True, gt=0)
     expected_next_run_at: AwareDatetime | None = None
 
@@ -337,6 +339,12 @@ class TaskSnapshot(TaskSpec):
     enrich_conditions: bool = Field(default=False, strict=True)
     notify_baggage: bool = Field(default=False, strict=True)
     telegram_offer_count: int = Field(default=3, strict=True, ge=1, le=10)
+    schedule_jitter_enabled: bool = Field(default=False, strict=True)
+    schedule_jitter_ratio: float = Field(default=0.025, ge=0, le=0.25, strict=True, allow_inf_nan=False)
+    schedule_jitter_max_seconds: float = Field(default=120, ge=0, le=3600, strict=True, allow_inf_nan=False)
+    request_jitter_enabled: bool = Field(default=False, strict=True)
+    request_delay_min_seconds: float = Field(default=1, ge=1, le=60, strict=True, allow_inf_nan=False)
+    request_delay_max_seconds: float = Field(default=1.5, ge=1, le=60, strict=True, allow_inf_nan=False)
 
 
 class Task(BaseModel):
@@ -346,6 +354,7 @@ class Task(BaseModel):
     custom_source_lock: bool = Field(default_factory=bool, exclude_if=lambda v: not v)
     flight_filter_lock: Literal["active", "history", "paired"] | None
     next_run_at: AwareDatetime | None
+    initial_due_at: AwareDatetime | None = None
     created_at: AwareDatetime
     updated_at: AwareDatetime
     deleted: bool

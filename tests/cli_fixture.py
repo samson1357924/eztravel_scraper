@@ -10,7 +10,7 @@ def copy_cli(destination):
     root = Path(__file__).resolve().parents[1]
     for name in ('scraper.py', 'run_schedule.py', 'sanitize_util.py',
                  'notification_util.py', 'state_util.py', 'request_ledger.py',
-                 'settings_loader.py', 'cli_policy.py'):
+                 'settings_loader.py', 'cli_policy.py', 'timing_policy.py'):
         shutil.copyfile(root / name, Path(destination) / name)
 
 

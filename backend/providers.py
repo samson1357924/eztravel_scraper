@@ -91,9 +91,10 @@ class CalendarProvider:
 class LiveCalendarProvider:
     """Read fresh two-month windows lazily, without consulting the offline cache."""
 
-    def __init__(self, root, spec, start, end, clock, *, checkpoint, on_attempt):
+    def __init__(self, root, spec, start, end, clock, *, checkpoint, on_attempt, deadline=None):
         if spec.mode != "calendar" or not spec.live_calendar or spec.sources != ("EzTravel",):
             raise ValueError("expected a live calendar task")
+        self._deadline = deadline
         self._root, self._spec = root, spec
         self._start, self._end = start, end
         self._clock, self._checkpoint, self._on_attempt = clock, checkpoint, on_attempt
@@ -125,6 +126,9 @@ class LiveCalendarProvider:
             result, attempts = capture(
                 self._root, self._criteria, month,
                 checkpoint=self._checkpoint, on_attempt=self._attempt,
+                **({"pacing": (True, self._spec.request_delay_min_seconds, self._spec.request_delay_max_seconds),
+                    "deadline": self._deadline}
+                   if self._spec.request_jitter_enabled else {}),
             )
             self._checkpoint()
             result = Export.model_validate(result.model_dump())

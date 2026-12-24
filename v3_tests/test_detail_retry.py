@@ -410,3 +410,163 @@ def test_lower_limit_below_usage_during_collection(trial, tmp_path):
     assert done["completed"] == done["requests"] == http.call_count == used(tmp_path) == 2
     assert len(worker.store.list_prices(key, run_id=done["id"])) == 2
     assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+
+
+def test_jitter_retry_and_subsequent_source_share_pacing(trial, monkeypatch):
+    import timing_policy
+
+    worker, _, setup = trial
+    monkeypatch.setattr(timing_policy, "request_delay",
+                        lambda base, enabled, low, high: high if enabled else base)
+    run = setup(sources=("Ct", "EzTravel"), request_jitter_enabled=True)
+    done, rows = run(requests.ReadTimeout(), fare(), fare())
+    assert done["requests"] == 3
+    assert rows["Ct"]["diagnostic"]["retry_count"] == 1
+    assert worker.now() == NOW + timedelta(seconds=4.5)
+
+
+def test_retry_respects_longer_custom_floor(trial):
+    worker, _, setup = trial
+    run = setup(request_jitter_enabled=True, request_delay_min_seconds=5, request_delay_max_seconds=5)
+    done, _ = run(requests.ReadTimeout(), fare())
+    assert done["requests"] == 2
+    assert worker.now() == NOW + timedelta(seconds=5)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_maximum_jitter_checks_deadline_and_cancel_before_reserving(trial, tmp_path, monkeypatch, cancel):
+    worker, http, setup = trial
+    worker.timeout = 120 if cancel else 60
+    run = setup(sources=("Ct", "EzTravel"), request_jitter_enabled=True,
+                request_delay_min_seconds=60, request_delay_max_seconds=60)
+    advance = time.sleep
+
+    def stop_during_delay(seconds):
+        advance(seconds)
+        worker.stop.set()
+
+    if cancel:
+        monkeypatch.setattr(time, "sleep", stop_during_delay)
+    done, _ = run(fare(), fare())
+    assert done["requests"] == http.call_count == 1
+    assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+    assert worker.now() == NOW + timedelta(seconds=5 if cancel else 0)
+    if cancel:
+        assert done["status"] == "cancelled"
+    else:
+        assert done["error"] == "timeout"
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_long_wait_checks_cancellation_and_heartbeats(trial, monkeypatch, retry):
+    worker, http, setup = trial
+    worker.timeout = 300
+    sleeps, heartbeats = [], []
+    advance = time.sleep
+    heartbeat = worker._heartbeat
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        advance(seconds)
+        if sum(sleeps) >= 10:
+            worker.stop.set()
+
+    def beat(*args, **kwargs):
+        heartbeats.append(worker.now())
+        return heartbeat(*args, **kwargs)
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(worker, "_heartbeat", beat)
+    run = setup(sources=("Ct", "EzTravel"), request_jitter_enabled=True,
+                request_delay_min_seconds=60, request_delay_max_seconds=60)
+    done, _ = run(requests.ReadTimeout() if retry else fare(), fare())
+    assert done["status"] == "cancelled"
+    assert done["requests"] == http.call_count == 1
+    assert worker.now() == NOW + timedelta(seconds=10)
+    assert sleeps == [5, 5]
+    assert any(NOW < when <= NOW + timedelta(seconds=10) for when in heartbeats)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_long_wait_keeps_full_interval_and_heartbeats(trial, monkeypatch, retry):
+    worker, http, setup = trial
+    worker.timeout = 300
+    sleeps, heartbeats = [], []
+    advance = time.sleep
+    heartbeat = worker._heartbeat
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        advance(seconds)
+
+    def beat(*args, **kwargs):
+        heartbeats.append(worker.now())
+        return heartbeat(*args, **kwargs)
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(worker, "_heartbeat", beat)
+    run = setup(sources=("Ct",) if retry else ("Ct", "EzTravel"),
+                request_jitter_enabled=True, request_delay_min_seconds=60,
+                request_delay_max_seconds=60)
+    done, _ = run(requests.ReadTimeout() if retry else fare(), fare())
+    assert done["requests"] == http.call_count == 2
+    assert worker.now() == NOW + timedelta(seconds=60)
+    assert sleeps == [5] * 12
+    assert len([when for when in heartbeats if NOW < when < worker.now()]) == 11
+
+
+@pytest.mark.parametrize("cost", [1, 55, 58])
+def test_long_wait_rechecks_deadline_after_slow_heartbeat(trial, monkeypatch, cost):
+    worker, http, setup = trial
+    worker.timeout = 63
+    advance = time.sleep
+    sleep_calls = []
+    delayed = False
+    heartbeat = worker._heartbeat
+
+    def sleep(seconds):
+        sleep_calls.append(seconds)
+        advance(seconds)
+
+    def slow_heartbeat(*args, **kwargs):
+        nonlocal delayed
+        if sleep_calls and not delayed and worker.now() < NOW + timedelta(seconds=60):
+            delayed = cost != 1
+            advance(cost)
+        return heartbeat(*args, **kwargs)
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(worker, "_heartbeat", slow_heartbeat)
+    run = setup(sources=("Ct", "EzTravel"), request_jitter_enabled=True,
+                request_delay_min_seconds=60, request_delay_max_seconds=60)
+    done, _ = run(fare(), fare())
+    if cost == 58:
+        assert done["error"] == "timeout"
+        assert done["requests"] == http.call_count == 1
+        assert sleep_calls == [5]
+        assert worker.now() == NOW + timedelta(seconds=63)
+    else:
+        assert done["requests"] == http.call_count == 2
+        assert sleep_calls == [5] * (10 if cost == 1 else 1)
+        assert worker.now() == NOW + timedelta(seconds=60)
+
+
+def test_clock_rollback_during_pacing_blocks_next_request(trial, monkeypatch):
+    worker, http, setup = trial
+    worker.timeout = 300
+    advance = time.sleep
+    original_time = time.time
+    offset = 0
+
+    def sleep(seconds):
+        nonlocal offset
+        advance(seconds)
+        offset = -120
+
+    monkeypatch.setattr(time, "sleep", sleep)
+    monkeypatch.setattr(time, "time", lambda: original_time() + offset)
+    run = setup(sources=("Ct", "EzTravel"), request_jitter_enabled=True,
+                request_delay_min_seconds=60, request_delay_max_seconds=60)
+    done, _ = run(fare(), fare())
+    assert done["error"] == "rate_limited"
+    assert done["requests"] == http.call_count == 1

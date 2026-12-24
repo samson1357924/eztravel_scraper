@@ -3153,3 +3153,57 @@ test("explicit live calendar choice survives save and clears when switching to d
   expect((await saved()).live_calendar).toBeFalsy();
   expect(unexpected).toEqual([]);
 });
+
+test("jitter settings save and show the nominal window", async ({page}) => {
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  await page.getByRole("button", {name:"新增任務", exact:true}).click();
+  await page.getByLabel("任務名稱").fill("偏移設定驗證");
+  await page.getByLabel("出發地").fill("TPE");
+  await page.getByLabel("目的地").fill("KIX");
+  await page.getByLabel("查詢模式").selectOption("detail");
+  await page.getByLabel("天數").fill("7");
+  await page.getByLabel("排程時間隨機偏移").check();
+  await page.getByLabel("偏移比例（0～0.25）").fill("0.1");
+  await page.getByLabel("偏移上限（秒）").fill("90");
+  await page.getByLabel("請求延遲隨機化").check();
+  await page.getByLabel("請求延遲下限（秒）").fill("2");
+  await page.getByLabel("請求延遲上限（秒）").fill("3");
+  await page.getByRole("button", {name:"建立任務", exact:true}).click();
+  await expect(page).toHaveURL(/\/tasks\//);
+  const schedule = page.locator("article .schedule");
+  await expect(schedule).toContainText("首輪免偏移");
+  const id = new URL(page.url()).pathname.split("/").pop();
+  // The shared fixture may already span several pages. Check the actual
+  // selected card even when this test runs after the rest of the suite.
+  const list = page.locator("aside .task-list");
+  for (let offset = 0; ; offset += 50) {
+    const response = await page.request.get(`/api/v1/tasks?offset=${offset}&limit=50`);
+    expect(response.ok()).toBe(true);
+    const rows: {id:string}[] = await response.json();
+    if (rows.some(row => row.id === id)) break;
+    expect(rows).toHaveLength(50);
+    await expect(list.locator("a").first()).toHaveAttribute("href", `/tasks/${rows[0].id}`);
+    await page.locator("aside").getByRole("button", {name:"下一頁", exact:true}).click();
+  }
+  const selected = list.locator("a[aria-current=page]");
+  await expect(selected).toHaveAttribute("href", `/tasks/${id}`);
+  await expect(selected).toContainText("首輪免偏移");
+  const task = await (await page.request.get(`/api/v1/tasks/${id}`)).json();
+  expect(task.spec).toMatchObject({schedule_jitter_enabled:true, schedule_jitter_ratio:0.1,
+    schedule_jitter_max_seconds:90, request_jitter_enabled:true,
+    request_delay_min_seconds:2, request_delay_max_seconds:3});
+  expect(task.initial_due_at).toBe(task.next_run_at);
+  const click = (name:string) => page.getByRole("button", {name, exact:true}).click();
+  await click("編輯任務");
+  await page.getByLabel("任務名稱").fill("偏移設定改名");
+  await click("儲存變更");
+  await expect(page.locator("article .task-name")).toHaveText("偏移設定改名");
+  await expect(schedule).toContainText("首輪免偏移");
+  await click("編輯任務");
+  await page.getByLabel("間隔（分鐘）", {exact:true}).fill("17");
+  await click("儲存變更");
+  await expect(schedule).toContainText("下次原訂");
+  await expect(schedule).toContainText("可能時間");
+});

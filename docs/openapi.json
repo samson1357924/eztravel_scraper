@@ -1708,6 +1708,25 @@
             ],
             "title": "Relative Drop Pct"
           },
+          "request_delay_max_seconds": {
+            "default": 1.5,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Max Seconds",
+            "type": "number"
+          },
+          "request_delay_min_seconds": {
+            "default": 1,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Min Seconds",
+            "type": "number"
+          },
+          "request_jitter_enabled": {
+            "default": false,
+            "title": "Request Jitter Enabled",
+            "type": "boolean"
+          },
           "retain_connecting": {
             "default": false,
             "title": "Retain Connecting",
@@ -1740,6 +1759,25 @@
                 "type": "null"
               }
             ]
+          },
+          "schedule_jitter_enabled": {
+            "default": false,
+            "title": "Schedule Jitter Enabled",
+            "type": "boolean"
+          },
+          "schedule_jitter_max_seconds": {
+            "default": 120,
+            "maximum": 3600.0,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Max Seconds",
+            "type": "number"
+          },
+          "schedule_jitter_ratio": {
+            "default": 0.025,
+            "maximum": 0.25,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Ratio",
+            "type": "number"
           },
           "sources": {
             "default": [
@@ -4124,7 +4162,7 @@
         "additionalProperties": false,
         "properties": {
           "spec": {
-            "$ref": "#/components/schemas/TaskSpec"
+            "$ref": "#/components/schemas/UpdateTaskSpec"
           },
           "task_id": {
             "anyOf": [
@@ -5646,6 +5684,18 @@
             "title": "Id",
             "type": "string"
           },
+          "initial_due_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Initial Due At"
+          },
           "next_run_at": {
             "anyOf": [
               {
@@ -5718,6 +5768,18 @@
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "initial_due_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Initial Due At"
           },
           "latest_status": {
             "anyOf": [
@@ -5993,6 +6055,25 @@
             ],
             "title": "Relative Drop Pct"
           },
+          "request_delay_max_seconds": {
+            "default": 1.5,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Max Seconds",
+            "type": "number"
+          },
+          "request_delay_min_seconds": {
+            "default": 1,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Min Seconds",
+            "type": "number"
+          },
+          "request_jitter_enabled": {
+            "default": false,
+            "title": "Request Jitter Enabled",
+            "type": "boolean"
+          },
           "retain_connecting": {
             "default": false,
             "title": "Retain Connecting",
@@ -6025,6 +6106,25 @@
                 "type": "null"
               }
             ]
+          },
+          "schedule_jitter_enabled": {
+            "default": false,
+            "title": "Schedule Jitter Enabled",
+            "type": "boolean"
+          },
+          "schedule_jitter_max_seconds": {
+            "default": 120,
+            "maximum": 3600.0,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Max Seconds",
+            "type": "number"
+          },
+          "schedule_jitter_ratio": {
+            "default": 0.025,
+            "maximum": 0.25,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Ratio",
+            "type": "number"
           },
           "sources": {
             "default": [
@@ -6101,6 +6201,12 @@
           "rolling_days",
           "timezone",
           "interval_minutes",
+          "schedule_jitter_enabled",
+          "schedule_jitter_ratio",
+          "schedule_jitter_max_seconds",
+          "request_jitter_enabled",
+          "request_delay_min_seconds",
+          "request_delay_max_seconds",
           "sources",
           "target_price_minor",
           "history_low",
@@ -6328,6 +6434,25 @@
             ],
             "title": "Relative Drop Pct"
           },
+          "request_delay_max_seconds": {
+            "default": 1.5,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Max Seconds",
+            "type": "number"
+          },
+          "request_delay_min_seconds": {
+            "default": 1,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Min Seconds",
+            "type": "number"
+          },
+          "request_jitter_enabled": {
+            "default": false,
+            "title": "Request Jitter Enabled",
+            "type": "boolean"
+          },
           "retain_connecting": {
             "default": false,
             "title": "Retain Connecting",
@@ -6360,6 +6485,25 @@
                 "type": "null"
               }
             ]
+          },
+          "schedule_jitter_enabled": {
+            "default": false,
+            "title": "Schedule Jitter Enabled",
+            "type": "boolean"
+          },
+          "schedule_jitter_max_seconds": {
+            "default": 120,
+            "maximum": 3600.0,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Max Seconds",
+            "type": "number"
+          },
+          "schedule_jitter_ratio": {
+            "default": 0.025,
+            "maximum": 0.25,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Ratio",
+            "type": "number"
           },
           "sources": {
             "default": [
@@ -6439,7 +6583,7 @@
             "title": "Expected Next Run At"
           },
           "spec": {
-            "$ref": "#/components/schemas/TaskSpec"
+            "$ref": "#/components/schemas/UpdateTaskSpec"
           },
           "version": {
             "exclusiveMinimum": 0.0,
@@ -6452,6 +6596,352 @@
           "version"
         ],
         "title": "TaskUpdate",
+        "type": "object"
+      },
+      "UpdateTaskSpec": {
+        "additionalProperties": false,
+        "description": "Validate an update's effective delay range after preserving omitted fields.",
+        "properties": {
+          "alert_ttl_minutes": {
+            "description": "PUT omission preserves the existing value. Legacy records without this field use 1440 minutes.",
+            "maximum": 10080.0,
+            "minimum": 1.0,
+            "title": "Alert Ttl Minutes",
+            "type": "integer"
+          },
+          "best_fare": {
+            "default": false,
+            "title": "Best Fare",
+            "type": "boolean"
+          },
+          "connecting_only": {
+            "default": false,
+            "title": "Connecting Only",
+            "type": "boolean"
+          },
+          "cooldown_minutes": {
+            "default": 0,
+            "maximum": 525600.0,
+            "minimum": 0.0,
+            "title": "Cooldown Minutes",
+            "type": "integer"
+          },
+          "daily_summary": {
+            "default": false,
+            "title": "Daily Summary",
+            "type": "boolean"
+          },
+          "destination": {
+            "pattern": "^[A-Z]{3,4}$",
+            "title": "Destination",
+            "type": "string"
+          },
+          "direct_only": {
+            "default": false,
+            "title": "Direct Only",
+            "type": "boolean"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "end_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "End Date"
+          },
+          "enrich_conditions": {
+            "default": false,
+            "title": "Enrich Conditions",
+            "type": "boolean"
+          },
+          "enrichment": {
+            "anyOf": [
+              {
+                "enum": [
+                  "never",
+                  "notify",
+                  "always",
+                  "manual"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "New detail tasks default to notify if both condition fields are omitted. Older snapshots without a policy use enrich_conditions.",
+            "title": "Enrichment"
+          },
+          "history_low": {
+            "default": false,
+            "title": "History Low",
+            "type": "boolean"
+          },
+          "interval_minutes": {
+            "default": 60,
+            "description": "Detail intervals are at least 5 minutes; calendar intervals are at least 60 minutes.",
+            "maximum": 525600.0,
+            "minimum": 5.0,
+            "title": "Interval Minutes",
+            "type": "integer"
+          },
+          "live_calendar": {
+            "title": "Live Calendar",
+            "type": "boolean"
+          },
+          "min_drop_minor": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Min Drop Minor"
+          },
+          "mode": {
+            "default": "detail",
+            "enum": [
+              "detail",
+              "calendar"
+            ],
+            "title": "Mode",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "notify_baggage": {
+            "default": false,
+            "title": "Notify Baggage",
+            "type": "boolean"
+          },
+          "notify_first": {
+            "default": false,
+            "title": "Notify First",
+            "type": "boolean"
+          },
+          "observe": {
+            "default": false,
+            "title": "Observe",
+            "type": "boolean"
+          },
+          "observe_until": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Observe Until"
+          },
+          "origin": {
+            "pattern": "^[A-Z]{3,4}$",
+            "title": "Origin",
+            "type": "string"
+          },
+          "pair_with": {
+            "anyOf": [
+              {
+                "pattern": "^[a-f0-9]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pair With"
+          },
+          "promotion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PromotionWindow"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "range_lowest": {
+            "default": false,
+            "title": "Range Lowest",
+            "type": "boolean"
+          },
+          "rearm_pct": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rearm Pct"
+          },
+          "relative_drop_pct": {
+            "anyOf": [
+              {
+                "maximum": 100.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Relative Drop Pct"
+          },
+          "request_delay_max_seconds": {
+            "default": 1.5,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Max Seconds",
+            "type": "number"
+          },
+          "request_delay_min_seconds": {
+            "default": 1,
+            "maximum": 60.0,
+            "minimum": 1.0,
+            "title": "Request Delay Min Seconds",
+            "type": "number"
+          },
+          "request_jitter_enabled": {
+            "default": false,
+            "title": "Request Jitter Enabled",
+            "type": "boolean"
+          },
+          "retain_connecting": {
+            "default": false,
+            "title": "Retain Connecting",
+            "type": "boolean"
+          },
+          "retry_timeouts": {
+            "default": false,
+            "title": "Retry Timeouts",
+            "type": "boolean"
+          },
+          "rolling_days": {
+            "anyOf": [
+              {
+                "maximum": 366.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rolling Days"
+          },
+          "rules": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RuleOptions"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "schedule_jitter_enabled": {
+            "default": false,
+            "title": "Schedule Jitter Enabled",
+            "type": "boolean"
+          },
+          "schedule_jitter_max_seconds": {
+            "default": 120,
+            "maximum": 3600.0,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Max Seconds",
+            "type": "number"
+          },
+          "schedule_jitter_ratio": {
+            "default": 0.025,
+            "maximum": 0.25,
+            "minimum": 0.0,
+            "title": "Schedule Jitter Ratio",
+            "type": "number"
+          },
+          "sources": {
+            "default": [
+              "Ct",
+              "EzTravel"
+            ],
+            "items": {
+              "enum": [
+                "Ct",
+                "EzTravel"
+              ],
+              "type": "string"
+            },
+            "title": "Sources",
+            "type": "array"
+          },
+          "start_date": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start Date"
+          },
+          "target_price_minor": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target Price Minor"
+          },
+          "telegram_offer_count": {
+            "default": 3,
+            "description": "Telegram-only same-round comparison count (1–10, default 3). PUT omission preserves the existing value. Values >3 require EZTRAVEL_FARE_CATALOG=1 and verified complete local catalogs (otherwise falls back to 3). Ignored by calendar tasks.",
+            "maximum": 10.0,
+            "minimum": 1.0,
+            "title": "Telegram Offer Count",
+            "type": "integer"
+          },
+          "timezone": {
+            "default": "Asia/Taipei",
+            "title": "Timezone",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "origin",
+          "destination"
+        ],
+        "title": "UpdateTaskSpec",
         "type": "object"
       }
     },

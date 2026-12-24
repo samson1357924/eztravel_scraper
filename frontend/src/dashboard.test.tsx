@@ -271,6 +271,8 @@ const editorTask: Task = {
   deleted: false,
   flight_filter_lock: null,
   spec: {
+    schedule_jitter_enabled: false, schedule_jitter_ratio: 0.025, schedule_jitter_max_seconds: 120,
+    request_jitter_enabled: false, request_delay_min_seconds: 1, request_delay_max_seconds: 1.5,
     direct_only: false,
     retain_connecting: false,
     connecting_only: false,
