@@ -2911,3 +2911,239 @@ test("promotion rejects skipped DST times and discards late previews", async ({ 
   await expect(preview).toBeDisabled();
   await expect(result).toBeHidden();
 });
+
+test("notification simulation replays draft rules and scopes without saving edit or copy", async ({page, baseURL}, info) => {
+  if (info.project.name === "mobile") await page.setViewportSize({width:320, height:720});
+  const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "scopes"],
+    {cwd:"..", encoding:"utf8"}).trim();
+  const path = "/api/v1/tasks/" + key;
+  const endpoint = path + "/notification-simulation";
+  const unexpected: string[] = [];
+  await page.route("**/*", route => {
+    const req = route.request();
+    const url = new URL(req.url());
+    if (url.origin === baseURL && (req.method() === "GET" ||
+        (req.method() === "POST" && ["/api/v1/login", endpoint].includes(url.pathname))))
+      return route.continue();
+    unexpected.push(req.method() + " " + req.url());
+    return route.abort();
+  });
+  const button = (name:string) => page.getByRole("button", {name, exact:true});
+  const field = (name:string) => page.getByLabel(name, {exact:true});
+  const panel = page.getByRole("region", {name:"通知模擬", exact:true});
+  const results = panel.locator(".simulation-results");
+  const fits = async () => expect(await panel.evaluate(el =>
+    document.documentElement.scrollWidth <= innerWidth && el.scrollWidth <= el.clientWidth)).toBe(true);
+  const replay = async () => {
+    const response = page.waitForResponse(baseURL + endpoint);
+    await button("模擬通知").click();
+    const res = await response;
+    expect(res.status()).toBe(200);
+    return {spec:res.request().postDataJSON().spec, data:await res.json()};
+  };
+  const local = (minutesAgo:number) =>
+    new Date(Date.now() + (480 - minutesAgo) * 60000).toISOString().slice(0,16);
+  await page.goto("/");
+  await field("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await button("登入").click();
+  await expect(button("新增任務")).toBeVisible();
+  await page.goto("/tasks/" + key);
+  const read = async () => (await page.request.get(path)).json();
+  const original = await read();
+  await button("編輯任務").click();
+  await page.getByRole("combobox", {name:"通知範圍", exact:true}).selectOption("connecting");
+  await field("自訂通知規則").check();
+  await page.getByRole("combobox", {name:"即時條件組合", exact:true}).selectOption("and");
+  await field("首次有價").check();
+  const target = field("目標價（元）");
+  await target.fill("3900");
+  const start = field("模擬開始時間");
+  const end = field("模擬結束時間");
+  await start.fill(local(60));
+  await end.fill(local(1));
+  const edit = await replay();
+  expect(edit.spec).toMatchObject({connecting_only:true, sources:["Ct"], target_price_minor:390000, rules:{mode:"and"}});
+  expect(edit.data).toMatchObject({run_count:1, hit_count:1, truncated:false});
+  expect(edit.data.rows).toMatchObject([{source:"Ct", price_minor:383400, baseline_minor:390000, hits:["first","target"]}]);
+  await expect(results).toContainText("模擬命中 1 筆");
+  await expect(results).toContainText(/3,834/);
+  await fits();
+
+  await page.route(baseURL + endpoint, async route => {
+    const row = {...edit.data.rows[0], price_minor:"9007199254740993", baseline_minor:"9223372036854775807", comparison_minor:null};
+    await route.fulfill({json:{...edit.data, rows:Array(11).fill(row)}});
+  }, {times:1});
+  await replay();
+  await panel.getByRole("button", {name:"下一頁"}).click();
+  await expect(results).toContainText("90,071,992,547,409.93");
+  await expect(results).toContainText("92,233,720,368,547,758.07");
+  await fits();
+  await page.route(baseURL + endpoint, async route => {
+    const row = {...edit.data.rows[0], baseline_minor:999, comparison_minor:"9007199254740995"};
+    await route.fulfill({json:{...edit.data, rows:[row]}});
+  }, {times:1});
+  await replay();
+  await expect(results.locator("li")).toHaveCount(1);
+  await expect(results).toContainText("比價基準 90,071,992,547,409.95");
+  await replay();
+  await expect(results).toContainText(/3,834/);
+
+  await end.fill(local(30));
+  await expect(results).toBeHidden();
+  expect((await replay()).data.run_count).toBe(0);
+  await expect(panel).toContainText("此區間沒有可重播的歷史資料");
+  await end.fill(local(1));
+  await page.route(baseURL + endpoint, async route => {
+    const response = await route.fetch();
+    await route.fulfill({response, json:{...await response.json(), truncated:true}});
+  }, {times:1});
+  await replay();
+  await expect(panel).toContainText("已截斷");
+  await fits();
+  await target.fill("3800");
+  await expect(results).toBeHidden();
+
+  const ready = gate(), release = gate(), finished = gate();
+  await page.route(baseURL + endpoint, async route => {
+    const response = await route.fetch();
+    ready.release();
+    await release.pending;
+    await route.fulfill({response});
+    finished.release();
+  }, {times:1});
+  await button("模擬通知").click();
+  await ready.pending;
+  await target.fill("4000");
+  release.release();
+  await finished.pending;
+  await expect(button("模擬通知")).toBeEnabled();
+  await expect(results).toBeHidden();
+  await button("取消").click();
+
+  await button("複製為新任務").click();
+  await field("EzTravel").check();
+  await field("目標價（元）").fill("4500");
+  await start.fill(local(60));
+  await end.fill(local(1));
+  const copy = await replay();
+  expect(copy.spec).toMatchObject({direct_only:true, sources:["Ct","EzTravel"], target_price_minor:450000});
+  expect(copy.data.run_count).toBe(1);
+  expect(copy.data.rows).toContainEqual(expect.objectContaining({source:"EzTravel", price_minor:null, suppressed:["uncollected"]}));
+  await expect(results).toContainText(/4,082/);
+  await fits();
+  await field("EzTravel").uncheck();
+  await expect(results).toBeHidden();
+  expect(await read()).toMatchObject({version:original.version, spec:original.spec});
+  expect(unexpected).toEqual([]);
+});
+
+
+for (const {zone, end, invalid, valid} of [
+  {zone:"America/New_York", end:"2026-11-01T03:00", invalid:["2026-03-08T02:30", "2026-11-01T01:30"], valid:"2026-11-01T00:59"},
+  {zone:"Australia/Lord_Howe", end:"2026-04-05T03:00", invalid:["2026-04-05T01:45"], valid:"2026-04-05T01:29"},
+  {zone:"Antarctica/Vostok", end:"1994-02-01T00:00", invalid:["1994-01-31T20:00"], valid:"1994-01-31T12:59"},
+  {zone:"Pacific/Kwajalein", end:"1969-10-02T00:00", invalid:["1969-09-30T12:00"], valid:"1969-09-30T00:59"},
+]) {
+  test.describe(`notification simulation clock changes ${zone}`, () => {
+    test.use({timezoneId:zone});
+    test("rejects ambiguous and nonexistent local minutes", async ({page, baseURL}) => {
+      const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "scopes"],
+        {cwd:"..", encoding:"utf8"}).trim();
+      const button = (name:string) => page.getByRole("button", {name, exact:true});
+      await page.goto("/");
+      await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+      await button("登入").click();
+      await expect(button("新增任務")).toBeVisible();
+      await page.goto("/tasks/" + key);
+      await button("編輯任務").click();
+      await page.getByLabel("模擬結束時間").fill(end);
+      const start = page.getByLabel("模擬開始時間");
+      for (const value of invalid) {
+        await start.fill(value);
+        await expect(button("模擬通知")).toBeDisabled();
+      }
+      await start.fill(valid);
+      await expect(button("模擬通知")).toBeEnabled();
+    });
+  });
+}
+
+test.describe("notification simulation UTC range limit", () => {
+  test.use({timezoneId:"UTC"});
+  test("accepts 366 days but rejects one more minute", async ({page, baseURL}) => {
+    const key = execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "scopes"],
+      {cwd:"..", encoding:"utf8"}).trim();
+    const button = (name:string) => page.getByRole("button", {name, exact:true});
+    await page.goto("/");
+    await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+    await button("登入").click();
+    await expect(button("新增任務")).toBeVisible();
+    await page.goto("/tasks/" + key);
+    await button("編輯任務").click();
+    await page.getByLabel("模擬開始時間").fill("2024-01-01T00:00");
+    const end = page.getByLabel("模擬結束時間");
+    await end.fill("2025-01-01T00:00");
+    await expect(button("模擬通知")).toBeEnabled();
+    await end.fill("2025-01-01T00:01");
+    await expect(button("模擬通知")).toBeDisabled();
+  });
+});
+
+test("explicit live calendar choice survives save and clears when switching to detail", async ({page, baseURL}) => {
+  const unexpected: string[] = [];
+  await page.route("**/*", route => {
+    const request = route.request();
+    if (new URL(request.url()).origin === baseURL && !(request.method() === "POST" && new URL(request.url()).pathname.endsWith("/runs")))
+      return route.continue();
+    unexpected.push(request.url());
+    return route.abort();
+  });
+  const click = (name: string) => page.getByRole("button", {name, exact:true}).click();
+  const label = (name:string) => page.getByLabel(name);
+  const mode = label("查詢模式");
+  const source = label("日曆資料來源");
+  const article = page.locator("article");
+  await page.goto("/");
+  await label("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await click("登入");
+  await click("新增任務");
+  await expect(source).toHaveValue("offline");
+  await label("任務名稱").fill("札幌直飛即時日曆");
+  await label("出發地").fill("SPK");
+  await label("目的地").fill("TPE");
+  await label("啟用排程").uncheck();
+  await label("日期區間").selectOption("fixed");
+  const now = new Date();
+  const monthDay = (day: number) => new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, day)).toISOString().slice(0, 10);
+  const start = monthDay(1), end = monthDay(28);
+  await label("開始日期").fill(start);
+  await label("結束日期").fill(end);
+  await label("僅限直飛").check();
+  await source.selectOption("live");
+  await expect(page.getByText(/每個雙月視窗一筆請求/)).toBeVisible();
+  await mode.selectOption("detail");
+  await expect(source).toHaveCount(0);
+  await mode.selectOption("calendar");
+  await expect(source).toHaveValue("live");
+  await expect(label("僅限直飛")).toBeChecked();
+  await click("建立任務");
+  await expect(article).toContainText("即時日曆參考價 · 僅直飛");
+  await expect(page.getByRole("button",{name:"檢查日曆匯入狀態"})).toHaveCount(0);
+  const saved = async () => (await (await page.request.get("/api/v1" + new URL(page.url()).pathname)).json()).spec;
+  expect(await saved()).toMatchObject({mode:"calendar", live_calendar:true, direct_only:true,
+    sources:["EzTravel"], start_date:start, end_date:end, enabled:false});
+  await page.reload();
+  await click("編輯任務");
+  await expect(source).toHaveValue("live");
+  await source.selectOption("offline");
+  await click("儲存變更");
+  await expect(page.getByRole("button",{name:"檢查日曆匯入狀態"})).toBeVisible();
+  expect((await saved()).live_calendar).toBeFalsy();
+  await click("編輯任務");
+  await source.selectOption("live");
+  await mode.selectOption("detail");
+  await click("儲存變更");
+  await expect(article).toContainText("明細票價 · 僅直飛");
+  expect((await saved()).live_calendar).toBeFalsy();
+  expect(unexpected).toEqual([]);
+});

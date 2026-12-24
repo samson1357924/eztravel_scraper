@@ -7,6 +7,7 @@ type Session = Models["Session"];
 type TaskInput<T extends Models["CreateTaskSpec"] | Models["TaskSpec"]> =
   Pick<T, "name" | "origin" | "destination"> & Partial<T>;
 export type TaskSpec = Models["TaskSnapshot"];
+export type Simulation = Models["NotificationSimulation"];
 export type PromotionPreview = Models["PromotionPreview"];
 export type Task = Models["Task"];
 export type TaskListItem = Models["TaskListItem"];
@@ -119,7 +120,7 @@ async function request<T>(
     const catalogConflict = response.status === 409 && path.includes("/fare-catalog?");
     const retentionUnavailable = response.status === 503 &&
       ["/catalog-retention", "/catalog-retention/preview", "/catalog-retention/prune"].includes(path);
-    if (catalogConflict || retentionUnavailable) {
+    if (catalogConflict || retentionUnavailable || (response.status === 503 && path.endsWith("/notification-simulation"))) {
       code = await structuredErrorCode(response);
       if (generation !== sessionGeneration) throw new StaleSessionError();
     }
@@ -230,6 +231,8 @@ export const api = {
   health: (taskId?: string) => request<Health>(query("/health", taskId ? {task_id:taskId} : {})),
   tasks: (offset = 0) => request<TaskListItem[]>(query("/tasks", { offset })),
   task: (id: string) => request<Task>("/tasks/" + key(id)),
+  simulateNotifications: (source: Pick<Task, "id" | "version">, spec: TaskSpec, start: string, end: string) =>
+    request<Simulation>("/tasks/" + key(source.id) + "/notification-simulation", "POST", {version: source.version, spec, start, end}),
   previewPromotion: (spec: TaskSpec, task?: Task) => request<PromotionPreview>("/promotion-preview", "POST", {spec, task_id: task?.id, version: task?.version}),
   createTask: (spec: TaskInput<Models["CreateTaskSpec"]>) => request<Task>("/tasks", "POST", spec),
   updateTask: (id: string, spec: TaskInput<Models["TaskSpec"]>, version: number, expected_next_run_at?: string | null) =>

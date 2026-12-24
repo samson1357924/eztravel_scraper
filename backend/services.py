@@ -15,7 +15,7 @@ import cli_policy
 import request_ledger
 import state_util
 
-from . import enrichment_jobs, expansion_jobs
+from . import enrichment_jobs, expansion_jobs, simulation
 from .expansion_lookup import lookup_offer
 from .calendar import Criteria, ExportCache, OfflineCalendar, Result
 from .catalog_read import catalog_flags, catalog_page
@@ -137,6 +137,14 @@ def _request_status(data_dir: Path, now: datetime):
 
 def _request_costs(spec, days, count):
     costs = dict(base=0, retry=0, always=0, notify=0, manual=0)
+    if spec.live_calendar and days > 0:
+        # A rolling interval may straddle a month boundary even with two days.
+        months = 1 + (days + 26) // 28
+        if spec.start_date and spec.end_date:
+            last = spec.end_date
+            first = last - timedelta(days=days - 1)
+            months = 12 * (last.year - first.year) + last.month - first.month + 1
+        costs["base"] = count * ((months + 1) // 2)
     if spec.mode == "detail":
         departures = days * count
         costs["base"] = departures * len(spec.sources)
@@ -159,7 +167,7 @@ def _runs(duration, minutes):
 
 
 def _accelerated(spec):
-    return (spec.mode == "detail" and spec.promotion is not None
+    return ((spec.mode == "detail" or spec.live_calendar) and spec.promotion is not None
             and spec.promotion.interval_minutes < spec.interval_minutes)
 
 
@@ -167,7 +175,7 @@ def _forecast(spec, now, duration, scheduled):
     """Configured cadence plus only the incremental runs inside this horizon."""
     # Manual-only and naturally retired tasks both lack an automatic slot.
     # Keep them in the metrics scan for version matching and run history.
-    if not scheduled or not spec.enabled or spec.mode != "detail" or spec.expired(now):
+    if not scheduled or not spec.enabled or (spec.mode != "detail" and not spec.live_calendar) or spec.expired(now):
         return _request_costs(spec, 0, 0)
     first, last = spec.run_dates(now, now)
     costs = _request_costs(spec, (last - first).days + 1, _runs(duration, spec.interval_minutes))
@@ -321,6 +329,9 @@ class MonitorService(Store):
         self._calendar_lock = Lock()
         self._exports = ExportCache()
 
+    def notification_simulation(self, task_id, version, spec, start, end):
+        return simulation.simulate(self, task_id, version, spec, start, end)
+
     def promotion_preview(self, spec, task_id, version):
         with self.engine.connect() as conn:
             conn.exec_driver_sql("BEGIN")
@@ -457,7 +468,7 @@ class MonitorService(Store):
     def calendar_status(self, task_id, *, version=None):
         task = self.get_task(task_id, version=version)
         spec = TaskSpec.model_validate(task["spec"])
-        if spec.mode != "calendar":
+        if spec.mode != "calendar" or spec.live_calendar:
             raise ValueError("expected calendar task")
         criteria = Criteria(
             origin=spec.origin, destination=spec.destination, direct_only=spec.direct_only

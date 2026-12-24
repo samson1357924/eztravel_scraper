@@ -6,14 +6,18 @@ import { stamp } from "./format"
 import { Feedback, Modal } from "./ui"
 
 const titles = {
-  blocked: "明細查價持續停查", cooldown: "明細查價冷卻中", clear: "目前沒有停查限制",
-  in_flight: "明細請求保護中", unknown: "無法確認停查狀態",
+  blocked: "連線查價持續停查", cooldown: "連線查價冷卻中", clear: "目前沒有停查限制",
+  in_flight: "連線請求保護中", unknown: "無法確認停查狀態",
 }
 const reasons = {
+  access_page: "即時日曆收到存取驗證頁（HTTP 200）",
   http_401: "HTTP 401 驗證失敗", http_403: "HTTP 403 拒絕存取",
   http_429: "HTTP 429 查詢頻率受限", http_503: "HTTP 503 服務暫時無法使用",
   clock_unavailable: "無法驗證時間", retry_after_out_of_range: "等待期限超出範圍",
   detail_in_flight: "請求尚未確認結束",
+}
+function manualReason(reason: StopStatus["reason"]) {
+  return reason === "http_401" || reason === "http_403" || reason === "access_page"
 }
 const results = {
   released: "已備份並解除停查", started: "操作結果待核對", busy: "程序仍在執行",
@@ -31,16 +35,17 @@ export function Restriction({status, now}: {status: StopStatus, now: number}) {
   const {kind, reason, source, issued, until} = status
   return <>
     <strong className="flex items-center gap-2"><ShieldAlert size={18}/>{titles[kind]}</strong>
-    {reason && <p>{reasons[reason]}{source && " · 查詢來源 " + source}</p>}
+    {reason && Object.hasOwn(reasons, reason) && <p>{reasons[reason]}{source && " · 查詢來源 " + source}</p>}
     {issued && <p>發生於 {stamp(issued,true)}</p>}
     {status.wait_verified && status.wait_source === "local" && <p>服務方未提供 Retry-After，採用本機預設等待 300 秒。</p>}
     {status.wait_verified && status.wait_source === "provider" && <p>已依服務方的 Retry-After 計算等待期限。</p>}
     {until && (kind !== "blocked" || status.wait_verified) && <p>等待至 {stamp(until,true)} · <b className="tabular-nums">
       {Date.parse(until) > now ? "剩餘 " + remaining(until,now) : "等待期已滿"}</b></p>}
-    {kind === "cooldown" && <p>冷卻期間略過到期的明細排程。已排隊的工作可在期滿後立即執行。</p>}
+    {kind === "cooldown" && <p>冷卻期間略過到期的明細與即時日曆排程。已排隊的工作可在期滿後立即執行。</p>}
+    {reason === "access_page" && <p>明細與即時日曆已一起停查。本機匯入不受影響。</p>}
     {kind === "blocked" && <p>等待期滿仍會停查。請先停止 Worker 和所有查價程序，並確認服務方允許存取。</p>}
     {kind === "in_flight" && <p>請等待請求結束。若長時間未更新，請檢查工作程序與狀態檔。</p>}
-    {(kind === "unknown" || (kind === "blocked" && (!status.wait_verified || !issued || !until || !["http_401","http_403"].includes(reason ?? "")))) &&
+    {(kind === "unknown" || (kind === "blocked" && (!status.wait_verified || !issued || !until || !manualReason(reason)))) &&
       <p>無法線上解除。請離線核對狀態檔和等待期限。</p>}
   </>
 }
@@ -68,7 +73,7 @@ export default function StopManagement() {
   if (!status) return null
   const now = Date.parse(status.now ?? "") + Math.max(0, tick - query.dataUpdatedAt)
   const ready = status.kind === "blocked" && status.history_available && status.wait_verified && status.releasable &&
-    (status.reason === "http_401" || status.reason === "http_403") && status.revision
+    status.issued && status.until && manualReason(status.reason) && status.revision
   if (status.history_available && status.kind === "clear" && !status.actions?.length && !release.error) return null
   return <section aria-label="停查管理" className="stop-management">
     {(status.kind !== "clear" || !status.history_available) && <Restriction status={status} now={now}/>}
@@ -85,7 +90,7 @@ export default function StopManagement() {
     <Feedback error={release.error}/>
     {release.isSuccess && status.kind === "clear" && <p role="status">已解除停查，未啟動排程。</p>}
     {!!status.actions?.length && <details><summary>停查操作紀錄 · 最近 {status.actions.length} 筆</summary>
-      <ol>{status.actions.map(a => <li key={a.id}>{stamp(a.at,true)} · 管理員 · {a.reason && reasons[a.reason] + " · "}{results[a.result]} · {a.id.slice(0,8)}</li>)}</ol>
+      <ol>{status.actions.map(a => <li key={a.id}>{stamp(a.at,true)} · 管理員 · {a.reason && Object.hasOwn(reasons, a.reason) && reasons[a.reason] + " · "}{results[a.result]} · {a.id.slice(0,8)}</li>)}</ol>
     </details>}
   </section>
 }
