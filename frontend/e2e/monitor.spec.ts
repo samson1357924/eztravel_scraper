@@ -3174,8 +3174,22 @@ test("jitter settings save and show the nominal window", async ({page}) => {
   await expect(page).toHaveURL(/\/tasks\//);
   const schedule = page.locator("article .schedule");
   await expect(schedule).toContainText("首輪免偏移");
-  await expect(page.locator(".task-list a[aria-current=page]")).toContainText("首輪免偏移");
   const id = new URL(page.url()).pathname.split("/").pop();
+  // The shared fixture may already span several pages. Check the actual
+  // selected card even when this test runs after the rest of the suite.
+  const list = page.locator("aside .task-list");
+  for (let offset = 0; ; offset += 50) {
+    const response = await page.request.get(`/api/v1/tasks?offset=${offset}&limit=50`);
+    expect(response.ok()).toBe(true);
+    const rows: {id:string}[] = await response.json();
+    if (rows.some(row => row.id === id)) break;
+    expect(rows).toHaveLength(50);
+    await expect(list.locator("a").first()).toHaveAttribute("href", `/tasks/${rows[0].id}`);
+    await page.locator("aside").getByRole("button", {name:"下一頁", exact:true}).click();
+  }
+  const selected = list.locator("a[aria-current=page]");
+  await expect(selected).toHaveAttribute("href", `/tasks/${id}`);
+  await expect(selected).toContainText("首輪免偏移");
   const task = await (await page.request.get(`/api/v1/tasks/${id}`)).json();
   expect(task.spec).toMatchObject({schedule_jitter_enabled:true, schedule_jitter_ratio:0.1,
     schedule_jitter_max_seconds:90, request_jitter_enabled:true,
