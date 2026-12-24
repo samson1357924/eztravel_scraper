@@ -8,7 +8,7 @@ import stat
 
 import pytest
 
-from backend import maintenance, report_files
+from backend import maintenance, report_files, report_maintenance
 
 TASK = "0123456789abcdef0123456789abcdef"
 REVISION = "b" * 32
@@ -362,6 +362,49 @@ def test_recompaction_backs_up_matching_marker_and_detects_interruption(path, ca
     with pytest.raises(ValueError):
         report_files.read(path)
     command(path, capsys, "--apply", error=True)
+
+
+def test_interruption_before_marker_backup_preserves_evidence(path, capsys, monkeypatch):
+    command(path, capsys, "--apply")
+    with report_files.sender_lock(path):
+        state = report_files.read(path)
+        state["slots"][next(iter(RETRY))] = "closed"
+        report_files.publish(path, state)
+    marker = report_files.marker_path(path)
+    original = path.read_bytes()
+    marker_raw = marker.read_bytes()
+    backup = report_maintenance._backup
+    calls = []
+
+    def interrupt_second(target, raw, identifier):
+        calls.append(target)
+        if len(calls) == 2:
+            raise OSError("interrupted before marker backup")
+        return backup(target, raw, identifier)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(report_maintenance, "_backup", interrupt_second)
+        command(path, capsys, "--apply", error=True)
+    assert calls == [path, marker]
+    assert path.read_bytes() == report_files.mirror_path(path).read_bytes() == original
+    assert marker.read_bytes() == marker_raw
+    assert next(path.parent.glob("reports.json.bak.2.*")).read_bytes() == original
+    assert not list(path.parent.glob("reports.json.migrated.bak.2.*"))
+    with pytest.raises(ValueError, match="backup conflicts"):
+        report_files.read(path)
+    command(path, capsys, error=True)
+
+    # An operator may only do this after independently verifying freshness.
+    restored = path.parent / "verified-restore"
+    restored.mkdir(mode=0o700)
+    restored_primary = restored / path.name
+    restored_primary.write_bytes(original)
+    report_files.mirror_path(restored_primary).write_bytes(original)
+    report_files.marker_path(restored_primary).write_bytes(marker_raw)
+    for target in restored.iterdir():
+        target.chmod(0o600)
+    assert report_files.read(restored_primary) == state
+    assert command(restored_primary, capsys, "--apply")["changed"]
 
 
 @pytest.mark.parametrize("change", [True, False])
