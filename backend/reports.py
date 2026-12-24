@@ -299,7 +299,7 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
 def _send_locked(path, store, channels, active, now, clock, heartbeat, on_invalid):
     saved = _report_state(path)
     state = saved["slots"]
-    revision = channels.enabled_revisions().get("telegram")
+    revision = channels.enabled_revisions(only="telegram").get("telegram")
     if not revision:
         return 0
     sent = 0

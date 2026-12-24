@@ -186,7 +186,7 @@ Worker 成功將無效資料標為失敗後，才會在標準錯誤輸出 JSON �
 
 ### 報表預檢與測量
 
-Worker 在產生 Telegram 報表前先檢查管道資格。明確指定的觀察截止時間尚未到達時，可略過該結束報表的歷史載入。自動觀察期仍依歷史判定，送出前也仍會核對收件設定及時效。
+Worker 每分鐘輪詢報表時，`_tasks(store)` 會先載入所有未刪除的任務；若沒有啟用中的 `best_fare` 任務設定 `observe` 或 `pair_with`，`send_reports` 會直接返回，不會讀取 `reports.json` 或核對管道資格。否則會先讀取並解析 `reports.json`，再以 `only="telegram"` 進行預檢。此預檢僅略過非 Telegram 列的單列資格驗證，讓**閒置**輪詢不會因其他管道列損壞而拋出 `ConfigUnavailable`、記錄 `report_error` 或掃描歷史。整份 `channels.json` 的全檔驗證（`_read()`：權限或檔案型態／連結數異常拋出 `PermissionError`；JSON 格式、UTF-8、非物件根、重複鍵、未知頂層鍵或檔案過大拋出 `ValueError`；以及已有標記檔時的空物件 `{}` 或鎖內重讀變為 `{}` 拋出 `ConfigUnavailable`——三者皆會被 Worker 記錄為 `report_error`）與跨列舊格式升級仍會在過濾前執行；Telegram 列未明確停用且損壞時仍會在預檢失敗（憑證與 HMAC 則於送出時核對）。當 Telegram 報表**到期**時，送出前閘門（`enabled_revisions()`）仍會驗證**每一個**未明確停用（`enabled: false`）的列，因此其他管道列損壞**仍會延後該筆 Telegram 報表**（拋出 `ConfigUnavailable`、記錄 `report_error`，並在修復前的後續輪詢重複掃描歷史）。因此無歷史掃描 ≠ 零 I/O：每次輪詢仍有任務查詢，以及（有啟用觀察期或配對任務時）管道設定與整份報表紀錄的讀取與解析，成本隨任務數與紀錄筆數成長。下方 `scripts/benchmark_report_precheck.py` 在隔離合成資料（1–2 個任務、無 `reports.json`、`FakeChannel`）上量測整體 `send_reports()` 的總耗時、SQL 次數與尖峰配置（並另列掃描與格式化時間），未涵蓋正式 Worker 額外開銷、真實任務與紀錄筆數，以及真實 `channels.json` 的讀寫、鎖定與升級，不能推估整體輪詢成本。明確指定的觀察截止時間尚未到達時，可略過該結束報表的歷史載入。自動觀察期仍依歷史判定，送出前也仍會核對收件設定及時效。
 
 以下是以 `6e62b79` 為修改前基準的單次本機測量。每種情境使用隔離 SQLite、合成觀測與假管道，不連線或發送通知。指定期限情境使用一個任務，停用 Telegram 情境將總筆數平均分配給一組去回程任務。數字依序為修改前 → 修改後。
 
