@@ -1,4 +1,4 @@
-"""Offline SQLite maintenance primitives."""
+"""Offline SQLite and report maintenance primitives."""
 
 from pathlib import Path
 import os
@@ -747,6 +747,11 @@ def main(argv=None):
     catalog_prune.add_argument("--cutoff", required=True)
     catalog_prune.add_argument("--batch-token", required=True)
     catalog_prune.add_argument("--confirm", action="store_true", required=True)
+    reports = sub.add_parser("compact-reports", allow_abbrev=False)
+    reports.add_argument("directory", type=Path)
+    report_mode = reports.add_mutually_exclusive_group()
+    report_mode.add_argument("--dry-run", action="store_true")
+    report_mode.add_argument("--apply", action="store_true", help="back up and enable v2")
     retention = sub.add_parser("retain", allow_abbrev=False)
     retention.add_argument("--runs-before", help="optional timezone-aware run cutoff")
     mode = retention.add_mutually_exclusive_group()
@@ -759,6 +764,18 @@ def main(argv=None):
         "--before", required=True, help="timezone-aware ISO timestamp"
     )
     args = parser.parse_args(argv)
+    if args.command == "compact-reports":
+        from backend.report_maintenance import compact_reports
+
+        try:
+            result = compact_reports(args.directory, apply=args.apply)
+        except BlockingIOError:
+            parser.error("report maintenance busy; stop worker and senders")
+        except (OSError, ValueError, RecursionError, OverflowError):
+            parser.error("report maintenance failed; check private directory, storage, "
+                         "state and mirror before restarting")
+        print(json.dumps(result))
+        return
     if args.command in ("backup", "restore"):
         backup_database(args.source, args.destination)
         return

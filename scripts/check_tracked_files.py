@@ -31,6 +31,8 @@ def private_path(name: str) -> bool:
                 "secrets.py",
                 "credentials.json",
                 "channels.json",
+                "reports.json",
+                "reports.current.json",
                 ".request_ledger.json",
                 ".scraper_state.json",
                 ".scheduler_state.json",

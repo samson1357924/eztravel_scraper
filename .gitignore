@@ -179,6 +179,8 @@ desktop.ini
 *.db.backup*
 *.db.bak*
 channels.json*
+reports.json*
+reports.current.json*
 .worker-alert.json
 .stop-backup-*.json*
 .stop-actions.json*
