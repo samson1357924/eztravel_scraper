@@ -23,7 +23,7 @@ class Telegram:
     def __init__(self):
         self.messages = []
 
-    def enabled_revisions(self, **_):
+    def enabled_revisions(self, *, warnings=False, only=None):
         return {"telegram": self.revision}
 
     def send_bound(self, channel, message, *, revision, fresh):

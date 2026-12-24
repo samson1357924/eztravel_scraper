@@ -472,3 +472,98 @@ def test_invalid_warning_diagnostics_are_rate_limited_and_independent(tmp_path, 
     path.write_text("invalid")
     settings.warn_partial(partial, now, threshold=3)
     assert len(capsys.readouterr().err.splitlines()) == 1
+
+
+@pytest.mark.parametrize("only", ["", "telegam", "TELEGRAM", ["telegram"], 123])
+def test_enabled_revisions_rejects_invalid_only(tmp_path, only):
+    settings = Channels(tmp_path)
+    with pytest.raises(ValueError, match="invalid channel"):
+        settings.enabled_revisions(only=only)
+
+
+def test_enabled_revisions_only_ignores_other_row_damage(tmp_path):
+    import json
+    from backend.channels import ConfigUnavailable
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "telegram",
+        True,
+        {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"},
+    )
+    binding = settings.enabled_revisions()["telegram"]
+    rows = json.loads(settings.path.read_text())
+    rows["line"] = {"enabled": True}
+    settings.path.write_text(json.dumps(rows))
+    settings.path.chmod(0o600)
+
+    assert settings.enabled_revisions(only="telegram") == {"telegram": binding}
+    assert settings.enabled_revisions(warnings=True, only="telegram") == {
+        "telegram": binding
+    }
+    with pytest.raises(ConfigUnavailable):
+        settings.enabled_revisions(only="line")
+
+    rows["telegram"] = {"enabled": True}
+    settings.path.write_text(json.dumps(rows))
+    settings.path.chmod(0o600)
+    assert settings.enabled_revisions(warnings=True, only="telegram") == {}
+    with pytest.raises(ConfigUnavailable):
+        settings.enabled_revisions(only="telegram")
+
+
+@pytest.mark.parametrize("disabled", [True, False], ids=["disabled", "missing"])
+def test_enabled_revisions_only_returns_empty_when_target_unavailable(
+    tmp_path, disabled
+):
+    import json
+
+    settings = Channels(tmp_path)
+    if disabled:
+        settings.update(
+            "telegram",
+            False,
+            {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"},
+        )
+        rows = json.loads(settings.path.read_text())
+    else:
+        rows = {}
+    rows["line"] = {"enabled": True}
+    settings.path.write_text(json.dumps(rows))
+    settings.path.chmod(0o600)
+    assert settings.enabled_revisions(only="telegram") == {}
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("malformed", ValueError),
+        ("unknown_key", ValueError),
+        ("permissions", PermissionError),
+        ("empty_configured", "ConfigUnavailable"),
+    ],
+)
+def test_enabled_revisions_only_still_validates_whole_file(tmp_path, case, expected):
+    import json
+    from backend.channels import ConfigUnavailable
+
+    settings = Channels(tmp_path)
+    settings.update(
+        "telegram",
+        True,
+        {"TELEGRAM_BOT_TOKEN": "123456:fixture_token", "TELEGRAM_CHAT_ID": "1234"},
+    )
+    if case == "malformed":
+        settings.path.write_text("{bad")
+        settings.path.chmod(0o600)
+    elif case == "unknown_key":
+        settings.path.write_text(json.dumps({"bogus": {}}))
+        settings.path.chmod(0o600)
+    elif case == "permissions":
+        settings.path.chmod(0o644)
+    elif case == "empty_configured":
+        settings.path.write_text("{}")
+        settings.path.chmod(0o600)
+    exc = ConfigUnavailable if expected == "ConfigUnavailable" else expected
+    with pytest.raises(exc):
+        settings.enabled_revisions(only="telegram")

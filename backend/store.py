@@ -692,9 +692,12 @@ class Store(Observations):
     def list_tasks(self, limit=50, offset=0, *, include_latest=False, include_report_scope=False):
         """List live tasks.
 
-        ``include_report_scope`` replaces the edit-lock fields with the raw
-        scope metadata used by report polling. No caller needs both, and the
-        edit locks probe per-task history, so they stay off the polling path.
+        ``include_report_scope`` replaces the edit-lock fields
+        (``flight_filter_lock``, ``custom_source_lock``) with the raw scope
+        metadata used by report polling. No caller needs both sets of fields,
+        and the edit locks probe per-task history, so they stay off the
+        polling path. ``include_latest=True`` adds ``latest_status`` via a
+        per-task subquery and is separate from the report-polling path.
         """
         with self.engine.connect() as conn:
             query = (
@@ -709,7 +712,7 @@ class Store(Observations):
                     _config_bytes(tasks.c.initial_scope).label("raw_initial_scope"),
                 )
             else:
-                # API and CLI callers display the serialized edit guard.
+                # API and CLI callers display the serialized edit guards.
                 query = query.add_columns(
                     _flight_filter_lock(tasks.c.id).label("flight_filter_lock"),
                     _custom_source_lock(tasks.c.id).label("custom_source_lock"),

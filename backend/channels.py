@@ -194,9 +194,15 @@ class Channels:
     def enabled_revisions(self, *, warnings=False, only=None):
         """Enabled channel bindings, optionally restricted to one channel.
 
-        ``only`` is for prechecks that must not be deferred by damage to an
-        unrelated channel. The delivery path validates every row instead.
+        ``only`` skips row-level eligibility validation for unrelated rows
+        during prechecks, so idle polls do not fail with ``ConfigUnavailable``
+        due to damage in another row. Whole-file validation (``_read()``) and
+        legacy upgrades (``_upgrade()``) still run before filtering, and the
+        delivery path still validates every non-disabled row (so due reports can
+        still be deferred by damage to another row).
         """
+        if only is not None and (type(only) is not str or only not in FIELDS):
+            raise ValueError("invalid channel")
         rows = self._read()
         if not rows and self.marker.exists():
             raise ConfigUnavailable
