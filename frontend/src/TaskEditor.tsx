@@ -211,7 +211,7 @@ const scopeNames = { all:"全部", direct:"直飛", connecting:"轉機" }
 // Detail-only settings dropped by the calendar payload, listed in the switch warning.
 export function inactiveDetailScopes(state: {
   best: boolean, sources: TaskSpec["sources"], retry: boolean,
-  enrichment: Enrichment, notifyBaggage: boolean, connecting: boolean,
+  enrichment: Enrichment, notifyBaggage: boolean, retain: boolean, connecting: boolean,
 }): string[] {
   return [
     state.best && "跨來源最低價提醒、觀察期及配對",
@@ -219,6 +219,7 @@ export function inactiveDetailScopes(state: {
     state.retry && "明細逾時重試",
     state.enrichment !== "never" && "補查購票條件",
     state.notifyBaggage && "查詢託運行李額度",
+    state.retain && "同時保留轉機票價紀錄",
     state.connecting && "僅限轉機範圍",
   ].filter((value): value is string => !!value)
 }
@@ -291,7 +292,7 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
   const frozenSeries = !!task?.spec.best_fare
   const lockSources = !!task && (task.custom_source_lock || (!!lock && (custom || !!task.spec.rules)))
   const inactiveDetails = inactiveDetailScopes({
-    best: bestDraft, sources, retry, enrichment, notifyBaggage, connecting,
+    best: bestDraft, sources, retry, enrichment, notifyBaggage, retain, connecting,
   })
   const modeLock = lock && frozenSeries ? filterReasons[lock] + " 如需改用日曆，請複製為新任務。"
     : lockSources && task.spec.sources.includes("Ct") ? "目前來源已鎖定，請複製為新任務再切換日曆。"
@@ -300,6 +301,7 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
     : retain ? "請先關閉「同時保留轉機票價紀錄」才能切換日曆。"
     : null
   function switchMode(toCalendar: boolean) {
+    if (modeLock) return
     if (toCalendar && best && !window.confirm(
       "日曆僅提供網站參考價。儲存後會停用跨來源最低價提醒、觀察期及去回程配對，請重新核對日期與通知條件。確定切換嗎？"
     )) return
