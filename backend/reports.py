@@ -8,14 +8,16 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import LargeBinary, select
 from sqlalchemy.exc import OperationalError
 
-from state_util import _open_regular_state_file, _read_dict_strict, atomic_write_json, state_lock
+from state_util import _open_regular_state_file, atomic_write_json, state_lock
 
+from . import report_files
 from .alerts import _money
 from .best_fare import samples
 from .channels import Channels, AlertExpired, ConfigUnavailable, RecipientChanged, recognized_revision
 from .contracts import TaskSpec
 from .history import RUN_SEQUENCE
 from .observation_window import deadline
+from .report_files import read as _report_state
 from .schema import monitor_tasks, runs
 
 
@@ -138,16 +140,6 @@ def _changed_at(task):
     if initial not in (None, b"direct", b"all", b"connecting") or (initial is None) != (changed is None):
         raise ValueError("invalid report scope")
     return datetime.fromisoformat(changed.decode()) if changed is not None else None
-
-
-def _report_state(path):
-    try:
-        saved = _read_dict_strict(path)
-    except FileNotFoundError:
-        saved = {"version": 1, "slots": {}}
-    if saved.get("version") != 1 or not isinstance(saved.get("slots"), dict):
-        raise ValueError("invalid report state")
-    return saved
 
 
 def _closed(path, key):
@@ -300,6 +292,11 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
     if not any(spec.observe or spec.pair_with for _, spec in active.values()):
         return 0
     path = store.path.with_name("reports.json")
+    with report_files.sender_lock(path):
+        return _send_locked(path, store, channels, active, now, clock, heartbeat, on_invalid)
+
+
+def _send_locked(path, store, channels, active, now, clock, heartbeat, on_invalid):
     saved = _report_state(path)
     state = saved["slots"]
     revision = channels.enabled_revisions().get("telegram")
@@ -352,7 +349,7 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
                 task = tasks[0]
                 state[_slot(state, f"auto:{task['id']}", task, TaskSpec.model_validate(task["spec"]))] = key
             state[key] = "closed"
-            atomic_write_json(path, saved, require_dir_sync=True)
+            report_files.publish(path, saved, writer=atomic_write_json)
             try:
                 ok = channels.send_bound("telegram", text, revision=revision, fresh=fresh)
             except RecipientChanged:
@@ -361,7 +358,7 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
                 # Both are local checks before the Telegram POST. Restore the
                 # bound first send or retry without spending an attempt.
                 state[key] = slot
-                atomic_write_json(path, saved, require_dir_sync=True)
+                report_files.publish(path, saved, writer=atomic_write_json)
                 continue
             if ok is True:
                 sent += 1
@@ -371,5 +368,5 @@ def send_reports(store, channels, now, *, clock=None, heartbeat=None, on_invalid
                     "attempt": attempt + 1,
                     "retry": (now + timedelta(minutes=(5, 30)[attempt])).isoformat(),
                 }
-                atomic_write_json(path, saved, require_dir_sync=True)
+                report_files.publish(path, saved, writer=atomic_write_json)
     return sent
