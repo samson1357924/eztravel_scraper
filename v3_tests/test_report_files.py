@@ -282,6 +282,51 @@ def test_v1_primary_with_migration_marker_fails_closed(ledger):
 
 
 
+def test_v1_primary_with_stray_mirror_fails_closed(tmp_path):
+    path = tmp_path / "reports.json"
+    mirror = report_files.mirror_path(path)
+    state = {"version": 1, "slots": {}}
+    path.write_text(json.dumps(state), encoding="utf-8")
+    mirror.write_text("{}", encoding="utf-8")
+
+    def snapshot():
+        return {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+
+    before = snapshot()
+    with pytest.raises(ValueError, match="unexpected report mirror"):
+        report_files.read(path)
+    with pytest.raises(ValueError, match="unexpected report mirror"):
+        report_files.read(path, required=True)
+    with pytest.raises(ValueError, match="unexpected report mirror"):
+        report_files.publish(path, state)
+    assert snapshot() == before
+
+
+def test_v1_to_v2_publish_failure_before_marker_fails_closed(tmp_path, monkeypatch):
+    path = tmp_path / "reports.json"
+    v1 = {"version": 1, "slots": {}}
+    v2 = {"version": 2, "slots": {}, "daily_ranges": {}}
+    path.write_text(json.dumps(v1), encoding="utf-8")
+    mirror = report_files.mirror_path(path)
+    marker = report_files.marker_path(path)
+    real = report_files.atomic_write_json
+
+    def flaky(target, payload, *, require_dir_sync=False):
+        real(target, payload, require_dir_sync=require_dir_sync)
+        if str(target) == str(mirror):
+            raise OSError("boom before marker")
+
+    monkeypatch.setattr(report_files, "atomic_write_json", flaky)
+    with pytest.raises(OSError, match="boom before marker"):
+        report_files.publish(path, v2)
+
+    assert json.loads(path.read_bytes()) == v1
+    assert json.loads(mirror.read_bytes()) == report_files.prepare(v2)
+    assert not marker.exists()
+    with pytest.raises(ValueError, match="unexpected report mirror"):
+        report_files.read(path)
+
+
 def test_float_numbers_fail_closed(tmp_path):
     path = tmp_path / "reports.json"
     path.write_text(

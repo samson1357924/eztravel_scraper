@@ -258,6 +258,30 @@ def test_legacy_marker_repair_writes_digest_marker_only(path, capsys):
 
 
 
+def test_apply_fails_closed_when_mirror_missing_or_mismatched(path, capsys):
+    command(path, capsys, "--apply")
+    primary = path.read_bytes()
+    marker = report_files.marker_path(path).read_bytes()
+    mirror_path = report_files.mirror_path(path)
+    mirror_bytes = mirror_path.read_bytes()
+    backups = lambda: sorted(p.name for p in path.parent.glob("reports.json.bak.*"))
+
+    mirror_path.unlink()
+    before = backups()
+    command(path, capsys, "--apply", error=True)
+    assert path.read_bytes() == primary
+    assert report_files.marker_path(path).read_bytes() == marker
+    assert not mirror_path.exists()
+    assert backups() == before
+
+    mirror_path.write_bytes(mirror_bytes + b"x")
+    command(path, capsys, "--apply", error=True)
+    assert path.read_bytes() == primary
+    assert report_files.marker_path(path).read_bytes() == marker
+    assert mirror_path.read_bytes() == mirror_bytes + b"x"
+    assert backups() == before
+
+
 def test_invalid_marker_shapes_fail_closed(path, capsys):
     command(path, capsys, "--apply")
     marker = report_files.marker_path(path)
