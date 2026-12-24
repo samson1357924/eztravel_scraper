@@ -6,7 +6,7 @@ import { MemoryRouter } from "react-router-dom"
 import { CalendarCheck, copyTaskSpec, ImportSummary, liveEditorTask, PreviousRun } from "./Dashboard"
 import History, { Diagnostic, OfferCards, Trend } from "./History"
 import { Conditions, FareSummary } from "./FareExpansion"
-import TaskEditor, { TaskAction } from "./TaskEditor"
+import TaskEditor, { inactiveDetailScopes, TaskAction } from "./TaskEditor"
 import { ApiError, type CalendarRow, type Health, type Price, type Run, type Task } from "./api"
 import { stamp, rules } from "./format"
 
@@ -485,6 +485,49 @@ it("copies a paired task into an editable draft without starting its schedule or
     expect(input).toContain("checked")
     expect(input).not.toContain("disabled")
   }
+})
+
+it("lists inactive detail scopes in calendar switch warning order", () => {
+  const base = {
+    best: false, sources: ["EzTravel"] as Task["spec"]["sources"],
+    retry: false, enrichment: "never" as const, notifyBaggage: false, retain: false, connecting: false,
+  }
+  expect(inactiveDetailScopes(base)).toEqual([])
+  expect(inactiveDetailScopes({ ...base, best: true })).toEqual(["跨來源最低價提醒、觀察期及配對"])
+  expect(inactiveDetailScopes({ ...base, sources: ["Ct"] })).toEqual(["Ct 來源"])
+  expect(inactiveDetailScopes({ ...base, sources: ["Ct", "EzTravel"] })).toEqual(["Ct 來源"])
+  expect(inactiveDetailScopes({ ...base, sources: [] })).toEqual([])
+  expect(inactiveDetailScopes({ ...base, retry: true })).toEqual(["明細逾時重試"])
+  expect(inactiveDetailScopes({ ...base, enrichment: "notify" })).toEqual(["補查購票條件"])
+  expect(inactiveDetailScopes({ ...base, enrichment: "manual" })).toEqual(["補查購票條件"])
+  expect(inactiveDetailScopes({ ...base, enrichment: "always" })).toEqual(["補查購票條件"])
+  expect(inactiveDetailScopes({ ...base, notifyBaggage: true })).toEqual(["查詢託運行李額度"])
+  expect(inactiveDetailScopes({ ...base, retain: true })).toEqual(["同時保留轉機票價紀錄"])
+  expect(inactiveDetailScopes({ ...base, connecting: true })).toEqual(["僅限轉機範圍"])
+  expect(inactiveDetailScopes({ ...base, retain: true, connecting: true }))
+    .toEqual(["同時保留轉機票價紀錄", "僅限轉機範圍"])
+  expect(inactiveDetailScopes({ ...base, connecting: true, retry: true }))
+    .toEqual(["明細逾時重試", "僅限轉機範圍"])
+  expect(inactiveDetailScopes({
+    best: true, sources: ["Ct", "EzTravel"], retry: true,
+    enrichment: "notify", notifyBaggage: true, retain: true, connecting: true,
+  })).toEqual([
+    "跨來源最低價提醒、觀察期及配對",
+    "Ct 來源",
+    "明細逾時重試",
+    "補查購票條件",
+    "查詢託運行李額度",
+    "同時保留轉機票價紀錄",
+    "僅限轉機範圍",
+  ])
+})
+
+it("locks mode and retain toggles while editing a connecting-only retained task", () => {
+  const html = renderEditor({
+    task: { ...editorTask, spec: { ...editorTask.spec, retain_connecting: true, connecting_only: true } },
+  })
+  expect(html).toMatch(/查詢模式<select [^>]*disabled/)
+  expect(html).toMatch(/<input [^>]*disabled[^>]*\/>同時保留轉機票價紀錄/)
 })
 
 it("reports typed failures and never infers a timeout from duration or echoes unknown codes", () => {
