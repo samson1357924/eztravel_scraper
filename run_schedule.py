@@ -86,8 +86,9 @@ def initialize_cli():
         print(_perm_warning, file=sys.stderr)
     try:
         _initial_jitter = cli_policy.schedule_jitter(config)
+        cli_policy.request_jitter(config)
     except (TypeError, ValueError, OverflowError):
-        print("排程偏移設定無效，請檢查比例與秒數上限", file=sys.stderr)
+        print("排程偏移或請求延遲設定無效，請檢查比例與秒數範圍", file=sys.stderr)
         return EXIT_CONFIG_ERROR
     INTERVAL_MINUTES = interval
     JOB_TIMEOUT_SECONDS = _compute_job_timeout_seconds(config)
@@ -1050,10 +1051,14 @@ class NominalSchedule:
         self.target = None
         self.interval = None
         self.width = None
+        self.last_dispatch = None
 
-    def _save(self, nominal, interval):
-        atomic_write_json(self.path, {"nominal": nominal, "minutes": interval},
-                          require_dir_sync=os.name == "posix")
+    def _save(self, nominal, interval, *, dispatched=None):
+        # Commit deduplication and the next anchor together, never the random draw.
+        last = self.last_dispatch if dispatched is None else dispatched
+        state = {"nominal": nominal, "minutes": interval, "last_dispatch": last}
+        atomic_write_json(self.path, state, require_dir_sync=os.name == "posix")
+        self.last_dispatch = last
         self.nominal, self.interval = nominal, interval
         self.target = None
         self.sampler.discard("cli")
@@ -1063,15 +1068,22 @@ class NominalSchedule:
             stored = _read_dict_strict(self.path, max_bytes=1024)
         except FileNotFoundError:
             if enabled:
-                self._save(now + interval * 60, interval)
+                self._save(now + interval * 60, interval, dispatched=now)
+            else:
+                self.last_dispatch = now
             return True
-        if (set(stored) != {"nominal", "minutes"} or type(stored["minutes"]) is not int
+        if (set(stored) != {"nominal", "minutes", "last_dispatch"} or type(stored["minutes"]) is not int
                 or stored["minutes"] < 1):
             raise ValueError("invalid schedule state")
         nominal = stored["nominal"]
         if type(nominal) not in (int, float) or not math.isfinite(nominal) or nominal <= 0:
             raise ValueError("invalid nominal slot")
         datetime.fromtimestamp(nominal)  # Reject unusable timestamps before dispatch.
+        last = stored["last_dispatch"]
+        if type(last) not in (int, float) or not math.isfinite(last) or last <= 0:
+            raise ValueError("invalid dispatch time")
+        datetime.fromtimestamp(last)
+        self.last_dispatch = last
         if stored["minutes"] == interval:
             self.nominal, self.interval = nominal, interval
         else:
@@ -1084,23 +1096,25 @@ class NominalSchedule:
         width = timing_policy.window_seconds(interval, ratio, cap) if enabled else 0
         if self.interval != interval:
             self._save(first_due, interval)
-        # Only a running scheduler may use one poll of grace at a late boundary.
-        grace = 1 if self.target is not None else 0
+        earliest = self.last_dispatch + _interval_floor_minutes() * 60
         late = now - self.nominal
-        if width and late > width + grace:
+        # A running scheduler may be busy in a synchronous child. A previous
+        # draw remains pending only until the next nominal slot.
+        pending = self.target is not None and late < step
+        if width and not pending and late > width and now > earliest:
             self._save(self.nominal + math.ceil((late - width) / step) * step, interval)
         elif not width and late >= step:
             self._save(self.nominal + math.floor(late / step) * step, interval)
         if self.target is None or self.width != width:
             self.width = width
-            self.target = self.nominal + self.sampler.offset("cli", width)
+            self.target = max(earliest, self.nominal + self.sampler.offset("cli", width))
             # The file logger must never persist a sampled target.
             if sys.stderr.isatty():
                 print(f"原訂 {datetime.fromtimestamp(self.nominal)}，偏移 ±{width:g} 秒，"
                       f"預計 {datetime.fromtimestamp(self.target)}", file=sys.stderr)
-        if now < self.target:
+        if now < max(self.target, earliest):
             return False
-        self._save(self.nominal + step, interval)
+        self._save(self.nominal + step, interval, dispatched=now)
         return True
 
 
@@ -1271,6 +1285,8 @@ def main():
             try:
                 options = getattr(scheduled_job, "jitter_options", _initial_jitter)
                 if options[0] or anchor.nominal is not None:
+                    if anchor.nominal is None and scheduled_job.last_run is not None:
+                        anchor.last_dispatch = scheduled_job.last_run.timestamp()
                     if anchor.claim(time.time(), current_interval, options, scheduled_job.next_run.timestamp()):
                         job()
                 elif not _PENDING_ROLLBACK_JOBS:

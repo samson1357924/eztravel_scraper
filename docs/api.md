@@ -375,6 +375,8 @@ API 或 CLI 新建任務時，省略 `alert_ttl_minutes` 會使用 60 分鐘。�
 
 促銷排程需要資料庫版本 0017 以上。未升級時，建立、更新或排入含促銷設定的任務會被拒絕，API 回傳 HTTP 503 `promotion_migration_required`。請先完成[升級與備份驗證](maintenance.md#升級至-0017)。
 
+任務的 `schedule_jitter_enabled` 與 `request_jitter_enabled` 分別控制排程偏移與請求延遲，預設都關閉。PUT 或帶有 `task_id` 和 `version` 的促銷預覽會保留省略的偏移設定。例如原本的 `request_delay_min_seconds` 和 `request_delay_max_seconds` 為 5、10，只傳下限 6 後範圍是 6～10 秒。合併後下限大於上限會回傳 HTTP 422，即使關閉延遲也一樣。要重設請明確傳入兩端的預設值 1 和 1.5。
+
 任務的 `promotion` 可設定 `start_at`、`end_at`、IANA `timezone` 與 `interval_minutes`。起點包含在時段內，終點不包含。時間須含 UTC 偏移，系統以 UTC 判斷，時區用於顯示。夏令時間切換時請確認偏移及實際時間。PUT 省略 `promotion` 會保留原設定，明確傳入 `null` 則清除。
 
 `POST /api/v1/promotion-preview` 需要登入、CSRF 標頭與 JSON，請求包含完整 `spec`，編輯既有任務時可附上 `task_id` 和 `version`。回應包含狀態、預覽時間、時段、下次執行時間、正常及有效間隔、每日及一般剩餘額度、增加需求與重疊數。狀態包括 `none`、`manual`、`disabled`、`expired`、`scheduled`、`active`、`ended` 和 `outside`。版本衝突回傳 409，資料驗證失敗回傳 422，其他錯誤碼見 OpenAPI。

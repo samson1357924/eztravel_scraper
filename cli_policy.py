@@ -117,16 +117,14 @@ def _switch(config, name):
 
 
 def request_jitter(config):
-    if not _switch(config, "REQUEST_JITTER_ENABLED"):
-        return False, 0.7, 1.2
+    enabled = _switch(config, "REQUEST_JITTER_ENABLED")
     low = _bounded_setting(config, "REQUEST_DELAY_MIN_SECONDS", 0.7, 0.3, 60)
     high = _bounded_setting(config, "REQUEST_DELAY_MAX_SECONDS", 1.2, low, 60)
-    return True, low, high
+    return enabled, low, high
 
 
 def schedule_jitter(config):
-    if not _switch(config, "SCHEDULE_JITTER_ENABLED"):
-        return False, 0.025, 120
+    enabled = _switch(config, "SCHEDULE_JITTER_ENABLED")
     ratio = _bounded_setting(config, "SCHEDULE_JITTER_RATIO", 0.025, 0, 0.25)
     cap = _bounded_setting(config, "SCHEDULE_JITTER_MAX_SECONDS", 120, 0, 3600)
-    return True, ratio, cap
+    return enabled, ratio, cap

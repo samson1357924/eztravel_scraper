@@ -1,6 +1,6 @@
 import { expect, it } from "vitest"
 import type { Task } from "./api"
-import { localMinute, observationEstimate, expired, parseDate, scheduleLabel, schedulePreview } from "./schedule"
+import { localMinute, observationEstimate, expired, parseDate, scheduleLabel, schedulePreview, validJitterBounds } from "./schedule"
 import { stamp } from "./format"
 
 const now = new Date("2028-02-29T15:30:00Z")
@@ -116,4 +116,36 @@ it("uses the promotion interval for the jitter window", () => {
   expect(label).toContain(":15")
   expect(label).toContain(":45")
   expect(label).toContain("實際範圍可能較窄")
+})
+
+it("uses normal cadence at the exclusive promotion end boundary", () => {
+  const spec = {...task.spec, end_date:"2028-03-02", interval_minutes:60,
+    schedule_jitter_enabled:true, schedule_jitter_ratio:0.025, schedule_jitter_max_seconds:120,
+    promotion:{start_at:"2028-02-29T16:00:00Z", end_at:"2028-02-29T17:00:00Z", timezone:"Asia/Taipei", interval_minutes:30}}
+  const label = scheduleLabel({spec, next_run_at:"2028-02-29T17:00:00Z"}, now)
+  expect(label).toContain("00:58:30")
+  expect(label).toContain("01:01:30")
+  expect(label).not.toContain("促銷期間實際範圍可能較窄")
+})
+
+it("labels an immediate initial slot without a jitter window or promise of immediate dispatch", () => {
+  const spec = {...task.spec, end_date:"2028-03-02", schedule_jitter_enabled:true,
+    schedule_jitter_ratio:0.025, schedule_jitter_max_seconds:120}
+  const updated_at = "2028-02-29T15:30:00Z"
+  const label = scheduleLabel({spec, next_run_at:updated_at, updated_at}, now)
+  expect(label).toContain("首輪免偏移")
+  expect(label).toContain("5 分鐘")
+  expect(label).not.toContain("可能時間")
+  expect(scheduleLabel({spec, next_run_at:"2028-03-01T00:00:00Z", updated_at}, now)).toContain("可能時間")
+  const calendar = {...spec, mode:"calendar" as const}
+  expect(scheduleLabel({spec:calendar, next_run_at:updated_at, updated_at}, now)).toContain("60 分鐘")
+  expect(schedulePreview({...task.spec, end_date:"2028-03-02"}, undefined, now)).toContain("仍受最短間隔限制")
+})
+
+it("validates jitter bounds even when either switch is disabled", () => {
+  expect(validJitterBounds(0.025,120,1,1.5)).toBe(true)
+  expect(validJitterBounds(0.26,120,1,1.5)).toBe(false)
+  expect(validJitterBounds(0.025,-1,1,1.5)).toBe(false)
+  expect(validJitterBounds(0.025,120,5,4)).toBe(false)
+  expect(validJitterBounds(0.025,120,0.7,1.5)).toBe(false)
 })

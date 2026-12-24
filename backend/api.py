@@ -383,7 +383,10 @@ def create_app(
 
     @routes.post("/promotion-preview", response_model=dto.PromotionPreview)
     def promotion_preview(body: dto.PromotionPreviewRequest, service: Service):
-        return service.promotion_preview(body.spec, body.task_id, body.version)
+        try:
+            return service.promotion_preview(body.spec, body.task_id, body.version)
+        except PreservedSettingsError:
+            return _http_error(422)
 
     @routes.get("/tasks", response_model=list[dto.TaskListItem])
     def tasks(service: Service, limit: Limit = 50, offset: Offset = 0):

@@ -8,6 +8,13 @@ export function validInterval(mode: TaskSpec["mode"], minutes: number) {
   return Number.isInteger(minutes) && minutes >= minInterval[mode] && minutes <= maxInterval
 }
 
+export function validJitterBounds(scheduleRatio: number, scheduleCap: number, requestMin: number, requestMax: number) {
+  return Number.isFinite(scheduleRatio) && scheduleRatio >= 0 && scheduleRatio <= 0.25 &&
+    Number.isFinite(scheduleCap) && scheduleCap >= 0 && scheduleCap <= 3600 &&
+    Number.isFinite(requestMin) && requestMin >= 1 && requestMin <= 60 &&
+    Number.isFinite(requestMax) && requestMax >= requestMin && requestMax <= 60
+}
+
 type Schedule = Pick<TaskSpec, "timezone" | "end_date" | "enabled" | "interval_minutes">
 
 export function expired(spec: Schedule, at = new Date()) {
@@ -23,7 +30,7 @@ export function parseDate(iso?: string | null): Date | null {
 }
 
 export function scheduleLabel(
-  { spec, next_run_at }: Pick<Task, "spec" | "next_run_at">,
+  { spec, next_run_at, updated_at }: Pick<Task, "spec" | "next_run_at"> & Partial<Pick<Task, "updated_at">>,
   now = new Date(),
 ) {
   if (expired(spec, now)) return "出發日已過"
@@ -40,13 +47,19 @@ export function scheduleLabel(
   }).format(at)
   const original = stamp(parsed.toISOString(), true)
   if (!spec.schedule_jitter_enabled) return "下次 " + original
+  const updated = parseDate(updated_at)
+  if (updated && updated.getTime() === parsed.getTime()) {
+    const floor = spec.mode === "calendar" ? "60" : "5"
+    return `首輪免偏移，仍受最短間隔限制（${floor} 分鐘）；原訂 ${precise(parsed)}`
+  }
   const promotion = spec.promotion
-  const interval = promotion && parsed.getTime() >= Date.parse(promotion.start_at) &&
-    parsed.getTime() < Date.parse(promotion.end_at) ? promotion.interval_minutes : spec.interval_minutes
+  const promotionSlot = !!promotion && parsed.getTime() >= Date.parse(promotion.start_at) &&
+    parsed.getTime() < Date.parse(promotion.end_at)
+  const interval = promotionSlot ? promotion!.interval_minutes : spec.interval_minutes
   const width = Math.min(interval * 60 * spec.schedule_jitter_ratio, spec.schedule_jitter_max_seconds) * 1000
   const start = precise(new Date(parsed.getTime() - width))
   const end = precise(new Date(parsed.getTime() + width))
-  return `下次原訂 ${precise(parsed)}；可能時間 ${start}～${end}${promotion ? "（促銷期間實際範圍可能較窄）" : ""}`
+  return `下次原訂 ${precise(parsed)}；可能時間 ${start}～${end}${promotionSlot ? "（促銷期間實際範圍可能較窄）" : ""}`
 }
 
 // Mirror the store's update precedence. The server uses its own save timestamp.
@@ -71,7 +84,7 @@ export function schedulePreview(spec: Schedule, task?: Task, now = new Date()) {
         spec.end_date > old.end_date ||
         old.timezone !== spec.timezone))
   ) {
-    return "儲存後即可排程。"
+    return "儲存後即可排程；首輪免偏移，仍受最短間隔限制。"
   }
   const changed = spec.interval_minutes !== old.interval_minutes
   const due = changed

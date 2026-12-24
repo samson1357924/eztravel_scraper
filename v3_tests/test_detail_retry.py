@@ -431,3 +431,27 @@ def test_retry_respects_longer_custom_floor(trial):
     done, _ = run(requests.ReadTimeout(), fare())
     assert done["requests"] == 2
     assert worker.now() == NOW + timedelta(seconds=5)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_maximum_jitter_checks_deadline_and_cancel_before_reserving(trial, tmp_path, monkeypatch, cancel):
+    worker, http, setup = trial
+    worker.timeout = 120 if cancel else 60
+    run = setup(sources=("Ct", "EzTravel"), request_jitter_enabled=True,
+                request_delay_min_seconds=60, request_delay_max_seconds=60)
+    advance = time.sleep
+
+    def stop_during_delay(seconds):
+        advance(seconds)
+        worker.stop.set()
+
+    if cancel:
+        monkeypatch.setattr(time, "sleep", stop_during_delay)
+    done, _ = run(fare(), fare())
+    assert done["requests"] == http.call_count == 1
+    assert "request_blocked" not in json.loads((tmp_path / STATE).read_text())
+    assert worker.now() == NOW + timedelta(seconds=60 if cancel else 0)
+    if cancel:
+        assert done["status"] == "cancelled"
+    else:
+        assert done["error"] == "timeout"

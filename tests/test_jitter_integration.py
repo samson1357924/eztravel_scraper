@@ -34,7 +34,7 @@ def test_restart_redraw_without_duplicate_or_persisted_target(tmp_path):
     slots = scheduler(tmp_path, 42)
     slots.start(START, 30, True)
     assert not slots.claim(START + 1801, 30, ON, 0)
-    assert json.loads(slots.path.read_text()) == {"nominal": START + 1800, "minutes": 30}
+    assert json.loads(slots.path.read_text()) == {"nominal": START + 1800, "minutes": 30, "last_dispatch": START}
     restarted = scheduler(tmp_path, -45)
     assert not restarted.start(START + 1802, 30, True)
     assert restarted.claim(START + 1802, 30, ON, 0)
@@ -78,3 +78,41 @@ def test_timeout_uses_upper_bound():
         cli_policy.request_jitter(cfg)
     with pytest.raises(ValueError):
         cli_policy.schedule_jitter(SimpleNamespace(SCHEDULE_JITTER_ENABLED=1))
+
+
+@pytest.mark.parametrize("interval,short", [(5, False), (1, True)])
+def test_minimum_dispatch_gap_survives_restart_and_disable(tmp_path, monkeypatch, interval, short):
+    monkeypatch.setenv("EZTRAVEL_ALLOW_SHORT_INTERVAL", "1" if short else "0")
+    step = interval * 60
+    options = True, 0.25, 3600
+    slots = scheduler(tmp_path, step / 4, -step / 4)
+    assert slots.start(START, interval, True)
+    assert slots.claim(START + 1.25 * step, interval, options, 0)
+    assert not slots.claim(START + 1.75 * step, interval, options, 0)
+    restarted = scheduler(tmp_path, -step / 4)
+    assert not restarted.start(START + 1.8 * step, interval, True)
+    assert not restarted.claim(START + 1.8 * step, interval, options, 0)
+    assert not restarted.claim(START + 2 * step, interval, OFF, 0)
+    assert restarted.claim(START + 2.25 * step, interval, OFF, 0)
+    assert restarted.nominal == START + 3 * step
+
+
+def test_dispatch_floor_on_first_early_draw_and_delayed_poll(tmp_path, monkeypatch):
+    monkeypatch.delenv("EZTRAVEL_ALLOW_SHORT_INTERVAL", raising=False)
+    slots = scheduler(tmp_path, -7.5, -7.5)
+    assert slots.start(START, 5, True)
+    assert not slots.claim(START + 293, 5, ON, 0)
+    assert slots.claim(START + 301, 5, ON, 0)
+    assert not slots.claim(START + 600, 5, ON, 0)
+    assert slots.claim(START + 601, 5, ON, 0)
+    assert slots.nominal == START + 900
+
+
+@pytest.mark.parametrize("key,value", [
+    ("SCHEDULE_JITTER_RATIO", -1), ("SCHEDULE_JITTER_MAX_SECONDS", float("inf")),
+    ("REQUEST_DELAY_MIN_SECONDS", 5), ("REQUEST_DELAY_MAX_SECONDS", False),
+])
+def test_disabled_python_bounds_are_validated_like_json(key, value):
+    check = cli_policy.request_jitter if key.startswith("REQUEST") else cli_policy.schedule_jitter
+    with pytest.raises(ValueError):
+        check(SimpleNamespace(**{key: value}))

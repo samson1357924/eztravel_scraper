@@ -13,7 +13,7 @@ from pydantic import AwareDatetime, TypeAdapter
 from sqlalchemy import LargeBinary, bindparam, case, func, literal, literal_column, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
-from .contracts import TaskSpec
+from .contracts import PreservedSettingsError, TaskSpec, UpdateTaskSpec
 from .schedule_jitter import LOOKAHEAD, ScheduleJitter
 from .database import (
     STOP_FIELDS,
@@ -186,6 +186,27 @@ def _same_schedule(previous, spec):
     fields = ("enabled", "timezone", "start_date", "end_date", "rolling_days", "mode",
               "interval_minutes", "promotion")
     return all(getattr(previous, field) == getattr(spec, field) for field in fields)
+
+
+def _jitter_enabled(column):
+    safe = case((func.json_valid(column), column), else_="{}")
+    return func.coalesce(func.json_extract(safe, "$.schedule_jitter_enabled"), 0) == 1
+
+
+def _last_scheduled(enabled):
+    # Read in task_runs index order. A delayed claim may be recent even for
+    # an old enqueue. Keep the floor across an edit turning jitter off, never
+    # for manual runs. Damaged historical timestamps must not retire a task.
+    def timestamp(column):
+        return func.coalesce(func.normalized_due(_config_bytes(column)), "")
+
+    last_time = func.max(timestamp(runs.c.created_at), timestamp(runs.c.started_at))
+    return (
+        select(case((enabled | _jitter_enabled(runs.c.snapshot), last_time)))
+        .where(runs.c.task_id == tasks.c.id, runs.c.trigger == "scheduled")
+        .order_by(runs.c.created_at.desc(), _RUN_ROWID.desc())
+        .limit(1).correlate(tasks).scalar_subquery()
+    )
 
 
 def _active_runs(conn):
@@ -523,14 +544,26 @@ def _schedule_slots(spec, normal, now, *, anchor=None):
     return utc(due), utc(normal) if due < normal else None
 
 
-def _next_slots(spec, now, *, reserved=None):
+def _next_slots(spec, now, *, reserved=None, consumed_at=None):
     # Intervals measure elapsed time even across daylight-saving transitions.
     if now.tzinfo is None or now.utcoffset() is None:
         raise ValueError("now must be timezone-aware")
     try:
         anchor = now.astimezone(UTC)
-        normal = datetime.fromisoformat(reserved) if reserved else anchor + timedelta(minutes=spec.interval_minutes)
-        return _schedule_slots(spec, normal, now, anchor=anchor)
+        step = timedelta(minutes=spec.interval_minutes)
+        consumed = max(anchor, consumed_at) if consumed_at else anchor
+        # A late first check consumes all elapsed rounds at once. Advance
+        # arithmetically, preserving the original cadence and any reservation.
+        if not reserved:
+            anchor += ((consumed - anchor) // step) * step
+        normal = datetime.fromisoformat(reserved) if reserved else anchor + step
+        window = spec.promotion
+        if window and window.start_at <= consumed < window.end_at:
+            fast = timedelta(minutes=window.interval_minutes)
+            first = max(window.start_at, anchor + fast)
+            if first <= consumed:
+                anchor = first + ((consumed - first) // fast) * fast
+        return _schedule_slots(spec, normal, consumed, anchor=anchor)
     except OverflowError as exc:
         raise ValueError("schedule time outside supported range") from exc
 
@@ -748,7 +781,8 @@ class Store(Observations):
     ):
         with self.write() as conn:
             task = _editable_task(conn, task_id, version)
-            spec = TaskSpec.model_validate(spec)
+            if not isinstance(spec, UpdateTaskSpec):
+                spec = TaskSpec.model_validate(spec)
             try:
                 previous = TaskSpec.model_validate_json(task["raw_spec"])
             except _INVALID_CONFIG:
@@ -759,6 +793,10 @@ class Store(Observations):
                 ):
                     raise Conflict("create a new task for this flight filter") from None
                 previous = None
+                try:
+                    spec = TaskSpec.model_validate(spec)
+                except ValueError as exc:
+                    raise PreservedSettingsError("invalid update settings") from exc
             else:
                 spec = spec.preserve_enrichment(previous)
                 _check_filter_change(self, conn, task_id, previous, spec, now)
@@ -874,8 +912,9 @@ class Store(Observations):
 
     def enqueue_due(self, now, *, pause_detail=False):
         stamp = utc(now)
+        now = now.astimezone(UTC)
         jitter = self.schedule_jitter
-        jitter.wake = None
+        waking = jitter.ready_keys(now, 100)
         pending = set()
         with self.write() as conn:
             if pause_detail and not conn.get_execution_options().get("legacy_schedule"):
@@ -918,6 +957,7 @@ class Store(Observations):
                     )
                 swept = len(legacy) < 100
 
+            enabled = _jitter_enabled(tasks.c.spec)
             query = select(
                 tasks.c.id,
                 tasks.c.version,
@@ -925,17 +965,21 @@ class Store(Observations):
                 slot.cast(LargeBinary).label("raw_due"),
                 *_schedule_columns(conn),
                 _config_bytes(tasks.c.updated_at).label("raw_updated"),
+                case((slot <= utc(now + LOOKAHEAD), _last_scheduled(enabled))).label("last_scheduled"),
             ).where(*scheduled)
-            # A delayed slot must not occupy one of the 100 ordinary due
-            # positions on every poll, starving other tasks until its draw.
-            enabled = func.coalesce(func.json_extract(
-                case((func.json_valid(tasks.c.spec), tasks.c.spec), else_="{}"),
-                "$.schedule_jitter_enabled",
-            ), 0) == 1
-            ordinary = query.where(slot <= stamp, ~enabled).order_by(slot, tasks.c.id).limit(100)
-            early = query.where(slot <= utc(now + LOOKAHEAD), enabled)
+            # Each stream is bounded. Sleeping jitter slots never block the
+            # next page of due work, nor do they consume ordinary positions.
+            conn.connection.driver_connection.create_function(
+                "schedule_waiting", 3,
+                lambda key, version, due: jitter.waiting(key, version, due, now),
+            )
+            awake = ~func.schedule_waiting(tasks.c.id, tasks.c.version, slot.cast(LargeBinary))
+            ordinary = query.where(slot <= stamp, ~enabled, awake).order_by(slot, tasks.c.id).limit(100)
+            due_jitter = query.where(slot <= stamp, enabled, awake).order_by(slot, tasks.c.id).limit(100)
             due = conn.execute(
-                select(ordinary.subquery()).union_all(early).order_by("raw_due", "id")
+                select(ordinary.subquery()).union_all(
+                    select(due_jitter.subquery()), query.where(tasks.c.id.in_(waking))
+                ).order_by("raw_due", "id")
             ).mappings().all()
             # Rotate through future rows without revalidating every task on
             # every tick. A restart can safely begin the sweep again.
@@ -952,6 +996,9 @@ class Store(Observations):
             candidates = {row["id"]: row for row in [*due, *future]}
             for task in candidates.values():
                 key = task["id"]
+                if jitter.waiting(key, task["version"], task["raw_due"], now):
+                    pending.add(key)
+                    continue
                 next_run_at = normal_due_at = None
                 retired = False
                 try:
@@ -965,16 +1012,26 @@ class Store(Observations):
                             normal_due_at = fallback
                         anchor = now
                         ready = parsed_due <= now
+                        earliest = _parse_due(task["last_scheduled"])
+                        if earliest:
+                            earliest += timedelta(minutes=60 if spec.mode == "calendar" else 5)
                         if spec.schedule_jitter_enabled and parsed_due <= now + LOOKAHEAD:
                             parsed_due, normal, ready = jitter.evaluate(
                                 key, spec, parsed_due, _parse_due(normal_due_at), now,
                                 initial=_parse_due(normalized_due(task["raw_updated"])),
+                                version=task["version"], earliest=earliest,
                             )
                             normal_due_at = utc(normal) if normal else None
                             if parsed_due is not None:
-                                anchor = parsed_due
+                                # An acceleration consumed at or beyond its
+                                # reserved normal slot advances from that slot.
+                                anchor = normal if normal and normal <= now else parsed_due
                                 if not ready or len(result) >= 100:
                                     pending.add(key)
+                        elif ready and earliest and earliest > now:
+                            ready = False
+                            jitter.defer(key, task["version"], parsed_due, earliest)
+                            pending.add(key)
                         fallback = normal_due_at if normal_due_at and normal_due_at > stamp else None
                         if not ready:
                             if parsed_due is not None:
@@ -983,7 +1040,7 @@ class Store(Observations):
                                 next_run_at = utc(parsed_due)
                         elif pause_detail and (spec.mode == "detail" or spec.live_calendar):
                             # Skipping an advance does not consume a future normal slot.
-                            next_run_at, normal_due_at = _next_slots(spec, anchor, reserved=fallback)
+                            next_run_at, normal_due_at = _next_slots(spec, anchor, reserved=fallback, consumed_at=now)
                         elif len(result) < 100:
                             reserved = None
                             try:
@@ -997,7 +1054,7 @@ class Store(Observations):
                                 logging.getLogger(__name__).warning(
                                     "Invalid active run for task %s", key
                                 )
-                            next_run_at, normal_due_at = _next_slots(spec, anchor, reserved=reserved)
+                            next_run_at, normal_due_at = _next_slots(spec, anchor, reserved=reserved, consumed_at=now)
                         else:
                             next_run_at = utc(parsed_due)
                     retired = spec.enabled and raw_due is not None and next_run_at is None
@@ -1008,8 +1065,9 @@ class Store(Observations):
                     .where(tasks.c.id == key)
                     .values(next_run_at=next_run_at, **_schedule_values(conn, normal_due_at, retired))
                 )
-        for key in jitter.slots.keys() - pending:
+        for key in (candidates.keys() | set(waking)) - pending:
             jitter.forget(key)
+        jitter.scanned(now, len(due) >= 100 or len(future) == 100)
         self._legacy_swept = swept
         self._future_cursor = future[-1]["id"] if len(future) == 100 else ""
         return result
@@ -1195,11 +1253,17 @@ class Store(Observations):
         }
 
     def claim(self, now, *, pause_detail=False):
-        utc(now)
+        stamp = utc(now)
         with self.write() as conn:
             if conn.scalar(select(1).where(runs.c.status == "running")):
                 return None
-            queued = _active_runs(conn).where(runs.c.status == "queued")
+            # A clock rollback after automatic enqueue must not bypass
+            # spacing at dispatch. Invalid timestamps still reach quarantine.
+            created = func.normalized_due(_config_bytes(runs.c.created_at))
+            queued = _active_runs(conn).where(
+                runs.c.status == "queued",
+                (runs.c.trigger != "scheduled") | (func.coalesce(created, "") <= stamp),
+            )
             if pause_detail:
                 # A different job in the same due batch may have triggered the stop.
                 snapshot = case((func.json_valid(runs.c.snapshot), runs.c.snapshot), else_="{}")

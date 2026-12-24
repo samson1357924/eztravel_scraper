@@ -546,10 +546,8 @@ class TaskSpec(BaseModel):
             )
         ):
             updates.update(enrichment=previous.enrichment, enrich_conditions=previous.enrich_conditions)
-        if not updates:
-            return self
         try:
-            return type(self).model_validate(self.model_copy(update=updates))
+            return TaskSpec.model_validate(self.model_copy(update=updates))
         except ValueError as exc:
             raise PreservedSettingsError("preserved settings conflict with update") from exc
 
@@ -715,6 +713,16 @@ class TaskSpec(BaseModel):
         if started_at.utcoffset() is None:
             raise ValueError("started_at must be timezone-aware")
         return max(start, started_at.astimezone(ZoneInfo(self.timezone)).date()), end
+
+
+class UpdateTaskSpec(TaskSpec):
+    """Validate an update's effective delay range after preserving omitted fields."""
+
+    @model_validator(mode="after")
+    def ordered_request_delays(self):
+        if {"request_delay_min_seconds", "request_delay_max_seconds"} <= self.model_fields_set:
+            return super().ordered_request_delays()
+        return self
 
 
 class CreateTaskSpec(TaskSpec):

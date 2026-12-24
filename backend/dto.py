@@ -15,7 +15,7 @@ from pydantic import (
     model_validator,
 )
 
-from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, PromotionWindow, StopDetail, StopOrigin, TaskSpec, iso_date
+from .contracts import DetailDiagnostic, FareOffer, FareScope, FlightInfo, PromotionWindow, StopDetail, StopOrigin, TaskSpec, UpdateTaskSpec, iso_date
 
 ChannelName = Literal["line", "telegram", "email"]
 Source = Literal["Ct", "EzTravel"]
@@ -291,7 +291,7 @@ class NotificationSimulation(BaseModel):
 
 class PromotionPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    spec: TaskSpec
+    spec: UpdateTaskSpec
     task_id: str | None = Field(default=None, min_length=1)
     version: int | None = Field(default=None, strict=True, gt=0)
 
@@ -299,6 +299,8 @@ class PromotionPreviewRequest(BaseModel):
     def paired(self):
         if (self.task_id is None) != (self.version is None):
             raise ValueError("task_id and version must be supplied together")
+        if self.task_id is None:
+            TaskSpec.model_validate(self.spec)
         return self
 
 
@@ -323,7 +325,7 @@ class PromotionPreview(BaseModel):
 
 class TaskUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    spec: TaskSpec
+    spec: UpdateTaskSpec
     version: int = Field(strict=True, gt=0)
     expected_next_run_at: AwareDatetime | None = None
 

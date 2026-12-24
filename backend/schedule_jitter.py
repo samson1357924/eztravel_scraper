@@ -1,6 +1,8 @@
 """Process-local wake times. The task row always owns the unconsumed nominal slot."""
 
-from datetime import UTC, timedelta
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from heapq import nsmallest
 
 from timing_policy import SlotSampler, window_seconds
 
@@ -15,7 +17,7 @@ def _width(spec, due):
     ))
 
 
-def _skip_expired(spec, due, normal, now, grace):
+def _skip_expired(spec, due, normal, now, observed, earliest):
     """Jump over missed slots arithmetically, including a promotion boundary."""
     window = spec.promotion
     if normal and (not window or not window.start_at <= due < window.end_at or normal <= due):
@@ -24,9 +26,14 @@ def _skip_expired(spec, due, normal, now, grace):
         width = _width(spec, due)
         step = timedelta(minutes=spec.interval_minutes)
         elapsed = now - due
-        if elapsed <= width + grace or (not width and elapsed < timedelta(minutes=spec.effective_interval(due))):
+        # A live worker may spend an entire tick in another run. Keep its
+        # current draw, but never replay missed rounds after the next slot.
+        current = elapsed < timedelta(minutes=spec.effective_interval(due))
+        if elapsed <= width or (current and (
+            not width or observed or (earliest is not None and now <= earliest)
+        )):
             return due, normal, width
-        grace = timedelta()
+        observed = False
         if normal:
             # An expired acceleration cannot consume its reserved normal slot.
             fast = timedelta(minutes=window.interval_minutes)
@@ -51,39 +58,92 @@ def _skip_expired(spec, due, normal, now, grace):
             due += max(1, elapsed // step) * step
 
 
+@dataclass(frozen=True)
+class _Slot:
+    version: int
+    due: datetime
+    target: datetime
+    normal: datetime | None = None
+
+
 class ScheduleJitter:
     def __init__(self):
         self.sampler = SlotSampler()
         self.slots = {}
-        self.wake = None
+        self.backlog = None
+        self.last_scan = None
+
+    def scanned(self, now, saturated):
+        # Rows beyond either page can enter their window while a worker is
+        # busy. Remember the span of this sweep only, never across restart.
+        self.backlog = (self.backlog or now) if saturated else None
+        self.last_scan = now
+
+    def waiting(self, key, version, due, now):
+        """Skip sleepers without hiding a concurrent schedule edit."""
+        slot = self.slots.get(key)
+        return bool(slot and slot.target > now and slot.version == version
+                    and slot.due.isoformat().encode() == due)
+
+    def ready_keys(self, now, limit):
+        # A negative offset can mature ahead of the rotating future sweep.
+        return [key for _, key in nsmallest(limit, (
+            (slot.target, key) for key, slot in self.slots.items() if slot.target <= now
+        ))]
+
+    def defer(self, key, version, due, target, normal=None):
+        self.slots[key] = _Slot(version, due, target, normal)
 
     def forget(self, key):
         old = self.slots.pop(key, None)
         if old is not None:
-            self.sampler.discard((key, old))
+            self.sampler.discard((key, old.due))
 
-    def evaluate(self, key, spec, due, normal, now, *, initial):
+    def evaluate(self, key, spec, due, normal, now, *, initial, version, earliest):
         now = now.astimezone(UTC)
-        grace = timedelta(seconds=DEFAULT_POLL_SECONDS) if self.slots.get(key) == due else timedelta()
-        due, normal, width = _skip_expired(spec, due, normal, now, grace)
-        if self.slots.get(key) != due:
+        slot = self.slots.get(key)
+        if initial == due and normal is None:
+            # Creation and reactivation are immediate, even after a long tick.
+            self.forget(key)
+            target = max(due, earliest) if earliest else due
+            self.defer(key, version, due, target)
+            return due, normal, now >= target
+
+        # A promotion may have ended between polls. A draw clamped to
+        # the reserved normal instant is already due as a normal check.
+        coalesced = slot and slot.version == version and slot.normal == slot.target == due
+        observed = coalesced or (slot and slot.due == due)
+        if self.backlog and not observed:
+            width = _width(spec, due)
+            observed = self.backlog <= due + width and self.last_scan >= due - width
+        before = due
+        due, normal, width = _skip_expired(spec, due, normal, now, observed, earliest)
+        if slot and slot.due != due:
             self.forget(key)
         if spec.expired(due):
             return None, None, False
-        if initial == due or due > now + LOOKAHEAD:
-            return due, normal, now >= due
-        self.slots[key] = due
-        offset = self.sampler.offset((key, due), width.total_seconds())
-        target = due + timedelta(seconds=offset)
+        if due > now + LOOKAHEAD:
+            return due, normal, False
+        # A safety delay can carry the previous round into the next
+        # nominal. Consume both once, without a second random delay.
+        if slot and slot.due == due and slot.version == version:
+            target = slot.target
+        elif (coalesced and slot.target == due) or (earliest and before < due <= earliest):
+            target = due
+        else:
+            offset = self.sampler.offset((key, due), width.total_seconds())
+            target = due + timedelta(seconds=offset)
         if normal:
             target = max(spec.promotion.start_at, min(
                 target, spec.promotion.end_at - timedelta(microseconds=1), normal
             ))
-        if target > now:
-            self.wake = min(self.wake or target, target)
+        if earliest:
+            target = max(target, earliest)
+        self.defer(key, version, due, target, normal)
         return due, normal, now >= target
 
     def wait_seconds(self, now, poll):
-        if self.wake is None:
+        wake = min((slot.target for slot in self.slots.values()), default=None)
+        if wake is None:
             return poll
-        return max(0, min(poll, (self.wake - now).total_seconds()))
+        return max(0, min(poll, (wake - now).total_seconds()))

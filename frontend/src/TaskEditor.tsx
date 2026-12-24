@@ -6,7 +6,7 @@ import { useNavigate } from "react-router-dom"
 import { api, ApiError, type Task, type TaskListItem, type TaskSpec } from "./api"
 import { parseFareLink } from "./fare-import"
 import { baselineLabels, stamp } from "./format"
-import { localMinute, observationEstimate, expired, schedulePreview, minInterval, maxInterval, validInterval } from "./schedule"
+import { localMinute, observationEstimate, expired, schedulePreview, minInterval, maxInterval, validInterval, validJitterBounds } from "./schedule"
 import { Modal, Feedback } from "./ui"
 import { DetailEstimate, LiveCalendarEstimate } from "./DetailEstimate"
 import { useHealth } from "./useHealth"
@@ -340,6 +340,7 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
   const {current: health, now} = useHealth(task?.id)
   const mode = calendar ? "calendar" : "detail"
   const intervalOK = validInterval(mode, interval)
+  const jitterOK = validJitterBounds(jitterRatio, jitterCap, requestMin, requestMax)
   const limit = calendar ? 366 : 62
   const length = rolling ? days : 1 + (Date.parse(end) - Date.parse(start)) / 86400000
   const valid = Number.isInteger(length) && length >= 1 && length <= limit && (calendar || sources.length > 0)
@@ -437,7 +438,7 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
     save.reset()
   }
 
-  const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
+  const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || !intervalOK || !jitterOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
   function readDraft(element: HTMLFormElement) {
     if (cannotSave) return
     const form = new FormData(element)
@@ -676,12 +677,13 @@ export default function TaskEditor({ task, initialSpec, copySource, copyStale, c
         <div className="col-span-full">
           <label><input type="checkbox" checked={scheduleJitter} onChange={e => setScheduleJitter(e.target.checked)}/>排程時間隨機偏移</label>
           <p className="muted">每輪以原訂時間為基準，在設定範圍內雙向偏移；介面顯示可能的時間窗口。</p>
-          <label>偏移比例（0～0.25）<input type="number" min={0} max={0.25} step="any" required value={Number.isFinite(jitterRatio) ? jitterRatio : ""} onChange={e => setJitterRatio(e.target.valueAsNumber)}/></label>
-          <label>偏移上限（秒）<input type="number" min={0} max={3600} step="any" required value={Number.isFinite(jitterCap) ? jitterCap : ""} onChange={e => setJitterCap(e.target.valueAsNumber)}/></label>
+          <label>偏移比例（0～0.25）<input type="number" min={0} max={0.25} step="any" required aria-invalid={!jitterOK} value={Number.isFinite(jitterRatio) ? jitterRatio : ""} onChange={e => setJitterRatio(e.target.valueAsNumber)}/></label>
+          <label>偏移上限（秒）<input type="number" min={0} max={3600} step="any" required aria-invalid={!jitterOK} value={Number.isFinite(jitterCap) ? jitterCap : ""} onChange={e => setJitterCap(e.target.valueAsNumber)}/></label>
           <label><input type="checkbox" checked={requestJitter} onChange={e => setRequestJitter(e.target.checked)}/>請求延遲隨機化</label>
           <p className="muted">啟用後每次請求在所選範圍等待，仍遵守限流與最低間隔。</p>
-          <label>請求延遲下限（秒）<input type="number" min={1} max={60} step="any" required value={Number.isFinite(requestMin) ? requestMin : ""} onChange={e => setRequestMin(e.target.valueAsNumber)}/></label>
-          <label>請求延遲上限（秒）<input type="number" min={requestMin || 1} max={60} step="any" required value={Number.isFinite(requestMax) ? requestMax : ""} onChange={e => setRequestMax(e.target.valueAsNumber)}/></label>
+          <label>請求延遲下限（秒）<input type="number" min={1} max={60} step="any" required aria-invalid={!jitterOK} value={Number.isFinite(requestMin) ? requestMin : ""} onChange={e => setRequestMin(e.target.valueAsNumber)}/></label>
+          <label>請求延遲上限（秒）<input type="number" min={requestMin || 1} max={60} step="any" required aria-invalid={!jitterOK} value={Number.isFinite(requestMax) ? requestMax : ""} onChange={e => setRequestMax(e.target.valueAsNumber)}/></label>
+          {!jitterOK && <p className="col-span-full warning" role="alert">請確認偏移比例、上限與請求延遲範圍；關閉隨機化時仍需填寫有效範圍。</p>}
         </div>
         {!task && <label><input type="checkbox" name="enabled" checked={enabled} onChange={e => setEnabled(e.target.checked)}/>啟用排程</label>}
         <div className="muted col-span-full">
