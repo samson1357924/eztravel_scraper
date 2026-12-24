@@ -331,3 +331,13 @@ ul.fare-cards strong { color: inherit; }
 }
 .fare-catalog .fare-filters button { margin: 0; }
 .fare-catalog ul ul { padding-inline-start: .875rem; border-inline-start: 2px solid var(--line); }
+
+.simulation { font-size: .875rem; }
+.simulation p + p { margin-top: .375rem; }
+.simulation-results { margin-top: 1rem; }
+.simulation-results > [role=status] { background: var(--wash); padding: .75rem; border-radius: .375rem; }
+.simulation-results > .checks { margin-top: .75rem; }
+.simulation-results li { border-bottom: 1px solid var(--line); padding-block: .875rem; }
+.simulation-results li:last-child { border-bottom: none; padding-bottom: 0; }
+.simulation-results li .checks { margin-bottom: .5rem; }
+.simulation-hit { background: var(--accent); color: var(--paper); padding: .0625rem .5rem; border-radius: .25rem; }

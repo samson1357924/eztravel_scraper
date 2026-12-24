@@ -53,3 +53,55 @@ it("distinguishes a local default from a provider deadline", () => {
   expect(render("provider")).toContain("依服務方")
   expect(render("provider")).not.toContain("本機預設")
 })
+
+it("requires a verified wait, release permission and history for calendar access pages", () => {
+  const client = new QueryClient()
+  const render = (overrides: Partial<typeof flags> & {issued?: string | null; until?: string | null}) => {
+    client.setQueryData(["stop"], {
+      kind:"blocked", reason:"access_page", source:"EzTravel", revision:"current",
+      issued:"2027-03-01T00:00:00Z", until:"2027-03-01T00:05:00Z", now:"2027-03-01T00:06:00Z",
+      wait_source:"local", wait_verified:true, releasable:true, history_available:true, ...overrides,
+    })
+    return renderToStaticMarkup(<QueryClientProvider client={client}><StopManagement/></QueryClientProvider>)
+  }
+  try {
+    const ready = render({})
+    expect(ready).toContain("即時日曆收到存取驗證頁（HTTP 200） · 查詢來源 EzTravel")
+    expect(ready).toContain("明細與即時日曆已一起停查")
+    expect(ready).toContain("本機預設等待 300 秒")
+    expect(ready).not.toContain("已依服務方")
+    expect(ready).not.toContain("HTTP 403")
+    expect(ready).toContain("人工解除停查")
+    expect(ready).not.toContain("無法線上解除")
+    expect(render({wait_verified:false})).toContain("無法線上解除")
+    for (const override of [{wait_verified:false}, {history_available:false}, {releasable:false}, {issued:null}, {until:null}]) {
+      expect(render(override)).not.toContain("人工解除停查")
+    }
+  } finally {
+    client.clear()
+  }
+})
+
+it("renders access_page provider wait, active countdown without release, null source, and action history", () => {
+  const client = new QueryClient()
+  try {
+    client.setQueryData(["stop"], {
+      kind:"blocked", reason:"access_page", source:null, revision:"current",
+      issued:"2027-03-01T00:00:00Z", until:"2027-03-01T00:10:00Z", now:"2027-03-01T00:05:00Z",
+      wait_source:"provider", wait_verified:true, releasable:false, history_available:true,
+      actions:[{id:"0123456789abcdef0123456789abcdef", at:"2027-03-01T00:06:00Z", actor:"admin", reason:"access_page", result:"released"}],
+    })
+    const html = renderToStaticMarkup(<QueryClientProvider client={client}><StopManagement/></QueryClientProvider>)
+    expect(html).toContain("即時日曆收到存取驗證頁（HTTP 200）")
+    expect(html).not.toContain("查詢來源 null")
+    expect(html).not.toContain("查詢來源")
+    expect(html).toContain("已依服務方的 Retry-After 計算等待期限")
+    expect(html).not.toContain("本機預設")
+    expect(html).toContain("剩餘 00:05:00")
+    expect(html).not.toContain("人工解除停查")
+    expect(html).toContain("停查操作紀錄 · 最近 1 筆")
+    expect(html).toContain("即時日曆收到存取驗證頁（HTTP 200） · 已備份並解除停查")
+  } finally {
+    client.clear()
+  }
+})

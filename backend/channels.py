@@ -424,8 +424,8 @@ class Channels:
 
     def send_operational(self, kind, recipient):
         text = {
-            "unknown": "無法驗證共用停查狀態，已暫停明細排程。請檢查狀態檔及時鐘。",
-            "orphan": "明細查價保護仍在，但查詢程序已未持鎖。已暫停明細排程，請人工檢查。",
+            "unknown": "無法驗證共用停查狀態，已暫停連線查價排程。請檢查狀態檔及時鐘。",
+            "orphan": "連線查價保護仍在，但查詢程序已未持鎖。已暫停連線查價排程，請人工檢查。",
         }[kind]
         if not self._send_once("telegram", text, recipient):
             print(json.dumps({"event": "stop_telegram_failed", "kind": kind}), file=sys.stderr)
@@ -499,7 +499,9 @@ class Channels:
             else:
                 return False
         reason = (status.reason or "原因未記錄").replace("http_", "HTTP ")
-        text = f"機票監控暫停明細查價（{reason}）。"
+        if status.reason == "access_page":
+            reason = "網站回傳存取驗證頁"
+        text = f"機票監控暫停連線查價（{reason}）。"
         if status.source:
             text += f"查詢來源 {status.source}。"
         if status.until and (status.kind == "cooldown" or status.wait_verified):

@@ -1,5 +1,6 @@
 import { PromotionEditor, PromotionResult, usePromotion } from "./PromotionEditor"
-import { useEffect, useState } from "react"
+import { NotificationSimulation } from "./NotificationSimulation"
+import { useEffect, useId, useRef, useState } from "react"
 import { useInfiniteQuery, useQuery, useMutation, useQueryClient } from "@tanstack/react-query"
 import { useNavigate } from "react-router-dom"
 import { api, ApiError, type Task, type TaskListItem, type TaskSpec } from "./api"
@@ -7,13 +8,17 @@ import { parseFareLink } from "./fare-import"
 import { baselineLabels, stamp } from "./format"
 import { localMinute, observationEstimate, expired, schedulePreview, minInterval, maxInterval, validInterval } from "./schedule"
 import { Modal, Feedback } from "./ui"
-import { DetailEstimate } from "./DetailEstimate"
+import { DetailEstimate, LiveCalendarEstimate } from "./DetailEstimate"
 import { useHealth } from "./useHealth"
 
 type Props = { task?: Task, close: () => void }
 
 export function ScopeHistoryTime({ firstAt, total }: { firstAt: string | null, total: number }) {
   return <>{total === 0 ? "尚無紀錄" : firstAt ? stamp(firstAt, true) + " 起" : "觀測時間不明"}</>
+}
+
+function LiveCalendarNotice() {
+  return <p className="warning">每次執行會連線易遊網，每個雙月視窗一筆請求。與明細共用額度及停查限制，查詢失敗不會改讀匯入檔。同一任務會沿用相同航線與範圍的日曆歷史，若要分開比價請複製為新任務。</p>
 }
 
 function EnableEstimate({task}: {task: Task}) {
@@ -27,7 +32,11 @@ function EnableEstimate({task}: {task: Task}) {
     gcTime:0,
   })
   return <>
-    <DetailEstimate spec={enabledSpec} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>
+    {task.spec.live_calendar ? <>
+      <LiveCalendarNotice/>
+      <LiveCalendarEstimate spec={enabledSpec} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>
+    </> :
+      <DetailEstimate spec={enabledSpec} health={current} now={new Date(now)} previous={task.spec} previousVersion={task.version}/>}
     {task.spec.promotion && (preview.error ? <p role="alert">無法確認啟用後的促銷需求，請先核對共享額度。</p> :
       preview.data ? <PromotionResult data={preview.data}/> : <p role="status">正在估算促銷需求…</p>)}
   </>
@@ -64,7 +73,7 @@ export function TaskAction({ task, close, remove = false, done, blocked }: Requi
       ? "請先取消或完成執行。刪除後無法復原任務，歷史紀錄仍會保留，排隊或重試中的通知仍可能送出。"
       : enabled ? "停止後續排程，已排隊或執行中的工作仍會繼續，待送通知仍可能送出。"
         : schedulePreview({...task.spec, enabled:true},task)}</p>
-    {!remove && !enabled && !cannotEnable && task.spec.mode === "detail" && <EnableEstimate task={task}/>}
+    {!remove && !enabled && !cannotEnable && (task.spec.mode === "detail" || task.spec.live_calendar) && <EnableEstimate task={task}/>}
     {blocked ? <p role="alert">{blocked}</p> : <Feedback error={mutation.error}/>}
     <div className="actions">
       <button onClick={close}>返回</button>
@@ -205,9 +214,17 @@ const filterReasons = {
   paired: "已配對回程，請先解除配對或複製為新任務。",
 }
 
-export default function TaskEditor({ task, initialSpec, close, blocked }: Props & {
-  initialSpec?: TaskSpec, blocked?: string,
+export default function TaskEditor({ task, initialSpec, copySource, copyStale, close, blocked }: Props & {
+  initialSpec?: TaskSpec, copySource?: Task, copyStale?: boolean, blocked?: string,
 }) {
+  const formId = useId()
+  const formRef = useRef<HTMLFormElement>(null)
+  const historySource = task ?? copySource
+  const [revision, setRevision] = useState(0)
+  function invalidateDraft() {
+    setRevision(value => value + 1)
+    check.reset()
+  }
   const spec = task?.spec ?? initialSpec
   const lock = task?.flight_filter_lock
   const [link, setLink] = useState("")
@@ -217,6 +234,8 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   const [to, setTo] = useState(spec?.destination ?? "")
   const [custom,setCustom] = useState(!!spec?.rules)
   const [calendar, setCalendar] = useState(spec?.mode !== "detail")
+  const [liveDraft, setLiveDraft] = useState(spec?.live_calendar ?? false)
+  const liveCalendar = calendar && liveDraft
   const [hasDetailDraft, setHasDetailDraft] = useState(spec?.mode === "detail")
   const [bestDraft, setBest] = useState(spec?.best_fare ?? false)
   const best = !calendar && bestDraft
@@ -271,7 +290,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     : null
   function switchMode(toCalendar: boolean) {
     if (toCalendar && best && !window.confirm(
-      "日曆只讀取網站匯出的參考價。儲存後會停用跨來源最低價提醒、觀察期及去回程配對，請重新核對日期與通知條件。確定切換嗎？"
+      "日曆僅提供網站參考價。儲存後會停用跨來源最低價提醒、觀察期及去回程配對，請重新核對日期與通知條件。確定切換嗎？"
     )) return
     if (!toCalendar) setHasDetailDraft(true)
     setCalendar(toCalendar)
@@ -365,7 +384,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   function applyLink() {
     if (!parsed) return
     const {origin, destination, day, direct} = parsed
-    check.reset()
+    invalidateDraft()
     setPair("")
     setFrom(origin)
     setTo(destination)
@@ -385,7 +404,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   }
 
   function restoreFilters() {
-    check.reset()
+    invalidateDraft()
     if (!task) return
     setConnecting(task.spec.connecting_only)
     setRetain(task.spec.retain_connecting)
@@ -400,7 +419,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
   }
 
   const cannotSave = !!promotion.error || (!calendar && enrichment === "manual" && notifyBaggage) || !intervalOK || !!blocked || staleFilters || changedPairedFilter || save.isPending || !!link
-  function submit(element: HTMLFormElement, previewOnly = false) {
+  function readDraft(element: HTMLFormElement) {
     if (cannotSave) return
     const form = new FormData(element)
     const field = (key: string) => String(form.get(key) ?? "").trim()
@@ -443,7 +462,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       ...(custom || spec?.rules ? {rules: options} : {}),
       observe:best && observe, observe_until:expiry ?? null, pair_with:best && pair || null,
       name: field("name"), origin, destination, timezone: field("timezone"),
-      mode, sources: selectedSources,
+      mode, sources: selectedSources, live_calendar: liveCalendar,
       retain_connecting: !calendar && retain,
       connecting_only: !calendar && connecting,
       retry_timeouts: !calendar && retry,
@@ -459,6 +478,12 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       cooldown_minutes: Number(field("cooldown")), history_low: (best && !custom) || form.has("history"),
       range_lowest: form.has("lowest"), daily_summary: form.has("summary"), notify_first: (best && !custom) || form.has("first"),
     }
+    return data
+  }
+
+  function submit(element: HTMLFormElement, previewOnly = false) {
+    const data = readDraft(element)
+    if (!data) return
     check.reset()
     if (previewOnly) return check.mutate({data,key:scheduleKey})
     save.mutate(data, {
@@ -475,7 +500,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
     {!task && <div className="fields">
       <label className="col-span-full">易遊網單程網址（選填）
         <input autoComplete="off" spellCheck={false} value={link} placeholder="貼上網址，在本機預覽"
-          onChange={e => setLink(e.target.value)}/>
+          onChange={e => { invalidateDraft(); setLink(e.target.value) }}/>
       </label>
       {link && <div className="col-span-full">
         {parsed ? <>
@@ -485,7 +510,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <button type="button" onClick={() => setLink("")}>清除網址</button>
       </div>}
     </div>}
-    <form className="task-editor" onSubmit={event => { event.preventDefault(); submit(event.currentTarget) }} onChange={() => { check.reset(); if (message && !save.error) setMessage("") }}>
+    <form className="task-editor" id={formId} ref={formRef} onSubmit={event => { event.preventDefault(); submit(event.currentTarget) }} onChange={() => { invalidateDraft(); if (message && !save.error) setMessage("") }}>
       <h3>查價範圍與比較方式</h3>
       <div className="fields">
         <label className="col-span-full">任務名稱<input name="name" required maxLength={200} value={name} onChange={e => setName(e.target.value)}/></label>
@@ -496,7 +521,16 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         </select></label>
         {modeLock && <p className="muted">{modeLock}</p>}
         {calendar ? <div>
-          <p>易遊網日曆參考價</p>
+          <label>日曆資料來源<select value={liveCalendar ? "live" : "offline"} onChange={e => setLiveDraft(e.target.value === "live")}>
+            <option value="offline">本機匯入</option>
+            <option value="live">即時查詢易遊網</option>
+          </select></label>
+          {!liveCalendar && <p className="muted">切換日曆來源會沿用這個任務的歷史比較基準。若要分開比較，請複製任務。</p>}
+          {liveCalendar ? <>
+            <LiveCalendarNotice/>
+            {health?.live_enabled === false && !(valid && intervalOK) &&
+              <p className="warning">背景服務未啟用連線查價，請先核對服務設定。</p>}
+          </> : <p className="muted">只讀本機日曆。即使按「立即執行」也不會連線。</p>}
           <p className="muted">網站日曆不提供來源選擇，無法確認每筆價格都已比對 Ct 和 EzTravel。可在通知條件勾選「歷史新低」。</p>
           {hasDetailDraft && inactiveDetails.length > 0 && <p className="warning" role="status">
             儲存日曆任務會停用{inactiveDetails.join("、")}。儲存前切回明細可還原設定。
@@ -515,7 +549,9 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           <label><input type="checkbox" checked={directOnly} disabled={!!lock || retain || !canSwitch}
             onChange={e => setDirectOnly(e.target.checked)}/>僅限直飛</label>
           {calendar && <>
-            <p className="muted">{directOnly ? "只讀取標示為直飛的日曆，缺少資料時不會改用不限票價。" : "不限直飛或轉機。勾選後需另外匯入直飛日曆。"}</p>
+            {liveCalendar
+              ? <p className="muted">{directOnly ? "查詢時指定僅限直飛，無法逐段驗證。" : "不限直飛或轉機。"}以城市查詢，不指定機場。日曆顯示未驗證的每位成人參考價。</p>
+              : <p className="muted">{directOnly ? "只讀取標示為直飛的日曆，缺少資料時不會改用不限票價。" : "不限直飛或轉機。勾選後需另外匯入直飛日曆。"}</p>}
             {lock && <p className="muted">{filterReasons[lock]}</p>}
           </>}
         </div>
@@ -622,7 +658,13 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
           {preview && <p aria-live="polite">排程預覽 · {preview}
             {task && preview !== "請確認任務時區。" && "已排隊或執行中的工作仍用原設定。"}
           </p>}
-          最多 {limit} 天。{calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
+          最多 {limit} 天。{liveCalendar ? <>
+            結束月最晚為台北當月往後第 13 個月。實際可查日期依易遊網回應而定。
+            {valid && intervalOK && <LiveCalendarEstimate health={health} now={new Date(now)} previous={task?.spec} previousVersion={task?.version} spec={{
+              interval_minutes:interval, timezone:timezone.trim(), enabled,
+              rolling_days:rolling ? days : null, start_date:rolling ? null : start, end_date:rolling ? null : end,
+            }}/>}
+          </> : calendar ? "請先用管理指令 import-calendar 匯入獲准的雙月日曆。排程只讀本機檔案，不會自動下載或補查明細。" : valid && intervalOK &&
             <DetailEstimate health={health} now={new Date(now)} previous={task?.spec} previousVersion={task?.version} spec={{
               interval_minutes:interval, timezone:timezone.trim(), enabled, sources, retry_timeouts:retry,
               enrichment, enrich_conditions:enrichment === "always", notify_baggage:notifyBaggage,
@@ -645,7 +687,7 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
       <h3>通知時效與觀察期</h3>
       <label>票價通知時效（分鐘）<input required name="ttl" type="number" min="1" max="10080"
         aria-describedby="ttl-help" defaultValue={spec ? spec.alert_ttl_minutes ?? 1440 : 60}/></label>
-      <p id="ttl-help" className="muted">請輸入 1 至 10080 的整數。從原始觀測時間起算，快取不重新計時。{calendar && "日曆匯入資料可顯示七日，但須在通知期限內執行查詢才能收到提醒。"}達到期限或超出任務時區的出發日即停止投遞。此設定不改變查價間隔、通知冷卻或已排隊的通知。</p>
+      <p id="ttl-help" className="muted">請輸入 1 至 10080 的整數。從原始觀測時間起算，快取不重新計時。{calendar && !liveCalendar && "日曆匯入資料可顯示七日，但須在通知期限內執行查詢才能收到提醒。"}達到期限或超出任務時區的出發日即停止投遞。此設定不改變查價間隔、通知冷卻或已排隊的通知。</p>
       {!best && <p className="muted">開啟明細票價的跨來源最低價提醒後，可設定一次性觀察期與去回程配對。</p>}
       <fieldset className="fields" hidden={!best} disabled={!best}>
         <legend>票價觀察與配對</legend>
@@ -686,12 +728,17 @@ export default function TaskEditor({ task, initialSpec, close, blocked }: Props 
         <button type="button" disabled={save.isPending} onClick={restoreFilters}>還原直飛與最低價設定</button>
       </>
         : blocked || message ? <p role="alert">{blocked || message}</p> : <Feedback error={save.error}/>}
-      <div className="actions">
+    </form>
+    {historySource && <NotificationSimulation source={historySource} revision={revision}
+      disabled={!!cannotSave} stale={!!copyStale} read={() => {
+        const form = formRef.current
+        if (form?.reportValidity()) return readDraft(form)
+      }}/>}
+    <div className="actions">
         {task && <button type="button" className="plain warning mr-auto" disabled={save.isPending || !!blocked} onClick={() => setRemove(true)}>刪除任務</button>}
         <button type="button" onClick={close}>取消</button>
-        <button className="primary" disabled={cannotSave}>{task ? "儲存變更" : "建立任務"}</button>
-      </div>
-    </form>
+        <button form={formId} className="primary" disabled={cannotSave}>{task ? "儲存變更" : "建立任務"}</button>
+    </div>
     {remove && task && <TaskAction task={task} blocked={blocked} remove close={() => setRemove(false)} done={close}/>}
   </Modal>
 }

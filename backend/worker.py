@@ -27,7 +27,7 @@ from .contracts import TaskSpec
 from .observations import EVALUATION_RETRY_SECONDS
 from .pending_fares import PendingFares
 from .pending_expansions import DayExpansion, PendingExpansions
-from .providers import CalendarProvider, Provider
+from .providers import CalendarProvider, LiveCalendarProvider, Provider
 from .store import Conflict, NotFound, Store
 
 
@@ -59,11 +59,12 @@ def _log(event, **fields):
 
 
 def _denial(run_id, exc, requests, completed):
-    if exc.detail in ("http_401", "http_403") and exc.origin in ("response", "local_guard"):
+    if exc.detail in stops.DENIALS and exc.origin in ("response", "local_guard"):
+        status = 200 if exc.detail == "access_page" else int(exc.detail[-3:])
         _log(
             "access_denied", run_id=run_id, source=exc.source, origin=exc.origin,
             requests=requests, completed=completed, stop_detail=exc.detail,
-            http_status=int(exc.detail[-3:]) if exc.origin == "response" else None,
+            http_status=status if exc.origin == "response" else None,
             response_facts=exc.response_facts, persistence_failed=exc.reason == "provider",
         )
 
@@ -141,7 +142,7 @@ class Worker:
 
     @contextmanager
     def _provider(
-        self, spec, start, end, run_id, deadline, *, scheduled_at=None
+        self, spec, start, end, run_id, deadline, *, scheduled_at=None, on_calendar_attempt=None
     ) -> Iterator[Provider]:
         if spec.mode == "detail":
             from .detail import DetailProvider
@@ -176,6 +177,21 @@ class Worker:
                 self._heartbeat("collecting")
                 if self.store.get_run(run_id)["cancel_requested"]:
                     raise InterruptedError()
+
+        if spec.live_calendar:
+            from .detail import StopQuery
+
+            if not self.live_enabled or on_calendar_attempt is None:
+                raise StopQuery("config")
+            provider = LiveCalendarProvider(
+                self.data_dir, spec, start, end, self.now,
+                checkpoint=lambda: checkpoint(0), on_attempt=on_calendar_attempt,
+            )
+            try:
+                yield provider
+            finally:
+                _log("calendar_live", run_id=run_id, **provider.metrics())
+            return
 
         directory = self.data_dir / "calendar"
         directory.mkdir(mode=0o700, exist_ok=True)
@@ -258,6 +274,12 @@ class Worker:
         deadline = time.monotonic() + self.timeout
         pending = {}
 
+        def calendar_attempt():
+            # Persist the count per calendar request, even if capture later fails.
+            nonlocal requests
+            requests += 1
+            self.store.progress(run_id, completed=completed, requests=requests)
+
         def post(endpoint, data):
             nonlocal requests
             self._heartbeat("collecting")
@@ -291,6 +313,7 @@ class Worker:
             with self._provider(
                 spec, start, end, run_id, deadline,
                 scheduled_at=created_at if run["trigger"] == "scheduled" else None,
+                on_calendar_attempt=calendar_attempt,
             ) as provider:
                 # Offline providers without a matching hook can still collect.
                 collect_matches = (spec.enrichment_policy != "never" or spec.notify_baggage) and any(

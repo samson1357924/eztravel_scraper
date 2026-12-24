@@ -1,6 +1,7 @@
 """Wire models. Explicit output fields keep local settings off the wire."""
 
-from datetime import date
+from datetime import UTC, date, timedelta
+import re
 from typing import Annotated, Literal
 
 from pydantic import (
@@ -220,6 +221,74 @@ class EnrichmentJob(BaseModel):
     requests: int | None = Field(ge=0, le=6)
 
 
+class NotificationSimulationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(strict=True, gt=0, lt=2**63)
+    spec: TaskSpec
+    start: AwareDatetime
+    end: AwareDatetime
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def iso_timestamp(cls, value):
+        if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+            r"(?:[.][0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-5][0-9])", value
+        ):
+            raise ValueError("expected an ISO timestamp with UTC offset")
+        return value
+
+    @model_validator(mode="after")
+    def check_interval(self):
+        try:
+            span = self.end.astimezone(UTC) - self.start.astimezone(UTC)
+        except OverflowError as exc:
+            raise ValueError("timestamp outside UTC range") from exc
+        if not timedelta(0) < span <= timedelta(days=366):
+            raise ValueError("simulation must cover more than zero and at most 366 days")
+        return self
+
+
+MAX_SAFE_INTEGER = 2**53 - 1
+
+
+def _wire_amount(
+    value: int,
+) -> (
+    Annotated[int, Field(gt=0, le=MAX_SAFE_INTEGER)]
+    | Annotated[str, Field(pattern=r"^[1-9][0-9]{15,18}$")]
+):
+    """Keep SQLite integers exact when a browser decodes JSON."""
+    return str(value) if value > MAX_SAFE_INTEGER else value
+
+
+MoneyMinor = Annotated[
+    int,
+    Field(strict=True, gt=0, lt=2**63),
+    PlainSerializer(_wire_amount, when_used="json"),
+]
+
+
+class NotificationSimulationRow(BaseModel):
+    run_id: str
+    finished_at: AwareDatetime
+    source: Source | None
+    departure_date: date | None
+    price_minor: MoneyMinor | None
+    baseline_minor: MoneyMinor | None
+    comparison_minor: MoneyMinor | None = None
+    hits: list[str]
+    reasons: list[str]
+    suppressed: list[str]
+
+
+class NotificationSimulation(BaseModel):
+    run_count: int = Field(ge=0, le=100)
+    hit_count: int = Field(ge=0, le=500)
+    truncated: bool
+    rows: list[NotificationSimulationRow] = Field(max_length=500)
+
+
 class PromotionPreviewRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     spec: TaskSpec
@@ -323,24 +392,6 @@ class Run(BaseModel):
     )
 
 
-MAX_SAFE_INTEGER = 2**53 - 1
-
-
-def _wire_amount(
-    value: int,
-) -> (
-    Annotated[int, Field(gt=0, le=MAX_SAFE_INTEGER)]
-    | Annotated[str, Field(pattern=r"^[1-9][0-9]{15,18}$")]
-):
-    """Keep SQLite integers exact when a browser decodes JSON."""
-    return str(value) if value > MAX_SAFE_INTEGER else value
-
-
-MoneyMinor = Annotated[
-    int,
-    Field(strict=True, gt=0, lt=2**63),
-    PlainSerializer(_wire_amount, when_used="json"),
-]
 
 
 class Observation(BaseModel):

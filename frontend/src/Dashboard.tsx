@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { Link, useParams } from "react-router-dom"
 import { ArrowRight, Copy, Pencil, Play, Plus } from "lucide-react"
 import { api, ApiError, StaleSessionError, type CalendarStatus, type Run, type Task, type TaskListItem, type TaskSpec } from "./api"
-import { active, addDays, firstDay, intervalLabel, rules, runLabel, stamp, status } from "./format"
+import { active, addDays, fareMode, firstDay, intervalLabel, rules, runLabel, stamp, status } from "./format"
 import { expired, scheduleLabel } from "./schedule"
 import { Feedback, Pager } from "./ui"
 import TaskEditor, { TaskAction } from "./TaskEditor"
@@ -24,7 +24,7 @@ function TaskList({ tasks, selected }: { tasks: TaskListItem[], selected?: strin
             <strong>{spec.origin} → {spec.destination}</strong>
             <small>{label || "尚未執行"}</small>
           </div>
-          <p className="truncate">{spec.direct_only ? "僅直飛 · " : spec.connecting_only && "僅轉機 · "}{spec.name}</p>
+          <p className="truncate">{spec.live_calendar && "即時日曆 · "}{spec.direct_only ? "僅直飛 · " : spec.connecting_only && "僅轉機 · "}{spec.name}</p>
           <p className="muted">{scheduleLabel({spec,next_run_at})}</p>
         </Link>
       </li>
@@ -34,7 +34,7 @@ function TaskList({ tasks, selected }: { tasks: TaskListItem[], selected?: strin
 
 export function PreviousRun({ run, version }: { run: Run, version: number }) {
   if (run.task_version === version) return null
-  return <p className="warning">以下為舊版本 {run.task_version} 的執行：{run.snapshot.origin} → {run.snapshot.destination} · {run.snapshot.mode === "calendar" ? "日曆參考價" : "明細票價"} · {run.snapshot.sources.join("、")}{active(run) && "；請等待或取消後再執行目前版本。"}</p>
+  return <p className="warning">以下為舊版本 {run.task_version} 的執行：{run.snapshot.origin} → {run.snapshot.destination} · {fareMode(run.snapshot)} · {run.snapshot.sources.join("、")}{active(run) && "；請等待或取消後再執行目前版本。"}</p>
 }
 
 export function ImportSummary({ data }: { data: CalendarStatus }) {
@@ -92,7 +92,7 @@ export function copyTaskSpec(spec: TaskSpec): TaskSpec {
 function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
   const { id, spec } = task
   const [editor, setEditor] = useState<Task>()
-  const [copy, setCopy] = useState<TaskSpec>()
+  const [copy, setCopy] = useState<Task>()
   const [toggle, setToggle] = useState<Task>()
   const runs = useRuns(id)
   const latest = runs.error ? undefined : runs.data?.[0]
@@ -114,13 +114,13 @@ function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
     : snapshot && snapshot.version !== task.version ? "任務設定已變更，請保留修改內容並重新開啟編輯器。" : undefined
   return <>
     {editor && <TaskEditor task={liveEditorTask(editor, task)} blocked={blocked} close={() => setEditor(undefined)}/>}
-    {copy && <TaskEditor initialSpec={copy} blocked={blocked} close={() => setCopy(undefined)}/>}
+    {copy && <TaskEditor initialSpec={copy.spec} copySource={copy} copyStale={copy.version !== task.version} blocked={blocked} close={() => setCopy(undefined)}/>}
     {!unavailable && <article>
     <div className="row title">
       <h1>{spec.origin} <ArrowRight aria-hidden/> {spec.destination}</h1>
       <div className="task-actions">
         <button onClick={() => setEditor(task)}><Pencil/>編輯任務</button>
-        <button onClick={() => setCopy(copyTaskSpec(spec))}><Copy/>複製為新任務</button>
+        <button onClick={() => setCopy({...task, spec:copyTaskSpec(spec)})}><Copy/>複製為新任務</button>
         {latest && active(latest) ? <CancelRun run={latest}/> :
           <button className="primary" disabled={ended || enqueue.isPending || runs.isPending || !!runs.error} onClick={() => enqueue.mutate()}>
             <Play/>立即執行
@@ -128,7 +128,7 @@ function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
       </div>
     </div>
     <p className="task-name">{spec.name}</p>
-    <p className="muted">{spec.mode === "calendar" ? "日曆參考價" : "明細票價"}{spec.direct_only ? " · 僅直飛" : spec.connecting_only && " · 僅轉機"}{spec.retain_connecting && " · 保留轉機紀錄"} · {spec.sources.join("、")} · {rules(spec)}</p>
+    <p className="muted">{fareMode(spec)}{spec.direct_only ? " · 僅直飛" : spec.connecting_only && " · 僅轉機"}{spec.retain_connecting && " · 保留轉機紀錄"} · {spec.sources.join("、")} · {rules(spec)}</p>
     <div className="schedule">
       <div>
         {spec.enabled && !ended && <>{intervalLabel(spec.interval_minutes)}&emsp;</>}
@@ -147,7 +147,9 @@ function Detail({ task, unavailable }: { task: Task, unavailable: boolean }) {
     {ended && <p className="muted">歷史紀錄仍可查閱。請編輯出發日期{spec.enabled ? "以恢復排程" : "後再啟用排程"}。</p>}
     <Feedback error={runs.error || enqueue.error}/>
     {runs.error && <button onClick={() => runs.refetch()}>重新載入執行紀錄</button>}
-    {spec.mode === "calendar" && <CalendarCheck key={task.version} task={task}/>}
+    {spec.mode === "calendar" && (spec.live_calendar
+      ? <p className="muted">連線易遊網查詢未驗證的日曆參考價。每個雙月視窗一筆請求，不會回退至本機匯入檔。</p>
+      : <CalendarCheck key={task.version} task={task}/>)}
     {spec.mode === "detail" && <ReliabilityPanel key={task.version} task={task}/>}
     {!start ? <p role="alert">瀏覽器無法辨識時區「{spec.timezone}」，無法顯示票價。請編輯任務並選用支援的時區。</p>
       : !end ? <p role="alert">日期超出支援範圍，請編輯任務並縮短查詢天數。</p>
