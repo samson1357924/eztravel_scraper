@@ -2,8 +2,9 @@
 
 from datetime import date, datetime
 from typing import Protocol
+from zoneinfo import ZoneInfo
 
-from .calendar import OfflineCalendar, Criteria
+from .calendar import MAX_LIVE_MONTH_OFFSET, Criteria, Export, OfflineCalendar, advance_month
 from .contracts import TaskSpec
 
 
@@ -25,7 +26,7 @@ class CalendarProvider:
         now: datetime,
         checkpoint,
     ):
-        if spec.mode != "calendar" or spec.sources != ("EzTravel",):
+        if spec.mode != "calendar" or spec.live_calendar or spec.sources != ("EzTravel",):
             raise ValueError("expected a calendar task")
         criteria = Criteria(
             origin=spec.origin, destination=spec.destination, direct_only=spec.direct_only
@@ -84,4 +85,95 @@ class CalendarProvider:
             page_navigations=0,
             http_requests=0,
             detail_queries=0,
+        )
+
+
+class LiveCalendarProvider:
+    """Read fresh two-month windows lazily, without consulting the offline cache."""
+
+    def __init__(self, root, spec, start, end, clock, *, checkpoint, on_attempt):
+        if spec.mode != "calendar" or not spec.live_calendar or spec.sources != ("EzTravel",):
+            raise ValueError("expected a live calendar task")
+        self._root, self._spec = root, spec
+        self._start, self._end = start, end
+        self._clock, self._checkpoint, self._on_attempt = clock, checkpoint, on_attempt
+        self._criteria = Criteria(
+            origin=spec.origin, destination=spec.destination, direct_only=spec.direct_only
+        )
+        self._requests = self._windows = self._priced = 0
+        self._first = self._until = self._observed = None
+        self._days = {}
+
+    def _attempt(self):
+        self._requests += 1
+        self._on_attempt()
+
+    def _load(self, month, started):
+        from .detail import StopQuery
+
+        before = self._requests
+        self._checkpoint()
+        # Bound planning to the same horizon as the public two-month calendar.
+        # Check the whole requested range before spending the first request.
+        local = started.astimezone(ZoneInfo("Asia/Taipei"))
+        distance = (self._end.year - local.year) * 12 + self._end.month - local.month
+        if distance > MAX_LIVE_MONTH_OFFSET:
+            raise StopQuery("config")
+        try:
+            from scripts.live_calendar import capture
+
+            result, attempts = capture(
+                self._root, self._criteria, month,
+                checkpoint=self._checkpoint, on_attempt=self._attempt,
+            )
+            self._checkpoint()
+            result = Export.model_validate(result.model_dump())
+            until = advance_month(result.first_month, 2)
+            if (
+                result.verified or result.criteria != self._criteria
+                or not result.first_month <= month < until
+                or not started <= result.observed_at <= self._clock()
+                or type(attempts) is not int or attempts < 1 or attempts != self._requests - before
+                or not any(
+                    day.status == "price" and day.date.replace(day=1) == month
+                    for day in result.days
+                )
+            ):
+                raise StopQuery("provider")
+        except StopQuery as exc:
+            # The guard may report attempts for this window already counted by
+            # the callback. Never charge those twice in Worker.run_one().
+            exc.requests = max(0, exc.requests - (self._requests - before))
+            raise
+        except (InterruptedError, TimeoutError):
+            raise
+        except ImportError:
+            raise StopQuery("config") from None
+        except Exception:
+            # Do not expose raw responses or transport errors.
+            raise StopQuery("provider") from None
+
+        self._windows += 1
+        self._first, self._until = result.first_month, until
+        self._observed = result.observed_at
+        self._days = {day.date: day for day in result.days}
+
+    def fetch(self, spec: TaskSpec, day: date, source: str, now: datetime) -> dict:
+        if spec != self._spec or source != "EzTravel" or not self._start <= day <= self._end:
+            raise ValueError("outside live calendar task")
+        if self._first is None or not self._first <= day < self._until:
+            self._load(day.replace(day=1), now)
+        row = self._days.get(day)
+        status = row.status if row else "missing"
+        self._priced += status == "price"
+        return dict(
+            status=status, price_minor=row.price_minor if row else None,
+            complete=status in ("price", "sold_out"), verified=False,
+            observed_at=self._observed, currency="TWD", requests=0,
+        )
+
+    def metrics(self):
+        return dict(
+            windows_used=self._windows, days_requested=(self._end - self._start).days + 1,
+            priced_days=self._priced, http_requests=self._requests, detail_queries=0,
         )

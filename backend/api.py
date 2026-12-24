@@ -358,6 +358,29 @@ def create_app(
             return _error(503, "budget_unavailable", "無法確認請求額度是否已更新，請重新讀取設定與用量。")
 
 
+    simulation_lock = Lock()
+
+    @routes.post(
+        "/tasks/{id}/notification-simulation", response_model=dto.NotificationSimulation
+    )
+    def notification_simulation(
+        id: str, body: dto.NotificationSimulationRequest, service: Service
+    ):
+        """Replay local rounds completed in [start, end) over at most 366 UTC days.
+
+        Cold start with empty rule history and automatic observation reset at
+        start. Explicit observe_until remains absolute. Hits simulate decisions
+        without delivery. Truncated results cover only a prefix of the interval.
+        """
+        if not simulation_lock.acquire(blocking=False):
+            return _error(503, "simulation_busy", "通知模擬進行中，請稍後再試。")
+        try:
+            return service.notification_simulation(
+                id, body.version, body.spec, body.start, body.end
+            )
+        finally:
+            simulation_lock.release()
+
     @routes.post("/promotion-preview", response_model=dto.PromotionPreview)
     def promotion_preview(body: dto.PromotionPreviewRequest, service: Service):
         return service.promotion_preview(body.spec, body.task_id, body.version)
@@ -387,7 +410,7 @@ def create_app(
             return _http_error(422)
         except FlightFilterConflict as exc:
             message = {
-                "omitted": "關閉已啟用的航程、保留轉機或跨來源選項時，須明確傳入 false。停用自訂規則請明確傳入 rules=null。",
+                "omitted": "關閉已啟用的航程、保留轉機、跨來源或即時日曆（live_calendar）選項時，須明確傳入 false。停用自訂規則請明確傳入 rules=null。",
                 "pending": "仍有待評估的紀錄、待送通知或觀察期結束報表，請稍後再變更航程範圍。",
                 "active": "任務正在排隊或執行，暫時無法變更直飛或跨來源最低價設定。",
                 "history": "任務已有執行紀錄或比價基準，請複製為新任務再變更設定。",

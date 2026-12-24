@@ -33,7 +33,7 @@ from .observations import (
     scope_current,
 )
 from .offers import comparison
-from .rules import decide, summary_due
+from .rules import decide, summary_due, trace_row
 from .schema import (
     deliveries,
     legacy_baselines,
@@ -359,17 +359,23 @@ def _observation(row, criteria):
     )
 
 
-def _match(spec, rule, current, state, is_lowest):
+def _match(spec, rule, current, state, is_lowest, *, entry=None):
     """Return reasons, comparison amount and re-arm generation."""
     alert = state.alert
     generation = alert["generation"] if alert else 0
     skip = (set(), None, generation)
+
+    def block(reason):
+        if entry is not None:
+            entry["suppressed"] = [reason]
+        return skip
+
     if spec.rules is not None:
         amount = current.amount_minor
         # A confirmed legacy import suppresses only its own target condition.
         if spec.target_price_minor and state.legacy and amount >= state.legacy:
             if spec.rules.mode == "and":
-                return skip
+                return block("duplicate")
             spec = spec.model_copy(update={"target_price_minor": None})
         decision = decide(
             spec, amount=amount, observed_at=current.observed_at,
@@ -379,19 +385,24 @@ def _match(spec, rule, current, state, is_lowest):
             notified_at=datetime.fromisoformat(alert["observed_at"]) if alert else None,
             generation=generation, peak=state.peak, is_lowest=is_lowest,
             seen=amount in state.seen, uncertain=amount in state.uncertain,
+            entry=entry,
         )
         if not decision.reasons:
             return skip
         return set(decision.reasons), decision.baseline_minor, decision.generation
+    blocked = None
     if current.amount_minor in state.uncertain:
-        return skip
-    if not state.last and not spec.notify_first:
-        return skip
-    if alert and is_in_cooldown(
+        blocked = "uncertain"
+    elif not state.last and not spec.notify_first:
+        blocked = "first_muted"
+    elif alert and is_in_cooldown(
         datetime.fromisoformat(alert["observed_at"]),
         current.observed_at,
         spec.cooldown_minutes * 60,
     ):
+        blocked = "cooldown"
+    # Only tracing needs the underlying tests when an early gate applies.
+    if blocked and entry is None:
         return skip
 
     # The range minimum describes this run, so evaluate it outside the
@@ -409,24 +420,37 @@ def _match(spec, rule, current, state, is_lowest):
         ):
             reasons.add("target")
     if not reasons:
-        return skip
-    if amount in state.seen:
-        if (
-            amount != alert["price_minor"]
-            or not spec.rearm_pct
-            or not should_rearm(amount, state.peak, spec.rearm_pct)
-        ):
-            return skip
-        generation += 1
-        reasons.add("rearm")
-    if not state.last:
-        reasons.add("first")
+        if entry is not None:
+            if spec.history_low and state.low:
+                entry["baseline_minor"] = state.low.amount_minor
+            elif (spec.min_drop_minor or spec.relative_drop_pct) and state.last:
+                entry["baseline_minor"] = state.last.amount_minor
+            else:
+                entry["baseline_minor"] = spec.target_price_minor
+        return block(blocked or "no_match")
     if hit and hit.comparison_money:
         baseline = hit.comparison_money.amount_minor
     elif "target" in reasons:
         baseline = spec.target_price_minor
     else:
         baseline = state.last.amount_minor if state.last else None
+    if entry is not None:
+        entry.update(hits=sorted(reasons), baseline_minor=baseline)
+    if blocked:
+        return block(blocked)
+    if amount in state.seen:
+        if (
+            amount != alert["price_minor"]
+            or not spec.rearm_pct
+            or not should_rearm(amount, state.peak, spec.rearm_pct)
+        ):
+            return block("duplicate")
+        generation += 1
+        reasons.add("rearm")
+    if not state.last:
+        reasons.add("first")
+    if entry is not None:
+        entry["hits"] = sorted(reasons)
     return reasons, baseline, generation
 
 
@@ -492,7 +516,7 @@ def _pending_dates(spec, rows, missing, day_count, summary):
     return pending
 
 
-def evaluate_run(store, run_id, now, channels):
+def evaluate_run(store, run_id, now, channels, *, trace=None):
     """Queue a complete price once across matching rules. No notification I/O."""
     channels = channels if isinstance(channels, dict) else set(channels)
     run = store.get_run(run_id)
@@ -504,7 +528,7 @@ def evaluate_run(store, run_id, now, channels):
     if spec.rules is not None and store.unfinished_evaluations(task_id=run["task_id"]) != [run_id]:
         return []
     if spec.best_fare:
-        return best_fare.evaluate(store, run, spec, now, channels)
+        return best_fare.evaluate(store, run, spec, now, channels, trace=trace)
     start, end = spec.run_dates(
         datetime.fromisoformat(run["created_at"]),
         datetime.fromisoformat(run["started_at"]),
@@ -586,14 +610,20 @@ def evaluate_run(store, run_id, now, channels):
             # Evaluate a possible winner with coverage first. If another
             # condition rules it out, waiting could starve the next run.
             provisional = row["departure_date"] in pending
+            entry = trace_row(trace, row)
             if row["observed_at"] == state.watermark:
                 # Repeated calendar exports can still supply a new day's summary.
                 reasons, baseline, generation = set(), None, 0
+                if entry is not None:
+                    entry["suppressed"].append("replay")
             elif state.alert and row["observed_at"] <= state.alert["observed_at"]:
+                if entry is not None:
+                    entry["suppressed"].append("replay")
                 continue  # Re-evaluation
             else:
                 reasons, baseline, generation = _match(
-                    spec, rule, current, state, (covered or provisional) and row is lowest
+                    spec, rule, current, state, (covered or provisional) and row is lowest,
+                    entry=entry,
                 )
             if (
                 summary
@@ -610,10 +640,14 @@ def evaluate_run(store, run_id, now, channels):
                 if spec.alert_fresh(row, retry) or row["observed_at"] == state.watermark:
                     deferred = True
                     continue
-                reasons, baseline, generation = _match(spec, rule, current, state, False)
+                reasons, baseline, generation = _match(spec, rule, current, state, False, entry=entry)
                 if not reasons:
                     deferred = True
                     continue
+            if entry is not None and not covered and row is lowest and (
+                spec.range_lowest or (summary and spec.rules is not None and source not in summarized)
+            ):
+                entry["suppressed"].append("incomplete_coverage")
             if reasons:
                 try:
                     event = store.queue_event(

@@ -100,6 +100,6 @@ export function PromotionResult({data}: {data: PromotionPreview}) {
       {((general != null && generalNeed != null && generalNeed > general) ||
         (daily != null && totalNeed != null && totalNeed > daily)) &&
         <p className="warning">促銷可能超出今日剩餘額度。</p>}
-    </> : <p className="muted">今日沒有適用的明細加速時段，不以今日餘額判斷其他日期的需求。</p>}
+    </> : <p className="muted">今日沒有適用的連線查價加速時段，不以今日餘額判斷其他日期的需求。</p>}
   </section>
 }

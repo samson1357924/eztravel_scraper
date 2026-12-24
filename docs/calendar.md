@@ -1,4 +1,6 @@
-# 離線雙月日曆
+# 日曆參考價
+
+## 本機匯入（預設）
 
 此模組只讀取使用者提供、獲准匯出的資料，不連線網站，由 Worker 讀取私有資料目錄下的 calendar 子目錄。資料格式是本專案的離線交換格式，並非供應商 API 契約；真實視窗、票價含稅、幣別與票種仍須在取得許可後驗證。不得放入憑證或敏感資料。
 
@@ -88,3 +90,36 @@ Worker 在完成掃描後離開日曆處理流程時會輸出一筆 `calendar_im
 在已安裝 V3 依賴的專案根目錄執行 `python -m scripts.check_calendar < /私有目錄/window.json`。先在 Worker 掃描目錄以外核對。工具從標準輸入讀取單份匯出，僅顯示兩個月的天數、各狀態筆數及缺日數，不列出航線、金額或原始內容，也不寫入監控資料庫。含歷史資料的檔案也可以核對，能解析不代表仍在有效期限內。
 
 `price` 是精確顯示金額的天數，不能據此判定含稅或保證可購買。`source_requests` 一律為 null，因為匯出內容無法證明取得資料時的底層請求數。請另外記錄獲准觀測的實際數字。離線檢查本身不產生網站導覽、HTTP 或明細查詢。
+
+## 即時查詢易遊網
+
+在新增或編輯任務時，選「日曆參考價」及「即時查詢易遊網」，再指定航線、日期與是否僅限直飛。既有任務維持本機匯入，必須明確改選才會上網。手動執行不必啟用排程。排程和促銷間隔至少 60 分鐘。在相同任務、航線、來源及航程範圍內切換日曆資料來源會沿用歷史基準。需要完全分開時請複製任務。
+
+僅在獲准存取的環境設定 `EZTRAVEL_ALLOW_LIVE=1`。Worker 每個雙月視窗向易遊網公開日曆的 `flightLowPrice` 發出一筆固定 POST（停用環境變數代理、不跟隨轉址、送出 `Accept-Encoding: identity`），與明細查價共用鎖、額度、冷卻、`detail_in_flight` 與停查保護。例如 3 月整月只需一筆請求，執行進度仍按 31 個出發日計算。若結束月超過台北當月往後第 13 個月，Worker 會在查詢前以設定錯誤停止，整輪不耗用請求額度。實際可查日期仍由易遊網決定。
+
+在帳本記帳與本地進度寫入完成後、送出網路請求前，`CalendarGuard.reserve`（適用於 Worker 與 `scripts.live_calendar` CLI）會再次核對取消旗標、checkpoint、連線查價開關、剩餘時間（`deadline` 由 Worker 的 `checkpoint()` 強制；`CalendarGuard.__init__` 未設定 `provider.deadline`，除非外部指定）與共用停查狀態。若在送出前確定中止，保留已記帳的請求次數，並僅在 `state_lock` 下確認標記仍為 `detail_in_flight` 後移除，避免覆蓋其他已寫入的停查限制或遮蔽原始錯誤。
+
+收到 HTTP 200 後，以 `decode_content=False` 逐段讀取原始回應串流（urllib3 `read1`，每次讀取後即核對 120 秒期限與取消旗標；標頭階段與單次阻塞 socket 讀取僅能合作式檢查）。傳輸框架採嚴格驗證：拒收同時出現 `Transfer-Encoding` 與 `Content-Length`、重複標頭、非單一 `chunked` 或串接的 `Transfer-Encoding`，以及格式錯誤、超過 8,000,000 bytes 或與實際位元組數不符的 `Content-Length`。另會透過 `urllib3.util.response.assert_header_parsing` 驗證底層 `response.raw._original_response` 與 `response.raw._fp`（若為 `http.client.HTTPResponse`）的 `msg` 標頭解析狀態，要求 `isinstance(msg, http.client.HTTPMessage)`，並拒收 `msg.is_multipart()`、非空 `msg.get_payload()` 或 `msg.get_unixfrom() is not None`，且讀取／檢查時的非預期例外皆 fail-closed（缺省屬性視為不存在）（`scripts/live_calendar.py` 本身不記錄原始標頭或解析錯誤文字；`CalendarSession.send()` 為單次使用（`request_prices()` 進入請求後結束（含例外）即關閉 `CalendarSession`，`capture()` 亦以 `with CalendarSession() as session:` 確保關閉），並僅在 `CalendarSession.send()` 執行期間對 `urllib3.connection` 掛載以執行緒為範圍、含引用計數的 logging 過濾器，將 `HeaderParsingError`、`TypeError` 或包含 `"Failed to parse headers"` 的日誌紀錄遮蔽為 `"Failed to parse headers (redacted)"`（不含原始 URL、標頭、token 或 traceback，該執行緒離開時停用遮蔽，引用計數歸零即自 logger 卸載）；其他 logger（如 `urllib3.connectionpool`、`http.client`、`requests`、自訂 adapter）以及 `CalendarSession.send()` 以外的呼叫仍須由部署環境自行控管）：HTTP 200 若含標頭解析缺陷、未解析標頭資料、非預期 MIME／`From ` 內容或非 `HTTPMessage`，會在讀取內容前直接拋出 `CaptureError` 並保留 `detail_in_flight`。對於所有 HTTP 200 回應，在讀取內容前皆會驗證 `response.headers` 與 `Mapping` 型別 `response.raw.headers` 中的 `Trailer` 宣告：若宣告 `Content-Encoding`／`Transfer-Encoding`／`Content-Length`／`Retry-After`，或值為非確切 `str`、含非 ASCII 字元或不符合 RFC 9110 field-name 語法，皆直接拋出 `CaptureError`（保留 `detail_in_flight`）。此外，若 `Transfer-Encoding: chunked`，`response.raw.headers` 讀取／疊代失敗或含非確切 `str` 鍵也會於讀取前 fail-closed 並保留 `detail_in_flight`；非 chunked 的 HTTP 200 則於讀取前略過讀取／疊代失敗或含非確切 `str` 鍵的 `response.raw.headers`（有效 JSON 可照常處理，但若為存取驗證頁，後續會由 `_headers_for_guard` 將 `Retry-After` 標記為 `unreadable`）。標示 `Transfer-Encoding: chunked` 時，直接於 `http.client.HTTPResponse.fp` 以 `read1` 緩衝讀取器（僅在缺少 `read1` 時退回 `read`；不使用會反覆 `recv` 直到 `\n` 的 `readline`）驗證 RFC 9112 分塊格式，並做對稱串流檢查（要求 `raw.chunked` 與 `http_resp.chunked` 皆為 `True`、`http_resp.chunk_left` 與 `http_resp.length` 皆為 `None`、`http_resp.fp` 存在且未關閉、`http_resp.closed` 為 `False`，且非 `chunked` 路徑亦拒收任一方為 `chunked=True`）：僅接受 1 至 16 位十六進位區塊大小（拒收 chunk extension；單塊及累計區塊大小上限 8,000,000 bytes，於區塊標頭立即拒絕超限）、精確的 `\r\n` 區塊結尾、零長度結束區塊、有界 trailer（最多 100 行；所有區塊大小行、區塊結尾 `\r\n`、零長度結束區塊、trailer 行與最終 `\r\n` 等分塊控制中繼資料合計上限 65,536 bytes）、符合 RFC 9110 語法的 trailer（禁止 `\r`／`\n`／`\x00`／無效控制字元及 `Content-Encoding`／`Transfer-Encoding`／`Content-Length`／`Retry-After` trailer）與最終 `\r\n` 空行，並於每次讀取前後核對 120 秒期限與取消旗標。分塊回應完成後會保留 `response._content_consumed = False` 並關閉底層 `raw` 串流，避免將緩衝區殘留位元組的 keep-alive 連線放回連線池。在分塊結束 `\r\n` 驗證完成後的 `http_resp.close()`、回應結束時的 `response.close()`（於 `check()`／`validate()` 前執行，驗證前即會抑制其清理 `Exception`）與 `request_prices()` 結束時對 `CalendarSession` 呼叫的 `session.close()`／`CalendarSession.__exit__()` 清理期間，會透過 `_safe_close` 抑制清理例外 `Exception`（絕不抑制 `BaseException`、讀取錯誤、框架／gzip／標頭解析錯誤、期限、取消或持久化停查寫入失敗），避免 socket／連線關閉失敗遮蔽 `StopQuery`（`401`／`403`／`429`／`503` 或 `access_page`）、遺失 `access_page` 持久化／`Retry-After`／`stage="access_page"` 診斷，或在單次工作階段上捨棄已驗證完成的 HTTP 200 回應。若回應標示 `Content-Encoding`，僅接受單一 `identity`（或缺省／空值，上限 8,000,000 bytes），以及單一 `gzip`／`x-gzip`：後者以嚴格單一成員 RFC 1952 gzip 增量解碼，原始與解壓後大小各自上限 8,000,000 bytes，須確認完整 `eof`、CRC32／ISIZE 尾碼且無多餘位元組；其他編碼、串接編碼、格式錯誤或重複標頭皆直接 fail-closed。完成底層串流關閉呼叫（清理例外 `Exception` 由 `_safe_close` 抑制）並通過回應驗證（傳入 `validate` 時須驗證成功且再次核對期限與取消旗標；直接呼叫 `request_prices()` 未傳入 `validate` 時亦會拒收開頭為 `<` 的 HTML），才解除 `detail_in_flight`（若已辨識為 HTTP 200 存取驗證頁，仍優先寫入 `access_page` 停查）；若串流中斷、分塊格式或 trailer 異常、解碼或尾碼不完整、超限、送出後取消、收到非 Incapsula HTML（`unexpected_html`，符合 `_HTML_START`：可選 UTF-8 BOM 與前導空白後接 `<`）或無法確認的 HTTP 200 回應內容（`response`），則保留 `detail_in_flight`（`releasable=false`，封鎖後續自動查詢待人工核對）與請求計數，不偽造 HTTP 403 或 `Retry-After`。非 200 回應不會跟隨轉址或讀取回應內容：201／204／206 會清除 `detail_in_flight` 並拋出 `CaptureError`（離開 `with CalendarGuard` 前保護層仍可使用）；`300–599`（含 304 與轉址；超出 `[200, 600)` 的無效狀態碼會保留 `detail_in_flight`）會交由保護層清除 `detail_in_flight` 並以 `StopQuery` 中止該次工作階段。401、403、429、503 若遭遇初始標頭讀取失敗或非確切 `str` 鍵（由 `_snapshot_headers` 攔截）、初始標頭重複 `Retry-After`（由 `_normalize_headers` 攔截），或 `_headers_for_guard` 檢出底層 `http.client.HTTPResponse.msg` 標頭解析缺陷、未解析資料、非預期 MIME／`From ` 內容或非 `HTTPMessage`，或核對初始標頭 `Trailer` 宣告／底層 `response.raw.headers`（若為 `Mapping`，如 `HTTPHeaderDict`）時遭遇讀取／疊代失敗、非確切 `str` 鍵、重複 `Retry-After` 項目（避免經 `CaseInsensitiveDict` 合併後遮蔽）或 `Trailer` 宣告 `Retry-After`（含非確切 `str`、非 ASCII 或格式異常值），都會保留實際 HTTP 狀態與停止來源（不讀取回應內容），不信任較短預設值或較早出現的單一 `Retry-After`，並由保護層將 `Retry-After` 標記為 `unreadable`（`clock_unavailable=True`，fail-closed）且寫入共用停查保護；而單一無效 `Retry-After` 字串則依既定規則解析（`evidence="invalid"`；空字串、無法解析字串或負非零 delta 套用本機預設 300 秒冷卻，但 `-0`、前導 `+` delta、含額外換行或可被 `parsedate_to_datetime` 解析的非正規 HTTP-date 仍依解析結果計算或夾限；時鐘不可用時則轉為 `unreadable`／`clock_unavailable=True`，且 401／403 與存取驗證頁仍會寫入須人工解除的停查標記）。HTTP 200 存取驗證頁亦會由 `_headers_for_guard` 核對 `response.raw.headers`：重複 `Retry-After` 一律標記為 `unreadable`，且僅限非 chunked 時對 `response.raw.headers` 讀取／疊代失敗或非確切 `str` 鍵標記為 `unreadable`（標頭解析缺陷、未解析資料、非預期 MIME／`From ` 內容或非 `HTTPMessage`、`Trailer` 違規與 chunked 的 `response.raw.headers` 錯誤已於讀取內容前 fail-closed 並保留 `detail_in_flight`）。
+
+以單程和城市代碼查詢，出發與抵達機場欄位留空。日曆以每位成人的參考價呈現。勾選「僅限直飛」會送出 `direct=true`，未勾選則送出 `direct=false`，包含直飛與轉機。城市可能涵蓋多個機場，日曆沒有逐段航班或購票條件，也無法證明每天都同時比較 Ct 和 EzTravel。訂購前請核對實際航班和價格。
+
+即時任務只採用本輪回應，不讀取或覆蓋本機匯入檔，也不補查明細。Worker 會核對回應的起訖城市，從當次回應取出所需的兩個月份，並檢查回應若夾帶 `direct`、`directOnly`、`isDirect`、`isDirectFlight`、`nonstop`、`stopCount`、幣別、旅客數、機場或回程日期等欄位時是否與查詢條件矛盾（含單日列內部的直飛與轉機欄位衝突）；任一矛盾會使整份視窗失效。由於並非所有回應都會回傳這些條件欄位，結果仍標示 `verified=false` 為未驗證參考價，無法單憑回應證明供應商實際套用了全部條件。若視窗的第一個月完全沒有有效價格，就停止查詢並保留共用的 `detail_in_flight` 保護（`releasable=false`，不自動重試），待人工核對，而非僅結束目前視窗。網站畫面即使顯示「萬」，只要日曆回傳完整的新台幣整數金額，Worker 就會依該金額記錄參考價。例如回傳 11234 元會存為 1123400 分。請勿從畫面簡寫推算價格。有效視窗中未回傳報價的日期記為 `blank`，無法據此判定售罄。即使所有日期都已處理，整輪仍可能只取得部分票價。
+
+## 單次命令
+
+在專案 V3 Python 環境或 Docker 映像內執行 `scripts.live_calendar`。使用與 Worker 相同的私有資料目錄和帳號，以共用鎖、額度及停查狀態。請勿改用其他目錄避開限制。
+
+```bash
+EZTRAVEL_ALLOW_LIVE=1 python -m scripts.live_calendar \
+  --data-dir "$DATA_DIR" --origin SPK --destination TPE --direct-only --month 2027-03
+```
+
+這會發出一筆真實的日曆請求，取出指定月份和次月的資料。省略 `--month` 時以台北當月為起始月。預設只輸出 JSON，含每日狀態和新台幣分，不寫入日曆檔。若要將這次結果提供給本機匯入任務，請在執行前加上 `--publish`。工具會以同一份資料預覽、核對摘要並匯入相同航線與範圍的雙月檔案。再次執行命令會重新查詢。匯入不觸發任務，既有排程仍可能依通知條件發送提醒。
+
+資料標示為未驗證。若無法確認回應，請保留既有資料，勿自動重試。遇 401、403、429、503 或傳輸結果不明時請先檢查停查狀態。即使未匯入，請求額度與保護紀錄仍會保留。
+
+若 Worker 記錄 `calendar_capture_failed`，可依 `stage` 判斷失敗位置。收到 HTTP 200 仍可能是存取驗證頁（`access_page`）、其他 HTML（`unexpected_html`）或無法確認的日曆資料（`response`）。這些情形不會寫入該視窗的票價，且日誌不記錄供應商 HTML、Cookie 或識別碼；標準錯誤輸出寫入失敗也不會遮蔽停查錯誤。其中 `access_page` 專指已確認的 Incapsula 驗證頁；`unexpected_html` 與 `response` 不會呼叫完成解除程序，會保留 `detail_in_flight`（`releasable=false`，封鎖後續自動查詢待人工核對），也不會偽造 HTTP 403 或 `Retry-After`。
+
+辨識到 HTTP 200 存取驗證頁（`access_page`）時，Worker 與單次命令會在完整讀完串流後寫入共用的持久化 `.scraper_state.json` 停查狀態（`request_blocked="access_page"`、`blocked_http_status=200`、`detail_stop.reason="access_page"`、`detail_stop.source="EzTravel"`），並在 `StopQuery`／`runs`／`access_denied` 診斷欄位標示 `origin="response"`（`runs` 為 `stop_origin="response"`），**不會偽造 HTTP 403 或 `Retry-After`**。等待期限依可驗證的 `Retry-After` 計算，確認未提供時採本機預設 300 秒。此停查會一併封鎖後續的明細與即時日曆任務（本機匯入不受影響），必須在等待期滿、停止 Worker 與相關查詢程序並確認存取許可後，由管理員於停查管理頁或 `POST /api/v1/stop/release` 備份並人工解除。若停查狀態寫入失敗，或期間已被其他停查限制取代，系統會保留較具權威性的狀態（`detail_in_flight` 或新的停查標記），該輪改以 `provider` 結束；只有 Worker 會輸出 `access_denied` 事件（`scripts.live_calendar` CLI 不輸出此事件），於此情形記錄 `persistence_failed=true`、`stop_detail="access_page"`、`origin="response"`、`source="EzTravel"` 與 `http_status=200`。
+
+註：先前的本機 Worker 實站測試曾收到 HTTP 200 存取驗證頁而未取得票價；已立即停止實站重試，也未繞過驗證。離線測試與合成回應不代表實站 Worker 查價成功。
