@@ -20,6 +20,16 @@ def upgrade():
 def downgrade():
     conn = op.get_bind()
     conn.exec_driver_sql("UPDATE alembic_version SET version_num=version_num WHERE 0")
+    # The old TaskSpec rejects these keys even with both switches off.
+    # Never strip historical snapshots to make an older binary accept them.
+    for table, column in (("monitor_tasks", "spec"), ("runs", "snapshot")):
+        if conn.exec_driver_sql(
+            f"SELECT 1 FROM {table}, json_each(CASE WHEN json_valid({column}) THEN {column} END) j "
+            "WHERE j.key IN ('schedule_jitter_enabled', 'schedule_jitter_ratio', "
+            "'schedule_jitter_max_seconds', 'request_jitter_enabled', "
+            "'request_delay_min_seconds', 'request_delay_max_seconds') LIMIT 1"
+        ).first():
+            raise RuntimeError(f"cannot downgrade with jitter settings in {table}")
     if conn.exec_driver_sql(
         "SELECT 1 FROM monitor_tasks WHERE deleted=0 AND next_run_at IS NOT NULL AND ("
         "(initial_due_at IS NOT NULL AND initial_due_at IS NOT updated_at) OR "

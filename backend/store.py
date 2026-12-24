@@ -162,8 +162,22 @@ class PromotionMigrationRequired(RuntimeError):
     """Legacy stores cannot bind a promotion to its persisted schedule."""
 
 
-def _require_promotion_schema(conn, spec):
-    if spec.promotion is not None and conn.get_execution_options().get("legacy_schedule"):
+class JitterMigrationRequired(RuntimeError):
+    """Older workers reject task and run JSON containing jitter fields."""
+
+
+_JITTER_FIELDS = {
+    "schedule_jitter_enabled", "schedule_jitter_ratio", "schedule_jitter_max_seconds",
+    "request_jitter_enabled", "request_delay_min_seconds", "request_delay_max_seconds",
+}
+
+
+def _require_schedule_schema(conn, spec):
+    options = conn.get_execution_options()
+    # TaskSpec omits defaults even when a new editor sends all six fields.
+    if options.get("legacy_initial") and spec.model_dump(include=_JITTER_FIELDS):
+        raise JitterMigrationRequired("migrate the database to 0018 before using jitter")
+    if spec.promotion is not None and options.get("legacy_schedule"):
         raise PromotionMigrationRequired("migrate the database to 0017 before using promotions")
 
 
@@ -252,7 +266,7 @@ def _active_config(conn, row, now):
 
 def _enqueue(conn, task, now, trigger, spec, *, promotion_due=None):
     """Return the active run and any unconsumed normal slot of a newer schedule."""
-    _require_promotion_schema(conn, spec)
+    _require_schedule_schema(conn, spec)
     old = conn.execute(
         _active_runs(conn).where(runs.c.task_id == task["id"], runs.c.status.in_(ACTIVE))
     ).first()
@@ -713,7 +727,7 @@ class Store(Observations):
         spec = TaskSpec.model_validate(spec)
         key, stamp = uuid4().hex, utc(now)
         with self.write() as conn:
-            _require_promotion_schema(conn, spec)
+            _require_schedule_schema(conn, spec)
             _validate_pair(conn, spec)
             first = stamp if spec.enabled and not spec.expired(now) else None
             conn.execute(
@@ -817,8 +831,8 @@ class Store(Observations):
                     or previous.timezone != spec.timezone
                 ):
                     raise Conflict("create a new task to change the best fare series")
-            # Check the effective spec: an omitted promotion may have been preserved.
-            _require_promotion_schema(conn, spec)
+            # Check the effective spec: omitted schedule settings may have been preserved.
+            _require_schedule_schema(conn, spec)
             # Losing the outbound leg must never prevent stopping a schedule.
             stopping = (
                 previous is not None

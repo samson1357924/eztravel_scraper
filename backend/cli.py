@@ -9,7 +9,7 @@ import sys
 from .calendar_import import PublishedDurabilityUnknown
 from .contracts import CreateTaskSpec
 from .maintenance import legacy_price_minor
-from .store import PromotionMigrationRequired, Store, migrate
+from .store import JitterMigrationRequired, PromotionMigrationRequired, Store, migrate
 
 
 def legacy_spec(path, *, notify_first=False):
@@ -180,6 +180,9 @@ def main(argv=None):
                 }
         print(json.dumps(result, default=str, ensure_ascii=False))
         return 0
+    except JitterMigrationRequired:
+        print("Custom jitter settings require a database migration to 0018 or later.", file=sys.stderr)
+        return 1
     except PromotionMigrationRequired:
         print("Promotion schedules require a database migration to 0017 or later.", file=sys.stderr)
         return 1

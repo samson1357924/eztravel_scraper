@@ -60,37 +60,39 @@ def test_saturated_batch_preserves_unconsumed_initial_slot(tmp_path):
     assert store.get_task(last["task_id"])["initial_due_at"] is None
 
 
-def test_backup_upgrade_and_guarded_downgrade(tmp_path):
+def downgrade(store):
     from alembic import command
     from alembic.config import Config
-    from backend import maintenance
     from backend.database import MIGRATIONS
 
+    config = Config()
+    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
+    with store.engine.begin() as conn:
+        config.attributes["connection"] = conn
+        command.downgrade(config, "0017")
+
+
+def test_backup_upgrade_and_guarded_downgrade(tmp_path):
+    from backend import maintenance
+
+    plain = SPEC.model_copy(update={"schedule_jitter_enabled": False})
     old, backup, copy = (tmp_path / name for name in ("old", "backup", "copy"))
     migrate(old, "0017")
-    task = Store(old).create_task(SPEC, at(0))
+    task = Store(old).create_task(plain, at(0))
     maintenance.backup_database(old, backup)
     maintenance.restore_database(backup, copy)
     migrate(copy)
     store = Store(copy)
     key = task["id"]
     assert store.get_task(key)["initial_due_at"] == utc(at(0))
-    store.update_task(key, SPEC.model_copy(update={"name": "edited"}), 1, at(1))
-    config = Config()
-    config.set_main_option("script_location", str(MIGRATIONS).replace("%", "%%"))
-
-    def downgrade():
-        with store.engine.begin() as conn:
-            config.attributes["connection"] = conn
-            command.downgrade(config, "0017")
-
+    store.update_task(key, plain.model_copy(update={"name": "edited"}), 1, at(1))
     with pytest.raises(RuntimeError, match="initial slot"):
-        downgrade()
+        downgrade(store)
     assert store.schema_ready()
     (first,) = store.enqueue_due(at(46))
     assert first["task_id"] == key
-    downgrade()
-    assert Store(copy).get_task(key)["next_run_at"] == utc(at(1800))
+    downgrade(store)
+    assert Store(copy).get_task(key)["next_run_at"] == utc(at(1846))
     migrate(copy)
     assert Store(copy).get_task(key)["initial_due_at"] is None
 
@@ -143,3 +145,46 @@ def test_mixed_due_pages_do_not_leave_a_false_backlog(tmp_path):
     assert len(store.enqueue_due(at(0))) == 100
     assert store.schedule_jitter.backlog is None
     assert len(store.enqueue_due(at(51))) == 20
+
+
+@pytest.mark.parametrize("field,value", [
+    ("schedule_jitter_enabled", True),
+    ("schedule_jitter_ratio", 0.1),
+    ("schedule_jitter_max_seconds", 15),
+    ("request_jitter_enabled", True),
+    ("request_delay_min_seconds", 1.1),
+    ("request_delay_max_seconds", 10),
+])
+@pytest.mark.parametrize("location", ["task", "deleted", "queued", "finished"])
+def test_downgrade_preserves_incompatible_settings(tmp_path, field, value, location):
+    path = tmp_path / "db"
+    migrate(path)
+    store = Store(path)
+    plain = SPEC.model_copy(update={"schedule_jitter_enabled": False})
+    task = store.create_task(plain.model_copy(update={field: value}), at(0))
+    key = task["id"]
+    if location == "deleted":
+        store.delete_task(key, 1)
+    elif location in ("queued", "finished"):
+        (run,) = store.enqueue_due(at(0))
+        if location == "finished":
+            assert store.claim(at(1))["id"] == run["id"]
+            store.finish(run["id"], "failed", at(2))
+        # Isolate the snapshot guard even when every current task is compatible.
+        store.update_task(key, plain.model_copy(update={field: getattr(plain, field)}), 1, at(3))
+        with store.engine.connect() as conn:
+            assert field not in conn.exec_driver_sql("SELECT spec FROM monitor_tasks").scalar_one()
+
+    def state():
+        with store.engine.connect() as conn:
+            return (
+                conn.exec_driver_sql("SELECT version_num FROM alembic_version").scalar_one(),
+                conn.exec_driver_sql("SELECT spec, initial_due_at, next_run_at FROM monitor_tasks").one(),
+                conn.exec_driver_sql("SELECT snapshot, status FROM runs").all(),
+            )
+
+    before = state()
+    assert before[0] == "0018"
+    with pytest.raises(RuntimeError, match="jitter"):
+        downgrade(store)
+    assert state() == before
