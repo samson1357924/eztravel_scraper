@@ -43,8 +43,8 @@ def _bytes(path):
         return stream.buffer.read()
 
 
-def _backup(path, raw):
-    destination = path.with_name(f"{path.name}.bak.{uuid4().hex}")
+def _backup(path, raw, identifier):
+    destination = path.with_name(f"{path.name}.bak.{identifier}")
     # Publish only a complete snapshot, without replacing an existing backup.
     with NamedTemporaryFile(
         dir=state_util.state_directory(path), prefix="reports.json.", suffix=".tmp"
@@ -63,58 +63,61 @@ def _backup(path, raw):
     return destination.name
 
 
-def _describe(saved, size):
+def _describe(saved, size, generation, marker_bytes):
     version = saved["version"]
     return dict(
         stats(saved),
         version=version,
+        generation=generation,
+        marker_bytes=marker_bytes,
         primary_bytes=size,
         mirror_bytes=size if version == 2 else 0,
     )
 
 
-def _marker_needs_repair(path):
-    try:
-        marker_raw = _bytes(report_files.marker_path(path))
-    except FileNotFoundError:
-        return True
-    current = json.loads(marker_raw.decode("utf-8"))
-    return current == {"version": 2}
-
-
 def _run(path, apply):
     raw = _bytes(path)
-    saved = report_files.read(path, required=True, verified_marker=False)
+    saved, generation, marker_raw = report_files.parse_state(path, raw, verified_marker=False)
+    marker = report_files.marker_path(path)
     if saved["version"] == 2:
         _check_file(report_files.mirror_path(path).lstat())
+        if marker_raw is not None:
+            _check_file(marker.lstat())
     if _bytes(path) != raw:
         raise ValueError("report state changed during read")
     candidate = compact(saved)
     changed = candidate != saved
     expected = json.dumps(candidate, ensure_ascii=False).encode() if changed else raw
-    repair_marker = saved["version"] == 2 and _marker_needs_repair(path)
+    repair_marker = saved["version"] == 2 and generation == 0
+    marker_size = len(marker_raw or b"")
+    next_generation = generation + int(changed or repair_marker)
+    next_size = marker_size
+    if changed or repair_marker:
+        wanted = report_files._marker(expected, next_generation)
+        next_size = len(json.dumps(wanted).encode())
     result = dict(
         dry_run=not apply,
         changed=changed,
         repair_marker=repair_marker,
         backup=None,
-        before=_describe(saved, len(raw)),
-        after=_describe(candidate, len(expected)),
+        marker_backup=None,
+        before=_describe(saved, len(raw), generation, marker_size),
+        after=_describe(candidate, len(expected), next_generation, next_size),
     )
     if apply and changed:
-        result["backup"] = _backup(path, raw)
-        report_files.publish(path, candidate)
+        identifier = f"{generation}.{uuid4().hex}"
+        result["backup"] = _backup(path, raw, identifier)
+        if marker_raw is not None:
+            result["marker_backup"] = _backup(marker, marker_raw, identifier)
+        report_files.publish(path, candidate, previous_generation=generation)
         if (
             report_files.read(path, required=True) != candidate
             or _bytes(path) != expected
         ):
             raise ValueError("report publication verification failed")
     elif apply and repair_marker:
-        # Restored/legacy v2 files may be valid but lack a digest-bound marker.
-        wanted = report_files._marker(raw)
-        report_files.atomic_write_json(
-            report_files.marker_path(path), wanted, require_dir_sync=True
-        )
+        # Preserve both existing files byte-for-byte for marker-only repairs.
+        report_files.atomic_write_json(marker, wanted, require_dir_sync=True)
         if (
             _bytes(report_files.mirror_path(path)) != raw
             or _bytes(path) != raw
@@ -137,8 +140,7 @@ def compact_reports(directory, *, apply=False):
     path = directory / "reports.json"
     if not apply:
         return _run(path, False)
-    if state_util.fcntl is None:
-        raise OSError("report locking unavailable")
+    report_files.require_lock_support()
     with _lock(directory / "monitor.sqlite3.worker.lock"):
         try:
             _check_file((directory / "reports.json.run.lock").lstat())
