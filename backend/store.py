@@ -19,6 +19,7 @@ from .database import (
     STOP_FIELDS,
     normalize_stop,
     run_query,
+    initial_due,
     task_query,
     normalized_due,
     migrate,
@@ -172,10 +173,13 @@ def _schedule_columns(conn):
     return tasks.c.normal_due_at.cast(LargeBinary).label("raw_normal_due"), tasks.c.schedule_retired
 
 
-def _schedule_values(conn, normal=None, retired=False):
+def _schedule_values(conn, normal=None, retired=False, initial=None):
     if conn.get_execution_options().get("legacy_schedule"):
         return {}
-    return dict(normal_due_at=normal, schedule_retired=retired)
+    values = dict(normal_due_at=normal, schedule_retired=retired)
+    if not conn.get_execution_options().get("legacy_initial"):
+        values["initial_due_at"] = initial
+    return values
 
 
 def _schedule_version():
@@ -349,6 +353,7 @@ def _editable_task(conn, task_id, version):
                 tasks.c.version,
                 tasks.c.next_run_at.cast(LargeBinary).label("raw_due"),
                 *_schedule_columns(conn),
+                initial_due(conn).cast(LargeBinary).label("raw_initial"),
                 tasks.c.spec.cast(LargeBinary).label("raw_spec"),
             ).where(tasks.c.id == task_id, ~tasks.c.deleted)
         )
@@ -585,33 +590,37 @@ def _effective_due(spec, due, normal_due_at, now):
     return None if spec.expired(parsed) else utc(parsed)
 
 
-def _updated_slots(previous, spec, due, now, normal_due_at=None, *, schedule_retired=False):
+def _updated_slots(previous, spec, due, now, normal_due_at=None, *, schedule_retired=False, initial=None):
+    """Return the next, reserved normal and unconsumed initial slots."""
+    def restart():
+        return utc(now), None, utc(now)
+
     if not spec.enabled or spec.expired(now):
-        return None, None
+        return None, None, None
     if previous.enabled and due is None and not schedule_retired and (previous.promotion or spec.promotion):
         # Only a known natural retirement can resume when the dates change.
-        return None, None
+        return None, None, None
     if not previous.enabled or previous.expired(now):
-        return utc(now), None
+        return restart()
     parsed = _parse_due(due)
     if due is not None and parsed is None:
-        return utc(now), None
+        return restart()
     try:
         if parsed is not None and previous.expired(parsed):
             parsed = None
     except OverflowError:
-        return utc(now), None
+        return restart()
     if parsed is None and (
         previous.end_date is None
         or spec.end_date is None
         or spec.end_date > previous.end_date
         or spec.timezone != previous.timezone
     ):
-        return utc(now), None
+        return restart()
     if previous.interval_minutes != spec.interval_minutes:
-        return _next_slots(spec, now)
+        return (*_next_slots(spec, now), None)
     if parsed is None:
-        return None, None
+        return None, None, None
     try:
         normal = _parse_due(normal_due_at)
         if previous.promotion != spec.promotion:
@@ -620,12 +629,12 @@ def _updated_slots(previous, spec, due, now, normal_due_at=None, *, schedule_ret
             if normal and normal > parsed:
                 parsed = normal
             if parsed > now:
-                return _schedule_slots(spec, parsed, now)
+                return (*_schedule_slots(spec, parsed, now), None)
             normal_due_at = None
         effective = _effective_due(spec, utc(parsed), normal_due_at, now)
-        return effective, normal_due_at if effective == utc(parsed) else None
+        return effective, normal_due_at if effective == utc(parsed) else None, initial if effective == initial else None
     except OverflowError:
-        return utc(now), None
+        return restart()
 
 
 def _updated_schedule(previous, spec, due, now, normal_due_at=None, *, schedule_retired=False):
@@ -706,17 +715,16 @@ class Store(Observations):
         with self.write() as conn:
             _require_promotion_schema(conn, spec)
             _validate_pair(conn, spec)
+            first = stamp if spec.enabled and not spec.expired(now) else None
             conn.execute(
                 tasks.insert().values(
                     id=key,
                     version=1,
                     spec=spec.model_dump(mode="json"),
-                    **_schedule_values(conn, retired=spec.enabled and spec.expired(now)),
+                    **_schedule_values(conn, retired=spec.enabled and first is None, initial=first),
                     created_at=stamp,
                     updated_at=stamp,
-                    next_run_at=stamp
-                    if spec.enabled and not spec.expired(now)
-                    else None,
+                    next_run_at=first,
                 )
             )
             return dict(_get(conn, tasks, key), flight_filter_lock=None, custom_source_lock=False)
@@ -740,7 +748,7 @@ class Store(Observations):
         """
         with self.engine.connect() as conn:
             query = (
-                task_query()
+                task_query(conn)
                 .where(~tasks.c.deleted)
                 .order_by(tasks.c.created_at, tasks.c.id)
             )
@@ -767,6 +775,7 @@ class Store(Observations):
                 query = query.add_columns(latest.label("latest_status"))
             rows = _config_page(conn, query, _TASK_FIELDS, _decode_task, limit, offset)
             for row in rows:
+                row["initial_due_at"] = normalized_due(row["initial_due_at"])
                 row["next_run_at"] = normalized_due(row["next_run_at"])
             return rows
 
@@ -827,15 +836,15 @@ class Store(Observations):
                 # Legacy callers repair a damaged slot immediately. Editors
                 # explicitly confirming null use the displayed empty schedule.
                 due = task["raw_due"]
-            normal_due_at = None
+            normal_due_at = initial = None
             if not spec.enabled or spec.expired(now):
                 next_run_at = None
             elif previous is None:
-                next_run_at = utc(now)  # A repaired task starts a new schedule.
+                next_run_at = initial = utc(now)  # A repaired task starts a new schedule.
             else:
-                next_run_at, normal_due_at = _updated_slots(
+                next_run_at, normal_due_at, initial = _updated_slots(
                     previous, spec, due, now, normalized_due(task["raw_normal_due"]),
-                    schedule_retired=task["schedule_retired"],
+                    schedule_retired=task["schedule_retired"], initial=normalized_due(task["raw_initial"]),
                 )
             retired = bool(
                 spec.enabled and next_run_at is None
@@ -868,7 +877,7 @@ class Store(Observations):
                     **scope_change,
                     spec=spec.model_dump(mode="json"),
                     next_run_at=next_run_at,
-                    **_schedule_values(conn, normal_due_at, retired),
+                    **_schedule_values(conn, normal_due_at, retired, initial),
                 )
             )
             return dict(
@@ -964,7 +973,7 @@ class Store(Observations):
                 tasks.c.spec.cast(LargeBinary).label("raw_spec"),
                 slot.cast(LargeBinary).label("raw_due"),
                 *_schedule_columns(conn),
-                _config_bytes(tasks.c.updated_at).label("raw_updated"),
+                initial_due(conn).cast(LargeBinary).label("raw_initial"),
                 case((slot <= utc(now + LOOKAHEAD), _last_scheduled(enabled))).label("last_scheduled"),
             ).where(*scheduled)
             # Each stream is bounded. Sleeping jitter slots never block the
@@ -977,8 +986,9 @@ class Store(Observations):
             ordinary = query.where(slot <= stamp, ~enabled, awake).order_by(slot, tasks.c.id).limit(100)
             due_jitter = query.where(slot <= stamp, enabled, awake).order_by(slot, tasks.c.id).limit(100)
             due = conn.execute(
-                select(ordinary.subquery()).union_all(
-                    select(due_jitter.subquery()), query.where(tasks.c.id.in_(waking))
+                select(ordinary.subquery(), literal("ordinary").label("stream")).union_all(
+                    select(due_jitter.subquery(), literal("jitter")),
+                    query.where(tasks.c.id.in_(waking)).add_columns(literal("wake")),
                 ).order_by("raw_due", "id")
             ).mappings().all()
             # Rotate through future rows without revalidating every task on
@@ -1018,7 +1028,7 @@ class Store(Observations):
                         if spec.schedule_jitter_enabled and parsed_due <= now + LOOKAHEAD:
                             parsed_due, normal, ready = jitter.evaluate(
                                 key, spec, parsed_due, _parse_due(normal_due_at), now,
-                                initial=_parse_due(normalized_due(task["raw_updated"])),
+                                initial=_parse_due(normalized_due(task["raw_initial"])),
                                 version=task["version"], earliest=earliest,
                             )
                             normal_due_at = utc(normal) if normal else None
@@ -1056,6 +1066,9 @@ class Store(Observations):
                                 )
                             next_run_at, normal_due_at = _next_slots(spec, anchor, reserved=reserved, consumed_at=now)
                         else:
+                            # A full batch must not clear an unconsumed first slot.
+                            if utc(parsed_due).encode() == task["raw_due"]:
+                                continue
                             next_run_at = utc(parsed_due)
                     retired = spec.enabled and raw_due is not None and next_run_at is None
                 except _INVALID_CONFIG:
@@ -1067,7 +1080,11 @@ class Store(Observations):
                 )
         for key in (candidates.keys() | set(waking)) - pending:
             jitter.forget(key)
-        jitter.scanned(now, len(due) >= 100 or len(future) == 100)
+        # Waking rows can duplicate either due stream. They already have a
+        # recorded target and cannot establish coverage for unseen rows.
+        streams = [row["stream"] for row in due]
+        jitter.scanned(now, len(future) == 100 or streams.count("ordinary") == 100
+                       or streams.count("jitter") == 100)
         self._legacy_swept = swept
         self._future_cursor = future[-1]["id"] if len(future) == 100 else ""
         return result

@@ -259,7 +259,7 @@ def test_invalid_copies_never_reach_storage(store):
 
 def test_list_tasks_variants_keep_their_fields(store):
     store.create_task(SPEC, NOW)
-    base = {"id", "version", "spec", "next_run_at", "created_at", "updated_at", "deleted"}
+    base = {"id", "version", "spec", "next_run_at", "initial_due_at", "created_at", "updated_at", "deleted"}
     (editable,) = store.list_tasks()
     assert set(editable) == base | {"flight_filter_lock", "custom_source_lock"}
     (latest,) = store.list_tasks(include_latest=True)

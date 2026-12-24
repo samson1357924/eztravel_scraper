@@ -5684,6 +5684,18 @@
             "title": "Id",
             "type": "string"
           },
+          "initial_due_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Initial Due At"
+          },
           "next_run_at": {
             "anyOf": [
               {
@@ -5756,6 +5768,18 @@
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "initial_due_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Initial Due At"
           },
           "latest_status": {
             "anyOf": [

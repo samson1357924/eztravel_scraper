@@ -110,6 +110,7 @@ monitor_tasks = Table(
     Column("spec", JSON, nullable=False),
     Column("next_run_at", Text, index=True),
     Column("normal_due_at", Text),
+    Column("initial_due_at", Text),
     Column("schedule_retired", Boolean, nullable=False, server_default="0"),
     Column("created_at", Text, nullable=False),
     Column("updated_at", Text, nullable=False),

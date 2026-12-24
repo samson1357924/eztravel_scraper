@@ -30,14 +30,16 @@ export function parseDate(iso?: string | null): Date | null {
 }
 
 export function scheduleLabel(
-  { spec, next_run_at, updated_at }: Pick<Task, "spec" | "next_run_at"> & Partial<Pick<Task, "updated_at">>,
+  { spec, next_run_at, initial_due_at }: Pick<Task, "spec" | "next_run_at" | "initial_due_at">,
   now = new Date(),
 ) {
   if (expired(spec, now)) return "出發日已過"
   if (!spec.enabled) return "排程已停用"
   const parsed = parseDate(next_run_at)
   const window = spec.promotion
-  if (parsed && window && Date.parse(window.start_at) <= parsed.getTime() &&
+  // The API serializes both UTC instants identically. Date would drop microseconds.
+  const initial = initial_due_at != null && initial_due_at === next_run_at
+  if (!initial && parsed && window && Date.parse(window.start_at) <= parsed.getTime() &&
       parsed.getTime() < Date.parse(window.end_at) && Date.parse(window.end_at) <= now.getTime()) {
     return "促銷已結束，待背景服務核對排程"
   }
@@ -47,8 +49,7 @@ export function scheduleLabel(
   }).format(at)
   const original = stamp(parsed.toISOString(), true)
   if (!spec.schedule_jitter_enabled) return "下次 " + original
-  const updated = parseDate(updated_at)
-  if (updated && updated.getTime() === parsed.getTime()) {
+  if (initial) {
     const floor = spec.mode === "calendar" ? "60" : "5"
     return `首輪免偏移，仍受最短間隔限制（${floor} 分鐘）；原訂 ${precise(parsed)}`
   }

@@ -393,3 +393,136 @@ def test_initial_after_a_long_outage_consumes_due_rounds_once(store, late, next_
     store.cancel(initial["id"], at(late))
     assert store.get_task(key)["next_run_at"] == utc(at(next_slot))
     assert store.enqueue_due(at(late)) == []
+
+
+@pytest.mark.parametrize("started,lag", [(350, 0), (350, 1), (350, 5), (3950, 5)])
+def test_late_spacing_wake_consumes_crossed_nominals_once(store, started, lag):
+    spec = SPEC.model_copy(update={"interval_minutes": 5})
+    key = store.create_task(spec, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    assert store.claim(at(started))["id"] == first["id"]
+    store.finish(first["id"], "failed", at(started + 1))
+    store = Store(store.path)
+    store.schedule_jitter.sampler = SlotSampler(lambda a, b: 0)
+    assert store.enqueue_due(at(started + 50)) == []
+    assert store.schedule_jitter.slots[key].target == at(started + 300)
+    assert store.enqueue_due(at(started + 299)) == []
+    store.schedule_jitter.sampler = SlotSampler(lambda a, b: pytest.fail("second draw"))
+    wake = at(started + 300 + lag)
+    (safe,) = store.enqueue_due(wake)
+    assert safe["task_id"] == key
+    assert store.get_task(key)["next_run_at"] == utc(at(started + 550))
+    store.cancel(safe["id"], wake)
+    store.schedule_jitter.sampler = SlotSampler(lambda a, b: 0)
+    assert store.enqueue_due(wake) == []
+
+
+@pytest.mark.parametrize("scenario", ["pause", "restart", "expired"])
+def test_late_spacing_wake_does_not_replay_missed_slots(store, scenario):
+    spec = SPEC.model_copy(update={"interval_minutes": 5})
+    key = store.create_task(spec, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    assert store.claim(at(350))["id"] == first["id"]
+    store.finish(first["id"], "failed", at(351))
+    assert store.enqueue_due(at(400)) == []
+    if scenario == "restart":
+        store = Store(store.path)
+    expired = scenario == "expired"
+    wake = at(950 if expired else 651)
+    assert store.enqueue_due(wake, pause_detail=scenario == "pause") == []
+    assert store.get_task(key)["next_run_at"] == utc(at(1200 if expired else 900))
+    assert store.enqueue_due(wake) == []
+
+
+def test_spacing_wake_after_promotion_end_consumes_reserved_normal_once(store):
+    window = PromotionWindow(
+        start_at=at(1799), end_at=at(1801), timezone="Asia/Taipei", interval_minutes=5
+    )
+    key = store.create_task(SPEC.model_copy(update={"promotion": window}), at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    assert store.claim(at(1502))["id"] == first["id"]
+    store.finish(first["id"], "failed", at(1503))
+    store.schedule_jitter.sampler = SlotSampler(lambda a, b: b)
+    assert store.enqueue_due(at(1799)) == []
+    assert store.schedule_jitter.slots[key].target == at(1802)
+    (safe,) = store.enqueue_due(at(1803))
+    assert safe["task_id"] == key
+    assert store.get_task(key)["next_run_at"] == utc(at(3600))
+
+
+@pytest.mark.parametrize("started,wake", [(299, 601), (299, 609), (292.5, 601)])
+def test_known_spacing_target_inside_next_window_is_not_redrawn(store, started, wake):
+    spec = SPEC.model_copy(update={"interval_minutes": 5})
+    key = store.create_task(spec, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    assert store.claim(at(started))["id"] == first["id"]
+    store.finish(first["id"], "failed", at(started + 1))
+    store.schedule_jitter.sampler = SlotSampler(lambda a, b: b)
+    assert store.enqueue_due(at(349)) == []
+    assert store.schedule_jitter.slots[key].target == at(started + 300)
+    (safe,) = store.enqueue_due(at(wake))
+    assert safe["task_id"] == key
+    assert store.get_task(key)["next_run_at"] == utc(at(900))
+
+
+def test_spacing_target_before_next_window_keeps_normal_draw(store):
+    spec = SPEC.model_copy(update={"interval_minutes": 5})
+    key = store.create_task(spec, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    assert store.claim(at(292))["id"] == first["id"]
+    store.finish(first["id"], "failed", at(293))
+    store.schedule_jitter.sampler = SlotSampler(lambda a, b: b)
+    assert store.enqueue_due(at(349)) == []
+    assert store.schedule_jitter.slots[key].target == at(592)
+    assert store.enqueue_due(at(601)) == []
+    (safe,) = store.enqueue_due(at(607.5))
+    assert safe["task_id"] == key
+
+
+def test_rename_during_known_spacing_wait_preserves_late_wake(store):
+    spec = SPEC.model_copy(update={"interval_minutes": 5})
+    key = store.create_task(spec, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    assert store.claim(at(350))["id"] == first["id"]
+    store.finish(first["id"], "failed", at(351))
+    store = Store(store.path)
+    assert store.enqueue_due(at(400)) == []
+    assert store.schedule_jitter.slots[key].target == at(650)
+    Store(store.path).update_task(key, spec.model_copy(update={"name": "edited"}), 1, at(649))
+    (safe,) = store.enqueue_due(at(651))
+    assert safe["task_version"] == 2
+    assert store.get_task(key)["next_run_at"] == utc(at(900))
+
+
+@pytest.mark.parametrize("started", [1, 1502])
+def test_promotion_coalescing_survives_rename(store, started):
+    window = PromotionWindow(
+        start_at=at(1799), end_at=at(1801), timezone="Asia/Taipei", interval_minutes=5
+    )
+    spec = SPEC.model_copy(update={"promotion": window})
+    key = store.create_task(spec, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    assert store.claim(at(started))["id"] == first["id"]
+    store.finish(first["id"], "failed", at(started + 1))
+    store.schedule_jitter.sampler = SlotSampler(lambda a, b: b)
+    assert store.enqueue_due(at(1799)) == []
+    Store(store.path).update_task(key, spec.model_copy(update={"name": "edited"}), 1, at(1799.5))
+    (safe,) = store.enqueue_due(at(1803))
+    assert safe["task_version"] == 2
+    assert store.get_task(key)["next_run_at"] == utc(at(3600))
+
+
+def test_removing_promotion_invalidates_coalesced_wake(store):
+    window = PromotionWindow(
+        start_at=at(1799), end_at=at(1801), timezone="Asia/Taipei", interval_minutes=5
+    )
+    spec = SPEC.model_copy(update={"promotion": window})
+    key = store.create_task(spec, at(0))["id"]
+    (first,) = store.enqueue_due(at(0))
+    store.cancel(first["id"], at(1))
+    store.schedule_jitter.sampler = SlotSampler(lambda a, b: b)
+    assert store.enqueue_due(at(1799)) == []
+    Store(store.path).update_task(key, spec.model_copy(update={"promotion": None}), 1, at(1799.5))
+    assert store.enqueue_due(at(1803)) == []
+    (run,) = store.enqueue_due(at(1845))
+    assert run["task_version"] == 2

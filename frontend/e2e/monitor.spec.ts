@@ -3172,10 +3172,24 @@ test("jitter settings save and show the nominal window", async ({page}) => {
   await page.getByLabel("請求延遲上限（秒）").fill("3");
   await page.getByRole("button", {name:"建立任務", exact:true}).click();
   await expect(page).toHaveURL(/\/tasks\//);
-  await expect(page.getByText("下次原訂", {exact:false}).first()).toContainText("可能時間");
+  const schedule = page.locator("article .schedule");
+  await expect(schedule).toContainText("首輪免偏移");
+  await expect(page.locator(".task-list a[aria-current=page]")).toContainText("首輪免偏移");
   const id = new URL(page.url()).pathname.split("/").pop();
   const task = await (await page.request.get(`/api/v1/tasks/${id}`)).json();
   expect(task.spec).toMatchObject({schedule_jitter_enabled:true, schedule_jitter_ratio:0.1,
     schedule_jitter_max_seconds:90, request_jitter_enabled:true,
     request_delay_min_seconds:2, request_delay_max_seconds:3});
+  expect(task.initial_due_at).toBe(task.next_run_at);
+  const click = (name:string) => page.getByRole("button", {name, exact:true}).click();
+  await click("編輯任務");
+  await page.getByLabel("任務名稱").fill("偏移設定改名");
+  await click("儲存變更");
+  await expect(page.locator("article .task-name")).toHaveText("偏移設定改名");
+  await expect(schedule).toContainText("首輪免偏移");
+  await click("編輯任務");
+  await page.getByLabel("間隔（分鐘）", {exact:true}).fill("17");
+  await click("儲存變更");
+  await expect(schedule).toContainText("下次原訂");
+  await expect(schedule).toContainText("可能時間");
 });

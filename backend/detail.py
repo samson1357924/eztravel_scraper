@@ -512,6 +512,25 @@ class DetailProvider:
         if self.cancelled is not None and self.cancelled():
             raise StopQuery("cancelled")
 
+    def _wait(self, seconds):
+        """Wait the full pacing interval while keeping long waits observable."""
+        until = time.monotonic() + seconds
+        while seconds > 5:
+            time.sleep(5)
+            self._check_cancelled()
+            if not self._remaining():
+                raise StopQuery("timeout")
+            # The detail worker supplies a heartbeat clock. Calendar's
+            # cancellation checkpoint already publishes its heartbeat.
+            if self.retry_now is not None:
+                self.retry_now()
+            # Checkpoint I/O also counts towards the sampled interval.
+            seconds = max(0, until - time.monotonic())
+            if self._remaining() <= seconds:
+                raise StopQuery("timeout")
+        if seconds > 0:
+            time.sleep(seconds)
+
     def _request_timeout(self, *, retry=False):
         # Requests applies the same limit separately to connect and read.
         self._check_cancelled()
@@ -699,7 +718,9 @@ class DetailProvider:
         if remaining > 0:
             if remaining >= self._remaining():
                 raise StopQuery("timeout")
-            time.sleep(remaining)
+            self._wait(remaining)
+            if time.time() < last_response:
+                raise StopQuery("rate_limited", detail="blocked", origin="local_guard")
         self._check_cancelled()
         if not self._remaining():
             raise StopQuery("timeout")
@@ -894,7 +915,7 @@ class DetailProvider:
         retry_delay = max(self._retry_spacing,
                           timing_policy.request_delay(RETRY_DELAY_SECONDS, self.pacing[0], 2, 3))
         if self._retry_fits(retry_delay):
-            time.sleep(retry_delay)
+            self._wait(retry_delay)
             if self._retry_fits(0):
                 self._retried = True
                 self._prior_attempts = self._attempted

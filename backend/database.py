@@ -93,6 +93,8 @@ class Database:
                 )
                 if len(versions) != 1 or versions[0] not in _revisions(MIGRATIONS):
                     raise ValueError("unsupported application revision")
+                if versions[0] < "0018":
+                    self.engine.update_execution_options(legacy_initial=True)
                 if versions[0] < "0017":
                     self.engine.update_execution_options(legacy_schedule=True)
                 if versions[0] < "0016":
@@ -201,16 +203,23 @@ def _page(conn, query, limit, offset):
 _UNSET = object()
 
 
-def task_query():
+def initial_due(conn):
+    if conn.get_execution_options().get("legacy_initial"):
+        return case((tasks.c.next_run_at == tasks.c.updated_at, tasks.c.next_run_at))
+    return tasks.c.initial_due_at
+
+
+def task_query(conn):
     # Cast before SQLite attempts UTF-8 decoding of a damaged TEXT slot.
     return select(
+        initial_due(conn).cast(LargeBinary).label("initial_due_at"),
         *(
             column.cast(LargeBinary).label("next_run_at")
             if column is tasks.c.next_run_at
             else column
             for column in tasks.c
             # Internal report and scheduling metadata may be absent before migration.
-            if column.name not in ("scope_changed_at", "initial_scope", "normal_due_at", "schedule_retired")
+            if column.name not in ("scope_changed_at", "initial_scope", "initial_due_at", "normal_due_at", "schedule_retired")
         )
     )
 
@@ -267,7 +276,7 @@ def normalize_stop(row):
 def _get(conn, table, key, version=_UNSET):
     query = select(table).where(table.c.id == key)
     if table is tasks:
-        query = task_query().where(tasks.c.id == key, ~tasks.c.deleted)
+        query = task_query(conn).where(tasks.c.id == key, ~tasks.c.deleted)
     elif table is runs:
         query = run_query(conn).where(runs.c.id == key)
     row = conn.execute(query).mappings().first()
@@ -279,6 +288,7 @@ def _get(conn, table, key, version=_UNSET):
         raise Conflict("stale task version")
     result = dict(row)
     if table is tasks:
+        result["initial_due_at"] = normalized_due(result["initial_due_at"])
         result["next_run_at"] = normalized_due(result["next_run_at"])
     elif table is runs:
         normalize_stop(result)

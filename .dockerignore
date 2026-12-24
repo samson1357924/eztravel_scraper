@@ -114,6 +114,7 @@
 !backend/revocations.py
 
 !migrations/versions/0017_promotion_schedule.py
+!migrations/versions/0018_initial_due.py
 !frontend/src/promotion-time.ts
 !frontend/src/PromotionEditor.tsx
 !frontend/src/NotificationSimulation.tsx

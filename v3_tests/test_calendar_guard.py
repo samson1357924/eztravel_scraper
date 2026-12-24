@@ -145,3 +145,35 @@ def test_custom_calendar_pacing_respects_deadline_and_clock_rollback(root, monke
         with pytest.raises(StopQuery, match="rate_limited"):
             guard.reserve()
     assert request_ledger.read_used(root / request_ledger.LEDGER_FILENAME) == 1
+
+
+def test_long_calendar_pacing_runs_checkpoints_before_cancellation(root, monkeypatch):
+    elapsed = 0
+    checks = []
+    sleeps = []
+    epoch = time.time()
+
+    def advance(seconds):
+        nonlocal elapsed
+        sleeps.append(seconds)
+        elapsed += seconds
+
+    def checkpoint():
+        checks.append(elapsed)
+        if elapsed >= 10:
+            raise InterruptedError()
+
+    monkeypatch.setattr(time, "time", lambda: epoch + elapsed)
+    monkeypatch.setattr(time, "monotonic", lambda: elapsed)
+    monkeypatch.setattr(time, "sleep", advance)
+    with CalendarGuard(root, checkpoint=checkpoint) as guard:
+        guard.set_pacing((True, 60, 60), 300)
+        guard.reserve()
+        guard.complete(200, {})
+        with pytest.raises(InterruptedError):
+            guard.reserve()
+        assert guard.requests == 1
+    assert sleeps == [5, 5]
+    assert checks[-2:] == [5, 10]
+    assert request_ledger.read_used(root / request_ledger.LEDGER_FILENAME) == 1
+    assert stops.current(root).kind == "clear"

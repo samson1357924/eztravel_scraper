@@ -1098,13 +1098,18 @@ class NominalSchedule:
             self._save(first_due, interval)
         earliest = self.last_dispatch + _interval_floor_minutes() * 60
         late = now - self.nominal
-        # A running scheduler may be busy in a synchronous child. A previous
-        # draw remains pending only until the next nominal slot.
-        pending = self.target is not None and late < step
+        # Keep a live draw until the next nominal. If spacing reaches
+        # that window, a late poll may consume both without a second draw.
+        elapsed = max(0, math.floor(late / step))
+        current = self.nominal + elapsed * step
+        pending = self.target is not None and (
+            not elapsed or (self.target == earliest and earliest >= current - width)
+        )
         if width and not pending and late > width and now > earliest:
             self._save(self.nominal + math.ceil((late - width) / step) * step, interval)
-        elif not width and late >= step:
-            self._save(self.nominal + math.floor(late / step) * step, interval)
+            current = self.nominal
+        elif not width and elapsed:
+            self._save(current, interval)
         if self.target is None or self.width != width:
             self.width = width
             self.target = max(earliest, self.nominal + self.sampler.offset("cli", width))
@@ -1114,7 +1119,7 @@ class NominalSchedule:
                       f"預計 {datetime.fromtimestamp(self.target)}", file=sys.stderr)
         if now < max(self.target, earliest):
             return False
-        self._save(self.nominal + step, interval, dispatched=now)
+        self._save(current + step, interval, dispatched=now)
         return True
 
 
@@ -1265,6 +1270,10 @@ def main():
                 if sanitize_util.config_source_changed():
                     logger.error(sanitize_util.SOURCE_CHANGED_MESSAGE)
                     return EXIT_CONFIG_ERROR
+                # Capture the ordinary job before hot reload can replace it.
+                # schedule records completion, a conservative dispatch floor.
+                if anchor.nominal is None and (last_run := getattr(scheduled_job, "last_run", None)) is not None:
+                    anchor.last_dispatch = max(anchor.last_dispatch, last_run.timestamp())
                 current_interval, scheduled_job = _maybe_reschedule(current_interval, scheduled_job)
             except KeyboardInterrupt:
                 logger.info("排程已停止（使用者中斷）")
@@ -1285,8 +1294,6 @@ def main():
             try:
                 options = getattr(scheduled_job, "jitter_options", _initial_jitter)
                 if options[0] or anchor.nominal is not None:
-                    if anchor.nominal is None and scheduled_job.last_run is not None:
-                        anchor.last_dispatch = scheduled_job.last_run.timestamp()
                     if anchor.claim(time.time(), current_interval, options, scheduled_job.next_run.timestamp()):
                         job()
                 elif not _PENDING_ROLLBACK_JOBS:

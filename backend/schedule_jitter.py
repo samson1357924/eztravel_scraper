@@ -17,7 +17,7 @@ def _width(spec, due):
     ))
 
 
-def _skip_expired(spec, due, normal, now, observed, earliest):
+def _skip_expired(spec, due, normal, now, observed, earliest, deferred):
     """Jump over missed slots arithmetically, including a promotion boundary."""
     window = spec.promotion
     if normal and (not window or not window.start_at <= due < window.end_at or normal <= due):
@@ -29,10 +29,15 @@ def _skip_expired(spec, due, normal, now, observed, earliest):
         # A live worker may spend an entire tick in another run. Keep its
         # current draw, but never replay missed rounds after the next slot.
         current = elapsed < timedelta(minutes=spec.effective_interval(due))
-        if elapsed <= width or (current and (
-            not width or observed or (earliest is not None and now <= earliest)
-        )):
-            return due, normal, width
+        # A known spacing wait survives a late wake, including when we
+        # advance to the nominal containing the floor. It cannot revive
+        # a later, independently expired slot or survive a cold restart.
+        covered = earliest is not None and (
+            due <= earliest or (deferred and due - earliest <= width)
+        )
+        waiting = covered and (deferred or now <= earliest)
+        if elapsed <= width or (current and (not width or observed or waiting)):
+            return due, normal, width, covered
         observed = False
         if normal:
             # An expired acceleration cannot consume its reserved normal slot.
@@ -64,6 +69,7 @@ class _Slot:
     due: datetime
     target: datetime
     normal: datetime | None = None
+    schedule: tuple | None = None
 
 
 class ScheduleJitter:
@@ -91,8 +97,8 @@ class ScheduleJitter:
             (slot.target, key) for key, slot in self.slots.items() if slot.target <= now
         ))]
 
-    def defer(self, key, version, due, target, normal=None):
-        self.slots[key] = _Slot(version, due, target, normal)
+    def defer(self, key, version, due, target):
+        self.slots[key] = _Slot(version, due, target)
 
     def forget(self, key):
         old = self.slots.pop(key, None)
@@ -109,15 +115,28 @@ class ScheduleJitter:
             self.defer(key, version, due, target)
             return due, normal, now >= target
 
-        # A promotion may have ended between polls. A draw clamped to
-        # the reserved normal instant is already due as a normal check.
-        coalesced = slot and slot.version == version and slot.normal == slot.target == due
+        # An editor increments the version even for a rename. Recheck the
+        # timing inputs after an edit before carrying a pending wake forward.
+        schedule = (
+            spec.mode, spec.interval_minutes, spec.promotion, spec.timezone,
+            spec.start_date, spec.end_date, spec.rolling_days,
+            spec.schedule_jitter_ratio, spec.schedule_jitter_max_seconds,
+        )
+        if slot and slot.version != version and slot.schedule != schedule:
+            self.forget(key)
+            slot = None
+
+        # A promotion may have ended between polls. If its target reached
+        # the reserved normal instant (or was deferred beyond it by spacing),
+        # that normal check does not need another draw.
+        coalesced = slot and slot.normal == due <= slot.target
         observed = coalesced or (slot and slot.due == due)
         if self.backlog and not observed:
             width = _width(spec, due)
             observed = self.backlog <= due + width and self.last_scan >= due - width
         before = due
-        due, normal, width = _skip_expired(spec, due, normal, now, observed, earliest)
+        deferred = slot and slot.target == earliest and due in (slot.due, slot.normal)
+        due, normal, width, covered = _skip_expired(spec, due, normal, now, observed, earliest, deferred)
         if slot and slot.due != due:
             self.forget(key)
         if spec.expired(due):
@@ -126,9 +145,9 @@ class ScheduleJitter:
             return due, normal, False
         # A safety delay can carry the previous round into the next
         # nominal. Consume both once, without a second random delay.
-        if slot and slot.due == due and slot.version == version:
+        if slot and slot.due == due:
             target = slot.target
-        elif (coalesced and slot.target == due) or (earliest and before < due <= earliest):
+        elif (coalesced and slot.normal == due) or (before < due and covered):
             target = due
         else:
             offset = self.sampler.offset((key, due), width.total_seconds())
@@ -139,7 +158,7 @@ class ScheduleJitter:
             ))
         if earliest:
             target = max(target, earliest)
-        self.defer(key, version, due, target, normal)
+        self.slots[key] = _Slot(version, due, target, normal, schedule)
         return due, normal, now >= target
 
     def wait_seconds(self, now, poll):

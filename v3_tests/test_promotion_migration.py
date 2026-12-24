@@ -64,7 +64,7 @@ def test_downgrade_guards_promotion(tmp_path, field):
     with pytest.raises(RuntimeError, match='promotion'):
         downgrade(path)
     with store.engine.connect() as conn:
-        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == '0017'
+        assert conn.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() == '0018'
 
 
 def test_restore_stop_detail_then_upgrade_and_downgrade(tmp_path):

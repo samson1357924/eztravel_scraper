@@ -123,23 +123,37 @@ it("uses normal cadence at the exclusive promotion end boundary", () => {
     schedule_jitter_enabled:true, schedule_jitter_ratio:0.025, schedule_jitter_max_seconds:120,
     promotion:{start_at:"2028-02-29T16:00:00Z", end_at:"2028-02-29T17:00:00Z", timezone:"Asia/Taipei", interval_minutes:30}}
   const label = scheduleLabel({spec, next_run_at:"2028-02-29T17:00:00Z"}, now)
-  expect(label).toContain("00:58:30")
-  expect(label).toContain("01:01:30")
+  const localTime = new Intl.DateTimeFormat("zh-TW", {
+    hour:"2-digit", minute:"2-digit", second:"2-digit", hourCycle:"h23",
+  })
+  expect(label).toContain(localTime.format(new Date("2028-02-29T16:58:30Z")))
+  expect(label).toContain(localTime.format(new Date("2028-02-29T17:01:30Z")))
   expect(label).not.toContain("促銷期間實際範圍可能較窄")
 })
 
 it("labels an immediate initial slot without a jitter window or promise of immediate dispatch", () => {
   const spec = {...task.spec, end_date:"2028-03-02", schedule_jitter_enabled:true,
     schedule_jitter_ratio:0.025, schedule_jitter_max_seconds:120}
-  const updated_at = "2028-02-29T15:30:00Z"
-  const label = scheduleLabel({spec, next_run_at:updated_at, updated_at}, now)
+  const initial_due_at = "2028-02-29T15:30:00Z"
+  const edited = {spec, next_run_at:initial_due_at, initial_due_at, updated_at:"2028-02-29T15:30:01Z"}
+  const label = scheduleLabel(edited, now)
   expect(label).toContain("首輪免偏移")
   expect(label).toContain("5 分鐘")
   expect(label).not.toContain("可能時間")
-  expect(scheduleLabel({spec, next_run_at:"2028-03-01T00:00:00Z", updated_at}, now)).toContain("可能時間")
+  expect(scheduleLabel({...edited, next_run_at:"2028-03-01T00:00:00Z"}, now)).toContain("可能時間")
   const calendar = {...spec, mode:"calendar" as const}
-  expect(scheduleLabel({spec:calendar, next_run_at:updated_at, updated_at}, now)).toContain("60 分鐘")
+  expect(scheduleLabel({...edited, spec:calendar}, now)).toContain("60 分鐘")
   expect(schedulePreview({...task.spec, end_date:"2028-03-02"}, undefined, now)).toContain("仍受最短間隔限制")
+})
+
+it("does not infer an initial slot from the last edit time", () => {
+  const spec = {...task.spec, end_date:"2028-03-02", schedule_jitter_enabled:true,
+    schedule_jitter_ratio:0.025, schedule_jitter_max_seconds:120}
+  const updated_at = "2028-02-29T15:30:00.000001Z"
+  const ordinary = {spec, next_run_at:updated_at, updated_at}
+  expect(scheduleLabel(ordinary, now)).toContain("可能時間")
+  expect(scheduleLabel({...ordinary, initial_due_at:null}, now)).toContain("可能時間")
+  expect(scheduleLabel({...ordinary, initial_due_at:"2028-02-29T15:30:00.000002Z"}, now)).toContain("可能時間")
 })
 
 it("validates jitter bounds even when either switch is disabled", () => {

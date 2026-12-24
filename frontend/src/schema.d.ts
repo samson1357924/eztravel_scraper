@@ -2304,6 +2304,8 @@ export interface components {
             flight_filter_lock: ("active" | "history" | "paired") | null;
             /** Id */
             id: string;
+            /** Initial Due At */
+            initial_due_at?: string | null;
             /** Next Run At */
             next_run_at: string | null;
             spec: components["schemas"]["TaskSnapshot"];
@@ -2330,6 +2332,8 @@ export interface components {
             flight_filter_lock: ("active" | "history" | "paired") | null;
             /** Id */
             id: string;
+            /** Initial Due At */
+            initial_due_at?: string | null;
             /** Latest Status */
             latest_status: ("queued" | "running" | "succeeded" | "empty" | "partial" | "scope_gap" | "failed" | "cancelled" | "interrupted" | "config_error") | null;
             /** Next Run At */
