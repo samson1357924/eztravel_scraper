@@ -1,6 +1,6 @@
 """Exercise the real detail parser and ledger with offline HTTP responses."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sys
@@ -9,6 +9,7 @@ from unittest.mock import Mock
 
 import pytest
 import requests
+import requests.adapters
 
 from backend.contracts import TaskSpec
 from backend import detail
@@ -149,14 +150,15 @@ def test_legacy_detail_keeps_float_prices(post):
     post.return_value.json.assert_called_once_with()
 
 
-RESEARCH_DAY = datetime(2027, 3, 31).date()
+RESEARCH_DAY = date(2027, 3, 31)
 
 
 def test_member_fare_research_offline_synthetic_verification(monkeypatch):
     """Reproduce the offline check recorded in docs/member-fare-research.md.
 
-    The queued mock is the only transport: an unexpected request fails, and the
-    real HTTP adapter is blocked in case a future change bypasses requests.post.
+    The queued mock is the only transport: an unexpected request fails, and
+    requests.adapters.HTTPAdapter.send is blocked and asserted uncalled as a
+    safeguard against bypassing requests.post via a Session or adapter.
     """
     replies = []
     calls = []
@@ -166,12 +168,18 @@ def test_member_fare_research_offline_synthetic_verification(monkeypatch):
         assert replies, "unexpected request: the offline test has no transport"
         return replies.pop(0)
 
+    adapter_send = Mock(side_effect=AssertionError("real network is not available"))
     monkeypatch.setattr(requests, "post", post)
-    monkeypatch.setattr(
-        requests.adapters.HTTPAdapter,
-        "send",
-        Mock(side_effect=AssertionError("real network is not available")),
-    )
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", adapter_send)
+
+    def assert_last_request(source):
+        url, kwargs = calls[-1]
+        assert url == "https://flight.eztravel.com.tw/apiv2/flight/list"
+        data = kwargs["json"]["data"]
+        assert data["fromCityCode"] == "SPK" and data["toCityCode"] == "TPE"
+        assert data["outboundDate"] == "31/03/2027"
+        assert data["isDirectFlight"] is True
+        assert data["resourceType"] == source
 
     def verified(source, prices, minimum):
         replies.append(response([
@@ -181,26 +189,24 @@ def test_member_fare_research_offline_synthetic_verification(monkeypatch):
             RESEARCH_DAY, source, origin="SPK", destination="TPE", direct_only=True,
         )
         assert result == (True, minimum, None)
-        data = calls[-1][1]["json"]["data"]
-        assert data["fromCityCode"] == "SPK" and data["toCityCode"] == "TPE"
-        assert data["outboundDate"] == "31/03/2027"
-        assert data["isDirectFlight"] is True
-        assert data["resourceType"] == source
+        assert type(result[1]) is float and not result.causes
+        assert_last_request(source)
 
     verified("Ct", (5000, 4321), 4321)
     verified("EzTravel", (4567, 6000), 4567)
 
     replies.append(response([{"prices": [{"price": 4321}]}]))
-    assert scraper.query_detail(
+    rejected = scraper.query_detail(
         RESEARCH_DAY, "Ct", origin="SPK", destination="TPE", direct_only=True,
-    ) == (False, None, "無法驗證直飛條件")
+    )
+    assert rejected == (False, None, "無法驗證直飛條件")
+    assert rejected.causes == frozenset({"routing_structure"})
+    assert_last_request("Ct")
 
-    replies.append(response([{"isDirectFlight": True, "prices": [{"price": 4321}]}]))
-    assert scraper.query_detail(
-        RESEARCH_DAY, "Ct", origin="SPK", destination="TPE", direct_only=True,
-    ) == (True, 4321, None)
+    verified("Ct", (4321,), 4321)
 
     assert len(calls) == 4 and not replies
+    adapter_send.assert_not_called()
 
 
 def test_cache_scope_expiry_and_pacing(tmp_path, post):
