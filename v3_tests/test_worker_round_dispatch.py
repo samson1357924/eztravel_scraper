@@ -80,8 +80,9 @@ def pending_release(tmp_path, monkeypatch, *, hold=0):
         future.result()
 
 
+@pytest.mark.parametrize("during_send", [False, True])
 @pytest.mark.parametrize("calendar, accelerated", [(False, False), (True, False), (False, True)])
-def test_release_completes_between_stop_snapshot_and_enqueue(tmp_path, monkeypatch, calendar, accelerated):
+def test_release_completes_between_stop_snapshot_and_enqueue(tmp_path, monkeypatch, calendar, accelerated, during_send):
     promotion = dict(
         start_at=NOW - timedelta(minutes=5), end_at=NOW + timedelta(minutes=5),
         timezone="Asia/Taipei", interval_minutes=5,
@@ -96,17 +97,34 @@ def test_release_completes_between_stop_snapshot_and_enqueue(tmp_path, monkeypat
                 runs.c.id == advance["id"])) == utc(NOW)
     else:
         assert not worker.store.list_runs()
-    notify = worker._notify_orphan
-    with pending_release(tmp_path, monkeypatch) as complete:
-        def finish_after_snapshot(status):
-            notify(status)
-            assert status.kind == "unknown"
-            assert state_util.release_pending(tmp_path / stops.STATE)
-            complete()
-            assert stops.current(tmp_path).kind == "clear"
+    if during_send:
+        block(tmp_path)
+        monkeypatch.setattr(worker, "now", lambda: NOW - timedelta(seconds=1))
+        monkeypatch.setattr(worker.channels, "enabled_revisions", lambda **kw: {"telegram": "fake"})
 
-        monkeypatch.setattr(worker, "_notify_orphan", finish_after_snapshot)
+        def release_during_send(channel, text, recipient):
+            assert stops.current(tmp_path).kind == "blocked"
+            stops.release(tmp_path, request(tmp_path))
+            assert stops.current(tmp_path).kind == "clear"
+            monkeypatch.setattr(worker, "now", lambda: NOW)
+            return True
+
+        send = Mock(side_effect=release_during_send)
+        monkeypatch.setattr(worker.channels, "_send_once", send)
         finished = worker.tick()
+        send.assert_called_once()
+    else:
+        notify = worker._notify_orphan
+        with pending_release(tmp_path, monkeypatch) as complete:
+            def finish_after_snapshot(status):
+                notify(status)
+                assert status.kind == "unknown"
+                assert state_util.release_pending(tmp_path / stops.STATE)
+                complete()
+                assert stops.current(tmp_path).kind == "clear"
+
+            monkeypatch.setattr(worker, "_notify_orphan", finish_after_snapshot)
+            finished = worker.tick()
     assert finished and finished["status"] == "succeeded"
     if accelerated:
         assert finished["id"] == advance["id"]

@@ -1109,12 +1109,14 @@ class Worker:
             status = stops.worker_status(self.data_dir)
             self._notify_stop(status)
             self._notify_orphan(status)
-            # A release in progress must not consume a due slot. Its durable
-            # marker and round lock prevent dispatch until it is confirmed.
-            if status.kind == "clear" or status.release_pending:
-                self.store.enqueue_due(self.now())
+            # Delivery can outlast a stop or a release. Freeze the due cutoff
+            # before resampling so an older decision never consumes later slots.
+            due_at = self.now()
+            schedule_status = stops.worker_status(self.data_dir)
+            if schedule_status.kind == "clear" or schedule_status.release_pending:
+                self.store.enqueue_due(due_at)
             else:
-                self.store.enqueue_due(self.now(), pause_detail=True)
+                self.store.enqueue_due(due_at, pause_detail=True)
         except STORAGE_ERRORS:
             _log("schedule_error")
         try:
