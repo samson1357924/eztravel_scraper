@@ -168,7 +168,7 @@ def test_active_provider_refuses_online_release(data, client, idle_worker, round
     assert client.post(URL + "/release", json=payload).status_code == 200
 
 
-def test_busy_changed_and_concurrent(data, idle_worker, round_clock):
+def test_busy_and_changed(data, idle_worker, round_clock):
     block(data)
     stale = request(data)
     before = block(data, "http_401")
@@ -182,6 +182,28 @@ def test_busy_changed_and_concurrent(data, idle_worker, round_clock):
     finally:
         os.close(fd)
     assert json.loads((data / stops.STATE).read_text()) == before
+
+
+def test_concurrent_release(data, idle_worker, monkeypatch):
+    block(data)
+    body = request(data)
+    first_locked = Event()
+    contended = Event()
+    acquire = state_util.try_acquire_state_lock
+
+    def track_contention(path):
+        fd = acquire(path)
+        if path == data / stops.HISTORY:
+            if fd is None:
+                contended.set()
+            elif not first_locked.is_set():
+                first_locked.set()
+                if not contended.wait(2):
+                    os.close(fd)
+                    pytest.fail("second release did not contend for the audit lock")
+        return fd
+
+    monkeypatch.setattr(state_util, "try_acquire_state_lock", track_contention)
 
     def attempt(_):
         try:

@@ -46,6 +46,7 @@ class Status(BaseModel):
     now: datetime = Field(default_factory=lambda: datetime.now(UTC))
     revision: str | None = None
     incident_id: str | None = Field(default=None, exclude=True)
+    release_pending: bool = Field(default=False, exclude=True)
     incident_unknown: bool = Field(default=False, exclude=True)
     wait_source: Literal["provider", "local"] | None = None
     wait_verified: bool = False
@@ -148,14 +149,41 @@ def _describe(state, revision):
 
 def current(root):
     try:
-        snapshot = _read(root / STATE)
+        try:
+            snapshot = _read(root / STATE)
+        except _SnapshotChanged:
+            # A release may atomically replace a denial while we read it.
+            snapshot = _read(root / STATE)
         # Read the interlock last: a clear snapshot cannot become visible
         # until both the state and the release action have been synced.
         if state_util.release_pending(root / STATE):
-            return Status(kind="unknown")
+            return Status(kind="unknown", release_pending=True)
         return _describe(*snapshot)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return Status(kind="unknown")
+
+
+def worker_status(root):
+    """Distinguish a live release from a marker left by an interrupted writer."""
+    status = current(root)
+    if not status.release_pending:
+        return status
+    try:
+        # The writer holds HISTORY across both publication and unlink. Sample
+        # once before notifications, never holding a lock across delivery.
+        fd = state_util.try_acquire_state_lock(root / HISTORY)
+        if fd is None:
+            return status
+        try:
+            # The writer finished between our reads, or the marker is orphaned.
+            latest = current(root)
+            if not latest.release_pending:
+                return latest
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return Status(kind="unknown")
 
 
 def _actions(root):

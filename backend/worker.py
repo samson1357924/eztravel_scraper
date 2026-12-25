@@ -1026,7 +1026,7 @@ class Worker:
             finally:
                 os.close(fd)
             if recipient:
-                self.channels.send_operational("orphan", recipient)
+                self.channels.send_operational("orphan", recipient, current.now)
         except (ConfigUnavailable, *DATA_ERRORS, *STORAGE_ERRORS):
             _log("orphan_warning_error")
 
@@ -1106,14 +1106,12 @@ class Worker:
             self._heartbeat("evaluating")
             self.evaluate(run_id)
         try:
-            status = stops.current(self.data_dir)
+            status = stops.worker_status(self.data_dir)
             self._notify_stop(status)
             self._notify_orphan(status)
             # A release in progress must not consume a due slot. Its durable
             # marker and round lock prevent dispatch until it is confirmed.
-            if status.kind == "clear" or (
-                status.kind == "unknown" and state_util.release_pending(self.data_dir / stops.STATE)
-            ):
+            if status.kind == "clear" or status.release_pending:
                 self.store.enqueue_due(self.now())
             else:
                 self.store.enqueue_due(self.now(), pause_detail=True)
@@ -1163,7 +1161,7 @@ class Worker:
                 )
         if not self.stop.is_set():
             if finished:
-                status = stops.current(self.data_dir)
+                status = stops.worker_status(self.data_dir)
                 covered = self._notify_stop(status)
                 self._warn(finished, covered)
             sender = (
