@@ -693,9 +693,9 @@ def capture(root, criteria, month=None, *, checkpoint=None, on_attempt=None, pac
     if type(month) is not date or month.day != 1:
         raise CaptureError()
     advance_month(month, 2)
-    with CalendarGuard(root, checkpoint=checkpoint) as guard, CalendarSession() as session:
-        if pacing is not None:
-            guard.set_pacing(pacing, deadline)
+    guard = CalendarGuard(root, checkpoint=checkpoint)
+    guard.set_pacing(pacing, deadline)
+    with guard, CalendarSession() as session:
         stage = "request"
         try:
             def validate(raw):

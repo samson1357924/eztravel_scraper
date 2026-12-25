@@ -148,10 +148,13 @@ class Worker:
         if spec.mode == "detail":
             from .detail import DetailProvider
 
-            with self.provider_factory(
+            manager = self.provider_factory(
                 self.data_dir,
                 allow_live=self.live_enabled,
-            ) as provider:
+            )
+            if isinstance(manager, DetailProvider):
+                manager.deadline = deadline  # Bound round contention during __enter__.
+            with manager as provider:
                 if isinstance(provider, DetailProvider):
                     provider.collect_catalog = self.collect_catalog
                     provider.deadline = deadline
@@ -1023,7 +1026,7 @@ class Worker:
             finally:
                 os.close(fd)
             if recipient:
-                self.channels.send_operational("orphan", recipient)
+                self.channels.send_operational("orphan", recipient, current.now)
         except (ConfigUnavailable, *DATA_ERRORS, *STORAGE_ERRORS):
             _log("orphan_warning_error")
 
@@ -1103,13 +1106,17 @@ class Worker:
             self._heartbeat("evaluating")
             self.evaluate(run_id)
         try:
-            status = stops.current(self.data_dir)
+            status = stops.worker_status(self.data_dir)
             self._notify_stop(status)
             self._notify_orphan(status)
-            if status.kind == "clear":
-                self.store.enqueue_due(self.now())
+            # Delivery can outlast a stop or a release. Freeze the due cutoff
+            # before resampling so an older decision never consumes later slots.
+            due_at = self.now()
+            schedule_status = stops.worker_status(self.data_dir)
+            if schedule_status.kind == "clear" or schedule_status.release_pending:
+                self.store.enqueue_due(due_at)
             else:
-                self.store.enqueue_due(self.now(), pause_detail=True)
+                self.store.enqueue_due(due_at, pause_detail=True)
         except STORAGE_ERRORS:
             _log("schedule_error")
         try:
@@ -1119,42 +1126,44 @@ class Worker:
             _log("channel_test_error")
         if self.stop.is_set():
             return None
-        run = None
-        try:
-            if self._interrupted:
-                if self.store.get_run(self._interrupted)["status"] == "running":
-                    self.store.finish(self._interrupted, "interrupted", self.now())
-                self._interrupted = None
-            status = stops.current(self.data_dir)
-            if status.kind == "clear":
-                run = self.store.claim(self._heartbeat())
-            else:
-                run = self.store.claim(self._heartbeat(), pause_detail=True)
-        except STORAGE_ERRORS:
-            _log("claim_error")
-        finished = None
-        if run:
-            _log("run_started", run_id=run["id"])
+        from .detail import reserve_round
+
+        with reserve_round(self.data_dir) as acquire:
+            run = None
             try:
-                finished = self.run_one(run)
+                if self._interrupted:
+                    if self.store.get_run(self._interrupted)["status"] == "running":
+                        self.store.finish(self._interrupted, "interrupted", self.now())
+                    self._interrupted = None
+                status = stops.current(self.data_dir)
+                run = self.store.claim(
+                    self._heartbeat(), pause_detail=status.kind != "clear", reserve_round=acquire
+                )
             except STORAGE_ERRORS:
-                self._interrupted = run["id"]
-                _log("run_storage_error", run_id=run["id"])
-                return None
-            _log(
-                "run_finished",
-                run_id=run["id"],
-                status=finished["status"],
-                error=finished["error"],
-                stop_detail=finished.get("stop_detail"),
-                stop_origin=finished.get("stop_origin"),
-                stop_source=finished.get("stop_source"),
-                completed=finished["completed"],
-                requests=finished["requests"],
-            )
+                _log("claim_error")
+            finished = None
+            if run:
+                _log("run_started", run_id=run["id"])
+                try:
+                    finished = self.run_one(run)
+                except STORAGE_ERRORS:
+                    self._interrupted = run["id"]
+                    _log("run_storage_error", run_id=run["id"])
+                    return None
+                _log(
+                    "run_finished",
+                    run_id=run["id"],
+                    status=finished["status"],
+                    error=finished["error"],
+                    stop_detail=finished.get("stop_detail"),
+                    stop_origin=finished.get("stop_origin"),
+                    stop_source=finished.get("stop_source"),
+                    completed=finished["completed"],
+                    requests=finished["requests"],
+                )
         if not self.stop.is_set():
             if finished:
-                status = stops.current(self.data_dir)
+                status = stops.worker_status(self.data_dir)
                 covered = self._notify_stop(status)
                 self._warn(finished, covered)
             sender = (

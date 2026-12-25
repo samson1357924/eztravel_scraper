@@ -407,7 +407,7 @@ class Channels:
     def _warn_unknown(self, now):
         handled, recipient = self.reserve_operational(now, "unknown")
         if recipient:
-            self.send_operational("unknown", recipient)
+            self.send_operational("unknown", recipient, now)
         return handled
 
     def reserve_operational(self, now, kind):
@@ -428,11 +428,12 @@ class Channels:
             atomic_write_json(path, {"sent": now.isoformat()}, require_dir_sync=True)
         return True, recipient
 
-    def send_operational(self, kind, recipient):
+    def send_operational(self, kind, recipient, detected=None):
         text = {
             "unknown": "無法驗證共用停查狀態，已暫停連線查價排程。請檢查狀態檔及時鐘。",
             "orphan": "連線查價保護仍在，但查詢程序已未持鎖。已暫停連線查價排程，請人工檢查。",
         }[kind]
+        text += f"偵測時間 {(detected or datetime.now(UTC)).isoformat()}。通知可能延遲，目前狀態請以管理頁為準。"
         if not self._send_once("telegram", text, recipient):
             print(json.dumps({"event": "stop_telegram_failed", "kind": kind}), file=sys.stderr)
 
@@ -473,6 +474,8 @@ class Channels:
         """Return true only for an incident covered by a notification reservation."""
         from .stops import current
 
+        if status.release_pending:
+            return False
         if status.kind == "unknown" or status.incident_unknown:
             return self._warn_unknown(status.now)
         if status.kind not in ("blocked", "cooldown") or not status.revision:
@@ -507,12 +510,17 @@ class Channels:
         reason = (status.reason or "原因未記錄").replace("http_", "HTTP ")
         if status.reason == "access_page":
             reason = "網站回傳存取驗證頁"
-        text = f"機票監控暫停連線查價（{reason}）。"
+        text = f"機票監控曾暫停連線查價（{reason}）。"
+        if status.issued and status.incident_id:
+            text += f"事件時間 {status.issued.isoformat()}。"
+        else:
+            text += f"偵測時間 {status.now.isoformat()}。"
         if status.source:
             text += f"查詢來源 {status.source}。"
         if status.until and (status.kind == "cooldown" or status.wait_verified):
             text += f"等待期限 {status.until.isoformat()}。"
-        text += "請確認存取許可與停查狀態，等待期滿仍需人工處理。" if status.kind == "blocked" else "冷卻期間略過排程。"
+        text += "通知可能延遲，目前狀態請以管理頁為準。"
+        text += "若仍停查，請確認存取許可，等待期滿後再人工處理。" if status.kind == "blocked" else "冷卻期間略過排程。"
         if not self._send_once("telegram", text, recipient):
             print(json.dumps({"event": "stop_telegram_failed"}), file=sys.stderr)
         return True

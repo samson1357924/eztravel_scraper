@@ -1,4 +1,4 @@
-"""Read shared restrictions and recover a confirmed denial while collectors are offline."""
+"""Read shared restrictions and recover a confirmed denial between detail rounds."""
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -16,6 +16,7 @@ import cli_policy
 import state_util
 
 STATE = ".scraper_state.json"
+PENDING = STATE + state_util.RELEASE_PENDING_SUFFIX
 HISTORY = ".stop-actions.json"
 DENIALS = ("http_401", "http_403", "access_page")
 MARKERS = (*DENIALS, "detail_in_flight", "clock_unavailable", "retry_after_out_of_range")
@@ -45,6 +46,7 @@ class Status(BaseModel):
     now: datetime = Field(default_factory=lambda: datetime.now(UTC))
     revision: str | None = None
     incident_id: str | None = Field(default=None, exclude=True)
+    release_pending: bool = Field(default=False, exclude=True)
     incident_unknown: bool = Field(default=False, exclude=True)
     wait_source: Literal["provider", "local"] | None = None
     wait_verified: bool = False
@@ -147,9 +149,41 @@ def _describe(state, revision):
 
 def current(root):
     try:
-        return _describe(*_read(root / STATE))
+        try:
+            snapshot = _read(root / STATE)
+        except _SnapshotChanged:
+            # A release may atomically replace a denial while we read it.
+            snapshot = _read(root / STATE)
+        # Read the interlock last: a clear snapshot cannot become visible
+        # until both the state and the release action have been synced.
+        if state_util.release_pending(root / STATE):
+            return Status(kind="unknown", release_pending=True)
+        return _describe(*snapshot)
     except (OSError, ValueError, TypeError, OverflowError, RecursionError):
         return Status(kind="unknown")
+
+
+def worker_status(root):
+    """Distinguish a live release from a marker left by an interrupted writer."""
+    status = current(root)
+    if not status.release_pending:
+        return status
+    try:
+        # The writer holds HISTORY across both publication and unlink. Sample
+        # once before notifications, never holding a lock across delivery.
+        fd = state_util.try_acquire_state_lock(root / HISTORY)
+        if fd is None:
+            return status
+        try:
+            # The writer finished between our reads, or the marker is orphaned.
+            latest = current(root)
+            if not latest.release_pending:
+                return latest
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+    return Status(kind="unknown")
 
 
 def _actions(root):
@@ -177,33 +211,42 @@ def report(root):
 
 
 @contextmanager
-def _offline(root):
-    # Same worker singleton as Store.worker_lock, without startup DB mutations.
-    import fcntl
-
-    path = root / "monitor.sqlite3.worker.lock"
-    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "r+b") as worker:
-        info = os.fstat(worker.fileno())
+def _bounded_lock(path, deadline, *, round_lock=False):
+    if state_util.fcntl is None:
+        raise Refused("unavailable")
+    acquire = state_util.try_acquire_lock if round_lock else state_util.try_acquire_state_lock
+    fd = None
+    try:
+        while time.monotonic() < deadline:
+            fd = acquire(path)
+            if fd is not None:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise Refused("busy")
+            time.sleep(min(0.1, remaining))
+        if fd is None or time.monotonic() >= deadline:
+            raise Refused("busy")
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
             raise Refused("unavailable")
-        try:
-            fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Refused("busy") from None
-        fd = state_util.try_acquire_lock(root / STATE)
-        if fd is None:
-            raise Refused("busy")
-        try:
-            with state_util.state_lock(root / STATE):
-                yield
-        finally:
+        yield
+    finally:
+        if fd is not None:
             os.close(fd)
 
 
 def release(root, body):
+    deadline = time.monotonic() + 3.0
     path = root / STATE
-    with state_util.state_lock(root / HISTORY):
-        previous = _actions(root)[:49]
+    with _bounded_lock(root / HISTORY, deadline):
+        # Do not bury the unresolved action under stale POST retries.
+        if state_util.release_pending(path):
+            raise Refused("unavailable")
+        previous = _actions(root)
+        if len(previous) == 50:
+            oldest_busy = next((i for i in reversed(range(50)) if previous[i].result == "busy"), -1)
+            previous.pop(oldest_busy)
         action = Action(at=datetime.now(UTC), id=uuid4().hex, result="started")
 
         def record(result):
@@ -218,7 +261,7 @@ def release(root, body):
         try:
             if not body.permission_confirmed:
                 raise Refused("unconfirmed")
-            with _offline(root):
+            with _bounded_lock(path, deadline, round_lock=True), _bounded_lock(path, deadline):
                 state, revision = _read(path)
                 if revision != body.revision:
                     raise Refused("changed")
@@ -235,15 +278,24 @@ def release(root, body):
                 if latest_revision != revision or not _describe(latest, latest_revision).releasable:
                     raise Refused("changed")
                 failure = "uncertain"
+                # Publish only after BOTH writes are durable. An interrupted
+                # release leaves the marker for offline inspection. If its final
+                # unlink is lost to power failure we conservatively stop again.
+                pending = root / PENDING
+                state_util.atomic_write_json(pending, {"id": action.id}, require_dir_sync=True)
                 del state["request_blocked"]
                 # Consume this proof. A legacy collector setting the same
                 # marker later must not be able to inherit a verified wait.
                 del state["detail_stop"]
                 state_util.atomic_write_json(path, state, require_dir_sync=True)
+                record("released")
+                pending.unlink()
+                # Unlock errors after publication cannot undo a durable audit.
+                failure = None
         except Refused as err:
             record(err.args[0])
             raise
         except (ValueError, OSError, TypeError, OverflowError, RecursionError):
-            record(failure)
+            if failure is not None:
+                record(failure)
             raise
-        record("released")

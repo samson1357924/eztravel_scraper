@@ -332,15 +332,16 @@ def create_app(
         try:
             stops.release(service.path.parent, body)
         except stops.Refused as exc:
+            if exc.args[0] == "busy":
+                return _error(409, "stop_busy", "查價或停查管理程序忙碌中，請稍後再試。")
             message = {
-                "busy": "請先停止 Worker 和所有查價程序，再重新確認。",
                 "changed": "停查狀態已變更，請重新確認。",
                 "unconfirmed": "請先確認服務方允許存取。",
                 "backup_failed": "備份驗證失敗，維持停查。",
             }.get(exc.args[0], "等待期尚未結束或限制無法安全解除。")
             return _error(409, "stop_conflict", message)
         except (ValueError, OSError, TypeError, KeyError, OverflowError, RecursionError):
-            return _error(503, "stop_unavailable", "無法確認操作結果，請重新讀取狀態與紀錄。")
+            return _error(503, "stop_unavailable", "無法確認操作結果，查價可能已恢復。請重新讀取停查狀態與操作紀錄。")
         return dto.OK(ok=True)
 
     @routes.get("/budget", response_model=dto.BudgetPolicy)

@@ -52,7 +52,7 @@ def test_march_direct_calendar_uses_new_window_only(tmp_path, monkeypatch, capsy
     (offline / "other.json").write_text(saved)
     calls = []
 
-    def capture(root, criteria, month, *, checkpoint, on_attempt):
+    def capture(root, criteria, month, *, checkpoint, on_attempt, deadline, pacing):
         calls.append((root, criteria, month))
         for number in range(3):
             checkpoint()
@@ -82,7 +82,7 @@ def test_months_share_window_and_partial_survives_second_window_stop(tmp_path, m
     worker, run = setup_run(tmp_path, monkeypatch, length=62)
     calls = []
 
-    def capture(root, criteria, month, *, checkpoint, on_attempt):
+    def capture(root, criteria, month, *, checkpoint, on_attempt, deadline, pacing):
         calls.append(month)
         on_attempt()
         if month == MARCH:
@@ -106,7 +106,7 @@ def test_worker_fails_closed_without_fallback(tmp_path, monkeypatch, case, capsy
     offline.mkdir(mode=0o700)
     (offline / "fallback.json").write_text(window().model_dump_json())
 
-    def capture(root, criteria, month, *, checkpoint, on_attempt):
+    def capture(root, criteria, month, *, checkpoint, on_attempt, deadline, pacing):
         on_attempt()
         if case == "transport":
             raise RuntimeError("private transport URL")
@@ -133,7 +133,7 @@ def test_worker_fails_closed_without_fallback(tmp_path, monkeypatch, case, capsy
 def test_worker_respects_guard_boundaries(tmp_path, monkeypatch, cause, expected):
     worker, run = setup_run(tmp_path, monkeypatch, live=cause != "disabled")
 
-    def capture(root, criteria, month, *, checkpoint, on_attempt):
+    def capture(root, criteria, month, *, checkpoint, on_attempt, deadline, pacing):
         if cause == "disabled":
             pytest.fail("network disabled")
         on_attempt()
@@ -156,7 +156,7 @@ def test_worker_respects_guard_boundaries(tmp_path, monkeypatch, cause, expected
 def test_partial_display_prices_do_not_fabricate_exact_quotes(tmp_path, monkeypatch):
     worker, run = setup_run(tmp_path, monkeypatch, length=5)
 
-    def capture(root, criteria, month, *, checkpoint, on_attempt):
+    def capture(root, criteria, month, *, checkpoint, on_attempt, deadline, pacing):
         on_attempt()
         return window(days=[
             {"date": MARCH + timedelta(days=i), "display_twd": value}
@@ -178,7 +178,7 @@ def test_checkpoint_after_slow_capture_prevents_recording(tmp_path, monkeypatch)
     elapsed = [0.0]
     monkeypatch.setattr("backend.worker.time.monotonic", lambda: elapsed[0])
 
-    def capture(root, criteria, month, *, checkpoint, on_attempt):
+    def capture(root, criteria, month, *, checkpoint, on_attempt, deadline, pacing):
         on_attempt()
         elapsed[0] += worker.timeout
         return window(), 1
@@ -235,7 +235,7 @@ def test_live_worker_obeys_existing_detail_stop_before_transport(tmp_path, monke
 def test_progress_failure_preserves_attempt_count(tmp_path, monkeypatch):
     worker, run = setup_run(tmp_path, monkeypatch)
 
-    def capture(root, criteria, month, *, checkpoint, on_attempt):
+    def capture(root, criteria, month, *, checkpoint, on_attempt, deadline, pacing):
         on_attempt()
         pytest.fail("must not continue after progress failure")
 
@@ -271,7 +271,7 @@ def test_last_allowed_month_is_reachable_in_taipei(tmp_path, monkeypatch):
     target = date(2028, 4, 1)
     worker, run = setup_run(tmp_path, monkeypatch, start=target, now=now, length=1)
 
-    def capture(root, criteria, month, *, checkpoint, on_attempt):
+    def capture(root, criteria, month, *, checkpoint, on_attempt, deadline, pacing):
         assert month == target
         on_attempt()
         return window(first=date(2028, 3, 1), length=32, observed_at=now), 1
@@ -279,3 +279,20 @@ def test_last_allowed_month_is_reachable_in_taipei(tmp_path, monkeypatch):
     monkeypatch.setattr("scripts.live_calendar.capture", capture)
     result = worker.run_one(run)
     assert result["status"] == "succeeded" and result["requests"] == 1
+
+
+def test_default_calendar_passes_round_deadline_before_lock(tmp_path, monkeypatch):
+    from backend.calendar_guard import CalendarGuard
+
+    worker, run = setup_run(tmp_path, monkeypatch)
+    monkeypatch.setattr("backend.worker.time.monotonic", lambda: 15.0)
+    observed = []
+
+    def inspect_guard(guard):
+        observed.append(guard._provider.deadline)
+        raise StopQuery("timeout")
+
+    monkeypatch.setattr(CalendarGuard, "__enter__", inspect_guard)
+    result = worker.run_one(run)
+    assert observed == [15.0 + worker.timeout]
+    assert result["error"] == "timeout" and result["requests"] == 0

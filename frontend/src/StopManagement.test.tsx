@@ -105,3 +105,13 @@ it("renders access_page provider wait, active countdown without release, null so
     client.clear()
   }
 })
+
+it("warns about immediate schedules without asking to stop the worker", () => {
+  const html = renderToStaticMarkup(<Restriction now={0} status={{...flags,
+    kind:"blocked", reason:"http_401", wait_verified:true,
+    issued:"1970-01-01T00:00:00Z", until:"1970-01-01T00:05:00Z",
+  }}/>)
+  expect(html).toContain("解除後，到期排程可能立即執行。")
+  expect(html).toContain("等待查價程序空閒")
+  expect(html).not.toContain("停止 Worker")
+})

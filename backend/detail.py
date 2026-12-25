@@ -5,9 +5,11 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, DecimalException
 from hashlib import sha256
 import json
+import logging
 import os
 import math
 from pathlib import Path
+from threading import local
 import time
 
 import requests
@@ -19,6 +21,7 @@ import request_ledger
 import scraper
 import state_util
 
+from . import stops
 from .catalog import validate_observation_catalog
 from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .maintenance import legacy_price_minor
@@ -430,6 +433,36 @@ def _condition_source(endpoint, data):
     return None
 
 
+_dispatch = local()
+
+
+@contextmanager
+def reserve_round(root):
+    """Hand off one flock to the first synchronous detail or calendar provider."""
+    path = Path(root) / stops.STATE
+    reserved = {}
+
+    def acquire():
+        try:
+            fd = state_util.try_acquire_lock(path)
+        except OSError:
+            logging.getLogger(__name__).warning("Online round unavailable")
+            return False
+        if fd is None:
+            return False
+        reserved[path] = fd
+        return True
+
+    previous = getattr(_dispatch, "reserved", None)
+    _dispatch.reserved = reserved
+    try:
+        yield acquire
+    finally:
+        _dispatch.reserved = previous
+        if path in reserved:  # claim failed, expired window, or no provider entered
+            os.close(reserved.pop(path))
+
+
 class DetailProvider:
     def __init__(self, data_dir: Path, *, allow_live: bool = False):
         self._state = Path(data_dir) / ".scraper_state.json"
@@ -458,7 +491,25 @@ class DetailProvider:
             directory = self._state.parent
             if directory.is_symlink() or directory.stat().st_mode & 0o077:
                 raise StopQuery("config")
-            self._fd = state_util.try_acquire_lock(self._state)
+            reserved = getattr(_dispatch, "reserved", None)
+            if reserved and self._state in reserved:
+                self._fd = reserved.pop(self._state)
+            else:
+                self._fd = state_util.try_acquire_lock(self._state)
+            if self._fd is None and stops.current(directory).kind == "clear":
+                # Clear may be visible just before release unlocks the round.
+                # Retry only that lock, without depending on history writers.
+                until = time.monotonic() + min(0.25, self._remaining())
+                while self._fd is None:
+                    remaining = until - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.025, remaining))
+                    if time.monotonic() >= until:
+                        break
+                    self._fd = state_util.try_acquire_lock(self._state)
+                if self._fd is None and not self._remaining():
+                    raise StopQuery("timeout")
         except OSError:
             raise StopQuery("provider") from None
         if self._fd is None:

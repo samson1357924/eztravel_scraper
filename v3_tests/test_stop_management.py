@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 import json
 import os
 import time
+from threading import Event
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -36,7 +37,13 @@ def request(root):
     return stops.Release(revision=stops.current(root).revision, permission_confirmed=True)
 
 
-def test_admin_backup_and_csrf(data, client, monkeypatch):
+@pytest.fixture
+def idle_worker(data):
+    with Store(data / "monitor.sqlite3").worker_lock(datetime.now(UTC)):
+        yield
+
+
+def test_admin_backup_and_csrf(data, client, monkeypatch, idle_worker):
     before = block(data)
     ledger = data / ".request_ledger.json"
     ledger.write_text("untouched")
@@ -77,16 +84,97 @@ def test_protected_states(tmp_path, marker, wait):
     assert not list(tmp_path.glob(".stop-backup-*"))
 
 
-def test_busy_changed_and_concurrent(data):
+@pytest.fixture
+def round_clock(monkeypatch):
+    clock = Mock(wraps=time)
+    clock.monotonic.return_value = 100.0
+
+    def advance(seconds):
+        assert 0 < seconds <= 0.1
+        clock.monotonic.return_value += seconds
+
+    clock.sleep.side_effect = advance
+    monkeypatch.setattr(stops, "time", clock)
+    return clock
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_wait_for_round_rechecks_revision(data, client, idle_worker, round_clock, changed):
+    block(data)
+    payload = request(data).model_dump()
+    fd = state_util.try_acquire_lock(data / stops.STATE)
+
+    def finish_round(seconds):
+        nonlocal fd
+        if changed:
+            with state_util.state_lock(data / stops.STATE):
+                block(data, "http_401")
+        os.close(fd)
+        fd = None
+
+    round_clock.sleep.side_effect = finish_round
+    try:
+        response = client.post(URL + "/release", json=payload)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    round_clock.sleep.assert_called_once()
+    if changed:
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "stop_conflict"
+        assert stops.current(data).reason == "http_401"
+        assert not list(data.glob(".stop-backup-*"))
+    else:
+        assert response.status_code == 200
+        assert stops.current(data).kind == "clear"
+
+
+def test_round_ends_after_wait_deadline(data, client, idle_worker, round_clock):
+    before = block(data)
+    payload = request(data).model_dump()
+    fd = state_util.try_acquire_lock(data / stops.STATE)
+
+    def oversleep(seconds):
+        nonlocal fd
+        round_clock.monotonic.return_value += 3.1
+        os.close(fd)
+        fd = None
+
+    round_clock.sleep.side_effect = oversleep
+    try:
+        response = client.post(URL + "/release", json=payload)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    round_clock.sleep.assert_called_once()
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "stop_busy"
+    assert json.loads((data / stops.STATE).read_text()) == before
+    assert not list(data.glob(".stop-backup-*"))
+
+
+def test_active_provider_refuses_online_release(data, client, idle_worker, round_clock):
+    before = block(data)
+    payload = request(data).model_dump()
+    with detail.DetailProvider(data):
+        response = client.post(URL + "/release", json=payload)
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "stop_busy"
+        assert round_clock.monotonic() == pytest.approx(103.0)
+        assert "查價或停查管理程序忙碌中" in response.text
+        assert stops.report(data).actions[0].result == "busy"
+        assert not list(data.glob(".stop-backup-*"))
+        assert json.loads((data / stops.STATE).read_text()) == before
+    assert client.post(URL + "/release", json=payload).status_code == 200
+
+
+def test_busy_and_changed(data, idle_worker, round_clock):
     block(data)
     stale = request(data)
     before = block(data, "http_401")
     with pytest.raises(stops.Refused, match="changed"):
         stops.release(data, stale)
     body = request(data)
-    with Store(data / "monitor.sqlite3").worker_lock(datetime.now(UTC)):
-        with pytest.raises(stops.Refused, match="busy"):
-            stops.release(data, body)
     fd = state_util.try_acquire_lock(data / stops.STATE)
     try:
         with pytest.raises(stops.Refused, match="busy"):
@@ -94,6 +182,28 @@ def test_busy_changed_and_concurrent(data):
     finally:
         os.close(fd)
     assert json.loads((data / stops.STATE).read_text()) == before
+
+
+def test_concurrent_release(data, idle_worker, monkeypatch):
+    block(data)
+    body = request(data)
+    first_locked = Event()
+    contended = Event()
+    acquire = state_util.try_acquire_state_lock
+
+    def track_contention(path):
+        fd = acquire(path)
+        if path == data / stops.HISTORY:
+            if fd is None:
+                contended.set()
+            elif not first_locked.is_set():
+                first_locked.set()
+                if not contended.wait(2):
+                    os.close(fd)
+                    pytest.fail("second release did not contend for the audit lock")
+        return fd
+
+    monkeypatch.setattr(state_util, "try_acquire_state_lock", track_contention)
 
     def attempt(_):
         try:
@@ -203,6 +313,110 @@ def test_telegram_is_reserved_before_io_and_cannot_repeat_after_failure(tmp_path
         list(pool.map(channels.warn_stop, [status, status]))
     assert send.call_count == 1
     assert "private-marker" not in (tmp_path / ".stop-telegram.json").read_text()
+
+
+@pytest.mark.parametrize("budget, reason", [(None, "provider"), (0.04, "timeout")])
+@pytest.mark.parametrize("calendar", [True, False])
+def test_provider_bounds_clear_contention(data, monkeypatch, round_clock, budget, reason, calendar):
+    monkeypatch.setattr(detail, "time", round_clock)
+    deadline = None if budget is None else round_clock.monotonic() + budget
+    monkeypatch.setenv("EZTRAVEL_ALLOW_LIVE", "1")
+    fd = state_util.try_acquire_lock(data / stops.STATE)
+    assert fd is not None
+    try:
+        with state_util.state_lock(data / stops.HISTORY):
+            # Catch a blocking lock attempt without hanging the test.
+            monkeypatch.setattr(state_util, "state_lock", Mock(side_effect=AssertionError))
+            with pytest.raises(detail.StopQuery) as error:
+                if calendar:
+                    from scripts import live_calendar
+                    live_calendar.capture(data, Mock(), deadline=deadline)
+                else:
+                    with Worker(data)._provider(Mock(mode="detail"), None, None, None, deadline):
+                        pytest.fail("entered a busy round")
+            assert error.value.reason == reason
+            assert round_clock.monotonic() == pytest.approx(100 + (budget or 0.25))
+    finally:
+        os.close(fd)
+
+
+def test_uncertain_release_stays_protected(data, client, idle_worker, monkeypatch):
+    before = block(data)
+    write = state_util.atomic_write_json
+
+    def fail_after_replace(path, *args, **kwargs):
+        write(path, *args, **kwargs)
+        if path == data / stops.STATE:
+            raise OSError("private-marker")
+
+    monkeypatch.setattr(state_util, "atomic_write_json", fail_after_replace)
+    response = client.post(URL + "/release", json=request(data).model_dump())
+    assert response.status_code == 503 and "private-marker" not in response.text
+    assert "查價可能已恢復。請重新讀取停查狀態與操作紀錄" in response.json()["error"]["message"]
+    status = stops.report(data)
+    assert status.kind == "unknown" and status.actions[0].result == "uncertain"
+    assert json.loads(next(data.glob(".stop-backup-*")).read_text()) == before
+    with pytest.raises(detail.StopQuery):
+        with detail.DetailProvider(data):
+            pytest.fail("unconfirmed release")
+
+
+def test_provider_refuses_unpublished_release(data, idle_worker, monkeypatch):
+    block(data)
+    written, finish = Event(), Event()
+    write = state_util.atomic_write_json
+
+    def pause_before_audit(path, *args, **kwargs):
+        write(path, *args, **kwargs)
+        if path == data / stops.STATE:
+            written.set()
+            assert finish.wait(5)
+
+    monkeypatch.setattr(state_util, "atomic_write_json", pause_before_audit)
+    with ThreadPoolExecutor(1) as pool:
+        releasing = pool.submit(stops.release, data, request(data))
+        try:
+            assert written.wait(5)
+            assert stops.current(data).kind == "unknown"
+            with pytest.raises(detail.StopQuery):
+                with detail.DetailProvider(data):
+                    pytest.fail("entered before audit")
+        finally:
+            finish.set()
+        releasing.result()
+    assert stops.current(data).kind == "clear"
+    with detail.DetailProvider(data):
+        assert state_util.try_acquire_lock(data / stops.STATE) is None
+
+
+def test_release_during_reserved_telegram_send(data, idle_worker, monkeypatch):
+    block(data)
+    status = stops.current(data)
+    channels = Channels(data)
+    monkeypatch.setattr(channels, "enabled_revisions", lambda **kw: {"telegram": "fake"})
+    sending, finish = Event(), Event()
+    messages = []
+
+    def delayed_send(channel, text, recipient):
+        messages.append(text)
+        sending.set()
+        assert finish.wait(5)
+        return True
+
+    monkeypatch.setattr(channels, "_send_once", delayed_send)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(channels.warn_stop, status)
+        try:
+            assert sending.wait(5)
+            stops.release(data, request(data))
+            assert stops.current(data).kind == "clear"
+        finally:
+            finish.set()
+        assert future.result()
+    channels.warn_stop(status)
+    message, = messages
+    assert status.issued.isoformat() in message
+    assert "通知可能延遲" in message and "以管理頁為準" in message
 
 
 def assert_unreleasable(root):
