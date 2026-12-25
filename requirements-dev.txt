@@ -9,4 +9,4 @@
 # pip-audit 已移至 requirements-audit.txt，於隔離的 audit venv 執行，
 # 不安裝進受審 runtime／test 主環境。
 pytest==9.2.0
-ruff==0.17.7
+ruff==0.17.8
