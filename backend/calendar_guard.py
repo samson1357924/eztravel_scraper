@@ -41,7 +41,8 @@ class CalendarGuard:
 
     def set_pacing(self, pacing, deadline):
         self._provider.deadline = deadline
-        self._provider.pacing = pacing
+        if pacing is not None:
+            self._provider.pacing = pacing
 
     @staticmethod
     def _check_enabled():

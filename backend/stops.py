@@ -1,4 +1,4 @@
-"""Read shared restrictions and recover a confirmed denial while collectors are offline."""
+"""Read shared restrictions and recover a confirmed denial between detail rounds."""
 
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -177,30 +177,34 @@ def report(root):
 
 
 @contextmanager
-def _offline(root):
-    # Same worker singleton as Store.worker_lock, without startup DB mutations.
-    import fcntl
-
-    path = root / "monitor.sqlite3.worker.lock"
-    with os.fdopen(os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "r+b") as worker:
-        info = os.fstat(worker.fileno())
+def _idle_round(root, deadline):
+    # Worker owns its singleton for its lifetime. Only the shared round lock
+    # excludes both a live DetailProvider and the CLI during recovery.
+    if state_util.fcntl is None:
+        raise Refused("unavailable")
+    path = root / STATE
+    while time.monotonic() < deadline:
+        fd = state_util.try_acquire_lock(path)
+        if fd is not None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Refused("busy")
+        time.sleep(min(0.1, remaining))
+    else:
+        raise Refused("busy")
+    try:
+        info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
             raise Refused("unavailable")
-        try:
-            fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise Refused("busy") from None
-        fd = state_util.try_acquire_lock(root / STATE)
-        if fd is None:
-            raise Refused("busy")
-        try:
-            with state_util.state_lock(root / STATE):
-                yield
-        finally:
-            os.close(fd)
+        with state_util.state_lock(path):
+            yield
+    finally:
+        os.close(fd)
 
 
 def release(root, body):
+    deadline = time.monotonic() + 3.0
     path = root / STATE
     with state_util.state_lock(root / HISTORY):
         previous = _actions(root)[:49]
@@ -218,7 +222,7 @@ def release(root, body):
         try:
             if not body.permission_confirmed:
                 raise Refused("unconfirmed")
-            with _offline(root):
+            with _idle_round(root, deadline):
                 state, revision = _read(path)
                 if revision != body.revision:
                     raise Refused("changed")

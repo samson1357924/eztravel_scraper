@@ -19,6 +19,7 @@ import request_ledger
 import scraper
 import state_util
 
+from . import stops
 from .catalog import validate_observation_catalog
 from .contracts import checked_itineraries, DetailDiagnostic, FlightInfo, TaskSpec, validate_offers, validate_projections
 from .maintenance import legacy_price_minor
@@ -459,6 +460,20 @@ class DetailProvider:
             if directory.is_symlink() or directory.stat().st_mode & 0o077:
                 raise StopQuery("config")
             self._fd = state_util.try_acquire_lock(self._state)
+            if self._fd is None and stops.current(directory).kind == "clear":
+                # Clear may be visible just before release unlocks the round.
+                # Retry only that lock, without depending on history writers.
+                until = time.monotonic() + min(0.25, self._remaining())
+                while self._fd is None:
+                    remaining = until - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.025, remaining))
+                    if time.monotonic() >= until:
+                        break
+                    self._fd = state_util.try_acquire_lock(self._state)
+                if self._fd is None and not self._remaining():
+                    raise StopQuery("timeout")
         except OSError:
             raise StopQuery("provider") from None
         if self._fd is None:

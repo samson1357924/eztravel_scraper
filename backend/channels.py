@@ -507,12 +507,17 @@ class Channels:
         reason = (status.reason or "原因未記錄").replace("http_", "HTTP ")
         if status.reason == "access_page":
             reason = "網站回傳存取驗證頁"
-        text = f"機票監控暫停連線查價（{reason}）。"
+        text = f"機票監控曾暫停連線查價（{reason}）。"
+        if status.issued and status.incident_id:
+            text += f"事件時間 {status.issued.isoformat()}。"
+        else:
+            text += f"偵測時間 {status.now.isoformat()}。"
         if status.source:
             text += f"查詢來源 {status.source}。"
         if status.until and (status.kind == "cooldown" or status.wait_verified):
             text += f"等待期限 {status.until.isoformat()}。"
-        text += "請確認存取許可與停查狀態，等待期滿仍需人工處理。" if status.kind == "blocked" else "冷卻期間略過排程。"
+        text += "通知可能延遲，目前狀態請以管理頁為準。"
+        text += "若仍停查，請確認存取許可，等待期滿後再人工處理。" if status.kind == "blocked" else "冷卻期間略過排程。"
         if not self._send_once("telegram", text, recipient):
             print(json.dumps({"event": "stop_telegram_failed"}), file=sys.stderr)
         return True

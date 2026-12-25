@@ -148,10 +148,13 @@ class Worker:
         if spec.mode == "detail":
             from .detail import DetailProvider
 
-            with self.provider_factory(
+            manager = self.provider_factory(
                 self.data_dir,
                 allow_live=self.live_enabled,
-            ) as provider:
+            )
+            if isinstance(manager, DetailProvider):
+                manager.deadline = deadline  # Bound round contention during __enter__.
+            with manager as provider:
                 if isinstance(provider, DetailProvider):
                     provider.collect_catalog = self.collect_catalog
                     provider.deadline = deadline
