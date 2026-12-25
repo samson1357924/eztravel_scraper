@@ -39,6 +39,8 @@ export class ApiError extends Error {
 export class StaleSessionError extends Error {}
 
 let logoutGeneration: number | undefined;
+let authAttempts = 0;
+let pendingAuthentications = 0;
 let csrf = "";
 let sessionGeneration = 0;
 type Params = Record<string, string | number | undefined>;
@@ -120,7 +122,7 @@ async function request<T>(
     const catalogConflict = response.status === 409 && path.includes("/fare-catalog?");
     const retentionUnavailable = response.status === 503 &&
       ["/catalog-retention", "/catalog-retention/preview", "/catalog-retention/prune"].includes(path);
-    if (catalogConflict || retentionUnavailable || (response.status === 503 && path.endsWith("/notification-simulation"))) {
+    if (catalogConflict || (response.status === 409 && path === "/stop/release") || retentionUnavailable || (response.status === 503 && path.endsWith("/notification-simulation"))) {
       code = await structuredErrorCode(response);
       if (generation !== sessionGeneration) throw new StaleSessionError();
     }
@@ -138,7 +140,10 @@ async function request<T>(
     }
     // Only display local messages, even when a proxy returns unexpected content.
     if (path === "/stop/release" && [409,503].includes(response.status)) {
-      throw new ApiError(response.status, response.status === 409 ? "請確認查價程序已停止、等待期已滿，並重新核對停查狀態與操作紀錄。" : "無法確認解除結果，請檢查備份及操作紀錄。");
+      const message = response.status === 503 ? "無法確認解除結果，請檢查備份及操作紀錄。"
+        : code === "stop_busy" ? "查價程序仍忙碌，請稍後重新核對停查狀態再試。"
+        : "請確認等待期已滿，並重新核對停查狀態與操作紀錄。";
+      throw new ApiError(response.status, message, code);
     }
     const fallback: Record<number, string> = {
       401: "請確認管理密碼",
@@ -168,12 +173,18 @@ async function request<T>(
   return result!;
 }
 async function authenticate(password?: string) {
-  const session = await (password === undefined
-    ? request<Session>("/session")
-    : request<Session>("/login", "POST", { password }));
-  csrf = session.csrf;
-  sessionGeneration++;
-  return session;
+  authAttempts++;
+  pendingAuthentications++;
+  try {
+    const session = await (password === undefined
+      ? request<Session>("/session")
+      : request<Session>("/login", "POST", { password }));
+    csrf = session.csrf;
+    sessionGeneration++;
+    return session;
+  } finally {
+    pendingAuthentications--;
+  }
 }
 async function logout(generation: number) {
   const clearSession = () => {
@@ -221,6 +232,7 @@ export const api = {
   logout: async () => {
     const generation = sessionGeneration;
     if (logoutGeneration === generation) return false;
+    authAttempts++;
     logoutGeneration = generation;
     try {
       return await logout(generation);
@@ -253,7 +265,31 @@ export const api = {
   pruneCatalogs: (body: Models["CatalogPrune"]) => request<Models["CatalogPruned"]>("/catalog-retention/prune", "POST", body),
 
   stop: () => request<StopStatus>("/stop"),
-  releaseStop: (revision: string) => request<Models["OK"]>("/stop/release", "POST", {revision, permission_confirmed:true}),
+  async releaseStop(revision: string) {
+    const generation = sessionGeneration;
+    const attemptsAtStart = authAttempts;
+    // Each request already waits for the worker. Only a definite busy response is safe to repeat.
+    for (let attempt = 1; ; attempt++) {
+      if (generation !== sessionGeneration || logoutGeneration === generation || pendingAuthentications > 0 || attemptsAtStart !== authAttempts) {
+        throw new StaleSessionError();
+      }
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 12_000);
+      try {
+        const result = await request<Models["OK"] | null>("/stop/release", "POST", {revision, permission_confirmed:true}, controller.signal);
+        if (result?.ok !== true) throw new ApiError(0, "無法確認解除結果，請重新整理並核對停查狀態與操作紀錄。");
+        return result;
+      } catch (error) {
+        if (error instanceof StaleSessionError) throw error;
+        if (!(error instanceof ApiError) || controller.signal.aborted) {
+          throw new ApiError(0, "無法確認解除結果，請重新整理並核對停查狀態與操作紀錄。");
+        }
+        if (attempt >= 3 || error.status !== 409 || error.code !== "stop_busy") throw error;
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
+  },
   budget: () => request<Models["BudgetPolicy"]>("/budget"),
   updateBudget: (body: Models["BudgetUpdate"]) => request<Models["BudgetPolicy"]>("/budget", "PUT", body),
   fareScopes: (id: string, version: number) =>

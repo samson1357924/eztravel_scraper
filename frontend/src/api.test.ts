@@ -389,3 +389,127 @@ test("leaves omitted TTL to the create and update endpoints", async () => {
   expect(fetch).toHaveBeenNthCalledWith(2, "/api/v1/tasks/saved",
     expect.objectContaining({ method: "PUT", body: JSON.stringify({ spec, version: 4 }) }));
 });
+
+const busy = () => Response.json({ error: { code: "stop_busy" } }, { status: 409 });
+
+test("retries busy releases with identical confirmation and revision", async () => {
+  const fetch = vi.fn().mockImplementationOnce(busy).mockImplementationOnce(busy)
+    .mockResolvedValueOnce(Response.json({ ok: true }));
+  vi.stubGlobal("fetch", fetch);
+  await expect(api.releaseStop("rev")).resolves.toEqual({ ok: true });
+  expect(fetch).toHaveBeenCalledTimes(3);
+  for (const [url, options] of fetch.mock.calls) {
+    expect(url).toBe("/api/v1/stop/release");
+    expect(options.method).toBe("POST");
+    expect(JSON.parse(options.body)).toEqual({ revision: "rev", permission_confirmed: true });
+  }
+});
+
+test("stops after three busy responses", async () => {
+  const fetch = vi.fn(busy);
+  vi.stubGlobal("fetch", fetch);
+  await expect(api.releaseStop("rev")).rejects.toMatchObject({ code: "stop_busy", message: expect.stringContaining("仍忙碌") });
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+test.each([
+  [409, '{"error":{"code":"stop_changed"}}'],
+  [409, '{"code":"stop_busy"}'],
+  [409, 'stop_busy'],
+  [503, '{"error":{"code":"stop_busy"}}'],
+  [0, 'offline'],
+] as const)("never retries ambiguous or non-busy release failures %s %s", async (status, body) => {
+  const fetch = vi.fn(async () => {
+    if (!status) throw new Error(body);
+    return new Response(body, { status });
+  });
+  vi.stubGlobal("fetch", fetch);
+  await expect(api.releaseStop("rev")).rejects.toThrow();
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test.each(["login", "logout"] as const)("abandons busy retries after %s starts", async action => {
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(Response.json({ csrf: "new" }));
+  vi.stubGlobal("fetch", fetch);
+  const pending = api.releaseStop("rev");
+  const change = action === "login" ? api.login("test") : api.logout();
+  if (action === "login") await change;
+  finish(busy());
+  await expect(pending).rejects.toBeInstanceOf(StaleSessionError);
+  await change;
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+test("a failed logout still cancels retries from a prior release", async () => {
+  let finish!: (response: Response) => void;
+  const fetch = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => { finish = resolve }))
+    .mockRejectedValueOnce(new Error("offline"));
+  vi.stubGlobal("fetch", fetch);
+  const pending = api.releaseStop("rev");
+  await expect(api.logout()).rejects.toThrow("offline");
+  finish(busy());
+  await expect(pending).rejects.toBeInstanceOf(StaleSessionError);
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+test("aborts a stalled release and asks for verification without replaying it", async () => {
+  vi.useFakeTimers();
+  try {
+    const fetch = vi.fn((_url: string, { signal }: { signal: AbortSignal }) =>
+      new Promise<Response>((_, reject) => {
+        signal.addEventListener("abort", () => reject(signal.reason));
+      }));
+    vi.stubGlobal("fetch", fetch);
+    const result = expect(api.releaseStop("rev")).rejects.toMatchObject({
+      status: 0, message: expect.stringContaining("核對停查狀態與操作紀錄"),
+    });
+    await vi.advanceTimersByTimeAsync(12_000);
+    await result;
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0][1].signal.aborted).toBe(true);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+test.each([null, {}, {ok:false}, {ok:"true"}])("rejects an unconfirmed successful response %j without retry", async body => {
+  const fetch = vi.fn().mockResolvedValueOnce(Response.json(body));
+  vi.stubGlobal("fetch", fetch);
+  await expect(api.releaseStop("rev")).rejects.toMatchObject({
+    status: 0, message: expect.stringContaining("無法確認解除結果"),
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test("reports an unknown outcome when the release response is lost", async () => {
+  const fetch = vi.fn().mockRejectedValueOnce(new TypeError("offline"));
+  vi.stubGlobal("fetch", fetch);
+  await expect(api.releaseStop("rev")).rejects.toMatchObject({
+    status: 0, message: expect.stringContaining("無法確認解除結果"),
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test.each(["pending", "failed"])("a %s login cancels existing busy retries", async state => {
+  let finishRelease!: (response: Response) => void;
+  let failLogin!: (error: Error) => void;
+  const fetch = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => { finishRelease = resolve }))
+    .mockReturnValueOnce(new Promise<Response>((_, reject) => { failLogin = reject }));
+  vi.stubGlobal("fetch", fetch);
+  const release = api.releaseStop("rev");
+  const login = expect(api.login("test")).rejects.toThrow("offline");
+  if (state === "failed") {
+    failLogin(new Error("offline"));
+    await login;
+  }
+  finishRelease(busy());
+  try {
+    await expect(release).rejects.toBeInstanceOf(StaleSessionError);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    if (state === "pending") failLogin(new Error("offline"));
+    await login;
+  }
+});

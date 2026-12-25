@@ -2211,14 +2211,19 @@ test("browse every saved journey and filter actual airports and baggage without 
   expect(unexpected).toEqual([]);
 });
 
-test("admin confirms an offline denial without starting a query", async ({page,baseURL}) => {
+test("admin releases a verified denial after a busy response", async ({page,baseURL}) => {
   execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "stop-fixture"], {cwd:".."});
   const writes: string[] = [];
+  const releaseBodies: unknown[] = [];
   await page.route("**/*", route => {
     const request = route.request();
     const url = new URL(request.url());
     if (request.method() !== "GET" && url.pathname !== "/api/v1/login") writes.push(url.pathname);
     if (url.origin !== baseURL) return route.abort();
+    if (url.pathname === "/api/v1/stop/release" && request.method() === "POST") {
+      releaseBodies.push(request.postDataJSON());
+      if (releaseBodies.length === 1) return route.fulfill({status:409, json:{error:{code:"stop_busy", message:"查價程序忙碌中"}}});
+    }
     return route.continue();
   });
   await page.goto("/");
@@ -2228,17 +2233,50 @@ test("admin confirms an offline denial without starting a query", async ({page,b
   await expect(panel).toContainText("HTTP 403 拒絕存取 · 查詢來源 Ct");
   await expect(panel).toContainText("等待期已滿");
   await panel.getByRole("button", {name:"人工解除停查"}).click();
+  await expect(page.getByRole("dialog", {name:"確認解除停查"})).toContainText("解除前會自動備份狀態並留下操作紀錄。解除後，到期排程可能立即執行。");
   const confirm = page.getByRole("button", {name:"備份並解除"});
   await expect(confirm).toBeDisabled();
   await page.getByLabel(/我已確認服務方允許存取/).check();
   await confirm.click();
-  await expect(panel).toContainText("已解除停查，未啟動排程");
+  await expect(panel).toContainText("解除操作已完成，到期排程可能立即執行。");
   await page.reload();
   await page.getByText(/停查操作紀錄/).click();
   await expect(panel).toContainText("管理員 · HTTP 403 拒絕存取 · 已備份並解除停查");
   await expect(panel.getByRole("button", {name:"人工解除停查"})).toHaveCount(0);
-  expect(writes).toEqual(["/api/v1/stop/release"]);
+  expect(writes).toEqual(["/api/v1/stop/release", "/api/v1/stop/release"]);
+  expect(releaseBodies[0]).toEqual(releaseBodies[1]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+test("a failed status refresh preserves a pending release and its outcome", async ({page, baseURL}) => {
+  execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "stop-fixture"], {cwd:".."});
+  const pending = gate();
+  let failStatus = false;
+  await page.route("**/api/v1/stop", route => failStatus
+    ? route.fulfill({status:500, json:{}}) : route.continue());
+  await page.route("**/api/v1/stop/release", async route => {
+    await pending.pending;
+    await route.continue();
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  const panel = page.locator('section[aria-label="停查管理"]');
+  await panel.getByRole("button", {name:"人工解除停查"}).click();
+  await page.getByLabel(/我已確認服務方允許存取/).check();
+  const dialog = page.getByRole("dialog", {name:"確認解除停查"});
+  await dialog.getByRole("button", {name:"備份並解除"}).click();
+  await expect(dialog).toContainText("正在等待查價程序空閒");
+  await page.waitForTimeout(2200); // The query becomes stale after two seconds.
+  failStatus = true;
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect(panel).toContainText("無法更新停查狀態", {timeout:20000});
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("button", {name:"備份並解除"})).toBeDisabled();
+  pending.release();
+  await expect(dialog).toHaveCount(0);
+  await expect(panel).toContainText("解除操作已完成，到期排程可能立即執行。", {timeout:20000});
+  await expect(panel.getByRole("button", {name:"人工解除停查"})).toHaveCount(0);
 });
 
 async function exposeSavedCatalog(page: Page) {
