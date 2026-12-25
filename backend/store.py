@@ -13,6 +13,8 @@ from pydantic import AwareDatetime, TypeAdapter
 from sqlalchemy import LargeBinary, bindparam, case, func, literal, literal_column, or_, select
 from sqlalchemy.dialects.sqlite import insert
 
+from state_util import _object_pairs_no_duplicates
+
 from .contracts import PreservedSettingsError, TaskSpec, UpdateTaskSpec
 from .schedule_jitter import LOOKAHEAD, ScheduleJitter
 from .database import (
@@ -110,10 +112,14 @@ def _timestamp(raw):
     return parsed
 
 
-def _decode_config(key, snapshot, created_at):
+def _decode_config(key, snapshot, created_at, *, queued=False):
     if not _readable_id(key) or snapshot is None:
         raise ValueError("expected a text ID and configuration")
-    spec = TaskSpec.model_validate(json.loads(snapshot.decode("utf-8")))
+    # SQLite queue filters use the first mode, Python normally uses the last.
+    # Preserve the existing last-key rule for saved tasks and historical reads.
+    spec = TaskSpec.model_validate(json.loads(
+        snapshot.decode("utf-8"), object_pairs_hook=_object_pairs_no_duplicates if queued else None,
+    ))
     return key.decode("utf-8"), spec, _timestamp(created_at)
 
 
@@ -135,7 +141,7 @@ def _decode_run(
     for raw in (started, finished):
         if raw is not None:
             _timestamp(raw)
-    return _decode_config(key, snapshot, created_at)
+    return _decode_config(key, snapshot, created_at, queued=status == b"queued")
 
 
 def _config_page(conn, query, fields, decode, limit, offset):
@@ -1283,7 +1289,7 @@ class Store(Observations):
             ),
         }
 
-    def claim(self, now, *, pause_detail=False):
+    def claim(self, now, *, pause_detail=False, reserve_round=None):
         stamp = utc(now)
         with self.write() as conn:
             if conn.scalar(select(1).where(runs.c.status == "running")):
@@ -1295,14 +1301,14 @@ class Store(Observations):
                 runs.c.status == "queued",
                 (runs.c.trigger != "scheduled") | (func.coalesce(created, "") <= stamp),
             )
+            snapshot = case((func.json_valid(runs.c.snapshot), runs.c.snapshot), else_="{}")
+            offline = (
+                (func.coalesce(func.json_extract(snapshot, "$.mode"), "detail") != "detail")
+                & (func.coalesce(func.json_extract(snapshot, "$.live_calendar"), 0) == 0)
+            )
             if pause_detail:
                 # A different job in the same due batch may have triggered the stop.
-                snapshot = case((func.json_valid(runs.c.snapshot), runs.c.snapshot), else_="{}")
-                queued = queued.where(
-                    (runs.c.trigger != "scheduled")
-                    | ((func.coalesce(func.json_extract(snapshot, "$.mode"), "detail") != "detail")
-                       & (func.coalesce(func.json_extract(snapshot, "$.live_calendar"), 0) == 0))
-                )
+                queued = queued.where((runs.c.trigger != "scheduled") | offline)
             while True:
                 row = conn.execute(
                     queued
@@ -1326,6 +1332,12 @@ class Store(Observations):
                         )
                     )
                     continue
+                if (spec.mode == "detail" or spec.live_calendar) and reserve_round is not None:
+                    # Try once, without sleeping inside the write transaction.
+                    # Leave online rows queued and let offline work proceed.
+                    if not reserve_round():
+                        queued = queued.where(offline)
+                        continue
                 break
             planned = max(0, (end - start).days + 1) * len(spec.sources)
             conn.execute(

@@ -2248,6 +2248,48 @@ test("admin releases a verified denial after a busy response", async ({page,base
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
 });
 
+test("an uncertain release requires a successful status refresh before another attempt", async ({page, baseURL}) => {
+  execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "stop-fixture"], {cwd:".."});
+  const refresh = gate();
+  const revisions: string[] = [];
+  const latest = "a".repeat(64);
+  let failRefresh = true;
+  await page.route("**/api/v1/stop", async route => {
+    if (!revisions.length) return route.continue();
+    await refresh.pending;
+    if (failRefresh) return route.fulfill({status:500, json:{}});
+    const response = await route.fetch();
+    return route.fulfill({response, json:{...await response.json(), revision:latest}});
+  });
+  await page.route("**/api/v1/stop/release", route => {
+    revisions.push(route.request().postDataJSON().revision);
+    return route.fulfill({status:503, json:{}});
+  });
+  await page.goto("/");
+  await page.getByLabel("管理密碼").fill(process.env.WEB_TEST_PASSWORD!);
+  await page.getByRole("button", {name:"登入", exact:true}).click();
+  const panel = page.getByRole("region", {name:"停查管理"});
+  const button = panel.getByRole("button", {name:"人工解除停查"});
+  async function confirmRelease() {
+    await button.click();
+    await page.getByLabel(/我已確認服務方允許存取/).check();
+    await page.getByRole("button", {name:"備份並解除"}).click();
+  }
+  await confirmRelease();
+  await expect(panel).toContainText("解除結果尚未確認");
+  await expect(button).toHaveCount(0);
+  refresh.release();
+  await expect(panel).toContainText("無法更新停查狀態");
+  await expect(button).toHaveCount(0);
+  failRefresh = false;
+  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+  await expect(button).toBeEnabled();
+  expect(revisions).toHaveLength(1);
+  expect(revisions[0]).not.toBe(latest);
+  await confirmRelease();
+  await expect.poll(() => revisions).toEqual([revisions[0], latest]);
+});
+
 test("a failed status refresh preserves a pending release and its outcome", async ({page, baseURL}) => {
   execFileSync("python", ["-m", "v3_tests.web_fixture", new URL(baseURL!).port, "stop-fixture"], {cwd:".."});
   const pending = gate();

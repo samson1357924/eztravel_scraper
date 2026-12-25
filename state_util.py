@@ -58,7 +58,7 @@ except ImportError:  # 非 Unix 平台無 fcntl：鎖退化為 no-op（目標平
     fcntl = None
 
 __all__ = ['state_lock', 'atomic_write_json', 'update_state', 'update_state_strict',
-           'backup_state', 'try_acquire_lock']
+           'backup_state', 'try_acquire_lock', 'try_acquire_state_lock', 'release_pending']
 
 # strict 入口可接受的最大巢狀深度（合法狀態檔深度僅個位數；超過即拒絕，
 # 亦使循環參照的 mutator 結果必然觸頂被拒，不會無限掃描）
@@ -406,6 +406,18 @@ def backup_state(path):
     return backup_path
 
 
+RELEASE_PENDING_SUFFIX = '.release-pending'
+
+
+def release_pending(path):
+    """A durable interlock survives interruption between state and audit writes."""
+    try:
+        os.lstat(os.fspath(path) + RELEASE_PENDING_SUFFIX)
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def try_acquire_lock(path):
     """非阻塞取得 ``<path>.run.lock`` 獨占 flock（singleton 用）。
 
@@ -428,20 +440,31 @@ def try_acquire_lock(path):
     長駐行程須知此為持有 raw fd 的 API 固有風險，不宣稱任意時點絕對安全。
     CLI 路徑於行程結束時由 OS 回收。
     """
-    lock_path = os.fspath(path) + '.run.lock'
+    return _try_lock(path, round_lock=True)
+
+
+def try_acquire_state_lock(path):
+    """Nonblocking state_lock. The caller must close the returned fd."""
+    return _try_lock(path, round_lock=False)
+
+
+def _try_lock(path, *, round_lock):
+    lock_path = os.fspath(path) + ('.run.lock' if round_lock else '.lock')
     fd = os.open(lock_path,
                  os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0), 0o600)
     handed_off = False
     try:
-        if fcntl is None:
-            handed_off = True
-            return fd
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as e:
-            if e.errno in (errno.EACCES, errno.EAGAIN):
-                return None
-            raise
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                if e.errno in (errno.EACCES, errno.EAGAIN):
+                    return None
+                raise
+        # Check under the same round lock used by online release, including
+        # non-Worker clients (CLI and scheduler) that never read stops.current.
+        if round_lock and release_pending(path):
+            raise OSError("unconfirmed stop release")
         handed_off = True
         return fd
     finally:

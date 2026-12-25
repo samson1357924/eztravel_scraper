@@ -20,7 +20,7 @@ function manualReason(reason: StopStatus["reason"]) {
   return reason === "http_401" || reason === "http_403" || reason === "access_page"
 }
 const results = {
-  released: "已備份並解除停查", started: "操作結果待核對", busy: "查價程序忙碌",
+  released: "已備份並解除停查", started: "操作結果待核對", busy: "查價或停查管理程序忙碌",
   unavailable: "未符合解除條件", changed: "狀態已變更", unconfirmed: "未確認許可",
   backup_failed: "備份失敗，未解除", uncertain: "寫入結果待核對",
 }
@@ -71,7 +71,10 @@ export default function StopManagement() {
   },[status?.until])
   if (!status) return query.error ? <p role="alert">無法讀取停查狀態，請重新整理。</p> : null
   const now = Date.parse(status.now ?? "") + Math.max(0, tick - query.dataUpdatedAt)
-  const ready = !query.error && !(release.isSuccess && release.variables === status.revision) && status.kind === "blocked" && status.history_available && status.wait_verified && status.releasable &&
+  // Invalidation survives a failed or paused refresh until a successful status read.
+  // Never offer the cached revision while the outcome of a release is uncertain.
+  const refreshed = !client.getQueryState(["stop"])?.isInvalidated
+  const ready = refreshed && !query.error && !(release.isSuccess && release.variables === status.revision) && status.kind === "blocked" && status.history_available && status.wait_verified && status.releasable &&
     status.issued && status.until && manualReason(status.reason) && status.revision
   if (status.history_available && status.kind === "clear" && !status.actions?.length && release.isIdle && !query.error) return null
   return <section aria-label="停查管理" className="stop-management">

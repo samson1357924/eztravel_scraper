@@ -161,7 +161,7 @@ def test_active_provider_refuses_online_release(data, client, idle_worker, round
         assert response.status_code == 409
         assert response.json()["error"]["code"] == "stop_busy"
         assert round_clock.monotonic() == pytest.approx(103.0)
-        assert "本輪結束" in response.text
+        assert "查價或停查管理程序忙碌中" in response.text
         assert stops.report(data).actions[0].result == "busy"
         assert not list(data.glob(".stop-backup-*"))
         assert json.loads((data / stops.STATE).read_text()) == before
@@ -318,7 +318,7 @@ def test_provider_bounds_clear_contention(data, monkeypatch, round_clock, budget
         os.close(fd)
 
 
-def test_uncertain_release_may_already_allow_queries(data, client, idle_worker, monkeypatch):
+def test_uncertain_release_stays_protected(data, client, idle_worker, monkeypatch):
     before = block(data)
     write = state_util.atomic_write_json
 
@@ -332,40 +332,39 @@ def test_uncertain_release_may_already_allow_queries(data, client, idle_worker, 
     assert response.status_code == 503 and "private-marker" not in response.text
     assert "查價可能已恢復。請重新讀取停查狀態與操作紀錄" in response.json()["error"]["message"]
     status = stops.report(data)
-    assert status.kind == "clear" and status.actions[0].result == "uncertain"
+    assert status.kind == "unknown" and status.actions[0].result == "uncertain"
     assert json.loads(next(data.glob(".stop-backup-*")).read_text()) == before
-    with detail.DetailProvider(data):
-        assert state_util.try_acquire_lock(data / stops.STATE) is None
+    with pytest.raises(detail.StopQuery):
+        with detail.DetailProvider(data):
+            pytest.fail("unconfirmed release")
 
 
-def test_provider_waits_for_published_release(data, idle_worker, monkeypatch):
+def test_provider_refuses_unpublished_release(data, idle_worker, monkeypatch):
     block(data)
-    published, contended = Event(), Event()
+    written, finish = Event(), Event()
     write = state_util.atomic_write_json
-    acquire = state_util.try_acquire_lock
 
-    def pause_after_publish(path, *args, **kwargs):
+    def pause_before_audit(path, *args, **kwargs):
         write(path, *args, **kwargs)
         if path == data / stops.STATE:
-            published.set()
-            assert contended.wait(5)
+            written.set()
+            assert finish.wait(5)
 
-    def observe_contention(path):
-        fd = acquire(path)
-        if fd is None:
-            contended.set()
-        return fd
-
-    monkeypatch.setattr(state_util, "atomic_write_json", pause_after_publish)
-    monkeypatch.setattr(state_util, "try_acquire_lock", observe_contention)
+    monkeypatch.setattr(state_util, "atomic_write_json", pause_before_audit)
     with ThreadPoolExecutor(1) as pool:
         releasing = pool.submit(stops.release, data, request(data))
-        assert published.wait(5)
-        assert stops.current(data).kind == "clear"
-        with detail.DetailProvider(data):
-            assert contended.is_set()
-            assert acquire(data / stops.STATE) is None
+        try:
+            assert written.wait(5)
+            assert stops.current(data).kind == "unknown"
+            with pytest.raises(detail.StopQuery):
+                with detail.DetailProvider(data):
+                    pytest.fail("entered before audit")
+        finally:
+            finish.set()
         releasing.result()
+    assert stops.current(data).kind == "clear"
+    with detail.DetailProvider(data):
+        assert state_util.try_acquire_lock(data / stops.STATE) is None
 
 
 def test_release_during_reserved_telegram_send(data, idle_worker, monkeypatch):

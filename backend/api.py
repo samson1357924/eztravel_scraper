@@ -333,7 +333,7 @@ def create_app(
             stops.release(service.path.parent, body)
         except stops.Refused as exc:
             if exc.args[0] == "busy":
-                return _error(409, "stop_busy", "查價程序忙碌中，需等本輪結束後才能解除。")
+                return _error(409, "stop_busy", "查價或停查管理程序忙碌中，請稍後再試。")
             message = {
                 "changed": "停查狀態已變更，請重新確認。",
                 "unconfirmed": "請先確認服務方允許存取。",

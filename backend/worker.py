@@ -1109,7 +1109,11 @@ class Worker:
             status = stops.current(self.data_dir)
             self._notify_stop(status)
             self._notify_orphan(status)
-            if status.kind == "clear":
+            # A release in progress must not consume a due slot. Its durable
+            # marker and round lock prevent dispatch until it is confirmed.
+            if status.kind == "clear" or (
+                status.kind == "unknown" and state_util.release_pending(self.data_dir / stops.STATE)
+            ):
                 self.store.enqueue_due(self.now())
             else:
                 self.store.enqueue_due(self.now(), pause_detail=True)
@@ -1122,39 +1126,41 @@ class Worker:
             _log("channel_test_error")
         if self.stop.is_set():
             return None
-        run = None
-        try:
-            if self._interrupted:
-                if self.store.get_run(self._interrupted)["status"] == "running":
-                    self.store.finish(self._interrupted, "interrupted", self.now())
-                self._interrupted = None
-            status = stops.current(self.data_dir)
-            if status.kind == "clear":
-                run = self.store.claim(self._heartbeat())
-            else:
-                run = self.store.claim(self._heartbeat(), pause_detail=True)
-        except STORAGE_ERRORS:
-            _log("claim_error")
-        finished = None
-        if run:
-            _log("run_started", run_id=run["id"])
+        from .detail import reserve_round
+
+        with reserve_round(self.data_dir) as acquire:
+            run = None
             try:
-                finished = self.run_one(run)
+                if self._interrupted:
+                    if self.store.get_run(self._interrupted)["status"] == "running":
+                        self.store.finish(self._interrupted, "interrupted", self.now())
+                    self._interrupted = None
+                status = stops.current(self.data_dir)
+                run = self.store.claim(
+                    self._heartbeat(), pause_detail=status.kind != "clear", reserve_round=acquire
+                )
             except STORAGE_ERRORS:
-                self._interrupted = run["id"]
-                _log("run_storage_error", run_id=run["id"])
-                return None
-            _log(
-                "run_finished",
-                run_id=run["id"],
-                status=finished["status"],
-                error=finished["error"],
-                stop_detail=finished.get("stop_detail"),
-                stop_origin=finished.get("stop_origin"),
-                stop_source=finished.get("stop_source"),
-                completed=finished["completed"],
-                requests=finished["requests"],
-            )
+                _log("claim_error")
+            finished = None
+            if run:
+                _log("run_started", run_id=run["id"])
+                try:
+                    finished = self.run_one(run)
+                except STORAGE_ERRORS:
+                    self._interrupted = run["id"]
+                    _log("run_storage_error", run_id=run["id"])
+                    return None
+                _log(
+                    "run_finished",
+                    run_id=run["id"],
+                    status=finished["status"],
+                    error=finished["error"],
+                    stop_detail=finished.get("stop_detail"),
+                    stop_origin=finished.get("stop_origin"),
+                    stop_source=finished.get("stop_source"),
+                    completed=finished["completed"],
+                    requests=finished["requests"],
+                )
         if not self.stop.is_set():
             if finished:
                 status = stops.current(self.data_dir)

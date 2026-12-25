@@ -340,7 +340,7 @@ Worker 在清單與補查的 401、403 拒絕事件、即時日曆的 HTTP 401�
 
 管理員透過 `GET /api/v1/stop` 讀取 `kind`（`clear`、`cooldown`、`blocked`、`in_flight` 或 `unknown`）、可用的 `reason`、`source`、`issued`、`until`、伺服器時間 `now`、版本 `revision` 和最近操作 `actions`。不回傳備份內容或原始狀態檔。
 
-`POST /api/v1/stop/release` 需要管理員登入、同源 CSRF 驗證、剛讀取的 `revision` 和布林值 `permission_confirmed: true`。僅支援已完成等待且可驗證的 HTTP 401、HTTP 403 或 `access_page`（即時日曆 HTTP 200 存取驗證頁，不偽造 HTTP 403）。Worker 可保持運作，解除後到期排程可能立即執行。伺服器最多等待三秒取得查價輪次鎖，仍忙碌時回傳 409 `stop_busy`；版本已變或未符合條件也回傳 409。頁面只對明確的 `stop_busy` 自動重試，使用相同版本，總計最多三次請求。其他衝突、逾時或 503 儲存錯誤不自動重送，請重新讀取狀態與操作紀錄。詳見[人工恢復流程](detail.md#停查管理與人工恢復)。
+`POST /api/v1/stop/release` 需要管理員登入、同源 CSRF 驗證、剛讀取的 `revision` 和布林值 `permission_confirmed: true`。僅支援已完成等待且可驗證的 HTTP 401、HTTP 403 或 `access_page`（即時日曆 HTTP 200 存取驗證頁，不偽造 HTTP 403）。Worker 可保持運作，解除後到期排程可能立即執行。操作紀錄、查價輪次與狀態鎖共用三秒等待期限，磁碟 I/O 可能耗時更久。鎖仍忙碌時回傳 409 `stop_busy`；版本已變或未符合條件也回傳 409。頁面只對明確的 `stop_busy` 自動重試，使用相同版本，總計最多三次請求。其他衝突、逾時或 503 儲存錯誤不自動重送，請重新讀取狀態與操作紀錄。詳見[人工恢復流程](detail.md#停查管理與人工恢復)。
 
 `wait_verified` 表示等待證據與本次事件相符。`wait_source` 為 `provider` 表示已解析服務方指定的期限，`local` 表示確認未提供 Retry-After，採本機預設 300 秒。證據不足時回傳空值。`history_available=false` 表示操作紀錄無法驗證，此時保留目前狀態的唯讀顯示。只有 `releasable=true` 才提供解除入口，送出後仍須通過伺服器鎖內檢查。舊版無事件證據的限制不可線上解除。
 

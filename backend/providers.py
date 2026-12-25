@@ -126,9 +126,9 @@ class LiveCalendarProvider:
             result, attempts = capture(
                 self._root, self._criteria, month,
                 checkpoint=self._checkpoint, on_attempt=self._attempt,
-                **({"pacing": (True, self._spec.request_delay_min_seconds, self._spec.request_delay_max_seconds),
-                    "deadline": self._deadline}
-                   if self._spec.request_jitter_enabled else {}),
+                deadline=self._deadline,
+                pacing=(True, self._spec.request_delay_min_seconds, self._spec.request_delay_max_seconds)
+                if self._spec.request_jitter_enabled else None,
             )
             self._checkpoint()
             result = Export.model_validate(result.model_dump())
